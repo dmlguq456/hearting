@@ -140,15 +140,21 @@ def _summarize_command(text):
     return value[:MAX_COMMAND] + ("…" if len(value) > MAX_COMMAND else "") if value else None
 
 
-def command_summary(value):
+def _summary_input(value):
+    """What ``command_summary`` reads of this value, or None."""
     if isinstance(value, dict):
         value = value.get("cmd", value.get("command"))
-    if not isinstance(value, str):
+    return value[:MAX_SUMMARY_INPUT] if isinstance(value, str) else None
+
+
+def command_summary(value):
+    value = _summary_input(value)
+    if value is None:
         return None
     # Cut before redacting: the cut sits far beyond the 120 characters the panel shows (a redaction stretches a
     # value to `[redacted]`, never past this headroom), so a secret after the cut can never reach the screen —
     # and it bounds the regex passes below whatever a shape costs (12-08, #2218); the cache keys the cut text.
-    return _summarize_command(value[:MAX_SUMMARY_INPUT])
+    return _summarize_command(value)
 
 
 def _codex_shell_command_display(value):
@@ -552,6 +558,14 @@ def _remember_call(state, call_id, call):
         _mark_partial(state, "pending-call-correlation-limit")
 
 
+def _summarized_call(call):
+    """A pending Bash call with the redacted texts a task record keeps (held raw until a task needs them)."""
+    if not isinstance(call, dict):
+        return call
+    return {**call, "command": command_summary(call.get("command")),
+            "description": command_summary(call.get("description"))}
+
+
 def _store_task(state, key, item):
     previous = state["jobs"].get(key)
     if isinstance(previous, dict) and previous.get("current_generation_valid") is False:
@@ -579,6 +593,9 @@ def _reset_transcript_reservations():
     _UNIT_OWNERS.clear()
 
 
+_SHELL_QUOTING = {ord(char): None for char in "'\"\\"}
+
+
 def _systemd_run_timer_unit(command):
     """The timer unit one plain ``systemd-run`` command creates, or None.
 
@@ -587,8 +604,8 @@ def _systemd_run_timer_unit(command):
     ``--unit``/``-u`` name. Anything richer stays unattributed; an unnamed
     transient (``run-…``) is unpredictable and likewise never tied back. The
     exact result line at finalize time is the other half of the proof."""
-    if not isinstance(command, str):
-        return None
+    if not isinstance(command, str) or "systemd-run" not in command[:4096].translate(_SHELL_QUOTING):
+        return None  # (no quoting can spell a word whose letters are not there)
     try:
         argv = shlex.split(command[:4096])
     except ValueError:
@@ -831,7 +848,7 @@ def _claude_native_start(state, row, *, path, session_id, attempt_id, generation
                for value in (task_id, run_id, call_id)):
         return
     prior = state["jobs"].get(task_id)
-    call = state["calls"].get(call_id)
+    call = _summarized_call(state["calls"].get(call_id))
     call_jobs = _claude_tasks_for_call(state, call_id)
     call_job = call_jobs[0] if len(call_jobs) == 1 else None
     if (len(call_jobs) > 1
@@ -1079,8 +1096,9 @@ def read_claude_jobs(path, *, session_id, attempt_id=None, now=None):
                     inputs = part.get("input") if isinstance(part.get("input"), dict) else {}
                     if isinstance(call_id, str) and call_id:
                         _remember_call(state, call_id, {
-                            "command": command_summary(inputs.get("command")),
-                            "description": command_summary(inputs.get("description")),
+                            # Summarized when its result names a background task; most name none.
+                            "command": _summary_input(inputs.get("command")),
+                            "description": _summary_input(inputs.get("description")),
                             "started_at": stamp,
                             "run_in_background": inputs.get("run_in_background") is True,
                         })
@@ -1115,6 +1133,7 @@ def read_claude_jobs(path, *, session_id, attempt_id=None, now=None):
                         task_id, output_path = text_task_id, text_output_path
                     if not task_id:
                         continue
+                    call = _summarized_call(call)
                     call_jobs = _claude_tasks_for_call(state, call_id)
                     prior = state["jobs"].get(task_id)
                     if (len(call_jobs) > 1

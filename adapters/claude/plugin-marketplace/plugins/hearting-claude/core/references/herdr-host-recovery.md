@@ -7,15 +7,29 @@ replays a command or transfers a live process.
 
 | Store | Holds | Where | Moves by |
 |---|---|---|---|
-| **Portable record** (`hearting.herdr-recovery-record/v1`, at most 64 KiB) | workspace → tab → split layout, per-pane cwd, per-pane runtime → exact native resume ID → mapping status, per-pane conversation status, source facts, a content digest of that portable state, a pointer to the newest full generation (generation + manifest digest) and when that generation was saved | the private Hearting memory exchange, reserved type `herdr-recovery-record`, one record per `identity/endpoint`, replaced in place | `mem sync` (no new transport) |
+| **Portable record** (`hearting.herdr-recovery-record/v1`, at most 64 KiB) | workspace → tab → split layout, per-pane cwd, per-pane runtime → exact native resume ID → mapping status, per-pane conversation status, source facts, a content digest of that portable state, a pointer to the newest full generation (generation + manifest digest) and when that generation was saved | the memory store and the private Hearting memory exchange, in a place that is overwritten: one file per server on `<exchange-branch>-recovery/<replica-id>`, outside the memory operations. Per `identity/endpoint` it holds the newest record and the last record of each of up to three earlier boots | `mem sync`, and after a write a background pass of this file alone |
 | **Generation bundle** | Herdr's saved `session.json` as captured, the original Claude/Codex conversations in pieces of 8 MiB, an OpenCode `export` per conversation, the dispatch state, a manifest with size and SHA256 per member | the restricted backup root (`backup_path`) | the mounted private storage |
 
 The record is built from an explicit allowlist and rebuilds the layout and the native-ID mapping without reaching
 the source host or the restricted store. It never carries transcripts, terminal output or history, argv or
 commands, environment, credentials, or raw Herdr JSON, and an oversize record is refused, never truncated. It is
 published only after the generation is complete and verified, so background sync never advertises a partial
-backup, and an older record can never replace or outrank a newer one for the same source. Routine recall
-(`candidates`, `recall`, `inject`, `bootstrap-context`, tidy) never offers it; `mem recovery-records` is its only reader.
+backup, and an older record can never replace or outrank a newer one for the same source. A record dated ahead of
+the clock (taken while a clock was wrong) counts as older than any that is not, when a save is written and when
+records of several servers or releases are compared, so it holds nothing back. It is not a memory record,
+so routine recall never sees it; `mem recovery-records` is its only reader.
+
+**Earlier boots.** A record saved after a reboot does not remove the one from before it: the first write of another
+boot keeps the held record as that boot's last one, and three earlier boots are kept, so two reboots in a row with
+nearly empty layouts do not push out the one needed. Saves of the same boot replace each other; a save whose boot
+cannot be told counts as one boot of its own, so it does not cost the record before it. The boot marker is stored beside the record, not in it. `list` shows each earlier one under its
+source (generation name, when it was captured, panes and conversations, whether the store has it), and `restore
+--record SOURCE --generation NAME` restores from it. Without `--generation` the newest record is used; when an earlier
+one holds more resumable conversations, a finding names it and the command. An earlier generation is kept only as
+long as the retention settings below keep it.
+
+A server still on a release that writes the record as a memory record (type `herdr-recovery-record`) is read along:
+for each source the newer of the two (`captured_at`) is used, and one in each place is not a conflict.
 
 Commands (all accept `--json`; `backup_path` is the restricted store, `runtime_path` the Herdr state, native homes
 and cwd):
@@ -28,7 +42,7 @@ hearting session recovery snapshot [--session NAME] [--source-root P | --session
 hearting session recovery check    (--bundle P | --latest [--session NAME] [--max-age-minutes N] [--require-complete])
 hearting session recovery list     [--max-age-minutes N] [--fetch | --no-fetch]
 hearting session recovery restore  (--bundle P | --record SOURCE [--fetch | --no-fetch]) --into NEW_ROOT
-                                   [--apply [--enable-native-resume --source-fenced]]
+                                   [--generation NAME] [--apply [--enable-native-resume --source-fenced]]
 ```
 
 * **Source path.** `--session-json` > `--source-root` (or `HEARTING_RECOVERY_SOURCE_ROOT`) > `herdr session list
@@ -96,8 +110,8 @@ sees a save; every output reports **measured ages** instead.
 | Phase | What it is | Reported as |
 |---|---|---|
 | **(a) local detection and capture** | A tick reads the saved Herdr state, compares its portable digest, and writes the record and/or a full generation to the restricted store | `saved_age_minutes` (age of the state the record carries), `transcript_saved_age_minutes` (age of the newest full generation), `last_tick_age_minutes` (when a tick last confirmed the save still covers the source) |
-| **(b) remote confirmation** | The record's write sits in the memory outbox until the existing exchange has pushed it and found it on the protected ref. The tick starts that exchange and ends without waiting for it; a tick with nothing new starts it again while the last record still waits | `remote`: `confirmed` + `remote_confirmed_age_minutes`, `pending` (queued, not yet confirmed), `remote-not-configured`, or the typed `remote-confirmation-unsupported` (the record came from another host, so only `fetched_age_minutes`, when this store folded it, is known; or memory could not be read). Never guessed |
-| **(c) restore-time fetch** | `list` and `restore --record` first run `mem sync` (the existing memory sync command) to fetch and fold recent remote state, instead of waiting for lazy read sync | `fetch`: `fetched`, `fetch-not-configured` or `fetch-failed` with `fallback: local-state`, which says discovery used what the local store already held. `--no-fetch` skips it |
+| **(b) remote confirmation** | The record waits in the memory store until this server's recovery file is on the remote. The tick starts a background pass and ends without waiting for it. The pass carries that file alone and fetches and folds no memory operation, unless this server has not received from the remote for the memory read interval (10 minutes by default): then it is a full exchange, so an idle server stays current and an operation that failed to go out is sent again; a tick with nothing new starts it again (at most every two minutes) while the record still waits. Every full memory sync carries the file before anything else, so it travels also while a local step fails or the operation exchange fails or is blocked: only a configured remote and its address are needed | `remote`: `confirmed` + `remote_confirmed_age_minutes`, `pending` (queued, not yet confirmed), `remote-not-configured`, or the typed `remote-confirmation-unsupported` (the record came from another host, so only `fetched_age_minutes`, when this store folded it, is known; or memory could not be read). Never guessed |
+| **(c) restore-time fetch** | `list` and `restore --record` first run `mem sync` (the existing memory sync command), which receives the other servers' recovery files and then folds recent remote state, instead of waiting for lazy read sync. `fetch` speaks for the recovery files; trouble with the memory operations is a warning beside it (`memory sync: …`) | `fetch`: `fetched`, `fetch-not-configured` or `fetch-failed` with `fallback: local-state`, which says discovery used what the local store already held. `--no-fetch` skips it |
 
 **Portable record cadence (layout + pane → native ID).** `snapshot --publish-record --cadence` is a tick:
 

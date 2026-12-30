@@ -39,17 +39,16 @@ class SoloStandardCell(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def test_the_cell_reads_the_form_and_the_intensity_at_every_width_and_never_staged(self):
-        for reviewing in (True, False):
-            for width in (100, 74, 44, 36, 28, 20):
+    def test_short_of_cells_the_intensity_goes_then_the_bracket_then_the_kind_and_never_staged(self):
+        full = {True: "code(solo·standard) · 1/2: impl-review", False: "code(solo·standard) · 2/2: solo"}
+        want = {True: ((100, full[True]), (74, full[True]), (44, full[True]), (36, "code(solo) · 1/2: impl-review"),
+                       (28, "code · 1/2: impl-review"), (20, "1/2: impl-review")),
+                False: ((100, full[False]), (74, full[False]), (44, full[False]), (36, full[False]),
+                        (28, "code(solo) · 2/2: solo"), (20, "code · 2/2: solo"))}
+        for reviewing, rows in want.items():
+            for width, expected in rows:
                 with self.subTest(reviewing=reviewing, width=width):
-                    text = cell(solo_standard(reviewing), width)
-                    self.assertTrue(text, "an empty cell")
-                    self.assertNotIn("staged", text)
-                    self.assertNotIn("team", text)
-                    self.assertTrue(text.startswith("code(solo") or "code(solo" in text or width < 28, text)
-        self.assertTrue(cell(solo_standard(), 100).startswith("code(solo·standard)"), cell(solo_standard(), 100))
-        self.assertTrue(cell(solo_standard(False), 74).startswith("code(solo·standard)"), cell(solo_standard(False), 74))
+                    self.assertEqual(cell(solo_standard(reviewing), width), expected)
 
 
 def solo_up(intensity, at):
@@ -75,7 +74,11 @@ class SoloStrongAndThoroughCell(unittest.TestCase):
                 for width in (100, 74, 44):
                     with self.subTest(intensity=intensity, at=at, width=width):
                         text = cell(solo_up(intensity, at), width)
-                        self.assertTrue(text.startswith(f"code(solo·{intensity}) · {at + 1}/"), text)
+                        # A long review node name leaves no room for `·intensity` at 44: it goes first (the form stays).
+                        long_name = (intensity, at) in (("strong", 1), ("thorough", 1), ("thorough", 2),
+                                                        ("adversarial", 1), ("adversarial", 2))
+                        head = "code(solo)" if width == 44 and long_name else f"code(solo·{intensity})"
+                        self.assertTrue(text.startswith(f"{head} · {at + 1}/"), text)
                         self.assertNotIn("staged", text)
                         self.assertNotIn("team", text)
                 for width in (28, 20):
@@ -91,3 +94,7 @@ class SoloStrongAndThoroughCell(unittest.TestCase):
         self.assertEqual(tables._kind_cell(row("standard"))[1], ("(solo·standard)", "kinds_code"))
         for intensity in ("strong", "thorough", "adversarial"):
             self.assertEqual(tables._kind_cell(row(intensity)), [("code", "kind_code"), (f"(solo·{intensity})", "kindb_code")])
+
+
+if __name__ == "__main__":
+    unittest.main()

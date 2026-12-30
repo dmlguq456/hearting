@@ -21,7 +21,9 @@ import builtins
 import importlib.util
 import io
 import json
+import shutil
 import sqlite3
+import subprocess
 import tempfile
 import time
 import unittest
@@ -153,6 +155,79 @@ class Kept(unittest.TestCase):
         for _ in range(2):
             observation.kept_read("input", [str(self.path)], lambda: setattr(self, "reads", self.reads + 1))
         self.assertEqual(self.reads, 3)
+
+    def test_equal_line_words_reuse_layout_but_clock_and_values_stay_live(self):
+        from fleet import session_line
+
+        now = 1_800_000_000
+        values = {"harness": "claude", "answer_wait": 0,
+                  "quota_windows": [("5h", 12, now + 51 * 60 + 2)]}
+
+        def line(at):
+            with self.kept.draw(), mock.patch("time.time", return_value=at):
+                return session_line.line_segments(values, 100)
+
+        with mock.patch.object(session_line, "_fit_line_groups", wraps=session_line._fit_line_groups) as fit:
+            first = line(now)
+            self.assertIn("(↻ 51m)", [text for text, _ in first])
+            values["unused_observation"] = now + 1
+            self.assertEqual(line(now + 1), first)
+            self.assertEqual(fit.call_count, 1)
+            self.assertIn("(↻ 50m)", [text for text, _ in line(now + 3)])
+            values["quota_windows"][0] = ("5h", 13, now + 51 * 60 + 2)
+            changed = line(now + 3)
+            self.assertIn("13%", [text for text, _ in changed])
+            self.assertEqual(fit.call_count, 3)
+        with mock.patch("time.time", return_value=now + 3):
+            self.assertEqual(changed, session_line.line_segments(values, 100))
+
+    def test_git_location_is_shared_only_until_the_next_draw(self):
+        from fleet import gitinfo
+
+        folder = self.path
+        pointer = folder / ".git"
+        target = folder / "elsewhere"
+        folder.mkdir()
+        pointer.write_text("gitdir: first\n")
+        target.write_text("gitdir: other\n")
+        with mock.patch.object(gitinfo, "_resolve_gitdir", wraps=gitinfo._resolve_gitdir) as resolve:
+            with self.kept.draw():
+                self.assertEqual(Path(gitinfo.resolve_gitdir(folder)[0]).name, "first")
+                self.assertEqual(Path(gitinfo.resolve_gitdir(folder)[0]).name, "first")
+                self.assertEqual(resolve.call_count, 1)
+            target.replace(pointer)
+            with self.kept.draw():
+                self.assertEqual(Path(gitinfo.resolve_gitdir(folder)[0]).name, "other")
+                self.assertEqual(resolve.call_count, 2)
+            pointer.unlink()
+            with self.kept.draw():
+                self.assertEqual(gitinfo.resolve_gitdir(folder), (None, None))
+                self.assertEqual(resolve.call_count, 3)
+
+    @unittest.skipUnless(shutil.which("node"), "Node is required for the shell host")
+    def test_watch_gap_depends_on_the_path_set(self):
+        host = (ROOT / "utilities/session-shell/host.cjs").read_text()
+        start = host.index("function folderIdentity(")
+        watcher = host[start:host.index("\n// 11-15 (popup design", start)]
+        code = r"""
+const assert=require('node:assert/strict'),path=require('node:path'),watchers=new Map();
+const fs={existsSync:()=>true,statSync:()=>({dev:1,ino:2,birthtimeMs:3}),
+  watch:(_path,event)=>({event,close(){},on(){}})};
+let queued=[],turnRecord='',statusDirty=false;
+const statusTargets=new Set(['/tmp/a']);
+const queueProjection=folder=>queued.push(folder);
+""" + watcher + r"""
+assert.equal(observeFiles(['/tmp/a','/tmp/b','/tmp/sub/']),true);
+assert.equal(observeFiles(['/tmp/b','/tmp/a','/tmp/a','/tmp/sub/']),false);
+watchers.get('/tmp').watch.event('change','a');
+watchers.get('/tmp/sub').watch.event('change','row');
+assert.equal(statusDirty,true);
+assert.deepEqual(queued,[false,true]);
+assert.equal(observeFiles(['/tmp/a','/tmp/c','/tmp/sub/']),true);
+watchers.get('/tmp').watch.event('change','b');
+assert.deepEqual(queued,[false,true]);
+"""
+        subprocess.run(["node", "-e", code], check=True, timeout=15)
 
 
 class Panel:

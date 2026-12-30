@@ -86,6 +86,20 @@ class CensusFixture(unittest.TestCase):
             return RecipientCensus().state("claude", sid)
 
 
+class RuntimeIdentityTest(CensusFixture):
+    def test_another_users_process_is_read_without_its_executable(self):
+        proc = self.process(41, [NATIVE, "--resume", OLD], exe=NATIVE_EXE)
+        uid = os.getuid()
+        self.assertEqual(claude_process_identity._runtime_identity(proc),
+                         (uid, "41", [NATIVE, "--resume", OLD], NATIVE_EXE))
+        with mock.patch.object(claude_process_identity.os, "getuid", return_value=uid + 1):
+            self.assertEqual(claude_process_identity._runtime_identity(proc),
+                             (uid, "41", [NATIVE, "--resume", OLD], None))
+            self.assertEqual(claude_session_census(proc_root=self.root)[2], {"foreign-claude-shaped-process"})
+        (proc / "cmdline").unlink()
+        self.assertIsNone(claude_process_identity._runtime_identity(proc))
+
+
 class SessionShellWrapperTest(CensusFixture):
     def test_wrapper_over_a_confirmed_claude_no_longer_blocks_ended_sessions(self):
         for child_pid in (90, 300):  # the child sorts before or after its wrapper

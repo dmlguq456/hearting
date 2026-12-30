@@ -2531,10 +2531,13 @@ function observeFiles(paths) {
     if(typeof target!=='string'||!path.isAbsolute(target)||target.length>4096)continue;
     let directory=target.endsWith(path.sep)?target.slice(0,-1)||path.sep:path.dirname(target);
     while(!fs.existsSync(directory)&&path.dirname(directory)!==directory)directory=path.dirname(directory);
-    if(!wanted.has(directory))wanted.set(directory,[]);wanted.get(directory).push(target);
+    if(!wanted.has(directory))wanted.set(directory,new Set());wanted.get(directory).add(target);
   }
   for(const [directory,row] of watchers)if(!wanted.has(directory)){row.watch.close();watchers.delete(directory);changed=true;}
-  for(const [directory,targets] of wanted){
+  for(const [directory,paths] of wanted){
+    // The first 64 entries still choose what to watch. Within that set, a
+    // different order or a repeated path leaves the same read-before-watch gap.
+    const targets=[...paths].sort();
     const existing=watchers.get(directory),identity=folderIdentity(directory);
     const retried=!!existing?.failed&&existing.identity===identity&&JSON.stringify(existing.targets)===JSON.stringify(targets);
     if(existing&&(existing.failed||existing.identity!==identity)){existing.watch.close();watchers.delete(directory);}

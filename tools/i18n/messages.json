@@ -6262,6 +6262,18 @@
    "en": "Hearting supervision needs attention. This is not workflow completion. ",
    "ko": "Hearting 감독에 확인이 필요합니다. 워크플로가 끝난 것은 아닙니다. "
   },
+  "notice.headline.batch": {
+   "en": "Hearting notices — {count}, {attention} to look at: {headline}",
+   "ko": "Hearting 알림 묶음 — {count}건, 확인할 것 {attention}건: {headline}"
+  },
+  "notice.headline.batch_opening": {
+   "en": "Hearting notices — ",
+   "ko": "Hearting 알림 묶음 — "
+  },
+  "notice.headline.opening": {
+   "en": "Hearting notice — ",
+   "ko": "Hearting 알림 — "
+  },
   "notice.moved.attention": {
    "en": "{attempt} needs a look on {server}: {reason}.",
    "ko": "{server} 서버에서 {attempt} 작업을 살펴봐야 합니다: {reason}."
@@ -6877,6 +6889,58 @@
   "resource.final_time": {
    "en": "actual={actual}; planned={plan}",
    "ko": "실제={actual}; 계획={plan}"
+  },
+  "resource.head.best": {
+   "en": "{metric} {value} (best {best})",
+   "ko": "{metric} {value}(가장 좋은 값 {best})"
+  },
+  "resource.head.cancelled": {
+   "en": "Hearting notice — ‘{name}’ was cancelled after {duration}.",
+   "ko": "Hearting 알림 — 「{name}」 실행이 {duration} 만에 취소됐습니다."
+  },
+  "resource.head.ended": {
+   "en": "Hearting notice — ‘{name}’ ended after {duration}. Its exit code could not be read.",
+   "ko": "Hearting 알림 — 「{name}」 실행이 {duration} 만에 끝났습니다. 종료 코드를 읽지 못했습니다."
+  },
+  "resource.head.failed": {
+   "en": "Hearting notice — ‘{name}’ failed after {duration} (exit code {code}).",
+   "ko": "Hearting 알림 — 「{name}」 실행이 {duration} 만에 실패로 끝났습니다(종료 코드 {code})."
+  },
+  "resource.head.hours": {
+   "en": "{hours} h {minutes} min",
+   "ko": "{hours}시간 {minutes}분"
+  },
+  "resource.head.late": {
+   "en": "{duration} behind plan",
+   "ko": "계획보다 {duration} 늦음"
+  },
+  "resource.head.metric": {
+   "en": "{metric} {value}",
+   "ko": "{metric} {value}"
+  },
+  "resource.head.minutes": {
+   "en": "{minutes} min",
+   "ko": "{minutes}분"
+  },
+  "resource.head.ok": {
+   "en": "Hearting notice — ‘{name}’ finished in {duration} without an error.",
+   "ko": "Hearting 알림 — 「{name}」 실행이 {duration} 만에 잘 끝났습니다."
+  },
+  "resource.head.running": {
+   "en": "Hearting notice — ‘{name}’ has been running for {duration}{details}.",
+   "ko": "Hearting 알림 — 「{name}」 실행이 {duration}째 돌고 있습니다{details}."
+  },
+  "resource.head.seconds": {
+   "en": "{seconds} s",
+   "ko": "{seconds}초"
+  },
+  "resource.head.still": {
+   "en": "Hearting notice — ‘{name}’ has not moved on for {still} (running for {duration}){details}.",
+   "ko": "Hearting 알림 — 「{name}」 실행이 {still} 동안 나아가지 않았습니다(도는 시간 {duration}){details}."
+  },
+  "resource.head.total": {
+   "en": "about {duration} in all",
+   "ko": "모두 {duration}쯤 걸릴 듯"
   },
   "resource.key.attention": {
    "en": "attention={items}",
@@ -7506,6 +7570,10 @@
    "en": "Not moved to {server} ({why}). The conversations are on this server and their windows are open here. Run the same command to try again.",
    "ko": "{server} 서버로 옮기지 못했습니다({why}). 대화는 이 서버에 있고 창도 이쪽에서 엽니다. 다시 하려면 같은 명령을 치세요."
   },
+  "session_move.came": {
+   "en": "This window came from {own} to {server} at {time}; that move is over. The other server's temporary files and the processes that ran behind the window there are not here.",
+   "ko": "이 창은 {time}에 {own} 서버에서 {server} 서버로 옮겨 왔고, 옮기기는 끝났습니다. 앞 서버의 임시 파일과 뒤에서 돌던 프로세스는 여기 없습니다."
+  },
   "session_move.done": {
    "en": "Copied in {seconds} s → closed here → {count} window(s) open on {server} ({time}).",
    "ko": "복사 {seconds}초 → 이쪽 창 닫음 → {server}에서 창 {count}개가 열렸습니다({time})."
@@ -7599,12 +7667,16 @@
    "ko": "멈추라는 신호를 받음"
   },
   "session_move.supervision": {
-   "en": "Supervision that does not go with them: {others}",
-   "ko": "함께 가지 않는 감독 관계: {others}"
+   "en": "Supervision that does not go with them: {others} — requests and reports still go between the servers; watching for a turn's end goes on once both windows are on one server again.",
+   "ko": "함께 가지 않는 감독 관계: {others} — 요청과 보고는 서버를 넘어 오가고, 차례 끝 지켜보기는 두 창이 다시 같은 서버에 있게 되면 이어집니다."
   },
   "session_move.trust": {
    "en": "One thing for you: {window} asks there whether you trust {folder}. Answer it once and the other windows open after it.",
    "ko": "직접 하실 것 하나: 저쪽 {window} 창이 {folder} 폴더를 믿는지 묻습니다. 한 번 누르시면 나머지 창이 이어서 열립니다."
+  },
+  "session_move.uncarried": {
+   "en": "Who supervises whom between these windows has not gone over to {server} completely ({why}). Run the same command to finish it.",
+   "ko": "이 창들 사이의 감독 관계를 {server} 서버로 다 넘기지 못했습니다({why}). 같은 명령을 다시 치면 마저 넘깁니다."
   },
   "session_move.unknown": {
    "en": "Nobody can say whether {server} has taken these: {windows}. They are not opened here. Run the same command once {server} can be reached again.",
@@ -7865,6 +7937,10 @@
   "show.cairn.held": {
    "en": "Cairn registration being sent{which} — another command is sending it; see `hearting show --status` for the result",
    "ko": "케언 등록 보내는 중{which} — 다른 명령이 이 등록을 보내고 있음. 결과는 `hearting show --status`에서"
+  },
+  "show.cairn.kind_unsaid": {
+   "en": "Cairn shows it only as a document. Next time say what it is with --kind: design (a mockup) · report (results, status) · research (findings, a comparison) · drawing (a diagram) · data (figures)",
+   "ko": "케언에는 유형이 「문서」로만 보입니다. 다음에 건넬 때는 --kind에 맞는 것을 적으세요: 시안 design · 결과나 현황 report · 조사나 비교 research · 구조도 drawing · 수치 data"
   },
   "show.cairn.no_record": {
    "en": "No Cairn registration is recorded for it",

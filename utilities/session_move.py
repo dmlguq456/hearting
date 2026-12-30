@@ -18,6 +18,10 @@ only tells where a window at that address is now. A conversation the person ende
 A server that took a conversation and let it go to a third one later has a ``.moved-`` name of its own that is newer
 than the one here.
 
+Who supervises whom goes along between windows that are both there now, before they are opened there, and leaves here
+once that server holds it; it takes this release there. Any other supervision stays here as it is, for the day both
+are on one server again.
+
 Registered work stays on this server: what runs ends here, what rests is started again here. The names say where its
 window went (``left``), and the runner here brings the end notice to it there (``peer_servers.follow_window``).
 
@@ -67,6 +71,7 @@ LATE_SECONDS = 20    # the same once the command that opens a window has given i
 EXIT_SECONDS = 180   # a window whose exit keys were sent and that takes longer
 SEND_SECONDS = 900   # reading a large conversation through on either server
 ANSWER_SECONDS = 600  # the window that asked for the move, until it has ended its answer
+CARRY_SECONDS = 60   # the other server, to take over what one session supervises
 SPARE_KB = 1 << 20   # what stays free there beside the conversations
 
 _STEWARD = [sys.executable, str(_HERE / "peer-steward.py")]
@@ -144,6 +149,8 @@ class _Window:
     there: bool | None = False  # the other server took it; None: nobody could say
     onward: str = ""         # the server it went on to from there
     stays: list = dataclasses.field(default_factory=list)  # registered work that this server keeps
+    under: set = dataclasses.field(default_factory=set)    # the sessions it supervises
+    over: set = dataclasses.field(default_factory=set)     # the sessions that supervise it
 
     @property
     def side(self):
@@ -155,8 +162,12 @@ class _Window:
         return self.harness != "opencode" and bool(self.file and self.cwd)
 
     @property
+    def who(self):
+        return self.harness, self.sid
+
+    @property
     def address(self):
-        return "%s:%s" % (self.harness, self.sid)
+        return "%s:%s" % self.who
 
     @property
     def place(self):
@@ -371,11 +382,13 @@ def _find(window):
     return {"schema": 1, "op": "find", "address": window.address, "session": [window.harness, window.sid]}
 
 
-def _look(host, windows):
-    """What a server has for every check, in one call that writes nothing.
+def _look(host, windows, before=()):
+    """What a server has for every check, in one call that writes nothing. ``before``: windows of an earlier move.
 
     ``{what: its answer}``, or the reason why there is no answer."""
     asks = {"free": "df -Pk . | awk 'END {print $4}'", "spaces": "herdr workspace list"}
+    for window in before:
+        asks["names " + window.sid] = _list(window.sid)
     for window in windows:
         asks["login " + window.harness] = _LOGIN[window.harness]
         asks["folder " + window.cwd] = _FOLDER % shlex.quote(window.cwd)
@@ -526,6 +539,13 @@ def _letters(steward, window):
     return count
 
 
+def _in_words(steward, reason):
+    """What a window waits on, in the words its retire has for that, without what those say to do about a retire. A
+    reason that has no words stays as it is."""
+    words = re.split("[.;] ", steward._retire_wait_detail(reason))[0]
+    return reason if words.endswith(reason) else words
+
+
 def _busy(steward, window, t):
     """What an open window still has to do here, each a line."""
     programs = _programs(window)
@@ -535,7 +555,7 @@ def _busy(steward, window, t):
     if work:
         yield t("session_move.no.work", work=", ".join(sorted({route or attempt for attempt, route, _why in work})))
     elif waits:
-        yield t("session_move.no.busy", reason=waits)
+        yield t("session_move.no.busy", reason=_in_words(steward, waits))
     letters = _letters(steward, window)
     if letters:
         yield t("session_move.no.letters", count=letters)
@@ -577,16 +597,92 @@ def _why_not(steward, windows, here, there, own, server, t):
     return lines
 
 
-def _left_behind(steward, windows):
-    """The living sessions these windows supervise or are supervised by; no such relation goes with them yet."""
-    messages, pairs = steward.peer_message, set()
-    for owner, marker in messages.read_steward_markers(messages.steward_marker_roots()[0]).items():
-        for target in messages.steward_evidence_targets(marker):
-            if target.get("session_id"):
-                pairs.add((owner, (target.get("harness"), target["session_id"])))
-    moving = {(window.harness, window.sid) for window in windows}
-    others = {pair[1 - at] for pair in pairs for at in (0, 1) if pair[at] in moving}
-    return sorted(messages.peer_alias(*other) for other in others if peer_address.presence(*other) != "absent")
+# --- who supervises whom ---------------------------------------------------
+
+def _relate(steward, windows, server):
+    """Fill in who supervises these windows and whom they supervise, told apart as the screen and a release do. The
+    windows at the other end of it that an earlier move brought to that server."""
+    import dispatch_seat_handover as handover
+    before = {window.who: window for window in _closed_windows(_run(None, _list()).stdout.split(), server)[0]}
+    known = {**before, **{window.who: window for window in windows}}
+    named, graph, sessions = steward._named_among(list(known)), handover.lineage_graph(), peer_address.native_sessions()
+    for role in handover.resolved_steward_relations():
+        holder = role["holder"]["harness"], role["holder"]["sid"]
+        if holder not in known and peer_address.presence(*holder, sessions=sessions) == "absent":
+            continue  # one that ended supervises nobody
+        for entry in role["targets"]:
+            target = named(entry) or (entry.get("harness"), entry.get("session_id"))
+            if target[1] and target not in known and peer_address.presence(*target, sessions=sessions) == "absent":
+                target = target[0], handover._chain_end(graph, *target)[0]
+            if holder in known:
+                known[holder].under.add(target)
+            if target in known:
+                known[target].over.add(holder)
+    moving = {window.who for window in windows}
+    before = [window for who, window in before.items() if who not in moving and moving & (window.under | window.over)]
+    for window in before:
+        _locate(steward, window, server)
+    return [window for window in before if window.gone and not window.elsewhere]
+
+
+def _apart(steward, windows, there):
+    """The living sessions here at the other end of these windows' supervision, by name; not the ones ``there``."""
+    others, sessions = set().union(*(window.under | window.over for window in windows)) - there, peer_address.native_sessions()
+    return sorted(steward.peer_message.peer_alias(*other) for other in others
+                  if other[1] and peer_address.presence(*other, sessions=sessions) != "absent")
+
+
+def _name_started(steward):
+    """A session that had no ID yet when its steward started it is on that list by its process alone, which ends with
+    its window: what the steward check fills in at its next pass is filled in now."""
+    import dispatch_seat_handover as handover
+    check = steward._steward_check_module()
+    rows = check._role_rows(check._collector())
+    for role in handover.resolved_steward_relations():
+        if any(check._started_anchor_sid(entry, rows) for entry in role["targets"]):
+            check._complete_started_targets(role["holder"]["harness"], role["holder"]["sid"], rows)
+
+
+def _stewards_first(windows):
+    """In the order they are closed: the end of a window wakes the one that watches it, unless that is closed by then."""
+    waiting = list(windows)
+    while waiting:
+        window = next((one for one in waiting if not any(one.who in other.under for other in waiting)), waiting[0])
+        waiting.remove(window)
+        yield window
+
+
+def _hand_role(host, role):
+    """The other server takes over what one session supervises, and says so."""
+    answer = peer_servers.ask(host, {"schema": 1, "op": "supervise", "address": ":".join(role["steward"]), **role}, CARRY_SECONDS)
+    if not answer.get("supervised"):
+        raise _Stopped(peer_servers.words(answer.get("unanswered") or answer.get("reason") or "server-answer-unreadable"))
+
+
+def _carry_roles(steward, host, there):
+    """Bring along what these sessions, all on that server now, supervise of each other. Why that did not come all
+    the way, or ``""``: the rest of it is still here then, and the same command finishes it."""
+    why = ""
+    for who in sorted(there):
+        try:
+            role = steward.supervision_of(who, there - {who})
+            if role:
+                _hand_role(host, role)
+                steward.supervision_left(role)
+        except Exception as stop:  # noqa: BLE001 - whatever it was, the conversations are there and get opened
+            why = str(stop) or type(stop).__name__
+    return why
+
+
+def _announce(host, windows, own, server, t):
+    """The next thing each of them is told there says, once, that it came: the last its conversation knows is that it
+    was to go. It opens no turn, and nobody waits for it: an older release there leaves it out."""
+    came = []
+    for window in windows:
+        when = window.gone.rsplit(".", 1)[1]
+        came.append([*window.who, when, t("session_move.came", own=own, server=server,
+                                          time=time.strftime("%m-%d %H:%M", time.localtime(int(when))))])
+    peer_servers.ask(host, {"schema": 1, "op": "came", "address": own, "came": came}, CARRY_SECONDS)
 
 
 # --- the steps -------------------------------------------------------------
@@ -854,7 +950,7 @@ def _go(steward, host, todo, own, server, now):
     for window in todo:
         _send(host, window)
     copied = time.monotonic() - began
-    for window in todo:
+    for window in _stewards_first(todo):
         if window.live:
             _close(steward, window, server, now)
     for window in todo:
@@ -872,8 +968,9 @@ def _go(steward, host, todo, own, server, now):
 
 
 def _survey(steward, targets, server, host, dry_run, t):
-    """``(windows, why, here, there)``: the conversations the addresses name, why any of them is out of the question,
-    and what each server has for the rest. Unless it is a dry run, nobody else moves them from this look on."""
+    """``(windows, before, why, here, there)``: the conversations the addresses name, the ones of an earlier move that
+    supervise them or are supervised by them, why any of the first is out of the question, and what each server has
+    for the rest. Unless it is a dry run, nobody else moves them from this look on."""
     open_now, this_tab = _open_windows(steward)
     windows, strangers = _choose(open_now, targets or [this_tab], server)
     for window in windows:
@@ -881,16 +978,20 @@ def _survey(steward, targets, server, host, dry_run, t):
     movable = [window for window in windows if window.movable]
     if not dry_run and not _HELD:  # (the process left behind has them already)
         _claim(movable)
+    before = []
+    with contextlib.suppress(Exception):  # what cannot be read keeps no window here; `_carry_roles` says so
+        before = _relate(steward, movable, server)
     with concurrent.futures.ThreadPoolExecutor() as pool:
-        here, there = pool.map(lambda side: _look(side, movable), (None, host))
+        here, there = pool.map(lambda side: _look(side, movable, before), (None, host))
     why = [t("session_move.no.window", window=target) for target in strangers]
     why += [t("session_move.no.opencode" if window.harness == "opencode" else "session_move.no.window",
               window=window.shown) for window in windows if not window.movable]
-    return movable, why, here, there
+    return movable, before, why, here, there
 
 
-def _tell_and_open(host, windows, todo, started, left, copied, why, own, server, say, t):
-    """Say where each conversation is now, and open it there. The exit code of the command."""
+def _tell_and_open(steward, host, windows, todo, there, started, uncarried, copied, why, own, server, say, t):
+    """Say where each conversation is now, and open it there. The exit code of the command. ``there``: the sessions
+    that server has, ``uncarried``: why their supervision did not go with them."""
     back = [window for window in todo if window.there is False]
     lost = [window for window in todo if window.there is None]
     arrived = [window for window in windows if window.there and not window.onward]
@@ -917,9 +1018,12 @@ def _tell_and_open(host, windows, todo, started, left, copied, why, own, server,
         else:
             say(t("session_move.done", server=server, count=len(arrived), seconds="%.0f" % copied,
                   time=time.strftime("%H:%M:%S")))
+        if uncarried:
+            say(t("session_move.uncarried", server=server, why=uncarried))
+        left = _apart(steward, arrived, there)
         if left:
             say(t("session_move.supervision", others=", ".join(left)))
-    if lost or unopened or onward:
+    if lost or unopened or onward or uncarried:
         return 3
     return 1 if back else 0
 
@@ -928,7 +1032,7 @@ def move(targets, server, dry_run=False):
     """Move them and tell the person.
 
     0: all are open there, or they go once the window that asked has ended its answer. 1: they are here.
-    3: not all are open yet, or nobody can say where one is."""
+    3: not all are open or supervised there yet, or nobody can say where one is."""
     try:
         return _move(targets, server, dry_run, _say, ui_text.translator())
     except KeyboardInterrupt:  # nothing was changed yet, or windows were being opened: the same command goes on
@@ -1020,19 +1124,19 @@ def _move(targets, server, dry_run, say, t):
     steward = _load_steward()
 
     try:
-        windows, why, here, there = _survey(steward, targets, server, host, dry_run, t)
+        windows, before, why, here, there = _survey(steward, targets, server, host, dry_run, t)
     except BlockingIOError:
         say(t("session_move.waiting"))
         return 1
     except OSError as stop:
         return refused(str(stop))
     answered = not isinstance(there, str)
-    for window in windows:
+    for window in windows + before:
         window.there = answered and bool(window.gone) and _took(window, there["names " + window.sid].split())
+    beside = {window.who for window in before if window.there and not window.onward}
     todo = [window for window in windows if not window.there]
     # Everything that keeps one here is said before anything is changed.
     why += _why_not(steward, todo, here, there, own, server, t)
-    left = _left_behind(steward, windows)
 
     resting = all(window.live or window.elsewhere for window in todo)  # else an earlier run closed one
     if why and (dry_run or resting):
@@ -1044,7 +1148,8 @@ def _move(targets, server, dry_run, say, t):
             say("  %s  %s" % (window.shown, window.cwd))
             for line in _staying(window, server, t):
                 say("    " + line)
-        if left:
+        left = _apart(steward, windows, beside | {window.who for window in windows})
+        if left and (dry_run or any(window.asks for window in todo)):  # else it is said once they are there
             say(t("session_move.supervision", others=", ".join(left)))
     asked_within = not why and any(window.asks for window in todo)
     if dry_run:
@@ -1064,6 +1169,8 @@ def _move(targets, server, dry_run, say, t):
     copied = 0
     try:
         if not why:
+            with contextlib.suppress(Exception):  # that check does without what cannot be read, too
+                _name_started(steward)
             copied = _go(steward, host, todo, own, server, time.time())
     except (KeyboardInterrupt, Exception) as stop:  # noqa: BLE001 - whatever stopped it, nothing stays half moved
         why = [t("session_move.stopped") if isinstance(stop, KeyboardInterrupt) else str(stop) or type(stop).__name__]
@@ -1072,7 +1179,11 @@ def _move(targets, server, dry_run, say, t):
         _settle(host, window, own, server)
     _on_signal(signal.default_int_handler)
     started = [window.sid for window in windows if answered and there["open " + window.sid]]
-    return _tell_and_open(host, windows, todo, started, left, copied, why, own, server, say, t)
+    arrived = {window.who for window in windows if window.there and not window.onward}
+    uncarried = _carry_roles(steward, host, arrived | beside) if arrived else ""
+    if arrived:
+        _announce(host, [window for window in windows if window.who in arrived], own, server, t)
+    return _tell_and_open(steward, host, windows, todo, arrived | beside, started, uncarried, copied, why, own, server, say, t)
 
 
 if __name__ == "__main__":

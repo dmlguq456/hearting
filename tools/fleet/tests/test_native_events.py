@@ -71,6 +71,19 @@ class NativeEventTests(unittest.TestCase):
         path.write_text('later')
         self.assertTrue(self.events._dirty.wait(2), 'new parent was not watched after creation')
 
+    def test_a_parent_made_while_the_watch_is_installed_is_still_followed(self):
+        path = self.root / 'new' / 'feed'
+        look = native_events.NativeDisplayEvents._directories
+        def made_after_the_look(paths, patterns):
+            found = look(paths, patterns)
+            path.parent.mkdir(exist_ok=True)
+            return found
+        with mock.patch.object(native_events.NativeDisplayEvents, '_directories',
+                               side_effect=made_after_the_look):
+            self.watch([path])
+        path.write_text('created')
+        self.assertTrue(self.events._dirty.wait(2), 'the watch stayed on the old ancestor')
+
     def test_directory_permission_changes_invalidate_private_sources(self):
         path = self.root / 'feed'; path.write_text('value')
         self.watch([path])
@@ -161,7 +174,7 @@ class NativeDisplayLoopTest(unittest.TestCase):
                 return details.DetailSnapshot(details.state_key(source), value)
         class Feed:
             def __init__(self, *_a, **_kw):
-                pass
+                self.results = {}
             def update(self, *_a):
                 return None, False
             def stop(self):
@@ -204,3 +217,7 @@ class NativeDisplayLoopTest(unittest.TestCase):
         self.assertEqual(samples[30], samples[10], 'idle UI clock ticks started source reads')
         self.assertEqual(samples[40], samples[30] + 1, 'source event was not consumed once')
         self.assertEqual(samples[70], samples[40], 'source reads continued after the event')
+
+
+if __name__ == "__main__":
+    unittest.main()

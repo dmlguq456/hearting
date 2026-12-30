@@ -146,10 +146,17 @@ class NativeDisplayEvents:
             if event_fd < 0:
                 raise OSError('inotify unavailable')
             selector.register(event_fd, selectors.EVENT_READ, 'files')
-            for directory, names in self._directories(paths, patterns).items():
-                wd = add(event_fd, os.fsencode(directory), _MASK)
-                if wd >= 0:
-                    watched.setdefault(wd, set()).update(names)
+            directories = self._directories(paths, patterns)
+            while directories:
+                for directory, names in directories.items():
+                    wd = add(event_fd, os.fsencode(directory), _MASK)
+                    if wd >= 0:
+                        watched.setdefault(wd, set()).update(names)
+                # A directory made between that look and its watch sends no event: look again.
+                latest = self._directories(paths, patterns)
+                if latest == directories:
+                    break
+                directories = latest
         except (AttributeError, OSError, ValueError):
             if event_fd is not None and event_fd >= 0:
                 try:

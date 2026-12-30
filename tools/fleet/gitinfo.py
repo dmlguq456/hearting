@@ -35,11 +35,17 @@ _LOCK = threading.RLock()
 def resolve_gitdir(cwd):
     if not cwd:
         return None, None
+    key = ("gitdir", os.path.abspath(cwd))
+    observation = sys.modules.get("runtime_observation")
+    if observation is not None and observation.current_draw() is not None:
+        # Branch, work, memory and steward display share this observation.
+        # Ask again on the next draw even if the previous lookup found no Git.
+        return observation.once_a_draw(key, lambda: _resolve_gitdir(cwd))
     try:
         from .pass_scope import cached
     except ImportError:  # run as the --display-refresh script
         return _resolve_gitdir(cwd)
-    return cached(("gitdir", os.path.abspath(cwd)), lambda: _resolve_gitdir(cwd))
+    return cached(key, lambda: _resolve_gitdir(cwd))
 
 
 def _linked_common_dir(linked):

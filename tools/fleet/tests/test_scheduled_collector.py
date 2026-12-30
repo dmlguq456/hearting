@@ -289,6 +289,29 @@ class TranscriptAttributionTests(unittest.TestCase):
                            [{"type": "tool_use", "id": "t1", "name": "Bash",
                              "input": {"command": command}}])
 
+    def test_a_command_is_split_only_when_it_can_name_a_timer(self):
+        named = ("systemd-run --user --unit=demo.timer true", "'systemd-run' -u demo x",
+                 "bash -lc 'systemd-run --unit=demo x'", "bash -lc sys\\temd-run\\ --unit=demo\\ x",
+                 "A=1 /usr/bin/systemd-run -u demo x")
+        for command in named:
+            self.assertEqual(shell_jobs._systemd_run_timer_unit(command), "demo.timer", command)
+        with mock.patch.object(shell_jobs.shlex, "split", side_effect=AssertionError("split")):
+            for command in ("git status", "echo 'systemd run'", "x" * 5000 + " systemd-run --unit=demo", None, {"a": 1}):
+                self.assertIsNone(shell_jobs._systemd_run_timer_unit(command))
+
+    def test_a_task_record_keeps_only_the_redacted_text_of_its_command(self):
+        secret = "curl -u me:hunter2 https://x " + "a" * 200
+        rows = [_claude_row("assistant", NOW0, "sid-b3", [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {
+                    "command": secret, "description": "fetch  it", "run_in_background": True}}]),
+                {**_claude_row("user", NOW0 + 1, "sid-b3", [{"type": "tool_result", "tool_use_id": "t1",
+                    "content": "Command running in background with ID: task01"}]),
+                 "toolUseResult": {"backgroundTaskId": "task01"}}]
+        path = self.write_transcript("secret.jsonl", rows)
+        job, = shell_jobs.read_claude_jobs(path, session_id="sid-b3")
+        self.assertEqual((job["command"], job["description"]), (shell_jobs.command_summary(secret), "fetch it"))
+        held = shell_jobs._TASKS[("claude", os.path.abspath(path), "sid-b3", None)]
+        self.assertNotIn("hunter2", json.dumps([held["jobs"], list(held["calls"].values())]))
+
     def demo_runner(self, description="D7 재개 확인", fragment=""):
         return fake_runner(
             timers=timers_line("demo.timer", "demo.service") + "\n",

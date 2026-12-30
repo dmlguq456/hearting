@@ -298,6 +298,166 @@ class PendingWaitTest(unittest.TestCase):
         self.assertEqual({key: one["items"][0][key] for key in ("route_id", "since", "owner")},
                          {key: selected[key] for key in ("route_id", "since", "owner")})
 
+    def test_two_registries_each_keep_their_judgments_and_a_changed_one_is_judged_again(self):
+        registries, journals = [], []
+        for name in ("one", "two"):
+            _route, _attempt, _lease, metadata = self._blocked_owner_fixture()
+            route = {"artifact_root": str(self.artifacts), "nodes": [], "slug": name}
+            route["route_hash"] = route_hash(route)
+            route["route_id"] = route_id_from_hash(route["route_hash"])
+            route_file = self.root / (name + ".route.json")
+            route_file.write_text(json.dumps(route), encoding="utf-8")
+            for old, new in ((_route["route_id"], route["route_id"]), (_route["route_hash"], route["route_hash"]),
+                             (str(self.root / "owner.route.json"), str(route_file)), ("att-owner", "att-" + name)):
+                metadata = metadata.replace(old, new)
+            jobs = self.root / name / "jobs.log"
+            jobs.parent.mkdir()
+            jobs.write_text("100\tdone\t/repo\t/wt\towner\t" + metadata + "\n", encoding="utf-8")
+            registries.append(jobs)
+            journals.append(route)
+        H._WAIT_MEMO.clear()
+        judged = lambda: H.metrics_snapshot()["route_wait_recomputes"]  # noqa: E731
+        H.read_answer_waits(jobs_paths=registries, now=400)
+        first = judged()
+        H.read_answer_waits(jobs_paths=registries, now=401)
+        H.read_answer_waits(jobs_paths=registries, now=402)
+        self.assertEqual(judged(), first)                       # neither registry drops the other's
+        self.assertEqual(len(H._WAIT_MEMO), 2)
+        path = self.root / "two.route.json"
+        path.write_text(path.read_text() + " ", encoding="utf-8")
+        H.read_answer_waits(jobs_paths=registries, now=403)
+        self.assertEqual(judged(), first + 1)                   # only the changed route
+        registries[0].write_text("", encoding="utf-8")
+        H.read_answer_waits(jobs_paths=registries, now=404)
+        self.assertEqual([key[2] for key in H._WAIT_MEMO], [str(path)])     # a route its registry no longer names
+
+    def test_a_read_that_failed_once_leaves_no_judgment_behind(self):
+        """The journal, the outcome, the finish and the record: what one failed read left out is there next pass."""
+        from tools.fleet import route as route_module
+        import workflow_state as WS
+        owner, _attempt, _lease, metadata = self._blocked_owner_fixture()
+        route_file = self.root / "owner.route.json"
+        self.jobs.write_text("100\tdone\t/repo\t/wt\towner\t" + metadata + "\n", encoding="utf-8")
+        ledger = WS.WorkflowLedger(owner["route_id"], owner["route_hash"], jobs=self.jobs)
+        ledger.journal_path.parent.mkdir(parents=True, exist_ok=True)
+        row = {"route_id": owner["route_id"], "route_hash": owner["route_hash"],
+               "workflow_state": "BLOCKED_HUMAN_GATE", "at": "1970-01-01T00:02:00Z",
+               "evidence": {"gate": "scope-review", "actor": "owner"}}
+        ledger.journal_path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+        outcome = route_file.with_name(route_file.stem + ".outcome.json")
+
+        def asked(now, broken=None):
+            """The S2 waits of one pass; ``broken`` names a file whose read fails in it."""
+            real_text, real_open = Path.read_text, open
+
+            def read_text(path, *args, **options):
+                if broken is not None and Path(path) == broken:
+                    raise OSError(5, "input/output error")
+                return real_text(path, *args, **options)
+
+            def opened(path, *args, **options):
+                if broken is not None and isinstance(path, (str, os.PathLike)) and Path(path) == broken:
+                    raise OSError(5, "input/output error")
+                return real_open(path, *args, **options)
+            with mock.patch.object(Path, "read_text", read_text), \
+                    mock.patch.object(route_module, "open", opened, create=True):
+                result = H.read_answer_waits(jobs_paths=[self.jobs], now=now)
+            return [item["gate_id"] for item in result["items"] if item["source"] == "S2"]
+
+        def fresh():
+            for cache in (H._WAIT_MEMO, H._JOURNAL_CACHE, H._ROUTE_OUTCOME_CACHE, H._OBSERVATION_CACHE,
+                          route_module._CACHE, route_module._OUTCOME_CACHE, route_module._ROUTE_HEADERS):
+                cache.clear()
+        fresh()
+        self.assertEqual(asked(400), ["scope-review"])
+        for broken in (ledger.journal_path, route_file):
+            with self.subTest(broken=broken.name):
+                fresh()
+                self.assertEqual(asked(401, broken), [])
+                self.assertEqual(asked(402), ["scope-review"])
+        outcome.write_text(json.dumps({"route_id": owner["route_id"], "route_hash": owner["route_hash"],
+                                       "closed_at": "1970-01-01T00:03:00Z", "terminal_gate_proven": True}), encoding="utf-8")
+        fresh()
+        self.assertEqual(asked(403, outcome), ["scope-review"])     # (read as not closed, this once)
+        self.assertEqual(asked(404), [])
+
+    def test_a_look_at_a_file_that_failed_once_leaves_no_judgment_behind(self):
+        """Every ``lstat`` of a pass fails once, each in its own round (an answered question, a finished
+        close): not being able to look is not the file being missing, and the next pass says so."""
+        from tools.fleet import route as route_module
+        import workflow_state as WS
+        owner, _attempt, _lease, metadata = self._blocked_owner_fixture()
+        route_file, ids = self.root / "owner.route.json", {key: owner[key] for key in ("route_id", "route_hash")}
+        self.jobs.write_text("100\tdone\t/repo\t/wt\towner\t" + metadata + "\n", encoding="utf-8")
+        journal = WS.WorkflowLedger(owner["route_id"], owner["route_hash"], jobs=self.jobs).journal_path
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        answers = self.artifacts / "answers.json"
+        self.interview.write_text(json.dumps({"schema": "frame_interview_v1", "route_id": owner["route_id"], "round": 1,
+                                              "questions": [{"id": "q", "question": "One?", "options": [
+                                                  {"label": "one"}, {"label": "two"}]}]}), encoding="utf-8")
+        answers.write_text(json.dumps({"understanding_confirmed": True, "actor_kind": "user",
+                                       "answers": {"q": {"choice": "one"}}}), encoding="utf-8")
+        self.assertTrue(H._valid_frame_answer(self.interview, owner, answers))
+
+        def raised(gate, **evidence):
+            journal.write_text(json.dumps({**ids, "workflow_state": "BLOCKED_HUMAN_GATE", "at": "1970-01-01T00:02:00Z",
+                                           "evidence": {"gate": gate, "actor": "owner", **evidence}}) + "\n", encoding="utf-8")
+
+        def asked(now, nth=0):
+            """The S2 waits of one pass whose ``nth`` look at a file fails, and whether it had that many."""
+            looks, real = [0], os.lstat
+
+            def lstat(path, *args, **options):
+                if isinstance(path, (str, os.PathLike)) and str(path).startswith(str(self.root)):
+                    looks[0] += 1
+                    if looks[0] == nth:
+                        raise OSError(5, "input/output error")
+                return real(path, *args, **options)
+            with mock.patch.object(os, "lstat", lstat):
+                result = H.read_answer_waits(jobs_paths=[self.jobs, self.root / "other.log"], now=now)
+            return [item["gate_id"] for item in result["items"] if item["source"] == "S2"], looks[0] >= nth
+
+        def rounds(right):
+            for nth in range(1, 400):
+                for cache in (H._WAIT_MEMO, H._JOURNAL_CACHE, H._ROUTE_OUTCOME_CACHE, H._OBSERVATION_CACHE,
+                              route_module._CACHE, route_module._OUTCOME_CACHE, route_module._ROUTE_HEADERS):
+                    cache.clear()
+                reached = asked(400, nth)[1]
+                self.assertEqual(asked(401)[0], right, "after look %d failed" % nth)
+                if not reached:
+                    return nth - 1
+        raised("frame-review", artifact=str(self.interview))
+        self.assertGreater(rounds([]), 10)
+        raised("scope-review")
+        self.assertGreater(rounds(["scope-review"]), 5)
+
+    def test_a_close_that_finished_while_it_was_read_is_seen_next_time(self):
+        from tools.fleet import route as route_module
+        owner, _attempt, _lease, _metadata = self._blocked_owner_fixture()
+        route_file = self.root / "owner.route.json"
+        finish = self.artifacts / ".runtime" / "inline-finish" / "v1" / owner["route_id"] / "finish.json"
+        finish.parent.mkdir(parents=True)
+
+        def write(state):
+            new = finish.with_suffix(".new")
+            new.write_text(json.dumps({"schema": "inline_finish_v2", "state": state}), encoding="utf-8")
+            new.replace(finish)
+        write("closure-pending")
+        route_file.with_name(route_file.stem + ".outcome.json").write_text(json.dumps({
+            "route_id": owner["route_id"], "route_hash": owner["route_hash"], "closed_at": "1970-01-01T00:03:00Z",
+            "terminal_gate_proven": True}), encoding="utf-8")
+        real = route_module.load_outcome
+
+        def load_outcome(*args, **options):
+            value = real(*args, **options)
+            write("finished")
+            return value
+        ask = lambda: H._route_outcome(route_module, str(route_file), owner["route_id"], owner["route_hash"])[1]  # noqa: E731
+        H._ROUTE_OUTCOME_CACHE.clear()
+        with mock.patch.object(route_module, "load_outcome", load_outcome):
+            self.assertTrue(ask().get("finish_pending"))
+        self.assertFalse(ask().get("finish_pending"))
+
     def test_last_pass_route_paths_follow_the_latest_full_pass_only(self):
         """The wake list is built from the routes the latest full pass saw, not from ``_WAIT_MEMO``."""
         route, _attempt, _lease, metadata = self._blocked_owner_fixture()
