@@ -299,7 +299,10 @@ def names_folder(target: Path, text: str) -> bool:
 
 
 def record_text(path: Path) -> str:
-    return json.dumps(json.loads(path.read_text(encoding="utf-8")), ensure_ascii=False)
+    try:
+        return json.dumps(json.loads(path.read_text(encoding="utf-8")), ensure_ascii=False)
+    except ValueError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
 
 
 class RunRecords:
@@ -1195,8 +1198,9 @@ def evaluate(
             if held := records.user(target, again=again):
                 verdict.reasons.append(held[0])
                 verdict.stays = held[1]
-        except (OSError, RuntimeError, ValueError):
+        except (OSError, RuntimeError, ValueError) as exc:
             verdict.reasons.append("run-scan-unavailable")
+            verdict.stays = str(exc)
 
     check_runs()
     if verdict.reasons:
