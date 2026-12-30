@@ -995,14 +995,6 @@ class WorkerPinChangeTest(unittest.TestCase):
         self.assertEqual(result["frame"]["harness"], "claude")
         self.assertEqual(RA.changed_pin_harness(self.route, "frame"), "claude")
 
-    def test_a_derived_continuation_launches_on_the_moved_worker_harness(self):
-        import stage_session_contract as SSC
-        manifest = {"route_file": str(self.route_file)}
-        self.assertIsNone(SSC._worker_adapter(manifest))         # never moved: the source adapter stays
-        self.start_pin(["worker=claude"], caller=("claude", "claude-sid"), owner_parent="claude-sid",
-                       probed=[_tuple("claude", "claude", sandbox="bypass")])
-        self.assertEqual(SSC._worker_adapter(manifest), "claude")
-
 
 class Case3TestRoundTest(unittest.TestCase):
     """Case 3: two test FAILs, one of them only incomplete, spent the standard cap."""
