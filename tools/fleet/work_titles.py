@@ -84,6 +84,9 @@ def subject_command(subject, command):
     return subject if not command or command.casefold() in subject.casefold() else subject + ' ' + command
 
 
+_NO_RECORD = {}     # one object, so a member without a record is the same dependency every pass
+
+
 def cycle_title(root, record, read_json, *, validation_cache=None, campaign_members=None):
     """Read only this campaign's metadata; reuse canonical field validation.
 
@@ -123,7 +126,7 @@ def cycle_title(root, record, read_json, *, validation_cache=None, campaign_memb
                     members = shared.get((cycles, camp))
                     if members is None:
                         members = shared[(cycles, camp)] = {
-                            key: read_json(os.path.join(cycles, key + '.json')) or {}
+                            key: read_json(os.path.join(cycles, key + '.json')) or _NO_RECORD
                             for key in (doc.get('cycles') or {})
                             if isinstance(key, str) and re.fullmatch(r'cyc_[0-9a-f]{32}', key)}
                     try:
