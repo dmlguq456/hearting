@@ -2193,6 +2193,19 @@ class DailySweepTests(unittest.TestCase):
         self.assertEqual(log.read_text().split(), ["ls-remote", "fetch"])
         self.assertEqual([path.name for path in trees if not path.exists()], [])
 
+    def test_the_daily_pass_does_not_read_through_what_a_kept_folder_holds(self):
+        results = self.tree("results")
+        (results / "results").mkdir()
+        (results / "results" / "run.json").write_text("{}\n")
+        self.age(results)
+        self.jobs.write_text(self.row(results) + "\n")
+
+        with mock.patch.object(CLEANUP, "measure_ignored", side_effect=AssertionError("read through")):
+            CLEANUP.sweep(self.jobs)
+
+        self.assertTrue(results.exists())
+        self.assertIn("ignored_files=1\n", self.fx.cleanup(results).stdout)  # a person still sees how much it is
+
     def test_only_unused_worktrees_hearting_made_are_removed_once_a_day(self):
         done, torn, archived = self.tree("done"), self.tree("torn-cache"), self.tree("archived-row")
         other_repo, other = self.second_repository()

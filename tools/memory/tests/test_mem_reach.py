@@ -550,13 +550,73 @@ class OpenWorkTest(ReachCase):
                           "RECEIVED while open"])
         self.assertIn("RECEIVED and kept", shown[OTHER][0])      # an ordinary durable record by then
 
-    def test_open_work_that_waits_for_nothing_keeps_its_order(self):
+    def test_open_work_that_waits_for_nothing_goes_by_day_then_strength(self):
         opened = self.open_items(6)
-        older = self.open_items(2, "older item {}", back=4)
-        self.open_items(1, "saved twice {}", back=9, strength=2)
+        older = self.open_items(1, "older item {}", back=4)
+        self.open_items(1, "saved twice {}", back=4, strength=2)
+        self.open_items(1, "much older {}", back=9, strength=5)
+        self.assertEqual(len(older), 1)
         self.assertEqual([line.split(" …_")[0] for line in self.sections()[WORK]],
-                         ["saved twice 0", *(f"open item {n} still being worked on" for n in sorted(range(6), key=opened.__getitem__, reverse=True)),
-                          f"older item {max(range(2), key=older.__getitem__)}"])
+                         [*(f"open item {n} still being worked on" for n in sorted(range(6), key=opened.__getitem__, reverse=True)),
+                          "saved twice 0", "older item 0"])
+
+
+class AnsweredChoiceTest(ReachCase):
+    """An answered choice shows the answer first: on the summary line, the candidate title and the recall line."""
+
+    LONG_ANSWER = "keep the folder per model and never touch the shared runner " * 3
+
+    CASES = (  # key, question, answers, note
+        ("short", "quokka which drink", ["barley tea"], ""),
+        ("long", "quokka " + "a very long question about the layout of everything " * 5, ["two columns"], ""),
+        ("lines", "quokka first line of the question\nsecond line of it", ["the second one"], ""),
+        ("wide", "quokka which folder layout", [LONG_ANSWER], ""),
+        ("many", "quokka which checks", ["unit", "lint"], ""),
+        ("memo", "quokka which day", ["friday"], "after the\nrelease"),
+    )
+
+    def body(self, question, answers, note=""):
+        sys.path.insert(0, str(ROOT / "utilities"))
+        import tidy_decisions
+        return tidy_decisions.decision_body(tidy_decisions.make_payload(
+            question, answers, note=note, cwd="/synthetic", options=[{"label": "one", "description": "d"}]))
+
+    def lines(self, body, key):
+        """The summary line, candidate title and recall line of one stored decision."""
+        self.sql("DELETE FROM records")
+        self.ok("add", "working", "decision", body, "--headline", f"결정: quokka {key} → the answer")
+        rid = self.sql("SELECT id FROM records")[0][0]
+        summary = self.sections()[WORK][0].rsplit(" …_", 1)[0]
+        prompt = f"quokka {key}"
+        offered = self.ok("candidates", prompt, "--session-id", f"s-{key}").stdout
+        title = next(line for line in offered.splitlines() if line.startswith("- [")).split(f"{rid}: ", 1)[1]
+        self.assertLessEqual(len(offered.encode("utf-8")), mem_base.CANDIDATE_MAX_UTF8_BYTES)
+        recalled = self.ok("recall", "quokka", "--no-touch").stdout
+        listed = next(line for line in recalled.splitlines() if rid in line).split(f"{rid}: ", 1)[1]
+        return summary, title, listed
+
+    def test_every_place_shows_the_chosen_answer_before_the_question(self):
+        for key, question, answers, note in self.CASES:
+            with self.subTest(key):
+                summary, title, listed = self.lines(self.body(question, answers, note), key)
+                answer = " / ".join(" ".join(a.split()) for a in answers) + (" · 메모: after the release" if note else "")
+                if len(answer) > 60:
+                    answer = answer[:59] + "…"
+                asked = ' '.join(question.split())
+                head = f"[결정] 고른 답: {answer} — 질문: "
+                # only the summary cuts the question at 40; the title and the list line keep their own limits
+                self.assertEqual((summary, title.rstrip(), listed.rstrip()),
+                                 ((head + asked[:40].rstrip())[:100], (head + asked)[:80].rstrip(),
+                                  (head + asked)[:160].rstrip()))
+
+    def test_a_decision_without_a_chosen_answer_keeps_its_lines(self):
+        plain = "[결정] quokka what we settled in words\n\n출처: 대화 · 2026-12-30"
+        for key, body in (("unanswered", plain), ("none", self.body("quokka nothing picked", []))):
+            with self.subTest(key):
+                summary, title, listed = self.lines(body, key)
+                self.assertEqual(summary, body.splitlines()[0][:100])
+                self.assertEqual(title, f"결정: quokka {key} → the answer")
+                self.assertEqual(listed, f"결정: quokka {key} → the answer")
 
 
 class SmallStoreTest(ReachCase):

@@ -454,6 +454,17 @@ class RunTest(_Base):
         self.assertEqual(opened, [("claude", SID)])      # proven, never proven, no window process
         self.assertEqual(proven.call_count, 2)
 
+    def test_a_reopened_codex_window_is_asked_about_its_cut_turn_once_it_is_proven_open(self):
+        import session_resume
+        with mock.patch.object(srr, "run"), mock.patch.object(srr, "_watches_go_on"), \
+             mock.patch.object(srr, "_wait_sid", side_effect=lambda _h, pid: SID if pid == 4242 else None), \
+             mock.patch("fleet.collectors.codex._control_socket", return_value="socket"), \
+             mock.patch.object(session_resume, "codex_reopened", side_effect=OSError("service away")) as asked:
+            for argv in (["codex", "--sid", SID, "--parent-pid", "4242"], ["codex", "--sid", SID, "--parent-pid", "1"],
+                         ["codex", "--sid", SID], ["claude", "--sid", SID, "--parent-pid", "4242"]):
+                self.assertEqual(srr.main(["run", "--harness", *argv]), 0)
+        asked.assert_called_once_with(SID, srr._launch_key(4242), "socket", cwd=os.getcwd())
+
     def test_main_never_raises(self):
         with mock.patch.object(srr, "run", side_effect=RuntimeError("boom")):
             self.assertEqual(srr.main(["run", "--harness", "claude", "--sid", SID]), 0)

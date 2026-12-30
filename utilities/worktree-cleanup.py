@@ -320,8 +320,9 @@ class RunRecords:
 class CleanupPass:
     """Stable observations for one check/apply call, never removal authority."""
 
-    def __init__(self, repo: Path, jobs: Path, runs: RunRecords | None = None):
+    def __init__(self, repo: Path, jobs: Path, runs: RunRecords | None = None, *, told: bool = True):
         self.runs = runs or RunRecords()
+        self.told = told  # whether a person reads the verdicts
         self.entries = worktree_entries(repo)
         if not self.entries:
             raise RuntimeError("git reported no registered worktrees")
@@ -1050,8 +1051,9 @@ def evaluate(
     blocking = [path for path in ignored if not is_rebuildable_cache(path, target)]
     if blocking:
         verdict.reasons.append("ignored-files")
-        (verdict.ignored_files, verdict.ignored_bytes,
-         verdict.ignored_largest, verdict.ignored_truncated) = measure_ignored(target, blocking)
+        if context is None or context.told:
+            (verdict.ignored_files, verdict.ignored_bytes,
+             verdict.ignored_largest, verdict.ignored_truncated) = measure_ignored(target, blocking)
 
     operation = git_operation(target)
     if operation != "none":
@@ -1459,7 +1461,8 @@ def unused(target: Path, gitdir: Path, now: float) -> bool:
 def sweep(jobs: Path) -> None:
     """The daily pass: remove, one at a time, the unused worktrees Hearting made that pass every
     check `--apply` makes. Branches stay, and nothing is pruned: `git worktree remove` drops its own
-    registration, and a prune would also drop folders that this host merely cannot see."""
+    registration, and a prune would also drop folders that this host merely cannot see. What a folder
+    that stays still holds is not measured: that reads every file of a `node_modules` on a network drive."""
     state = dispatch_state_root(jobs)
     audit = state / "worktree-cleanup.jsonl"
     with (state / "worktree-cleanup.sweep.lock").open("a") as lock:
@@ -1475,7 +1478,7 @@ def sweep(jobs: Path) -> None:
                     continue
                 if context is None:
                     try:
-                        context = CleanupPass(target, jobs, runs)
+                        context = CleanupPass(target, jobs, runs, told=False)
                     except (OSError, RuntimeError, ValueError) as exc:
                         if isinstance(exc, UnsettledObservation):
                             raise

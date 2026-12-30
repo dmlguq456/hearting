@@ -1991,7 +1991,8 @@ def related(mem, con, project, seeds, *, exclude=(), tier=None, limit=RELATED_LI
     with an inferred row and the same window for authored rows. A full window sets ``saturated``.
     Membership follows the effective inferred topics or the authored topics. ``exclude`` and the seeds
     are left out, and the rest must pass the fence (and ``tier``). The first ``limit`` members with a
-    short handle become rows; the others count in ``more``."""
+    short handle become rows; the others count in ``more``. A row's title: the chosen answer of an answered
+    decision, else the authored title, else the short title (read for the rows alone), else ``""``."""
     empty = {"rows": [], "more": 0, "saturated": False}
     seeds = [rid for rid in dict.fromkeys(seeds) if isinstance(rid, str) and rid]
     if not project or not seeds:
@@ -2063,17 +2064,21 @@ def related(mem, con, project, seeds, *, exclude=(), tier=None, limit=RELATED_LI
             index = min(places)
             members.append({"id": rid, "index": index, "updated": updated or "", "tier": rtier, "scope": rscope,
                             "type": rtype, "handle": short_handle(rid), "topic": shown[keys[index]],
-                            "title": authored_title(mem, headline, body)})
+                            "headline": headline, "body": body})
     members.sort(key=lambda m: m["id"])
     members.sort(key=lambda m: m["updated"], reverse=True)
     members.sort(key=lambda m: m["index"])
-    rows, more = [], 0
-    for member in members:
-        if member["handle"] and len(rows) < limit:
-            rows.append({k: member[k] for k in ("tier", "scope", "type", "handle", "topic", "title")})
-        else:
-            more += 1
-    return {"rows": rows, "more": more, "saturated": saturated}
+    rows = [member for member in members if member["handle"]][:limit]
+    for row in rows:
+        row["title"] = (mem._decision_line(row["body"], question_chars=40)
+                        or authored_title(mem, row["headline"], row["body"]))
+    untitled = [row["id"] for row in rows if not row["title"]]
+    short = short_titles(con, untitled) if untitled else {}
+    for row in rows:
+        if row["id"] in short:
+            row["title"] = f"{short[row['id']][0]} (inferred title)"
+    return {"rows": [{k: row[k] for k in ("tier", "scope", "type", "handle", "topic", "title")} for row in rows],
+            "more": len(members) - len(rows), "saturated": saturated}
 
 
 # ---------------------------------------------------------------------------
