@@ -220,6 +220,10 @@ class EveryWindowReadsWhatHappened(Base):
         kinds = [
             (dict(key="steward-check:codex:s:e:1", subject="steward-check", text="Do these now: open: x", action="assign-next"),
              "다음에 맡길 일이 있음", "work to hand out next"),
+            (dict(key="steward-check:codex:s:e:5", subject="steward-check", action="assign-next",
+                  text="Steward check: work remains. Do these now: 2 peer request(s) queued for you → handle them as they arrive; "
+                       "open: Update the button colors → one-off: start a route. Then run it."),
+             "다음에 맡길 일이 있음 — Update the button colors", "hand out next — Update the button colors"),
             (dict(key="steward-check:codex:s:e:2", subject="steward-check", text="due", action="run-steward-check"),
              "살펴볼 때가 됨", "time to look over"),
             (dict(key="steward-check:codex:s:e:3", subject="steward-check", text="none", action="release-if-idle"),
@@ -383,14 +387,16 @@ class ThePersonsWordsStayTheirs(Base):
         for lang in OPENING:
             with language(lang):
                 line = delivery_first_line.receipt_first_line(record["receipt"], followup, self.jobs)
+                marked = "\n" + recipient.receipt_marker(waiting, SID)
                 texts = [self.single(record), *(sweep.delivery_context(self.batch(one)) for one in (record, waiting, check)),
-                         sweep.delivery_context(self.batch(record, waiting, check)), notice_receipt.native_text(waiting["receipt"]),
+                         sweep.delivery_context(self.batch(record, waiting, check)), notice_receipt.native_text(waiting["receipt"]) + marked,
+                         sweep.delivery_context(self.batch(check)) + "\n\n(runtime-from: runtime [?] Hearting runtime ; ref=" + "0" * 32 + ")",
                          peer_steward_native._native_continuation_message(
                              thread_id=SID, turn_id="t", source_turn_id="t", receipt_text="{}", followup=followup, source_messages=[
                                  {"item_id": "i", "text": "x"}], first_line=delivery_first_line.turn_goes_on(line))]
-                for text in texts:
+                self.assertTrue(all(map(notice_text.first_line_of, texts)))
+                for text in (*texts, *map(notice_text.under_first_line, texts), texts[0][:2000].ljust(2000, "x")):
                     with self.subTest(lang=lang, text=text[:80]):
-                        self.assertTrue(notice_text.first_line_of(text))
                         self.assertEqual(work_intent._human_text(text), "")
                         self.assertEqual(goal_line.own_words(text), "")
                         self.assertFalse(prompt_recall_query.typed_by_person(text))
@@ -408,6 +414,20 @@ class ThePersonsWordsStayTheirs(Base):
                     self.assertEqual(goal_line.own_words(typed), typed)
                     self.assertTrue(prompt_recall_query.typed_by_person(typed))
                     self.assertEqual(recipient.bound_delivery_ids(typed, SID, [self.root]), [])
+        # 12-30 15:57: the first lines of a notice pasted, and 「이거 무슨 알림이야?」 under them; an earlier release's too.
+        check = self.notice("steward-check:codex:s:e:1", subject="steward-check", action="assign-next")
+        waiting = supervision.materialize(self.jobs, {self.work(3, status="running")[0]}, reason="join-deadline")[0]
+        for lang in OPENING:
+            with language(lang):
+                sent = [self.single(record), notice_receipt.native_text(waiting["receipt"]),
+                        *(sweep.delivery_context(self.batch(one)) for one in (record, check, waiting))]
+            for whole in (*sent, *map(notice_text.under_first_line, sent)):
+                for count in (1, 2):
+                    typed = "\n".join([*whole.split("\n")[:count], "이거 무슨 알림이야? 하던 일은 멈춰 줘."])
+                    with self.subTest(lang=lang, count=count, quoted=whole[:50]):
+                        self.assertEqual(work_intent._human_text(typed), typed)
+                        self.assertTrue(goal_line.own_words(typed))          # (cut to its own length)
+                        self.assertTrue(prompt_recall_query.typed_by_person(typed))
         under = text.split("\n", 1)[1]
         for typed in (line + "\n" + marker, line + "\n이거 무슨 알림이야?\n" + marker,
                       OPENING["ko"] + "이거 무슨 알림이야?\n" + under, "이거 무슨 알림이야?\n" + text):

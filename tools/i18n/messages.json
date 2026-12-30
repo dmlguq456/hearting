@@ -6234,6 +6234,10 @@
    "en": "Supervision check: there is work to hand out next",
    "ko": "감독 점검: 다음에 맡길 일이 있음"
   },
+  "notice.first.assign-next_named": {
+   "en": "Supervision check: there is work to hand out next — {name}",
+   "ko": "감독 점검: 다음에 맡길 일이 있음 — {name}"
+  },
   "notice.first.attempt-stalled": {
    "en": "nothing has moved for a while",
    "ko": "한동안 진행이 없음"

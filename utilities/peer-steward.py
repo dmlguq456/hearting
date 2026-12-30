@@ -3553,14 +3553,14 @@ def _retire_result_requester(duty, identity):
 def _retire_heir_words(duty, requester, handover):
     """Which window took the closed one's place, in one sentence to the person of ``requester``'s window; "" when none did.
 
-    It is the window that accepted the handoff the close was booked by, else the asking one when the work of the
-    closed session was recorded over to it (``_seat_handover``)."""
+    It is the window that accepted the handoff the close was booked by, else the asking one when it was recorded as
+    the closed session's successor (``_seat_handover``: how many works went over, 0 as well)."""
     row, ref = None, (duty.get("intent") or {}).get("handoff_ref")
     with contextlib.suppress(OSError, ValueError):
         row = peer_message._read_pending(ref) if ref else None
     if row and (row.get("acceptance") or {}).get("read_and_accepted") is True:
         heir = peer_message.pending_delivery_recipient(row) or row.get("to") or {}
-    elif str(handover or "").isdigit() and int(handover):
+    elif str(handover or "").isdigit():
         heir = requester
     else:
         return ""

@@ -3007,7 +3007,7 @@ class DeferredRetireHandoverTest(_TmpRootMixin, unittest.TestCase):
         for language, words in said.items():
             for outcome in ("normal-exit", "target-already-gone", "held"):
                 for handover, accepted, who in ((None, None, ""), ("none", None, ""), ("skipped:successor-unverified", None, ""),
-                                                ("error", None, ""), ("2", None, "here"), (None, "here", "here"),
+                                                ("error", None, ""), ("2", None, "here"), ("0", None, "here"), (None, "here", "here"),
                                                 ("none", "other", "other"), ("2", "other", "other")):
                     with self.subTest(language=language, outcome=outcome, handover=handover, accepted=accepted), \
                          mock.patch.dict(os.environ, {"FLEET_NOW_LANG": language}), \

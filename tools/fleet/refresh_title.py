@@ -189,16 +189,43 @@ _USER_LANGUAGE_SOURCE = re.compile(r"\|user-language=([A-Za-z]+)@([0-9.]+)$")
 
 def _user_text(text):
     if (not isinstance(text, str) or _CLAUDE_COMMAND_META.match(text)
-            or _delivery_text(text).startswith("AGENT_HARNESS_COMPLETION_V1\n")):
+            or _delivery_text(text).startswith("AGENT_HARNESS_COMPLETION_V1\n") and _sent_by_hearting(text)):
         return ""
     return text
 
 
+# How a delivery's own text opens (English and Korean, `tools/i18n/messages.json` notice.header.*), and how it ends:
+# on a receipt line, or on the trailer of the transfer that carried it.
+_COMPLETION_HEADS = ("Hearting runtime delivery", "Hearting 런타임 전달")
+_DELIVERY_HEADS = (*_COMPLETION_HEADS, "AGENT_HARNESS_COMPLETION_V1\n", "AGENT_HARNESS_HUMAN_GATE_V1\n",
+                   "Hearting notice about work you started", "Hearting notice.", "Hearting 알림.",
+                   "Hearting human gate awaiting your decision", "Hearting 사람 확인 대기",
+                   "Hearting supervision needs attention.", "Hearting 감독에 확인이 필요합니다.")
+_RECEIPT_LINE = r"^HEARTING_RECEIPT_V1 delivery-[A-Za-z0-9._-]{1,128} [0-9a-f]{64}$"
+_DELIVERY_END = re.compile(r"(?m)(?:" + _RECEIPT_LINE + r"|^\((?:runtime|peer)-from: [^\n]*\)[ \t]*$)"
+                           r"\s*(?:</pasted_content[^>\n]*>\s*)?\Z")
+
+
 def _delivery_text(text):
-    """``text`` from where a Hearting delivery's fixed heading would stand: under its first line, which the person
-    may type or quote as well (``notice_text``; a text of several kinds has the runs' own line next)."""
+    """``text`` from where a delivery's fixed heading would stand: under its first line, which says what happened
+    (``notice_text``; a text of several kinds has the runs' own line next)."""
     from notice_text import under_first_line
     return under_first_line(under_first_line(text.lstrip()))
+
+
+def _sent_by_hearting(text):
+    """Whether the whole of ``text`` is a delivery: it opens and it ends as Hearting's. The person pastes the first
+    lines of one, its heading too, and asks under them what it is (12-30): that text is theirs."""
+    under = _delivery_text(text)
+    if not under.startswith(_DELIVERY_HEADS):
+        return False
+    return (_DELIVERY_END.search(under) is not None
+            # The kinds with no fixed end: a turn gone on with ends on what the person had asked in it, and
+            # completions sent together on the follow-up under their receipts.
+            or "\nThe exact receiving turn " in under
+            or any(head in under for head in _COMPLETION_HEADS) and re.search("(?m)" + _RECEIPT_LINE, under) is not None
+            # A prompt handed on for a title is cut at this length: its end is not known.
+            or ANCHOR_TEXT_CAP - 100 <= len(text) <= ANCHOR_TEXT_CAP)
 
 
 # A display-form peer or runtime text (`— [d4]` as the last line, `↳ ` first) is another
@@ -219,17 +246,8 @@ def _display_form_text(text):
 def _human_language_text(text):
     text = _user_text(text)
     if (_codex_bootstrap_user_text(text) or _worker_envelope(text)
-            or "(peer-from:" in text or _display_form_text(text)
-            or _delivery_text(text).startswith(("[notice]",
-                                        "Hearting notice about work you started",
-                                        "Hearting notice.",
-                                        "Hearting human gate awaiting your decision",
-                                        "Hearting supervision needs attention.",
-                                        "Hearting runtime delivery", "<system-reminder>",
-                                        # The same headings in Korean (`tools/i18n/messages.json` notice.header.*).
-                                        "Hearting 알림.", "Hearting 사람 확인 대기",
-                                        "Hearting 감독에 확인이 필요합니다.", "Hearting 런타임 전달",
-                                        "AGENT_HARNESS_HUMAN_GATE_V1\n", "<hook-output>", "<hook_response>"))
+            or "(peer-from:" in text or _display_form_text(text) or _sent_by_hearting(text)
+            or text.lstrip().startswith(("[notice]", "<system-reminder>", "<hook-output>", "<hook_response>"))
             or re.match(r"^\s*/[A-Za-z][A-Za-z0-9_-]*(?:\s|$)", text)):
         return ""
     return text

@@ -59,6 +59,7 @@ WORDS = {
     "release-if-idle": "Supervision check: no session and no work is left to look after",
     "tidy-and-release": "Supervision check: every session looked after has finished",
     "assign-next": "Supervision check: there is work to hand out next",
+    "assign-next_named": "Supervision check: there is work to hand out next — {name}",
     "run-steward-check": "Supervision check: it is time to look over the sessions looked after",
     # Work that waited for room (`capacity_auto_resume`), by the state it came to.
     "room_running": "Work that waited for room goes on again",
@@ -268,7 +269,9 @@ def _notice(record: dict, receipt: dict, lang: str) -> tuple[int, str]:
     key, action = str(receipt.get("key") or ""), receipt.get("required_action")
     family = key.partition(":")[0]
     if family == "steward-check" and action in WORDS:
-        return rank, say(action, lang)
+        # The first work its text names (`steward_check.next_actions`).
+        work = re.search(r"\b(?:open|awaiting user decision): (.+?) → ", receipt["text"]) if action == "assign-next" else None
+        return rank, say("assign-next_named", lang, name=_short(work[1])) if work else say(action, lang)
     if family == "capacity-resume":
         state = re.search(r": state ([a-z-]+)", receipt["text"])
         name = "room_" + state[1] if state else ""
