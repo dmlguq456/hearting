@@ -903,6 +903,16 @@ def seat_ledger_read_scope(parse_cache=None):
 
 
 @contextlib.contextmanager
+def seat_ledger_parse_scope(parse_cache):
+    """Reuse the parse of ledger bytes seen before; every reader still reads the bytes it asks for."""
+    token = _LEDGER_PARSE_SCOPE.set(parse_cache)
+    try:
+        yield
+    finally:
+        _LEDGER_PARSE_SCOPE.reset(token)
+
+
+@contextlib.contextmanager
 def seat_ledger_readonly_scope():
     """Avoid defensive row copies for trusted readers that only inspect ledger data."""
     token = _LEDGER_READ_ONLY.set(True)

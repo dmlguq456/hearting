@@ -255,6 +255,15 @@ _COLLECTION_INPUTS = ContextVar("fleet_collection_inputs", default=None)
 _LEDGER_PARSE_CACHE = None
 
 
+def ledger_parse_cache():
+    """The one parse cache of seat ledgers this process's passes share."""
+    import session_tidy
+    global _LEDGER_PARSE_CACHE
+    if _LEDGER_PARSE_CACHE is None:
+        _LEDGER_PARSE_CACHE = session_tidy.LedgerParseCache()
+    return _LEDGER_PARSE_CACHE
+
+
 @contextlib.contextmanager
 def collection_read_scope():
     """Bound ledger and Codex identity reuse to one Fleet collection pass."""
@@ -263,15 +272,11 @@ def collection_read_scope():
     import dispatch_supervision
     from . import codex
     from runtime_observation import observation_read_scope
-    global _LEDGER_PARSE_CACHE
-    if _LEDGER_PARSE_CACHE is None:
-        _LEDGER_PARSE_CACHE = session_tidy.LedgerParseCache()
-
     token = _COLLECTION_INPUTS.set({}) if _COLLECTION_INPUTS.get() is None else None
     try:
         with ExitStack() as stack:
             stack.enter_context(observation_read_scope())
-            stack.enter_context(session_tidy.seat_ledger_read_scope(_LEDGER_PARSE_CACHE))
+            stack.enter_context(session_tidy.seat_ledger_read_scope(ledger_parse_cache()))
             stack.enter_context(codex.daemon_identity_read_scope())
             stack.enter_context(dispatch_supervision.route_attention_read_scope())
             yield
