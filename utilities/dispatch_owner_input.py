@@ -366,7 +366,7 @@ def submit(jobs, attempt, text, request_id=None, unit=None, *, expected_live_tar
             raise InputError("owner-input-target-changed")
         if expected_live_target is not None:
             _require_live_target(jobs, row, target, expected_live_target)
-        if running_only and row.status not in {"open", "running"}:
+        if running_only and row.status not in OPEN_STATES:
             raise InputError(OWNER_ENDED)
         duplicate_item = None
         for item in value["requests"]:
@@ -449,62 +449,81 @@ def submit(jobs, attempt, text, request_id=None, unit=None, *, expected_live_tar
 
 # --- Letters: a native session address and the registered owner behind it ---------------------------------
 #
-# An address names a native session, these records an attempt. `supervisor-state/owner-sessions.index` holds
-# `{native session: attempt}`, each binding written by its supervisor, so an address costs one small read.
+# An address names a native session, these records an attempt. `supervisor-state/owner-sessions.index` lists
+# `[attempt, native session]` for every owner, in binding order; each supervisor adds the one it binds. Only what runs
+# in the background, a supervisor or the obligation runner, ever reads the earlier owners' records to complete it.
 
+OPEN_STATES = frozenset({"open", "running"})
 _SESSION_INDEX = {}   # index path -> (its writing, its rows): a runner pass looks up many letters
 
 
-def _session_index(path):
-    info = os.stat(path)
-    stamp = info.st_ino, info.st_size, info.st_mtime_ns
-    held = _SESSION_INDEX.get(path)
-    if held is None or held[0] != stamp:
-        held = _SESSION_INDEX[path] = stamp, dict(json.loads(path.read_text()))
-    return held[1]
+def _session_index(jobs):
+    return dispatch_state_root(jobs) / "supervisor-state" / "owner-sessions.index"
 
 
-def owner_sessions(jobs, bound=None):
-    """`{native session: attempt}` of this registry's owners, each session's latest attempt; ``bound``
-    (`(session, attempt)`) is added.
+def _indexed(path):
+    """The index's rows, or None when there is none to read."""
+    try:
+        info = os.stat(path)
+        stamp = info.st_ino, info.st_size, info.st_mtime_ns
+        held = _SESSION_INDEX.get(path)
+        if held is None or held[0] != stamp:
+            rows = [(attempt, session) for attempt, session in json.loads(path.read_text())]
+            held = _SESSION_INDEX[path] = stamp, rows
+        return held[1]
+    except (FileNotFoundError, ValueError, TypeError):
+        return None
 
-    The first use on a server lists the owners that bound their session before the index was there, once."""
-    path = dispatch_state_root(jobs) / "supervisor-state" / "owner-sessions.index"
-    if bound is None:
-        try:
-            return _session_index(path)
-        except (FileNotFoundError, ValueError, TypeError):
-            pass
-    if not path.parent.is_dir():
+
+def _bound_session(jobs, attempt):
+    """The native session this owner's input record names, None before one is bound."""
+    session = correction_receipt(_path(jobs, attempt)).get("thread_id")
+    return session if isinstance(session, str) and session != PLACEHOLDER_THREAD else None
+
+
+def _owner_states(jobs):
+    """`{attempt: status}` of the registered owners, in registry order."""
+    from dispatch_registry_cache import registry_view
+    try:
+        return {attempt: record.status for attempt, record in registry_view(Path(jobs)).answer_wait_owner_keyed()
+                if isinstance(attempt, str)}
+    except FileNotFoundError:
         return {}
+
+
+def index_owner_sessions(jobs, *bound):
+    """Bring the index up to date and add ``bound`` (`(attempt, session)`); returns its rows.
+
+    Background work only. The first call on a server lists the input records of all earlier owners, once. Later ones
+    read the owners an earlier release's supervisor bound since; one that ended without a session is noted as such."""
+    path = _session_index(jobs)
+    if not path.parent.is_dir():
+        return []
     with open(str(path) + ".lock", "a+b") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        try:
-            written = _session_index(path)
-        except (FileNotFoundError, ValueError, TypeError):
-            earlier, written = [], {}
-            for record in path.parent.glob("*.input.json"):
-                try:
-                    value = json.loads(record.read_text())
-                    earlier.append((record.stat().st_mtime_ns, value["thread_id"], value["attempt_id"]))
-                except (OSError, ValueError, KeyError, TypeError):
-                    continue
-            rows = {session: attempt for _at, session, attempt in sorted(earlier, key=lambda row: row[0])
-                    if isinstance(session, str) and session != PLACEHOLDER_THREAD}
-        else:
-            rows = dict(written)
-        if bound is not None:
-            rows[bound[0]] = bound[1]
+        written = _indexed(path)
+        rows = list(written or ())
+        if written is None:
+            for record in sorted(path.parent.glob("*.input.json"), key=lambda one: one.stat().st_mtime_ns):
+                attempt = record.name.removesuffix(".input.json")
+                if session := _bound_session(jobs, attempt):
+                    rows.append((attempt, session))
+        if written is None or not bound:
+            known = {attempt for attempt, _session in rows}
+            for attempt, status in _owner_states(jobs).items():
+                if attempt not in known and ((session := _bound_session(jobs, attempt)) or status not in OPEN_STATES):
+                    rows.append((attempt, session))
+        rows += [row for row in bound if row not in rows]
         if rows != written:
             _write(path, rows)
     return rows
 
 
 def _index_session(jobs, attempt, session):
-    """Best effort: without its row a letter to this owner waits as one to an unknown session does."""
+    """Best effort: an owner the index lacks is still found from the registry (``session_owner``)."""
     if session and session != PLACEHOLDER_THREAD:
         try:
-            owner_sessions(jobs, (session, attempt))
+            index_owner_sessions(jobs, (attempt, session))
         except (OSError, ValueError, TypeError) as exc:
             sys.stderr.write(f"owner-session-index-pending attempt_id={attempt} reason={type(exc).__name__}\n")
 
@@ -513,10 +532,11 @@ class Owner(NamedTuple):
     attempt: str
     status: str
     metadata: dict
+    session: str | None   # the native session it runs now
 
     @property
     def running(self):
-        return self.status in {"open", "running"}
+        return self.status in OPEN_STATES
 
 
 def owner_attempt(jobs, attempt):
@@ -526,27 +546,40 @@ def owner_attempt(jobs, attempt):
     if error:
         return None
     if record is not None:
-        return Owner(attempt, record.status, record.completion_metadata())
+        return Owner(attempt, record.status, record.completion_metadata(), _bound_session(jobs, attempt))
     from dispatch_registry_archive import archived_rows
     for line in reversed(archived_rows(jobs, attempt)):
         fields = line.split("\t")
         metadata = parse_registry_metadata(fields[5]) if len(fields) == 6 else {}
         if metadata.get("attempt_id") == attempt:
-            return Owner(attempt, fields[1], metadata)
+            return Owner(attempt, fields[1], metadata, _bound_session(jobs, attempt))
     return None
 
 
-def session_owner(jobs, harness, session):
-    """The registered owner whose native session this is (the latest attempt that ran it), else None."""
-    attempt = owner_sessions(jobs).get(session)
-    owner = owner_attempt(jobs, attempt) if attempt else None
-    return owner if owner is not None and owner.metadata.get("harness") == harness else None
+def session_owner(jobs, harness, session, *, background=False):
+    """The registered owner that ran this native session: the one running it, else the latest; None without one.
+
+    The running owners are asked by their own records, the ended ones by the index. One that an earlier release's
+    supervisor bound may be missing there, so the registered owners it lacks are asked by name too. A sender reads
+    no more than that: without an index, the running ones. ``background`` completes the index first."""
+    rows = index_owner_sessions(jobs) if background else _indexed(_session_index(jobs))
+    states, known = _owner_states(jobs), {attempt for attempt, _session in rows or ()}
+    ran = {attempt for attempt, held in rows or () if held == session}
+    ran |= {attempt for attempt, status in states.items()
+            if (status in OPEN_STATES or rows is not None and attempt not in known)
+            and _bound_session(jobs, attempt) == session}
+    order = {attempt: place for place, attempt in enumerate(states)}
+    for attempt in sorted(ran, key=lambda one: (states.get(one) in OPEN_STATES, order.get(one, -1)), reverse=True):
+        owner = owner_attempt(jobs, attempt)
+        if owner is not None and owner.metadata.get("harness") == harness:
+            return owner
+    return None
 
 
 def session_ended(jobs, harness, session):
-    """Whether the registry says that the owner this session ran is over."""
-    owner = session_owner(jobs, harness, session)
-    return owner is not None and not owner.running
+    """Whether the registry says that the owner this session ran is over, or goes on in another session."""
+    owner = session_owner(jobs, harness, session, background=True)
+    return owner is not None and (not owner.running or owner.session not in (None, session))
 
 
 def _letter_id(jobs, attempt, text):
@@ -558,20 +591,13 @@ def _letter_id(jobs, attempt, text):
 
 
 def send_letter(jobs, owner, text):
-    """Give a letter to a running owner on `capability-route correct`'s own path, or say why it goes to nobody.
+    """Give a letter to this running owner on `capability-route correct`'s own path, or say why it is not taken.
 
-    ``(owner, refusal, receipt)``: ``owner`` is the one doing the work now (an older owner's letter goes to its
-    replacement, as a correction does). ``refusal`` is None with ``receipt`` from `submit`, else
-    ``{"reason", "holder", "retry_when"}``, and then nothing was kept. `correct` takes a text from any session,
-    a route handed on (`request --route`) only from its holder; the same judgment is asked here."""
-    from capability_route_worktree import _current_owner_attempt
+    ``(owner, refusal, receipt)``: ``refusal`` is None with ``receipt`` from `submit`, else ``{"reason", "holder",
+    "retry_when"}``, and then nothing was kept. A letter is for the session it names: unlike a correction it is not
+    passed on to a replacement. `correct` takes a text from any session, a route handed on (`request --route`) only
+    from its holder; the same judgment is asked here."""
     from work_start import handed_route_refusal
-    try:
-        current = _current_owner_attempt(jobs, owner.attempt)
-    except ValueError as exc:
-        return owner, {"reason": str(exc)}, None
-    if current != owner.attempt:
-        owner = owner_attempt(jobs, current) or owner
     if not owner.running:
         return owner, {"reason": OWNER_ENDED}, None
     route = owner.metadata.get("owner_route_id") or owner.metadata.get("route_id")

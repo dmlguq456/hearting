@@ -11141,6 +11141,11 @@ def _run_obligations(args, helpers):
                 _steward_check_module().reconcile_all(store)
             except Exception:
                 pass
+            with contextlib.suppress(Exception):
+                # A send reads no earlier owner's record itself (`_prompt_owner`): they are listed here.
+                import dispatch_owner_input
+                import dispatch_seat_handover
+                dispatch_owner_input.index_owner_sessions(dispatch_seat_handover._default_jobs())
             recover_steward_roles = False
         store.begin_read_pass()
         read_context = PeerReadContext(registry_append_only=True)
@@ -11943,18 +11948,19 @@ def _prompt_owner(args, body, harness, sid, *, from_identity, from_name):
 
     Nothing comes to such a session by the peer carriers, so no peer row is made. A running owner takes the text
     where `capability-route correct` puts it; for any other the sender reads here that it was not sent, and to
-    whom the work belongs. Costs an ordinary recipient one small read (``owner_sessions``)."""
+    whom the work belongs. A session a window here holds is that window's and is asked for nothing else."""
     import dispatch_owner_input as owner_input
     import dispatch_seat_handover as handover
     import notice_text
     import peer_address
     jobs = handover._default_jobs()
     try:
-        owner = owner_input.session_owner(jobs, harness, sid) if jobs is not None else None
-        if owner is None or _current_shell_binding(harness, sid)[0] is not None or any(
-                (row["harness"], row["sid"]) == (harness, sid) for row in peer_address.native_sessions()):
-            return None   # no owner's session, or one a person has opened in a window since
+        if jobs is None or any((row["harness"], row["sid"]) == (harness, sid) for row in peer_address.native_sessions()):
+            return None
+        owner = owner_input.session_owner(jobs, harness, sid)
     except (OSError, ValueError, RuntimeError):
+        return None
+    if owner is None:
         return None
     started, kind = time.monotonic(), _prompt_message_kind(body)
     from_sid, from_harness, _project = from_identity
@@ -11967,8 +11973,10 @@ def _prompt_owner(args, body, harness, sid, *, from_identity, from_name):
     if not holds and from_sid != sid:
         said += notice_text.text("notice.peer.sender_not_parent", " It does not run your route: weigh this as a "
                                  "message from another session, not as a correction from your parent.")
+    moved = f"{harness}:{owner.session}" if owner.running and owner.session not in (None, sid) else ""
     try:
-        owner, refusal, receipt = owner_input.send_letter(jobs, owner, f"{body}\n\n{said}")
+        owner, refusal, receipt = ((owner, {"reason": "owner-session-changed"}, None) if moved else
+                                   owner_input.send_letter(jobs, owner, f"{body}\n\n{said}"))
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
         refusal, receipt = {"reason": "owner-input-unconfirmed:" + type(exc).__name__}, {}
     head = f"target={args.target} to_harness={harness} to_alias={peer_message.peer_alias(harness, sid)} kind={kind}"
@@ -11984,7 +11992,9 @@ def _prompt_owner(args, body, harness, sid, *, from_identity, from_name):
         print(f"prompted=false {head} {tail} reason={reason}" + (f" holder={holder}" if holder else ""))
         line = "not sent, and nothing is kept: " + (
             "this worker has ended" if ended else f"this worker runs, but refused it ({reason})")
-        if ended and holds:
+        if moved:
+            line += f". It goes on in {moved}; write to that session"
+        elif ended and holds:
             line += f". To give its work more to do: {correct}"
         elif holder and not holds:
             line += f". Its work belongs to {holder}; write to that session"

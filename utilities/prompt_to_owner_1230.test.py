@@ -11,6 +11,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import contextlib
+import fcntl
 import importlib.util
 import io
 import json
@@ -52,7 +53,7 @@ class Owners(seats.Seats):
     """One registered owner whose supervisor lives in this process, and the windows that write to it."""
 
     @contextlib.contextmanager
-    def owner_of(self, harness, *, parent=PARENT, supervised=True, **subtest):
+    def owner_of(self, harness, *, parent=PARENT, supervised=True, release="this one", **subtest):
         with self.fresh(harness=harness, parent=parent, **subtest):
             self.attempt = unique_attempt_id("att-letters")
             self.sid = "ses_owner" if harness == "opencode" else "0f0f0f0f-0000-7000-8000-00000000000a"
@@ -60,7 +61,7 @@ class Owners(seats.Seats):
             self.register(self.attempt, parent=parent)
             lease = hold_supervisor_lease(self.jobs, self.attempt, supervisor_lease_path(self.jobs, self.attempt))
             with lease:
-                self.control = self.bind(self.attempt, self.sid)
+                self.control = self.bind(self.attempt, self.sid, release=release)
                 if supervised:
                     yield
             if not supervised:
@@ -80,8 +81,11 @@ class Owners(seats.Seats):
             out.write("2026-12-30T00:00:00Z\t%s\t/repo\t/wt\towner\t%s\n" % (
                 status, ",".join("%s=%s" % item for item in meta.items())))
 
-    def bind(self, attempt, session):
-        """What the harness's supervisor does with the session its owner runs."""
+    def bind(self, attempt, session, *, release="this one"):
+        """What the harness's supervisor does with the session its owner runs; an ``earlier`` release's knows no index."""
+        if release == "earlier":
+            with mock.patch.object(owner_input, "_index_session", create=True):
+                return self.bind(attempt, session)
         first = owner_input.PLACEHOLDER_THREAD if self.harness == "opencode" else session
         control = owner_input.OwnerInput(self.jobs, attempt, first, TRANSPORT[self.harness], lambda _event: None)
         control.bind_initial_thread(session)
@@ -110,6 +114,21 @@ class Owners(seats.Seats):
 
     def answer(self, who, text=ANSWER, to=None):
         return self.prompt(who, to or self.address, text)
+
+    @contextlib.contextmanager
+    def records_read(self):
+        """The owners' input records opened meanwhile."""
+        opened, read = [], Path.read_text
+
+        def counted(path, *args, **kwargs):
+            if path.name.endswith(".input.json"):
+                opened.append(path.name)
+            return read(path, *args, **kwargs)
+        with mock.patch.object(Path, "read_text", counted):
+            yield opened
+
+    def index(self):
+        return self.root / "supervisor-state" / "owner-sessions.index"
 
     def kept(self, attempt=None):
         """The texts the owner's input holds, with the state of each."""
@@ -197,17 +216,15 @@ class RunningOwnerTest(Owners):
                 self.assertIn("capability-route correct --attempt-id " + self.attempt, said)
                 self.assertEqual(self.letters(), [])
 
-    def test_an_older_owners_letter_goes_to_the_one_doing_its_work_now(self):
+    def test_an_owner_that_went_on_in_another_session_is_not_written_to_by_the_old_one(self):
         with self.owner_of("claude"):
-            older, self.attempt = self.attempt, unique_attempt_id("att-replacement")
-            self.register(self.attempt)
-            with hold_supervisor_lease(self.jobs, self.attempt, supervisor_lease_path(self.jobs, self.attempt)):
-                self.bind(self.attempt, "0f0f0f0f-0000-7000-8000-00000000000b")
-                import capability_route_worktree
-                with mock.patch.object(capability_route_worktree, "_current_owner_attempt", return_value=self.attempt):
-                    code, line, _said = self.answer(PARENT)
-            self.assertEqual((code, len(self.kept()), self.kept(older)), (0, 1, []))
-            self.assertIn("attempt=" + self.attempt, line)
+            old, now = self.address, "0f0f0f0f-0000-7000-8000-00000000000c"
+            self.bind(self.attempt, now)
+            code, line, said = self.answer(PARENT, to=old)
+            self.assertEqual((code, "reason=owner-session-changed" in line), (5, True), line)
+            self.assertIn("It goes on in claude:" + now, said)
+            self.assertEqual((self.letters(), self.kept()), ([], []))
+            self.assertEqual(self.answer(PARENT, to="claude:" + now)[0], 0)
 
 
 class EndedOwnerTest(Owners):
@@ -236,6 +253,20 @@ class EndedOwnerTest(Owners):
                     self.assertNotIn("--message-file", said)
                     self.assertEqual((self.letters(), self.kept()), ([], []))
                     start.assert_not_called()
+
+    def test_its_replacement_in_another_session_does_not_get_the_letter(self):
+        """A letter is for the session it names; the parent hands work on with `correct` (review F2, 12-30)."""
+        for harness in HARNESSES:
+            with self.owner_of(harness, supervised=False):
+                self.ends("done", note="dead-worker-blocked")
+                ended, following = self.attempt, unique_attempt_id("att-replacement")
+                self.register(following)
+                with hold_supervisor_lease(self.jobs, following, supervisor_lease_path(self.jobs, following)):
+                    self.bind(following, "ses_next" if harness == "opencode" else "0f0f0f0f-0000-7000-8000-00000000000b")
+                    code, line, said = self.answer(PARENT)
+                    self.assertEqual((code, "reason=owner-ended" in line), (5, True), line)
+                    self.assertIn("correct --attempt-id " + ended, said)
+                    self.assertEqual((self.letters(), self.kept(ended), self.kept(following)), ([], [], []))
 
     def test_one_that_ends_while_it_is_written_to_keeps_nothing_either(self):
         for how in ("passed", "blocked"):
@@ -286,7 +317,7 @@ class WaitingLetterTest(Owners):
             with self.owner_of(harness, supervised=False):
                 ref = self.old_letter()
                 # The owner ran under an earlier release: only its own input record names its session.
-                (self.root / "supervisor-state" / "owner-sessions.index").unlink(missing_ok=True)
+                self.index().unlink(missing_ok=True)
                 self.assertEqual(self.one_pass(ref)[0], "pending", "its owner is still open")
                 self.ends()
                 self.assertEqual(self.one_pass(ref), ("cancelled", "recipient-session-ended", True))
@@ -303,10 +334,11 @@ class WaitingLetterTest(Owners):
 
 
 class OrdinaryWindowTest(Owners):
-    def test_a_window_is_written_to_as_before_and_no_registry_is_read_for_it(self):
+    def test_a_window_is_written_to_as_before_and_no_owner_is_looked_up_for_it(self):
         for harness in HARNESSES:
-            with self.owner_of(harness), \
-                 mock.patch.object(owner_input, "owner_attempt", create=True, side_effect=AssertionError("read")), \
+            here = [{"harness": harness, "sid": "some-window", "pid": 0, "env": {}, "binding": None}]
+            with self.owner_of(harness), mock.patch.object(peer_address, "native_sessions", return_value=here), \
+                 mock.patch.object(owner_input, "session_owner", create=True, side_effect=AssertionError("looked up")), \
                  mock.patch.object(pm, "deliver_pending_codex", return_value={"status": "queued", "reason": "held"}):
                 code, line, said = self.answer(PARENT, to=harness + ":some-window")
                 (ref,) = self.letters()
@@ -327,25 +359,88 @@ class OrdinaryWindowTest(Owners):
                 self.assertEqual(len(self.letters()), 1)
 
 
+class EarlierReleaseTest(Owners):
+    """An owner whose supervisor runs an earlier release binds its session and adds nothing to the index (review F1)."""
+
+    def test_it_is_reached_told_of_and_settled_like_any_other(self):
+        for harness in HARNESSES:
+            for index in ("there already", "not there"):
+                with self.owner_of(harness, release="earlier", index=index):
+                    if index == "there already":
+                        self.index().write_text(json.dumps([["att-long-ago", "another-session"]]))
+                    self.assertEqual(self.answer(PARENT)[0], 0)
+                    self.assertIn(ANSWER, self.owner_reads())
+                    self.assertEqual(self.letters(), [])
+                    ref = WaitingLetterTest.old_letter(self)
+                    self.assertEqual(WaitingLetterTest.one_pass(self, ref)[0], "pending", "it still runs")
+                    self.ends()
+                    if index == "there already":
+                        self.assertIn("reason=owner-ended", self.answer(PARENT)[1])
+                    self.assertEqual(WaitingLetterTest.one_pass(self, ref), ("cancelled", "recipient-session-ended", True))
+                    self.assertIn("reason=owner-ended", self.answer(PARENT)[1], "the runner's look completed the index")
+
+    def test_one_that_resumed_an_ended_owners_session_is_the_one_running_it(self):
+        with self.owner_of("claude", supervised=False):
+            self.ends()
+            resumed = unique_attempt_id("att-resumed")
+            self.register(resumed)
+            with hold_supervisor_lease(self.jobs, resumed, supervisor_lease_path(self.jobs, resumed)):
+                self.bind(resumed, self.sid, release="earlier")
+                code, line, _said = self.answer(PARENT)
+                self.assertEqual((code, "attempt=" + resumed in line, len(self.kept(resumed))), (0, True, 1), line)
+
+
 class SessionIndexTest(Owners):
-    def test_the_first_look_lists_earlier_owners_once_and_the_latest_attempt_stands(self):
+    def test_a_send_never_reads_the_earlier_owners_records(self):
+        """Not on the first send after an install either, when no index is there yet (review F3)."""
+        with self.fresh():
+            self.harness = "claude"
+            folder = self.root / "supervisor-state"
+            folder.mkdir()
+            for number in range(1024):
+                attempt = "att-earlier-%04d" % number
+                (folder / (attempt + ".input.json")).write_text(json.dumps({
+                    "schema_version": 1, "attempt_id": attempt, "thread_id": "old-session-%d" % number, "requests": []}))
+            for number in range(40):
+                self.register("att-earlier-%04d" % number, status="done")
+            here = [{"harness": "claude", "sid": "open-window", "pid": 0, "env": {}, "binding": None}]
+            with mock.patch.object(peer_address, "native_sessions", return_value=here), self.records_read() as opened:
+                for number, window in enumerate(("open-window", "ordinary-window", "ordinary-window")):
+                    self.assertEqual(self.answer(PARENT, to="claude:" + window, text="note %d" % number)[0], 0)
+            self.assertEqual((opened, self.index().exists(), len(self.letters())), ([], False, 3))
+            # What runs in the background lists them once; from then on an address costs the index alone.
+            with self.records_read() as opened:
+                self.assertTrue(owner_input.session_ended(self.jobs, "claude", "old-session-7"))
+            self.assertGreaterEqual(len(opened), 1024)
+            with self.records_read() as opened:
+                self.assertFalse(owner_input.session_ended(self.jobs, "claude", "ordinary-window"))
+                self.assertIn("reason=owner-ended", self.answer(PARENT, to="claude:old-session-7")[1])
+                self.assertEqual(self.answer(PARENT, to="claude:ordinary-window", text="another")[0], 0)
+            self.assertEqual(set(opened), {"att-earlier-0007.input.json"})
+
+    def test_a_runner_that_starts_lists_them_so_that_the_first_letter_is_answered_right(self):
+        for harness in HARNESSES:
+            with self.owner_of(harness, supervised=False, release="earlier"):
+                self.ends()
+                self.assertFalse(self.index().exists())
+                store = seats.peer_obligations.ObligationStore()
+                store.root.mkdir(parents=True, exist_ok=True)
+                with (store.root / seats.peer_obligations.RUNNER_LOCK_NAME).open("w") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.assertEqual(steward.cmd_obligation_runner(steward.argparse.Namespace(
+                        state_root=store.root.parents[1], lock_fd=lock.fileno())), 0)
+                self.assertIn("reason=owner-ended", self.answer(PARENT)[1])
+                self.assertEqual((self.letters(), self.kept()), ([], []))
+
+    def test_the_session_of_another_harness_or_of_no_owner_is_nobodys(self):
         with self.owner_of("claude"):
-            index = self.root / "supervisor-state" / "owner-sessions.index"
-            index.unlink()
-            with mock.patch.object(Path, "glob", autospec=True, side_effect=Path.glob) as listed:
-                for _look in range(3):
-                    self.assertEqual(owner_input.owner_sessions(self.jobs), {self.sid: self.attempt})
-                self.assertEqual(listed.call_count, 1, "one listing, ever")
-                resumed = unique_attempt_id("att-resumed")
-                self.register(resumed)
-                self.bind(resumed, self.sid)
-                self.assertEqual(owner_input.session_owner(self.jobs, "claude", self.sid).attempt, resumed)
-                self.assertIsNone(owner_input.session_owner(self.jobs, "codex", self.sid))
-                self.assertEqual(listed.call_count, 1)
+            self.assertEqual(owner_input.session_owner(self.jobs, "claude", self.sid).attempt, self.attempt)
+            self.assertIsNone(owner_input.session_owner(self.jobs, "codex", self.sid))
+            self.assertIsNone(owner_input.session_owner(self.jobs, "claude", "some-window"))
 
     def test_no_owner_was_ever_supervised_here(self):
         with self.fresh():
-            self.assertEqual(owner_input.owner_sessions(self.jobs), {})
+            self.assertIsNone(owner_input.session_owner(self.jobs, "claude", "some-window", background=True))
             self.assertFalse((self.root / "supervisor-state").exists())
 
 
