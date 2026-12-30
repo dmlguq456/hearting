@@ -993,10 +993,6 @@ def session_of_process(pid, environ=None):
     return None, ""
 
 
-def session_id_of_process(pid, environ=None):
-    return session_of_process(pid, environ)[0]
-
-
 # Commands that start no session of their own and open none: a process running one proves
 # nothing about any session, either way.
 _UTILITY_COMMANDS = frozenset(("agent", "auth", "bench", "completion", "debug", "export", "github",
@@ -1339,7 +1335,7 @@ def _child_sessions(con, sid):
 
 
 def enrich(sess, tick=None, *, raise_unread=False):
-    # B-5: no hearting-managed writer exists yet for OpenCode (`writer_support ==
+    # B-5: no hearting-managed writer exists yet for OpenCode (`WRITER_SUPPORT ==
     # "not-implemented"`), so this always reads None today — the call is here so the
     # harness-parity contract (D) and a future writer both have one call site, matching
     # claude/codex's tier-1 read at the top of their own `enrich`.

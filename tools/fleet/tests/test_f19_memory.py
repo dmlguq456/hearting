@@ -25,6 +25,19 @@ from fleet import render                        # noqa: E402
 from fleet.collectors import memory as memcol   # noqa: E402
 
 
+def latest_memory(cwd):
+    """The newest record the panel draws (``recent_memory``) and the journal path."""
+    from fleet import session_work
+    rows, paths = session_work.recent_memory(cwd, 1)
+    return (rows[0] if rows else None), paths
+
+
+def latest_saved(repo):
+    """The newest journal row of one project (``recent_saved``) and the journal path."""
+    rows, path = memcol.recent_saved(repo)
+    return (rows[0] if rows else None), path
+
+
 def _write_lines(path, lines):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as f:
@@ -532,8 +545,8 @@ class ProjectMemoryReadTest(_TmpStoreCase):
         memcol._latest_cache.clear()
         reads = mock.Mock(wraps=memcol._read_saved_journal)
         with mock.patch.object(memcol, "_read_saved_journal", reads):
-            row, paths = session_work.latest_memory("/home/demo/repo")
-            again, _paths = session_work.latest_memory("/home/demo/repo")
+            row, paths = latest_memory("/home/demo/repo")
+            again, _paths = latest_memory("/home/demo/repo")
         self.assertEqual(reads.call_count, 1)
         self.assertEqual((row["id"], row["type"], row["action"], row["headline_id"]),
                          ("rec-new", "decision", "add", "rec-new"))
@@ -550,13 +563,13 @@ class ProjectMemoryReadTest(_TmpStoreCase):
         with self.journal.open("a", encoding="utf-8") as handle:
             handle.write(_event("2026-11-12T13:00:00", "supersede", snippet="superseded_by=rec-next",
                                 cwd="/home/demo/repo", id="rec-new") + "\n")
-        row, _paths = session_work.latest_memory("/home/demo/repo")
+        row, _paths = latest_memory("/home/demo/repo")
         self.assertEqual((row["action"], row["headline_id"]), ("supersede", "rec-next"))
         # Another repo's newest row, none for a repo without one, none without a journal.
-        self.assertEqual(memcol.latest_saved("other")[0]["id"], "rec-o")
-        self.assertIsNone(memcol.latest_saved("nothing-here")[0])
+        self.assertEqual(latest_saved("other")[0]["id"], "rec-o")
+        self.assertIsNone(latest_saved("nothing-here")[0])
         self.journal.unlink()
-        self.assertIsNone(session_work.latest_memory("/home/demo/repo")[0])
+        self.assertIsNone(latest_memory("/home/demo/repo")[0])
 
     def journal_only(self):
         patch = mock.patch.object(memcol, "newest_records", return_value=(None, []))
@@ -632,7 +645,7 @@ class ProjectMemoryReadTest(_TmpStoreCase):
         reads = mock.Mock(wraps=memcol._read_saved_journal)
         with mock.patch.object(memcol, "_read_saved_journal", reads):
             rows, paths = session_work.recent_memory("/home/demo/repo")
-            latest, _paths = session_work.latest_memory("/home/demo/repo")
+            latest, _paths = latest_memory("/home/demo/repo")
             again, _paths = session_work.recent_memory("/home/demo/repo")
         self.assertEqual(reads.call_count, 1)
         self.assertEqual(paths, [str(self.journal)])
@@ -695,11 +708,11 @@ class ProjectMemoryReadTest(_TmpStoreCase):
         memcol._latest_cache.clear()
         asks = mock.Mock(wraps=gitinfo.resolve_gitdir)
         with mock.patch.object(gitinfo, "resolve_gitdir", asks):
-            row, _path = memcol.latest_saved("src")
+            row, _path = latest_saved("src")
         self.assertEqual(sorted(call.args[0] for call in asks.call_args_list), sorted(cwds))
         self.assertEqual(row["id"], "rec-38")
-        self.assertEqual(memcol.latest_saved("other")[0]["id"], "rec-39")
-        self.assertEqual(memcol.latest_saved("literal")[0]["id"], "rec-p")
+        self.assertEqual(latest_saved("other")[0]["id"], "rec-39")
+        self.assertEqual(latest_saved("literal")[0]["id"], "rec-p")
 
     def test_a_broken_byte_in_the_journal_costs_only_its_own_line(self):
         # A writer that died mid-line leaves undecodable bytes in the journal every panel
@@ -718,7 +731,7 @@ class ProjectMemoryReadTest(_TmpStoreCase):
             with self.subTest(name):
                 self.journal.write_bytes(data)
                 memcol._latest_cache.clear()
-                row, paths = session_work.latest_memory("/home/demo/repo")
+                row, paths = latest_memory("/home/demo/repo")
                 self.assertEqual(paths, [str(self.journal)])
                 self.assertEqual(row["id"], newest)
 

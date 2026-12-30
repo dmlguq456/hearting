@@ -72,7 +72,6 @@ MAX_SCAN = 4 << 20
 WORKER_TIMEOUT = 60
 DEBOUNCE_SEC = 600
 WORKING_DEBOUNCE_SEC = 300
-CHILD_DEBOUNCE_SEC = 600
 SUMMARY_RETRY_DELAYS = (30, 60, 120)
 _HOME_ADMISSION_ACTIVE = False
 DEFAULT_CONCURRENCY = 3
@@ -86,7 +85,7 @@ SESSION_TICKET_MAX_AGE = 86400
 DISABLE_MARKER = ".refresh-disabled"
 # No default model literal lives here any more. The model comes from the selected
 # provider's own `models.conf` `mini` tier (see `provider_model`). `FLEET_TITLE_MODEL`
-# stays as an explicit per-run override and is read at call time in `_resolve_command`
+# stays as an explicit per-run override and is read at call time in `_resolve_commands`
 # and `worker_argv`, never cached here — the statusline worker is long-lived, so an
 # import-time snapshot would pin whatever the environment held at first import.
 
@@ -1096,34 +1095,6 @@ def _read_opencode_task_context(connection, table, data_col, session_id):
         _bounded_data_text(text, ANCHOR_TEXT_CAP) for role, text in ordered if role is None), ""))
 
 
-def _read_opencode_anchor(connection, table, data_col, session_id):
-    """Legacy earliest-text string API, with a lazy cumulative scan budget."""
-    cursor = connection.execute(
-        "SELECT substr(%s, 1, ?) FROM %s WHERE session_id=? ORDER BY rowid ASC"
-        % (data_col, table), (ANCHOR_SCAN_CAP, session_id))
-    examined = 0
-    while examined < ANCHOR_SCAN_CAP:
-        row = cursor.fetchone()
-        if row is None:
-            break
-        raw = row[0]
-        remaining = ANCHOR_SCAN_CAP - examined
-        if not isinstance(raw, (str, bytes, bytearray)):
-            continue
-        payload = raw[:remaining]
-        examined += len(payload)
-        if not payload:
-            break
-        try:
-            value = json.loads(payload)
-        except Exception:
-            continue
-        anchor = _bounded_data_text(_opencode_text(value), ANCHOR_TEXT_CAP)
-        if anchor:
-            return anchor
-    return ""
-
-
 def read_opencode_delta(db_path, session_id, last_cursor=0, table=None, connection=None):
     """Read exact-session OpenCode rows in rowid order, advancing over rejected rows."""
     if table == _OPENCODE_V2_SEQUENCE_TABLE:
@@ -2047,12 +2018,6 @@ def _resolve_commands(prompt, model=None, command_options=None):
     return commands
 
 
-def _resolve_command(prompt, model=None):
-    """Compatibility view: the first installed command, or an empty command triple."""
-    commands = _resolve_commands(prompt, model=model)
-    return commands[0] if commands else ([], None, None)
-
-
 def _cascade_name(command):
     adapter = getattr(command, "adapter", None)
     if adapter:
@@ -2324,7 +2289,7 @@ def run_worker(prompt, model=None, timeout=WORKER_TIMEOUT, capacity_held=False, 
 def active_provider():
     """The adapter the cascade would pick right now, or None when none is usable.
 
-    Same predicate `_resolve_command` selects on — an installed executable plus a
+    Same predicate `_resolve_commands` selects on — an installed executable plus a
     resolvable `mini` model — so the two never disagree about who ran.
     """
     if os.environ.get("FLEET_TITLE_COMMAND"):
@@ -2591,80 +2556,6 @@ def _transcript_is_under_worker_home(transcript: str | None, worker_home: str | 
         return home in source.parents
     except (OSError, RuntimeError, ValueError):
         return False
-
-
-def schedule_sessions(sessions, jobs=None):
-    """Best-effort live fleet scheduler; returns the number of workers started.
-
-    NO PRODUCTION CALLER.  `189b6823` moved summary production out of Fleet, which
-    is now a pure observer, and removed the only call site.  This survives solely as
-    the monkeypatch target of `test_fleet_never_schedules_summary_providers`, the
-    tripwire proving Fleet does not schedule providers.  Do not read it as the live
-    scheduler: when a session's summary is missing, the producer is statusline
-    (interactive Claude), the Codex lifecycle hooks, or `utilities/dispatch_summary.py`
-    (registered dispatch) — not this function.  Chasing it here has already cost one
-    misdiagnosis (2026-08-04).
-
-    Dispatched child sessions are titled like main sessions (user 2026-07-16:
-    the summary agent attaches to every dispatched session, spending haiku
-    tokens instead of parent context). The refresher's own workers stay out
-    via the mem_worker tag (FLEET_TITLE_REFRESH=1), not via is_child. Registered
-    jobs whose runtime Session is absent use their exact attempt log as a
-    fallback candidate; jobs already joined to a child Session are not doubled.
-    """
-    candidates = list(sessions)
-    for job in jobs or ():
-        if (getattr(job, "_summary_sid", None)
-                and getattr(job, "_transcript_path", None)
-                and not getattr(job, "_child_refresh_associated", False)
-                and not getattr(job, "afterglow", False)):
-            candidates.append(job)
-
-    def candidate_sid(candidate):
-        return (getattr(candidate, "_summary_sid", None)
-                or getattr(candidate, "session_id", None))
-
-    def priority_key(candidate):
-        missing = not getattr(candidate, "summary", None)
-        child = bool(getattr(candidate, "is_child", False))
-        working = getattr(candidate, "liveness", None) == "working"
-        tier = 0 if child and missing else 1 if working and missing else 2 if missing else 3
-        try:
-            sidecar = titles.read(candidate_sid(candidate),
-                                  harness=getattr(candidate, "harness", "")) or {}
-        except ValueError:
-            sidecar = {}
-        ts = (sidecar.get("ts") if isinstance(sidecar.get("ts"), (int, float))
-              else getattr(candidate, "mtime", 0) or 0)
-        return tier, ts, str(candidate_sid(candidate) or "")
-
-    started = 0
-    for session in sorted(candidates, key=priority_key):
-        if (
-            getattr(session, "liveness", None) in ("dead", "stale")
-            or getattr(session, "mem_worker", False)
-            or getattr(session, "app_server", False)
-            or (getattr(session, "_summary_sid", None)
-                and getattr(session, "liveness", None) == "queued")
-        ):
-            continue
-        is_child = getattr(session, "is_child", False)
-        missing_summary = not getattr(session, "summary", None)
-        working = getattr(session, "liveness", None) == "working"
-        spawn_args = {
-            "harness": getattr(session, "harness", ""),
-            "sid": candidate_sid(session),
-            "transcript": getattr(session, "_transcript_path", None),
-            "debounce": (CHILD_DEBOUNCE_SEC if is_child else
-                         WORKING_DEBOUNCE_SEC if working else DEBOUNCE_SEC),
-            "priority": bool(missing_summary and (is_child or working)),
-        }
-        refresh_source = getattr(session, "_refresh_source", None)
-        if refresh_source is not None:
-            spawn_args["refresh_source"] = refresh_source
-        if maybe_spawn(**spawn_args):
-            started += 1
-    return started
 
 
 def _record_now(sid, harness, summary, start, end, cursor_kind, read_from=None):

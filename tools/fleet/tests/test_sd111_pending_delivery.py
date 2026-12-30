@@ -1033,9 +1033,9 @@ class PendingDeliveryCountsTest(unittest.TestCase):
 
 
 class RenderWordLanguage(unittest.TestCase):
-    """The no-recipient count and the kill-selection key row read the shared catalog."""
+    """The no-recipient count reads the shared catalog."""
 
-    def test_no_recipient_count_and_kill_selection_row(self):
+    def test_no_recipient_count(self):
         from fleet import render
         from fleet.explorer.chrome import draw_chrome
         from fleet.explorer.grid import CellGrid
@@ -1043,18 +1043,15 @@ class RenderWordLanguage(unittest.TestCase):
         from fleet.explorer.view_model import ExplorerViewModel
         vm = ExplorerViewModel.from_mapping({"system": {"peer_delivery": {"pending": 3, "no_recipient": 2},
                                                         "install": {"version": "v9"}}})
-        for language, words, keys in (
-                ("Korean", " · 받을 세션 없음 2", "종료 선택 · ↑↓ 이동 · x 종료 요청 · Esc 취소 · q 끝"),
-                ("English", " · 2 with no session to receive",
-                 "pick what to kill · ↑↓ move · x kill · Esc cancel · q quit")):
-            with self.subTest(language=language), mock.patch.dict(os.environ, {"FLEET_NOW_LANG": language}), \
-                    mock.patch.object(render, "_PROMPT", None), mock.patch.object(render, "_SELECT_MODE", True):
+        for language, words in (
+                ("Korean", " · 받을 세션 없음 2"),
+                ("English", " · 2 with no session to receive")):
+            with self.subTest(language=language), mock.patch.dict(os.environ, {"FLEET_NOW_LANG": language}):
                 self.assertEqual(render._delivery_pending_rows({"pending": 3, "no_recipient": 2}),
                                  [[("  delivery pending: 3 · awaiting recipient" + words, "lvl_y")]])
                 grid = CellGrid(140, 45)
                 draw_chrome(grid, vm, NavState(view="SYSTEM"))
                 self.assertIn("pending" + words, grid.rows_text()[-1])
-                self.assertEqual(render._explorer_keys_provider(140)(None), (keys,))
 
 
 if __name__ == "__main__":
