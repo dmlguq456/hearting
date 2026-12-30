@@ -1433,7 +1433,7 @@ class CodexAppServerSupervisorTest(unittest.TestCase):
         self._public_correct_respawn_fixture(legacy_record=False, temp_case="non-git")
 
     def test_respawned_git_owner_keeps_its_temp_beside_a_same_named_output(self):
-        # A Git owner whose output folder happens to be named hearting-<uid> keeps
+        # A Git owner whose output folder has a worker temp folder's name keeps
         # its inherited temp, and that folder keeps its mode.
         self._public_correct_respawn_fixture(legacy_record=False, temp_case="git-same-name-output")
 
