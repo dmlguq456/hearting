@@ -2846,6 +2846,26 @@ class WorkflowSelectedResponseTest(unittest.TestCase):
         self.assertTrue(state.publish_cache(before_answer))
         self.assertEqual(questions.load_board(wait=0)["items"], [])
 
+    def test_the_restatement_is_confirmed_in_the_persons_language(self):
+        """Its one choice was English on a Korean panel; picking it is a yes, not a correction."""
+        import frame_interview as FI
+        import session_shell
+        import workflow_state
+
+        with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"}), mock.patch.object(state, "_frame_answer_notice"):
+            self._raise_frame_gate(self._frame_gate_command("opencode"))
+            (row,) = session_shell.session_questions("opencode", "parent-session")
+            (choice,) = row["questions"][0]["choices"]
+            self.assertEqual((choice["label"], choice["description"]),
+                             ("이해한 내용이 맞습니다", "다르면 여기에 고쳐 적어 주세요."))
+            response = session_shell._block_answer({"harness": "opencode", "sid": "parent-session"}, {
+                "question_id": row["id"], "revision": row["revision"],
+                "answers": {FI.UNDERSTANDING_SLOT: [choice["value"]], "scope": ["One"]}})
+        self.assertEqual(response["state"], "applied", response)
+        ledger = workflow_state.WorkflowLedger(self.route["route_id"], self.route["route_hash"], jobs=self.jobs)
+        answers = workflow_state.human_gate_resolution(ledger.journal(), "frame-review")["answers"]
+        self.assertEqual((answers["understanding_confirmed"], answers["correction"]), (True, ""))
+
     def _ask_ordinary_in_another_window(self):
         import session_tidy
         sid = "ordinary-asker"

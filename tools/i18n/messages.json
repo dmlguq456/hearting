@@ -5994,6 +5994,14 @@
    "en": "Stops each time a leg ends; the next leg starts when you say so.",
    "ko": "leg가 하나 끝날 때마다 멈춥니다. 다음 leg는 말씀하시면 시작합니다."
   },
+  "frame.understood": {
+   "en": "Yes, that is what I want",
+   "ko": "이해한 내용이 맞습니다"
+  },
+  "frame.understood_hint": {
+   "en": "If not, type what is different.",
+   "ko": "다르면 여기에 고쳐 적어 주세요."
+  },
   "goal.line": {
    "en": "Goal: {end} (goal file changed {date} · {path})",
    "ko": "목표: {end} (목표 글 {date} 고침 · {path})"
