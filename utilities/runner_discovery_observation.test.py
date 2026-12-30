@@ -1259,6 +1259,19 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
             self.store.update("retire-old", observation={"terminal_followup": "complete"})
             self.assertGreater(self.pass_gaps(2)[1], 23.0)
 
+    def test_what_waits_for_nobody_here_does_not_keep_the_shorter_rest(self):
+        """The end of a job whose parent is gone, which no pass can move, and a message whose window never opened."""
+        self.completion("left-over", "codex", closed=True)
+        self.assertGreater(self.pass_gaps(2)[1], 23.0)
+        self.running = [{"harness": "codex", "sid": "sid-parent-left-over"}]
+        self.assertAlmostEqual(self.pass_gaps(2)[1], 12.0, delta=1.5)   # its parent is here to be told
+        self.running = []
+        unopened = self.duty("message-unopened", "message", {"ref": "5" * 32})["id"]
+        self.assertAlmostEqual(self.pass_gaps(2)[1], 12.0, delta=1.5)   # its window may be opening
+        self.store._write_record(self.store._record_path(unopened), dict(
+            self.store.get(unopened), accepted_at=time.time() - 3600.0))
+        self.assertGreater(self.pass_gaps(2)[1], 23.0)
+
     def test_a_long_rest_looks_by_itself_when_the_wakes_stop(self):
         self.completion("runs", "opencode")
         self.running = [{"harness": "opencode", "sid": "sid-parent-runs"}]
