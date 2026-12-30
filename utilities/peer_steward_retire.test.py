@@ -255,7 +255,6 @@ class GridStartTest(_TmpRootMixin, unittest.TestCase):
                          mock.patch.object(peer_steward, "_export_opencode_tui_scoped", return_value=None), \
                          mock.patch.object(peer_steward, "_process_session", return_value=None), \
                          mock.patch.object(peer_steward, "_read_screen", return_value=None), \
-                         mock.patch.object(peer_steward, "_pane_is_managed", return_value=False), \
                          mock.patch.object(peer_steward, "_record") as record, mock.patch("builtins.print"):
                         first = ["--prompt", "first-message"] if kind == "opencode" else ["first-message"]
                         self.assertEqual(peer_steward.main(["start", "grid", "--kind", kind,
@@ -289,8 +288,7 @@ class GridStartTest(_TmpRootMixin, unittest.TestCase):
             executable.chmod(0o755)
             first = ["--prompt", "first-message"] if kind == "opencode" else ["first-message"]
             args = SimpleNamespace(kind=kind, permission_mode="inherit", cwd=None, agent_args=first)
-            with patch_split(peer_steward, "_managed_ingress_dir", return_value=None), \
-                 patch_split(peer_steward, "_opencode_tui_scoped_config", return_value=None):
+            with patch_split(peer_steward, "_opencode_tui_scoped_config", return_value=None):
                 line, _ = peer_steward._tmux_launch_line(args)
             env = dict(os.environ, PATH=str(self.tmp_root) + os.pathsep + os.environ["PATH"],
                        FAKE_CAPTURE=str(capture))
@@ -354,7 +352,6 @@ class GridStartTest(_TmpRootMixin, unittest.TestCase):
              mock.patch.object(peer_steward, "_export_opencode_tui_scoped", return_value=None), \
              mock.patch.object(peer_steward, "_process_session", return_value=None), \
              mock.patch.object(peer_steward, "_read_screen", return_value=None), \
-             mock.patch.object(peer_steward, "_pane_is_managed", return_value=False), \
              mock.patch.object(terminal_surface, "tidy_panes", return_value=terminal_surface.TidyResult(
                  "herdr", changed=True)) as tidied, \
              mock.patch("builtins.print") as printed:
@@ -422,7 +419,6 @@ class ProjectStartTest(_TmpRootMixin, unittest.TestCase):
              mock.patch.object(peer_steward, "_start_shell_snapshot", return_value="ready"), \
              mock.patch.object(peer_steward, "_export_opencode_tui_scoped", return_value=None), \
              mock.patch.object(peer_steward, "_read_screen", return_value=None), \
-             mock.patch.object(peer_steward, "_pane_is_managed", return_value=False), \
              mock.patch.object(peer_steward, "_mark_seat_successor") as successor, \
              mock.patch("builtins.print", side_effect=lambda line: lines.append(line)):
             rc = peer_steward.main(["start", "project-peer", "--kind", kind])
@@ -557,7 +553,6 @@ class BesideStartTest(_TmpRootMixin, unittest.TestCase):
              mock.patch.object(peer_steward, "_start_shell_snapshot", return_value="ready"), \
              mock.patch.object(peer_steward, "_ensure_pane_ingress", return_value=None), \
              mock.patch.object(peer_steward, "_read_screen", return_value=None), \
-             mock.patch.object(peer_steward, "_pane_is_managed", return_value=False), \
              mock.patch.object(peer, "deliver_pending_codex", side_effect=queued) as queue, \
              contextlib.redirect_stdout(io.StringIO()):
             argv = ["start", "new", "--kind", "codex", "--beside", "w1:pOld", "--cwd", str(self.tmp_root)]
@@ -636,7 +631,6 @@ class BesideStartTest(_TmpRootMixin, unittest.TestCase):
                 ingress = patches.enter_context(mock.patch.object(peer_steward, "_ensure_pane_ingress", return_value=None))
                 patches.enter_context(mock.patch.object(peer_steward, "_process_session", return_value=None))
                 patches.enter_context(mock.patch.object(peer_steward, "_read_screen", return_value=None))
-                patches.enter_context(mock.patch.object(peer_steward, "_pane_is_managed", return_value=False))
                 patches.enter_context(mock.patch.object(peer, "deliver_pending_codex", side_effect=queue))
                 patches.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 patches.enter_context(self.subTest(placement=placement, cleanup=cleanup))
@@ -784,7 +778,6 @@ class BesideStartTest(_TmpRootMixin, unittest.TestCase):
              mock.patch.object(peer_steward, "_start_shell_identity", return_value=(101, "700")), \
              mock.patch.object(peer_steward, "_start_shell_snapshot", return_value="ready"), \
              mock.patch.object(peer_steward, "_read_screen", return_value=None), \
-             mock.patch.object(peer_steward, "_pane_is_managed", return_value=False), \
              mock.patch("builtins.print") as printed:
             self.assertEqual(peer_steward.main(["start", "new", "--kind", "codex", "--beside", "w1:pOld"]), 0)
         self.assertEqual(calls[0][-2:], ["--cwd", str(primary)])
@@ -928,7 +921,6 @@ class BesideStartTest(_TmpRootMixin, unittest.TestCase):
 
         with mock.patch.object(peer_steward.shutil, "which", return_value="herdr"), \
              mock.patch.object(peer_steward.subprocess, "run", side_effect=run), \
-             patch_split(peer_steward, "_managed_ingress_dir", return_value=None), \
              patch_split(peer_steward, "_proc_start_ticks", return_value="700"), \
              patch_split(peer_steward, "_proc_cwd", side_effect=lambda pid:
                                cwd if clock["now"] >= .2 else "/previous"), \
@@ -980,12 +972,10 @@ class BesideStartTest(_TmpRootMixin, unittest.TestCase):
                      mock.patch.object(peer_steward.subprocess, "run", side_effect=run), \
                      patch_split(peer_steward, "_proc_start_ticks", return_value="700"), \
                      patch_split(peer_steward, "_proc_cwd", return_value=cwd), \
-                     patch_split(peer_steward, "_managed_ingress_dir", return_value=None), \
                      mock.patch.object(peer_steward, "_ensure_pane_ingress", return_value=None), \
                      mock.patch.object(peer_steward, "_export_opencode_tui_scoped", return_value="missing"), \
                      mock.patch.object(peer_steward, "_start_shell_snapshot", return_value="stable prompt"), \
                      mock.patch.object(peer_steward, "_read_screen", return_value=None), \
-                     mock.patch.object(peer_steward, "_pane_is_managed", return_value=False), \
                      mock.patch.object(peer_steward.time, "monotonic", side_effect=lambda: clock["now"]), \
                      mock.patch.object(peer_steward.time, "sleep", side_effect=lambda seconds:
                                        clock.update(now=clock["now"] + max(seconds, 5))), \
@@ -1817,7 +1807,7 @@ class RetireTest(_TmpRootMixin, unittest.TestCase):
                                 {"attempt_id": attempt, "status": "done"} for attempt in attempts]}
                             pending.create(
                                 self.jobs_path.parent, recipient_key=world.sid,
-                                recipient_kind="codex-managed-gateway",
+                                recipient_kind="codex-native-queue",
                                 delivery_id=f"delivery-{uuid4().hex}", session_generation="",
                                 session_generation_supported="0", attempt_ids=attempts,
                                 parent_attempt_id="att-retire-batch-parent", route_id=route["route_id"],
@@ -6176,7 +6166,7 @@ class ObservedStartTest(_TmpRootMixin, unittest.TestCase):
         with ExitStack() as stack:
             for name, value in (("_herdr_missing", False), ("_ensure_pane_ingress", None),
                                 ("_export_opencode_tui_scoped", "missing"),
-                                ("_read_screen", None), ("_pane_is_managed", False),
+                                ("_read_screen", None),
                                 ("_process_session", "observed-sid" if kind == "codex" else None),
                                 ("_current_session_identity", ("parent-sid", "claude"))):
                 stack.enter_context(patch_split(peer_steward, name, return_value=value))

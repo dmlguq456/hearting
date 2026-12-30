@@ -1772,7 +1772,7 @@ def _run_replay_impl(output_dir: Path) -> dict:
                 sealed_batch_id=metadata["managed_sealed_batch_id"],
                 interval=0.05, queue_socket=endpoint,
             )
-            watcher = managed_completion.NoticeWatcher(watcher_args, {attempt}, capability=None)
+            watcher = managed_completion.NoticeWatcher(watcher_args, {attempt})
             cleanup_path = pending_delivery.record_path(runtime, thread_id, cleanup_notice["delivery_id"])
             watcher._one(cleanup_path)
             cleanup_record_after_cleanup = pending_delivery.read(

@@ -1910,7 +1910,7 @@ class ParentCloseTest(unittest.TestCase):
                     transport="headless", fallback_hop="same-harness-headless", failure_class="pass",
                     note="completed-supervisor", workflow_completion="runtime-v1",
                     launch_outcome="reaped-before-publish", parent_sid="fixture-parent",
-                    parent_completion_delivery="codex-managed-gateway", log_file=str(native_log))
+                    parent_completion_delivery="codex-native-queue", log_file=str(native_log))
                 fields[1] = "done"
                 fields[5] = ",".join(f"{key}={value}" for key, value in current.items())
                 lines[index] = "\t".join(fields)

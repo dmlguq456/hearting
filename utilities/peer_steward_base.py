@@ -350,50 +350,6 @@ def _ensure_steward_runner(result):
             pass
 
 
-# Hearting installs a launcher wrapper for Codex at `$CODEX_HOME/.harness/bin/codex` and
-# puts that directory first on the shell PATH ("protected ingress"). Only that wrapper
-# reaches `codex-managed-entry.py`, and only the managed entry writes the tier-1 session
-# record — so a Codex started around the wrapper has no session id anywhere: no ledger
-# endpoint, no board badge, nothing to steer by name.
-#
-# A shell only reads its startup files once. A herdr pane opened BEFORE the ingress was
-# installed keeps the PATH it started with forever, and nothing can reach it afterwards —
-# the profile cannot touch a process that is already running. Measured 2026-09-10 on this
-# machine: `command -v codex` in a pane whose shell started 2026-08-24 answered
-# `~/.local/bin/codex` (the vendor binary), while a pane opened 2026-09-09 answered with
-# the wrapper. The install is correct; the old pane is simply older than it. Those panes
-# can live for weeks, and every Codex started in one is silently unmanaged.
-#
-# So the launch re-establishes the ingress in the PANE, on the line before the agent
-# starts. `herdr agent start` types a bare `codex …` into that same shell (measured: the
-# started process's argv is `codex`, not an absolute path), so the pane's own PATH is what
-# decides, and a terminal processes its input in order — the export is applied before the
-# next line runs, without waiting on a clock. It is idempotent: prepending a directory
-# that is already first changes nothing. Claude and OpenCode have no such wrapper and need
-# nothing here.
-_MANAGED_INGRESS = {"codex": ("CODEX_HOME", "~/.codex", ".harness/bin")}
-
-
-def _managed_ingress_dir(kind):
-    """The directory holding hearting's launcher wrapper for `kind`, or ``None``.
-
-    Existence-checked: a harness with no wrapper installed must not have a PATH entry
-    typed into someone's terminal on its behalf.
-    """
-    spec = _MANAGED_INGRESS.get(kind)
-    if not spec:
-        return None
-    env_name, default_home, suffix = spec
-    home = os.environ.get(env_name) or os.path.expanduser(default_home)
-    directory = os.path.join(home, suffix)
-    wrapper = os.path.join(directory, kind)
-    return directory if os.path.isfile(wrapper) and os.access(wrapper, os.X_OK) else None
-
-
-_MANAGED_ENTRY_MARK = "codex-managed-entry"
-_MANAGED_ENV_MARK = "AGENT_CODEX_MANAGED_GATEWAY"
-
-
 # A Codex TUI attached to the shared app-server daemon holds no rollout file of its own, and
 # the daemon creates the thread's rollout about a second after the TUI starts. Fleet can then
 # only match a TUI to its thread by start time, which several same-cwd starts a few seconds
@@ -662,7 +618,7 @@ def _tmux_agent(surface, pane):
 
 
 def _tmux_launch_line(args, cd=None):
-    """One shell line: the managed launcher first on PATH, then the runtime itself."""
+    """One shell line that starts the runtime itself."""
     mode = args.permission_mode or _default_permission_mode()
     words = list(_PERMISSION_FLAGS.get(args.kind, [])) if mode == "bypass" else []
     if args.cwd and _CWD_FLAG.get(args.kind):
@@ -673,9 +629,6 @@ def _tmux_launch_line(args, cd=None):
     parts = []
     if cd:
         parts.append("cd -- " + shlex.quote(cd))
-    directory = _managed_ingress_dir(args.kind)
-    if directory:
-        parts.append('export PATH=%s:"$PATH"' % shlex.quote(directory))
     scoped = _opencode_tui_scoped_config() if args.kind == "opencode" else None
     if scoped:
         parts.append("export OPENCODE_TUI_CONFIG=${OPENCODE_TUI_CONFIG:-%s}" % shlex.quote(scoped))

@@ -879,11 +879,9 @@ class StartTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(run_mock.call_count, 1)
 
     def test_a_korean_display_name_reaches_herdr_slugged_but_stays_on_the_receipt(self):
-        self._ingress()
         with mock.patch.object(peer_steward.shutil, "which", return_value="/usr/bin/herdr"), \
              mock.patch.object(peer_steward.subprocess, "run",
-                                side_effect=_idle_shell_run) as run_mock, \
-             mock.patch.object(peer_steward, "_pane_is_managed", return_value=False):
+                                side_effect=_idle_shell_run) as run_mock:
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 peer_steward.main(["start", "새 세션", "--kind", "codex", "--pane", "w1:pM"])
@@ -919,46 +917,8 @@ class StartTest(_TmpRootMixin, unittest.TestCase):
             argv += ["--"] + list(agent_args)
         return peer_steward.main(argv)
 
-    def _ingress(self, kind="codex"):
-        """A real wrapper on disk, so the existence check has something to find."""
-        bindir = self.tmp_root / "codex-home" / ".harness" / "bin"
-        bindir.mkdir(parents=True, exist_ok=True)
-        wrapper = bindir / kind
-        wrapper.write_text("#!/bin/sh\nexec true\n")
-        wrapper.chmod(0o755)
-        os.environ["CODEX_HOME"] = str(self.tmp_root / "codex-home")
-        self.addCleanup(os.environ.pop, "CODEX_HOME", None)
-        return str(bindir)
-
-    def test_the_launcher_ingress_is_re_established_in_the_pane_first(self):
-        """Only hearting's wrapper reaches the managed entry, and only the managed entry
-        writes the session record — so a pane whose PATH misses the wrapper produces a
-        session with no identity anywhere.
-
-        A shell reads its startup files once. Measured 2026-09-10: `command -v codex` in a
-        pane whose shell started 2026-08-24 — a week before the ingress was installed —
-        answered with the vendor binary, while a pane opened 2026-09-09 answered with the
-        wrapper. Nothing can reach the old pane afterwards; the profile cannot touch a
-        running process. The launch can.
-        """
-        bindir = self._ingress()
-        with mock.patch.object(peer_steward.shutil, "which", return_value="/usr/bin/herdr"), \
-             mock.patch.object(peer_steward.subprocess, "run",
-                                side_effect=_idle_shell_run) as run_mock:
-            peer_steward.main(["start", "peer-c", "--kind", "codex", "--pane", "w1:pM"])
-        argvs = [c[0][0] for c in run_mock.call_args_list]
-        sends = [a for a in argvs if a[:3] == ["herdr", "pane", "send-text"]]
-        self.assertEqual(len(sends), 1, argvs)
-        self.assertIn(bindir, sends[0][-1])
-        self.assertTrue(sends[0][-1].startswith("export PATH="))
-        # ... and it has to be typed BEFORE the launch, or the launch resolves the old PATH.
-        self.assertLess(argvs.index(sends[0]),
-                        argvs.index(_agent_start_cmd(run_mock)))
-        self.assertIn(["herdr", "pane", "send-keys", "w1:pM", "Enter"], argvs)
-
     def test_a_pane_already_running_an_agent_is_never_typed_into(self):
         # Text sent to an occupied pane lands in that agent's prompt, not a shell.
-        self._ingress()
         with mock.patch.object(peer_steward.shutil, "which", return_value="/usr/bin/herdr"), \
              mock.patch.object(peer_steward.subprocess, "run",
                                 return_value=_herdr_json({"result": {"pane": {"agent": "codex"}}})) as run_mock:
@@ -966,8 +926,7 @@ class StartTest(_TmpRootMixin, unittest.TestCase):
         argvs = [c[0][0] for c in run_mock.call_args_list]
         self.assertEqual([a for a in argvs if a[:3] == ["herdr", "pane", "send-text"]], [])
 
-    def test_a_harness_with_no_wrapper_gets_nothing_typed_on_its_behalf(self):
-        # Claude and OpenCode have no launcher wrapper; there is no PATH to fix.
+    def test_a_start_without_a_folder_types_nothing_into_the_pane(self):
         with mock.patch.object(peer_steward.shutil, "which", return_value="/usr/bin/herdr"), \
              mock.patch.object(peer_steward.subprocess, "run",
                                 side_effect=_idle_shell_run) as run_mock:
@@ -975,63 +934,6 @@ class StartTest(_TmpRootMixin, unittest.TestCase):
         argvs = [c[0][0] for c in run_mock.call_args_list]
         self.assertEqual([a for a in argvs if a[:3] == ["herdr", "pane", "send-text"]], [])
         self.assertEqual([a for a in argvs if a[:3] == ["herdr", "pane", "get"]], [])
-
-    def test_an_uninstalled_wrapper_is_not_put_on_anyones_path(self):
-        os.environ["CODEX_HOME"] = str(self.tmp_root / "no-such-home")
-        self.addCleanup(os.environ.pop, "CODEX_HOME", None)
-        self.assertIsNone(peer_steward._managed_ingress_dir("codex"))
-
-    def test_the_receipt_says_whether_the_session_came_up_managed(self):
-        import io
-        import contextlib
-        self._ingress()
-        with mock.patch.object(peer_steward.shutil, "which", return_value="/usr/bin/herdr"), \
-             mock.patch.object(peer_steward.subprocess, "run",
-                                side_effect=_idle_shell_run), \
-             mock.patch.object(peer_steward, "_pane_is_managed", return_value=False):
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                peer_steward.main(["start", "peer-c", "--kind", "codex", "--pane", "w1:pM"])
-        self.assertIn("managed=false", out.getvalue())
-
-    def test_a_managed_launch_says_so(self):
-        import io
-        import contextlib
-        self._ingress()
-        with mock.patch.object(peer_steward.shutil, "which", return_value="/usr/bin/herdr"), \
-             mock.patch.object(peer_steward.subprocess, "run",
-                                side_effect=_idle_shell_run), \
-             mock.patch.object(peer_steward, "_pane_is_managed", return_value=True):
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                peer_steward.main(["start", "peer-c", "--kind", "codex", "--pane", "w1:pM"])
-        self.assertIn("managed=true", out.getvalue())
-
-    def test_the_managed_check_reads_the_entry_process_not_only_its_children(self):
-        """`codex-managed-entry.py` sets `AGENT_CODEX_MANAGED_GATEWAY` for the app-server
-        and TUI client it spawns, NOT for itself. Looking only for that variable on the
-        pane's foreground process reported `managed=false` for a launch that really was
-        managed — caught end-to-end 2026-09-10, after the unit tests were already green."""
-        info = {"result": {"process_info": {"foreground_processes": [
-            {"pid": 1, "argv": ["/usr/bin/python3",
-                                "/x/utilities/codex-managed-entry.py", "--codex", "/y/codex"]}]}}}
-        with mock.patch.object(peer_steward.subprocess, "run",
-                               return_value=_herdr_json(info)):
-            self.assertIs(peer_steward._pane_is_managed("w1:pM"), True)
-
-    def test_a_plain_vendor_process_is_reported_unmanaged(self):
-        info = {"result": {"process_info": {"foreground_processes": [
-            {"pid": 999999999, "argv": ["codex", "--dangerously-bypass-approvals-and-sandbox"]}]}}}
-        with mock.patch.object(peer_steward.subprocess, "run",
-                               return_value=_herdr_json(info)):
-            self.assertIs(peer_steward._pane_is_managed("w1:pM"), False)
-
-    def test_an_unreadable_pane_is_unknown_not_a_verdict(self):
-        # Claiming "unmanaged" because herdr did not answer would be a guess wearing a
-        # receipt's clothes.
-        with mock.patch.object(peer_steward.subprocess, "run",
-                               side_effect=OSError("herdr gone")):
-            self.assertIsNone(peer_steward._pane_is_managed("w1:pM"))
 
     def test_cwd_reaches_the_agent_that_can_take_one(self):
         """`herdr agent start` has no cwd option, so the launched agent inherits the
@@ -1251,7 +1153,6 @@ class StartTest(_TmpRootMixin, unittest.TestCase):
         _agent_start_cmd(run_mock)
 
     def test_pane_input_waits_for_shell_readiness_and_times_out_without_start(self):
-        self._ingress()
         calls = []
         def fake_run(argv, **kwargs):
             calls.append(list(argv))
@@ -1261,7 +1162,8 @@ class StartTest(_TmpRootMixin, unittest.TestCase):
         with mock.patch.object(peer_steward.shutil, "which", return_value="/usr/bin/herdr"), \
              mock.patch.object(peer_steward.subprocess, "run", side_effect=fake_run), \
              mock.patch("builtins.print") as output:
-            rc = peer_steward.main(["start", "peer-c", "--kind", "codex", "--pane", "w1:pM"])
+            rc = peer_steward.main(["start", "peer-c", "--kind", "claude", "--pane", "w1:pM",
+                                    "--cwd", str(self.tmp_root)])
         self.assertEqual(rc, 1)
         self.assertIn("reason=shell-readiness-timeout", output.call_args[0][0])
         self.assertFalse(any(argv[:3] == ["herdr", "pane", "send-text"] for argv in calls))
@@ -1683,8 +1585,6 @@ class SharedDaemonCodexStartTest(_TmpRootMixin, unittest.TestCase):
         output = io.StringIO()
         with mock.patch.object(peer_steward.shutil, "which", return_value="/usr/bin/herdr"), \
              mock.patch.object(peer_steward.subprocess, "run", side_effect=fake_run) as run_mock, \
-             patch_split(peer_steward, "_managed_ingress_dir", return_value=None), \
-             mock.patch.object(peer_steward, "_pane_is_managed", return_value=False), \
              mock.patch.object(peer_steward, "_process_session", return_value=proof) as resolver, \
              contextlib.redirect_stdout(output):
             rc = peer_steward.main(["start", "peer-c", "--kind", "codex", "--pane", "w1:pM",

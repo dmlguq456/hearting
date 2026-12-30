@@ -741,7 +741,7 @@ class CodexSD78CompletionDelivery(unittest.TestCase):
         return _side_effect
 
 
-    def test_gateway_free_parent_is_admitted_with_native_queue(self):
+    def test_codex_parent_is_admitted_with_native_queue(self):
         args = self.parent_args()
         with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": args.parent_session_id}, clear=True):
             WH.bind_parent_completion_delivery(args)
@@ -804,21 +804,6 @@ class CodexSD78CompletionDelivery(unittest.TestCase):
             args.parent_completion_reason, "operator-authorized-unmanaged-poll"
         )
 
-    def test_legacy_gateway_cannot_redirect_native_parent_or_block_dispatch(self):
-        for binding in (mock.Mock(thread_id="sibling", thread_advanced=True),
-                        WH.ManagedDispatchError("managed-gateway-not-ready")):
-            args = self.parent_args()
-            native = args.parent_session_id
-            with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": native,
-                    "AGENT_CODEX_MANAGED_GATEWAY": "1"}, clear=True), \
-                 mock.patch.object(WH, "probe_managed_codex_parent", return_value=binding) as probe:
-                WH.bind_parent_completion_delivery(args)
-                WH.validate_interactive_parent_launch(args)
-            probe.assert_not_called()
-            self.assertEqual(args.parent_session_id, native)
-            self.assertEqual(args.parent_completion_delivery, "codex-native-queue")
-            self.assertIsNone(args.managed_gateway_binding)
-
     def test_claude_parent_keeps_claude_wake_adapter_for_codex_child(self):
         args = self.parent_args(
             parent_harness="claude",
@@ -828,7 +813,7 @@ class CodexSD78CompletionDelivery(unittest.TestCase):
             os.environ,
             {"CLAUDE_CODE_SESSION_ID": "claude-session"},
             clear=True,
-        ), mock.patch.object(WH, "probe_managed_codex_parent") as probe:
+        ):
             WH.bind_parent_completion_delivery(args)
         self.assertEqual(
             args.parent_completion_delivery, "claude-parent-runtime"
@@ -836,7 +821,6 @@ class CodexSD78CompletionDelivery(unittest.TestCase):
         self.assertEqual(
             args.parent_completion_reason, "claude-async-rewake-resume"
         )
-        probe.assert_not_called()
 
     def test_frame_worker_type_takes_the_same_delivery_path_as_owner(self):
         # W2 (frame-bootstrap-layer, 2026-09-10): resolve_parent_completion_delivery
@@ -849,7 +833,7 @@ class CodexSD78CompletionDelivery(unittest.TestCase):
             os.environ,
             {"CLAUDE_CODE_SESSION_ID": "claude-session"},
             clear=True,
-        ), mock.patch.object(WH, "probe_managed_codex_parent") as probe:
+        ):
             owner_args = self.parent_args(
                 parent_harness="claude", parent_session_id="claude-session", worker_type="owner",
             )
@@ -866,12 +850,10 @@ class CodexSD78CompletionDelivery(unittest.TestCase):
         self.assertEqual(frame_args.parent_completion_delivery, review_args.parent_completion_delivery)
         self.assertEqual(frame_args.parent_completion_delivery, "claude-parent-runtime")
         self.assertEqual(frame_args.parent_completion_reason, owner_args.parent_completion_reason)
-        probe.assert_not_called()
 
     def test_managed_sidecar_is_exact_singleton_and_registry_bounded(self):
         args = self.parent_args()
         args.parent_completion_delivery = "codex-native-queue"
-        args.managed_gateway_binding = object()
         args.attempt_id = "att-managed"
         sidecar = argparse.Namespace(
             pid=4242,
@@ -956,8 +938,7 @@ class CodexSD78CompletionDelivery(unittest.TestCase):
             self.assertEqual(WH.resolve_completion_delivery(owner(completion_delivery="poll")), "one-shot")
             self.assertEqual(WH.resolve_completion_delivery(owner(completion_delivery="poll", intensity="strong")),
                              "poll-fallback")
-            probe.assert_not_called()
-
+    
     def test_non_owner_and_depth_two_keep_one_shot_completion(self):
         for overrides in (dict(dispatch_depth=2), dict(worker_type="stage"),
                           dict(worker_type="review", dispatch_depth=2)):
@@ -980,7 +961,7 @@ class CodexSD78CompletionDelivery(unittest.TestCase):
                     with self.assertRaises(WH.DispatchContractError) as caught:
                         WH.resolve_completion_delivery(args)
                     probe.assert_not_called()
-                self.assertEqual(caught.exception.reason, "completion-delivery-ineligible")
+                    self.assertEqual(caught.exception.reason, "completion-delivery-ineligible")
 
     def test_registration_opens_input_only_for_a_supervised_delivery(self):
         args = argparse.Namespace(attempt_id="att-quick", resolved_completion_delivery="app-server-supervised")

@@ -1547,14 +1547,6 @@ def resource_owner_consumer_matches(jobs, *, source_attempt_id, consumer_attempt
         return False
 
 
-def lineage_parent_matches(metadata, *, thread_id, parent_attempt_id) -> bool:
-    """A replacement lineage row belongs to this receipt's parent: the exact
-    registered session at depth 1, the exact parent attempt below it."""
-    if metadata.get("dispatch_depth") == "1":
-        return metadata.get("parent_sid") == thread_id
-    return metadata.get("parent_attempt_id") == parent_attempt_id
-
-
 LIVE_ROW_STATUSES = frozenset({"open", "running"})
 
 

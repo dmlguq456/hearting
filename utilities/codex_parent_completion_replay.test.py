@@ -1533,7 +1533,7 @@ class NativeAcceptanceFixtureTests(unittest.TestCase):
             sealed_batch_id=metadata["managed_sealed_batch_id"],
             interval=0.05, queue_socket=queue_socket,
         )
-        watcher = courier.NoticeWatcher(watcher_args, {attempt}, capability=None)
+        watcher = courier.NoticeWatcher(watcher_args, {attempt})
         cleanup_path = pending.record_path(self.root, "idle-parent", cleanup["delivery_id"])
         with mock.patch.object(courier.codex_queue_delivery, "send_at_least_once") as cleanup_send, \
              mock.patch.object(courier.codex_queue_delivery, "list_queue") as cleanup_list, \
@@ -1583,7 +1583,7 @@ class NativeAcceptanceFixtureTests(unittest.TestCase):
         late_path = pending.record_path(self.root, "idle-parent", late["delivery_id"])
         queue = courier.codex_queue_delivery
         notice_context = courier.notice_receipt.context(
-            late["receipt"], courier.notice_receipt.gateway_delivery_id(late["receipt"]))
+            late["receipt"], courier.notice_receipt.notice_delivery_id(late["receipt"]))
         additional = notice_context.get("additionalContext")
         notice_values = [value.get("value") for value in additional.values()
                          if isinstance(value, dict) and isinstance(value.get("value"), str)] \

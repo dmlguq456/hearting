@@ -10,10 +10,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import socket
 import sys
 import tempfile
-import threading
 import unittest
 from unittest import mock
 
@@ -49,7 +47,7 @@ class Fixture:
         self.gate = "preview-disposition" if inline else "direction-confirmation"
         self.route_node = "one-shot" if inline else "review"
         self.delivery_id = "delivery-" + "a" * 32
-        self.gateway_epoch = 7
+        self.recipient_epoch = 7
         self.gate_epoch = 1
         self.artifact.parent.mkdir(parents=True)
         self.artifact.write_text('{"summary":"review"}\n', encoding="utf-8")
@@ -98,7 +96,7 @@ class Fixture:
                 "launch_started=1",
                 f"attempt_id={self.owner_attempt}",
                 f"parent_sid={self.thread_id}",
-                "parent_completion_delivery=codex-managed-gateway",
+                "parent_completion_delivery=codex-native-queue",
                 "harness=codex",
                 f"owner_route_id={route['route_id']}",
                 f"owner_route_hash={route['route_hash']}",
@@ -147,7 +145,7 @@ class Fixture:
             sealed_batch_id=self.sealed_batch,
             jobs=self.jobs,
             recipient_thread_id=self.thread_id,
-            recipient_epoch=self.gateway_epoch,
+            recipient_epoch=self.recipient_epoch,
             artifact_path=self.artifact,
             release_authority="depth-0",
             interview=False,
@@ -158,9 +156,9 @@ class Fixture:
         self.record = {
             "schema_version": 1,
             "delivery_id": self.delivery_id,
-            "recipient_kind": "codex-managed-gateway",
+            "recipient_kind": "codex-native-queue",
             "recipient_digest": pending.recipient_digest(self.thread_id),
-            "session_generation": str(self.gateway_epoch),
+            "session_generation": str(self.recipient_epoch),
             "session_generation_supported": "1",
             "attempt_ids": [self.owner_attempt],
             "parent_attempt_id": self.owner_attempt,
@@ -190,7 +188,7 @@ class Fixture:
             receipt or self.receipt,
             jobs=self.jobs,
             expected_thread_id=self.thread_id,
-            expected_epoch=self.gateway_epoch,
+            expected_epoch=self.recipient_epoch,
             expected_attempts={self.owner_attempt},
             expected_sealed_batch_id=self.sealed_batch,
         )
@@ -200,7 +198,7 @@ class Fixture:
             record or self.record,
             jobs=self.jobs,
             expected_thread_id=self.thread_id,
-            expected_epoch=self.gateway_epoch,
+            expected_epoch=self.recipient_epoch,
             expected_attempts={self.owner_attempt},
             expected_sealed_batch_id=self.sealed_batch,
         )
@@ -248,17 +246,17 @@ class HumanGateReceiptTest(unittest.TestCase):
                 prior += json.dumps({"workflow_state": "RUNNING", "evidence": {"released_gate": f.gate}}) + "\n"
                 f.journal.write_text(prior)
                 f.receipt["gate_epoch"] = 2 if reissue else 1
-                pending.create(f.jobs.parent, delivery_id=f.delivery_id, recipient_kind="codex-managed-gateway",
-                    recipient_key=f.thread_id, session_generation=str(f.gateway_epoch), session_generation_supported="1",
+                pending.create(f.jobs.parent, delivery_id=f.delivery_id, recipient_kind="codex-native-queue",
+                    recipient_key=f.thread_id, session_generation=str(f.recipient_epoch), session_generation_supported="1",
                     attempt_ids=[f.owner_attempt], parent_attempt_id=f.owner_attempt,
                     route_id=f.route["route_id"], route_node=f.route_node, receipt=f.receipt,
                     receipt_digest=self.module.receipt_digest(f.receipt),
                     row_revisions={f.owner_attempt: f"human-gate:{f.gate}:{f.receipt['gate_epoch']}"})
-                self.assertEqual(sweep.sweep_deliver(f.jobs.parent, "codex-managed-gateway", f.thread_id)[0], [])
+                self.assertEqual(sweep.sweep_deliver(f.jobs.parent, "codex-native-queue", f.thread_id)[0], [])
                 claimed = pending.read(f.jobs.parent, f.thread_id, f.delivery_id)
                 self.assertEqual(claimed["state"], "claimed")
                 f.journal.write_text(prior + committed)
-                records, _ = sweep.sweep_deliver(f.jobs.parent, "codex-managed-gateway", f.thread_id,
+                records, _ = sweep.sweep_deliver(f.jobs.parent, "codex-native-queue", f.thread_id,
                                                 now_ns=claimed["claim_deadline_ns"] + 1)
                 self.assertEqual([r["delivery_id"] for r in records], [f.delivery_id])
 
@@ -328,7 +326,7 @@ class HumanGateReceiptTest(unittest.TestCase):
     def test_context_contains_only_fixed_inspect_and_release_commands(self) -> None:
         context = self.module.render_context(
             self.fixture.receipt,
-            self.module.gateway_delivery_id(self.fixture.receipt),
+            self.module.notice_delivery_id(self.fixture.receipt),
             agent_home=ROOT,
         )
         value = context["additionalContext"]["hearting-human-gate"]["value"]
@@ -342,53 +340,6 @@ class HumanGateReceiptTest(unittest.TestCase):
         self.assertIn("Timeout, empty answers, and async accepted are not decisions", value)
         self.assertIn("person's next reply, structured or typed, as the answer", value)
         self.assertNotIn("preflight.sh harvest", value)
-
-
-class CapabilityProbeTest(unittest.TestCase):
-    def setUp(self) -> None:
-        self.module = load_module()
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        self.path = self.root / "control.sock"
-
-    def _serve(self, response: dict) -> threading.Thread:
-        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        listener.bind(str(self.path))
-        listener.listen(1)
-
-        def worker() -> None:
-            connection, _ = listener.accept()
-            while b"\n" not in connection.recv(4096):
-                pass
-            connection.sendall((json.dumps(response) + "\n").encode())
-            connection.close()
-            listener.close()
-
-        thread = threading.Thread(target=worker)
-        thread.start()
-        return thread
-
-    def test_checked_probe_requires_version_thread_and_epoch(self) -> None:
-        thread = self._serve(
-            {
-                "schema_version": 1,
-                "status": "ready",
-                "thread_id": "thread-parent",
-                "capabilities": {
-                    "human_gate_delivery": {
-                        "version": 1,
-                        "thread_id": "thread-parent",
-                        "epoch": 9,
-                    },
-                },
-            }
-        )
-        proof = self.module.probe_consumer(
-            self.path, expected_thread_id="thread-parent"
-        )
-        thread.join(timeout=2)
-        self.assertEqual(proof["epoch"], 9)
 
 
 if __name__ == "__main__":

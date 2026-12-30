@@ -1339,7 +1339,7 @@ class ObligationStoreTest(unittest.TestCase):
         args = SimpleNamespace(
             jobs=jobs, sealed_batch_id="sealed-lease-fixture",
             parent_attempt_id="att-lease-parent", parent_session_id=None,
-            attempt_id=["att-lease-child"], control_socket=None, queue_socket=None,
+            attempt_id=["att-lease-child"], queue_socket=None,
             thread_id=None, interval=1.0, timeout=30.0,
         )
         duty_id, _record = batch_obligations.create(args)
@@ -1387,7 +1387,7 @@ class ObligationStoreTest(unittest.TestCase):
         args = SimpleNamespace(
             jobs=jobs, sealed_batch_id="sealed-spawn-failure",
             parent_attempt_id="att-spawn-parent", parent_session_id=None,
-            attempt_id=["att-spawn-child"], control_socket=None, queue_socket=None,
+            attempt_id=["att-spawn-child"], queue_socket=None,
             thread_id=None, interval=1.0, timeout=30.0,
         )
         duty_id, _record = batch_obligations.create(args)
@@ -1444,7 +1444,7 @@ class ObligationStoreTest(unittest.TestCase):
         args = SimpleNamespace(
             jobs=jobs, sealed_batch_id="sealed-handoff",
             parent_attempt_id="att-handoff-parent", parent_session_id=None,
-            attempt_id=["att-handoff-child"], control_socket=None, queue_socket=None,
+            attempt_id=["att-handoff-child"], queue_socket=None,
             thread_id=None, interval=1.0, timeout=30.0,
         )
         duty_id, _record = batch_obligations.create(args)

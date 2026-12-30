@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The line a delivery opens with: what happened, for the person who sees it in the window.
 
-A window that shows a delivery whole (a Codex queue or gateway message, an OpenCode prompt, a Claude one with no short
+A window that shows a delivery whole (a Codex queue message, an OpenCode prompt, a Claude one with no short
 form) used to open with what the agent is told. That text stays as it was, under this one line
 (``notice_text.with_first_line``), so whatever reads a sent text looks under the line and finds the text it always knew.
 
