@@ -305,7 +305,8 @@ not reset the last-increase clock. The existing two-hour advisory can describe
 time since the last increase, or time since the first comparable observation
 when no increase has been observed. It stretches to 1.5x the longest stretch the
 same comparison already went without an increase before one came, or, before any,
-to 1.5x the plan's time per unit (planned time / total), and is never shorter than
+to 1.5x the longer of the plan's time per unit (planned time / total) and the run's
+own time per value recorded when it was first seen, and is never shorter than
 two hours. A run first observed partway through a step learns that partial stretch
 as its step, which then replaces the plan; an increase another reader of the record wrote
 teaches it the same way. The ETA is the units left times the run's own time per unit between its

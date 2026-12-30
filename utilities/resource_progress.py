@@ -1056,7 +1056,7 @@ def _progress_signal(progress, samples, metric_root, run, decision_metric, now, 
     run_started = run.get("started_at") if isinstance(run, dict) else None
     run_started = (float(run_started) if isinstance(run_started, (int, float))
                    and not isinstance(run_started, bool) and math.isfinite(float(run_started)) else None)
-    streams = {}
+    streams, recorded = {}, {}
     for sample in samples if isinstance(samples, list) else []:
         if not isinstance(sample, dict) or type(sample.get("epoch")) is not int \
                 or sample["epoch"] < 0 or not isinstance(sample.get("metrics"), dict):
@@ -1076,6 +1076,7 @@ def _progress_signal(progress, samples, metric_root, run, decision_metric, now, 
             if not isinstance(metric, str) or (decision_key and metric != decision_key):
                 continue
             key = (fmt, split, unit, metric)
+            recorded.setdefault(key, set()).add(sample["epoch"])
             prior = streams.get(key)
             if prior is None or sample["epoch"] > prior["completed"]:
                 streams[key] = {"completed": sample["epoch"], "total": None,
@@ -1090,8 +1091,9 @@ def _progress_signal(progress, samples, metric_root, run, decision_metric, now, 
     chosen = min(streams, key=lambda key:
         (0 if key[1].lower() in {"valid", "validation", "val"} else 1, key))
     # The stream this run is followed by stays while it is as far: another would start the comparison anew.
-    return next((stream for stream in streams.values() if stream["stream_id"] == followed
-                 and stream["completed"] >= streams[chosen]["completed"]), streams[chosen])
+    chosen = next((key for key, stream in streams.items() if stream["stream_id"] == followed
+                   and stream["completed"] >= streams[chosen]["completed"]), chosen)
+    return {**streams[chosen], "recorded": len(recorded[chosen])}
 
 
 def _step_seconds(value):
@@ -1103,19 +1105,28 @@ def _step_seconds(value):
     return seconds if 0 < seconds < math.inf else None
 
 
-def _stagnation_seconds(tracker, planned_seconds=None):
+def _first_step_seconds(tracker, signal, started_at):
+    """The run's time per value it had recorded when this comparison first saw it, or None: all that is
+    known of its step before a second value comes (an epoch of two and a half hours is no stop)."""
+    first, began = _number(tracker.get("first_observed_at")), _number(started_at)
+    values = signal.get("recorded", signal.get("completed"))
+    return _step_seconds((first - began) / values) if first is not None and began is not None and values else None
+
+
+def _stagnation_seconds(tracker, planned_seconds=None, first_step=None):
     """Two hours, or 1.5x (the time rule's own margin) the longest stretch this comparison already
-    went without an increase before one came; before any, the plan's time per unit (planned / total).
+    went without an increase before one came; before any, the longer of the plan's time per unit
+    (planned / total) and the run's own so far (`_first_step_seconds`).
     Never shorter than two hours, and two hours whenever the stretched value is not finite."""
     step, plan = _step_seconds(tracker.get("longest_quiet_seconds")), _step_seconds(planned_seconds)
     total = _step_seconds(tracker["total"]) if type(tracker.get("total")) is int else None
-    if step is None and plan and total:
-        step = plan / total
+    if step is None:
+        step = max(plan / total if plan and total else 0.0, first_step or 0.0)
     threshold = ETA_ATTENTION_RATIO * step if step else 0.0
     return threshold if STAGNATION_SECONDS < threshold < math.inf else STAGNATION_SECONDS
 
 
-def _advance_progress_tracker(previous, signal, now, planned_seconds=None):
+def _advance_progress_tracker(previous, signal, now, planned_seconds=None, started_at=None):
     if not isinstance(signal, dict):
         return None, None, None
     value = signal.get("completed")
@@ -1198,7 +1209,7 @@ def _advance_progress_tracker(previous, signal, now, planned_seconds=None):
     if not isinstance(anchor, (int, float)) or isinstance(anchor, bool):
         anchor, anchor_kind = tracker.get("first_observed_at"), "first-observation"
     stagnation = None
-    threshold = _stagnation_seconds(tracker, planned_seconds)
+    threshold = _stagnation_seconds(tracker, planned_seconds, _first_step_seconds(tracker, signal, started_at))
     if isinstance(anchor, (int, float)) and not isinstance(anchor, bool):
         seconds = float(now) - float(anchor)
         if seconds >= 0:
@@ -2324,7 +2335,7 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
         progress_signal = _progress_signal(progress, samples, metric_root, run, decision_metric, now,
                                            old_tracker.get("stream_id") if isinstance(old_tracker, dict) else None)
         progress_tracker, next_progress, tracker_result = _advance_progress_tracker(
-            old_tracker, progress_signal, now, plan)
+            old_tracker, progress_signal, now, plan, started)
         # A progress source this observer was tracking can no longer be read: progress cannot be
         # judged. Keep the tracker (its last-increase clock survives a gap) and say so; the observer
         # does not vouch for such a run (`refresh_due` below), so its record turns stale.
