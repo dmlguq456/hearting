@@ -1873,6 +1873,34 @@ class TestStatusProjection(WorkflowFixture):
         children = SUP.resource_children(route, SUP.ledger_for(route))
         self.assertEqual([child["run_id"] for child in children], ["fixture-run"])
 
+    def test_only_this_routes_runs_are_observed(self):
+        """The index holds every run of the account; a status must not open the log and process of each."""
+        route, path = self.two_stage_route()
+        armed = self.resource_registry(exit_code=0)
+        self.arm(path, armed)
+        row = json.loads(armed.read_text(encoding="utf-8"))["runs"]["fixture-run"]
+        # A sibling in the armed registry is this route's child even when it names no route.
+        armed.write_text(json.dumps({"schema_version": 1, "runs": {
+            "fixture-run": row, "sibling": {**row, "run_id": "sibling"}}}), encoding="utf-8")
+        by_id, copied, other = (self.base / name for name in (
+            f"{route['route_id']}.json", "copied-route.json", "rt-0123456789abcdef.json"))
+        by_id.write_text(json.dumps(route), encoding="utf-8")
+        copied.write_text(json.dumps(route), encoding="utf-8")
+        other.write_text(json.dumps({**route, "route_id": "rt-0123456789abcdef"}), encoding="utf-8")
+        shared = self.base / "shared-runs.json"
+        shared.write_text(json.dumps({"schema_version": 1, "runs": {
+            name: {**row, "run_id": name, "route": str(file)} for name, file in
+            (("ours", by_id), ("ours-copied", copied), ("theirs", other))}}), encoding="utf-8")
+        index = self.base / "index.json"
+        index.write_text(json.dumps({"schema_version": 1, "registries": {
+            str(n): {"path": str(file)} for n, file in enumerate((armed, shared))}}), encoding="utf-8")
+        with mock.patch.dict(os.environ, {"AGENT_RESOURCE_RUN_INDEX": str(index)}), \
+             mock.patch.object(SUP.RR, "normalize_run", wraps=SUP.RR.normalize_run) as observed:
+            children = SUP.resource_children(route, SUP.ledger_for(route))
+        ours = ["fixture-run", "ours", "ours-copied", "sibling"]
+        self.assertEqual(sorted(child["run_id"] for child in children), ours)
+        self.assertEqual(sorted(call.args[0] for call in observed.call_args_list), ours)
+
 
 # ---------------------------------------------------------------------------
 # E. resource-runner lifecycle

@@ -4652,8 +4652,23 @@ def resource_children(route, ledger):
         if armed.get("predecessor_id") and armed.get("resource_registry"):
             armed_keys.add((str(Path(armed["resource_registry"]).resolve(strict=False)),
                             armed["predecessor_id"]))
+    armed_runs = set()
+    for registry_path, run_id in armed_keys:
+        armed_runs.add(run_id)
+        try:
+            armed_runs.update(json.loads(Path(registry_path).read_text(encoding="utf-8")).get("runs") or ())
+        except (OSError, ValueError, AttributeError, TypeError):
+            pass  # reported below, per armed run
+
+    def may_be_ours(run):
+        """The index holds every run of this account. A run's record names its route by the route
+        file, which carries the route id, so only this route's runs are observed (log, process,
+        progress). A route file under any other name is still opened by the check below."""
+        name = Path(str(run.get("route") or "")).stem
+        return run.get("run_id") in armed_runs or name == route["route_id"] or bool(
+            name and not name.startswith("rt-"))
     try:
-        rows, _diagnostics = RR.scan()
+        rows, _diagnostics = RR.scan(keep=may_be_ours)
     except Exception:
         rows = []
     unique = {}
