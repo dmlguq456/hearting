@@ -3697,7 +3697,7 @@ class CanonicalNoticeJoinTest(unittest.TestCase):
         def native():
             peer = peer_steward.peer_message
             sent = []
-            def prepare(args, *, expected_recipient, on_prepared, producer_binding):
+            def prepare(args, *, expected_recipient, on_prepared, producer_binding, display_line=None):
                 body = Path(args.body_file).read_text()
                 wire, ref = peer.prepare_peer_message(body,
                     {"harness": "runtime", "session_id": None, "name": "Hearting runtime"},

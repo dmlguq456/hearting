@@ -22,6 +22,9 @@ KEYS = frozenset({"schema_version", "kind", "subject", "text", "required_action"
 # readers judge it by these fields instead of its words. Both are optional: a notice written
 # before them carries neither and is still read from its text (`compute_run_exit`).
 RUN_FIELDS = frozenset({"exit_code", "host"})
+# What an experiment's notice says first, for the person who sees it: which run, and what became of it
+# (`resource_progress._run_headline`). Optional; the notice's own text does not depend on it.
+HEADLINE = "headline"
 LINEAGE_PREFIX = "session-notice-lineage-v1:"
 # The one existing key shape a finished experiment run writes
 # (``resource_progress.observe_experiment``). Classification and the send-time
@@ -54,14 +57,16 @@ def validate(receipt: dict) -> dict:
     extra = set(receipt) - KEYS if isinstance(receipt, dict) else {""}
     resource_prompt = extra == {"resource_run_id"}
     if (not isinstance(receipt, dict) or not KEYS <= set(receipt)
-            or not (extra <= {"answer_binding"} or extra <= RUN_FIELDS or resource_prompt)
+            or not (extra <= {"answer_binding"} or extra <= RUN_FIELDS | {HEADLINE} or resource_prompt)
             or receipt.get("kind") != KIND
             or receipt.get("schema_version") != 1
             or any(not isinstance(receipt[key], str) or not receipt[key]
                    for key in ("subject", "text", "required_action", "key"))
             or (not resource_prompt and len(receipt["text"]) > MAX_TEXT)
             or ("exit_code" in receipt and type(receipt["exit_code"]) is not int)
-            or ("host" in receipt and (not isinstance(receipt["host"], str) or not receipt["host"]))):
+            or ("host" in receipt and (not isinstance(receipt["host"], str) or not receipt["host"]))
+            or (HEADLINE in receipt and (not isinstance(receipt[HEADLINE], str) or len(receipt[HEADLINE]) > 200
+                or receipt[HEADLINE].splitlines() != [receipt[HEADLINE]]))):
         raise ValueError("notice-shape-invalid")
     if "answer_binding" in receipt:
         import human_wait_state as waits
@@ -232,10 +237,27 @@ def publish_resource_prompt(harness, session_id, text):
     return record, bool(materialized)
 
 
+def _within_limit(receipt: dict) -> dict:
+    """The valid receipt, the name in its headline cut to what the whole leaves for it; a headline
+    that fits at no length is left out, so it never keeps the notice itself from going."""
+    while True:
+        try:
+            return validate(receipt)
+        except ValueError as exc:
+            if str(exc) != "notice-receipt-too-large" or HEADLINE not in receipt:
+                raise
+        name = re.search(r"(?<=[「‘])[^」’]{9,}?(?=…?[」’])", receipt[HEADLINE])
+        if name is None:
+            del receipt[HEADLINE]
+        else:
+            receipt[HEADLINE] = re.sub("…+", "…", receipt[HEADLINE].replace(
+                name[0], name[0][:len(name[0]) * 2 // 3].rstrip() + "…", 1))
+
+
 def notify(harness: str, session_id: str, *, key: str, subject: str, text: str,
            required_action: str = "read-notice", route_id: str = "route-free", jobs=None,
            lineage=None, exact_text=False, answer_binding=None, taker: tuple | None = None,
-           exit_code: int | None = None, host: str | None = None,
+           exit_code: int | None = None, host: str | None = None, headline: str | None = None,
            _resource_run_id: str | None = None, _materialized: list[str] | None = None) -> dict | None:
     """Store one immutable notice and wake the existing normal runner.
 
@@ -270,9 +292,9 @@ def notify(harness: str, session_id: str, *, key: str, subject: str, text: str,
         receipt.update(text=text, resource_run_id=_resource_run_id)
     if exact_text:
         receipt["answer_binding"] = dict(answer_binding)
-    receipt.update((name, value) for name, value in (("exit_code", exit_code), ("host", host))
+    receipt.update((name, value) for name, value in (("exit_code", exit_code), ("host", host), (HEADLINE, headline))
                    if value is not None)
-    receipt = validate(receipt)
+    receipt = _within_limit(receipt)
     digest = hashlib.sha256(f"{KIND}\0{key}".encode()).hexdigest()
     delivery_id = "delivery-" + digest
     root = jobs_path.parent
@@ -383,7 +405,8 @@ def render_text(receipt: dict) -> str:
         return "notice=unreadable"
     if "resource_run_id" in receipt:
         return f"Run progress (run={receipt['resource_run_id']}):\n{receipt['text']}\n"
-    return f"{receipt['subject']}: {receipt['text']} (required_action={receipt['required_action']})"
+    body = f"{receipt['subject']}: {receipt['text']} (required_action={receipt['required_action']})"
+    return receipt[HEADLINE] + "\n" + body if HEADLINE in receipt else body
 
 
 QUESTION_KEY = "_taken_over_question"

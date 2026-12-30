@@ -1709,7 +1709,7 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
             return text
 
     def bound_notice_text(root, record):
-        text = _notice_text(root, record, run_state_cache) + _supervised_line(record, lang)
+        text = _notice_text(root, _without_headline(record), run_state_cache) + _supervised_line(record, lang)
         storage_key = record.get(STORAGE_KEY)
         if not isinstance(storage_key, str) or not storage_key:
             return text
@@ -1770,8 +1770,16 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
             whose = dict.fromkeys(_supervised_line(record, lang) for _root, record in layout["routine"])
             notice_lines.append("- " + layout["routine_line"] + "".join(whose)
                                 + "".join("\n" + marker for marker in markers))
+        # What the person in front of the window reads first: what happened, before what the agent is told of it.
+        named = [(layout["places"].get(id(record), (3,)), _headline(record)) for _root, record in notice_records if _headline(record)]
+        first = min(named)[1] if named else ""
+        if first and len(notice_records) > 1:
+            first = notice_text.text(
+                "notice.headline.batch", "Hearting notices — {count}, {attention} to look at: {headline}", lang,
+                count=len(notice_records), attention=len(attention), headline=_headline_words(first))
         if notice_lines:
-            blocks.append(notice_text.text("notice.header.notice", NOTICE_DELIVERY_HEADER, lang)
+            blocks.append((first + "\n" if first else "")
+                          + notice_text.text("notice.header.notice", NOTICE_DELIVERY_HEADER, lang)
                           + "\n" + "\n".join(notice_lines))
     if lines:
         blocks.append(notice_text.text("notice.header.completion", COMPLETION_DELIVERY_HEADER, lang)
@@ -1779,6 +1787,23 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
             f"- {line}" for _delivery_id, line in sorted(lines))
                       + "".join("\n" + follow for follow in followups))
     return "\n\n".join(blocks)
+
+
+def _headline(record: dict) -> str:
+    """A run notice's first line (`session_notice.HEADLINE`), as its producer worded it; "" for any other."""
+    value = (record.get("receipt") or {}).get("headline")
+    return value if isinstance(value, str) else ""
+
+
+def _headline_words(headline: str) -> str:
+    """The same line less the opening it is known by, for a line that says elsewhere whose it is."""
+    return next((headline[len(opening):] for opening in notice_text.forms("notice.headline.opening", "Hearting notice — ")
+                 if headline.startswith(opening)), headline)
+
+
+def _without_headline(record: dict) -> dict:
+    return {**record, "receipt": {key: value for key, value in record["receipt"].items() if key != "headline"}} \
+        if _headline(record) else record
 
 
 MOVED_TEXT_CHARS = 12_000       # it is kept on the runner's duty, whose record has its own limit
@@ -1804,7 +1829,7 @@ def moved_delivery_text(root: Path, record: dict, server: str, *, lang: str | No
                                  lang, **of) if record.get(CONTINUED_KEY) else
                 notice_text.text("notice.moved.attention", "{attempt} needs a look on {server}: {reason}.", lang, **of))
     else:
-        line = _bounded_receipt_text({**record, "attempts": 1}, lang)
+        line = _bounded_receipt_text({**_without_headline(record), "attempts": 1}, lang)
     if is_human_gate_record(record):
         rest = notice_text.text(
             "notice.moved.gate", "It waits for the person's answer on {server}: in the panel or Fleet there, "
@@ -1814,7 +1839,8 @@ def moved_delivery_text(root: Path, record: dict, server: str, *, lang: str | No
     where = notice_text.text(
         "notice.moved.where", "This work is on {server}, which this window has left: commands that name it work only "
         "there. Give what is left to fix or to do as new work.", lang, server=server)
-    return "\n".join(filter(None, [head, "- " + line, receipt_marker(record, record[STORAGE_KEY]), rest, where]))
+    return "\n".join(filter(None, [_headline(record), head, "- " + line, receipt_marker(record, record[STORAGE_KEY]),
+                                    rest, where]))
 
 
 def split_carried(batches: list[tuple[Path, list[dict]]], text: str) -> tuple[list, set[int], str]:
@@ -1924,7 +1950,8 @@ def delivery_display_text(batches: list[tuple[Path, list[dict]]]) -> str | None:
     the work's own completion summary). The agent still receives ``delivery_context``'s whole
     text beside it. ``None`` when any record has no such short form (a human gate, a
     supervision or run notice, a completion without a summary): the whole delivery then goes
-    out in its full form, so nothing the person has to decide is shortened away."""
+    out in its full form, so nothing the person has to decide is shortened away.
+    A run notice that says what happened in one line (`_headline`) shows that line."""
     try:
         import human_wait_state as waits
         import work_intent
@@ -1943,6 +1970,9 @@ def delivery_display_text(batches: list[tuple[Path, list[dict]]]) -> str | None:
                     if is_human_gate_record(record) or receipt.get("kind") == "supervision":
                         return None
                     if receipt.get("kind") == "notice":
+                        if _headline(record):
+                            works.append((ident, "↳ " + _headline_words(_headline(record))))
+                            continue
                         if "answer_binding" not in receipt:
                             return None
                         binding = receipt["answer_binding"]

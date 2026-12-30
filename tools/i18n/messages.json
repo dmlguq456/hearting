@@ -6222,6 +6222,18 @@
    "en": "Hearting supervision needs attention. This is not workflow completion. ",
    "ko": "Hearting 감독에 확인이 필요합니다. 워크플로가 끝난 것은 아닙니다. "
   },
+  "notice.headline.batch": {
+   "en": "Hearting notices — {count}, {attention} to look at: {headline}",
+   "ko": "Hearting 알림 묶음 — {count}건, 확인할 것 {attention}건: {headline}"
+  },
+  "notice.headline.batch_opening": {
+   "en": "Hearting notices — ",
+   "ko": "Hearting 알림 묶음 — "
+  },
+  "notice.headline.opening": {
+   "en": "Hearting notice — ",
+   "ko": "Hearting 알림 — "
+  },
   "notice.moved.attention": {
    "en": "{attempt} needs a look on {server}: {reason}.",
    "ko": "{server} 서버에서 {attempt} 작업을 살펴봐야 합니다: {reason}."
@@ -6837,6 +6849,54 @@
   "resource.final_time": {
    "en": "actual={actual}; planned={plan}",
    "ko": "실제={actual}; 계획={plan}"
+  },
+  "resource.head.best": {
+   "en": "{metric} {value} (best {best})",
+   "ko": "{metric} {value}(가장 좋은 값 {best})"
+  },
+  "resource.head.ended": {
+   "en": "Hearting notice — ‘{name}’ ended after {duration}. Its exit code could not be read.",
+   "ko": "Hearting 알림 — 「{name}」 실행이 {duration} 만에 끝났습니다. 종료 코드를 읽지 못했습니다."
+  },
+  "resource.head.failed": {
+   "en": "Hearting notice — ‘{name}’ failed after {duration} (exit code {code}).",
+   "ko": "Hearting 알림 — 「{name}」 실행이 {duration} 만에 실패로 끝났습니다(종료 코드 {code})."
+  },
+  "resource.head.hours": {
+   "en": "{hours} h {minutes} min",
+   "ko": "{hours}시간 {minutes}분"
+  },
+  "resource.head.late": {
+   "en": "{duration} behind plan",
+   "ko": "계획보다 {duration} 늦음"
+  },
+  "resource.head.metric": {
+   "en": "{metric} {value}",
+   "ko": "{metric} {value}"
+  },
+  "resource.head.minutes": {
+   "en": "{minutes} min",
+   "ko": "{minutes}분"
+  },
+  "resource.head.ok": {
+   "en": "Hearting notice — ‘{name}’ finished in {duration} without an error.",
+   "ko": "Hearting 알림 — 「{name}」 실행이 {duration} 만에 잘 끝났습니다."
+  },
+  "resource.head.running": {
+   "en": "Hearting notice — ‘{name}’ has been running for {duration}{details}.",
+   "ko": "Hearting 알림 — 「{name}」 실행이 {duration}째 돌고 있습니다{details}."
+  },
+  "resource.head.seconds": {
+   "en": "{seconds} s",
+   "ko": "{seconds}초"
+  },
+  "resource.head.still": {
+   "en": "Hearting notice — ‘{name}’ has not moved on for {still} (running for {duration}){details}.",
+   "ko": "Hearting 알림 — 「{name}」 실행이 {still} 동안 나아가지 않았습니다(도는 시간 {duration}){details}."
+  },
+  "resource.head.total": {
+   "en": "about {duration} in all",
+   "ko": "모두 {duration}쯤 걸릴 듯"
   },
   "resource.key.attention": {
    "en": "attention={items}",
