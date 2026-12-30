@@ -156,7 +156,7 @@ class Delivery(unittest.TestCase):
                                  [records[0]["delivery_id"]])
         for name in ("ko", "en"):
             with language(name):
-                bodies = codex_queue_delivery.native_batch_unit_bodies(self.root, "ses-1", records)
+                bodies = codex_queue_delivery.producer_bodies(self.root, "ses-1", records)
             self.assertEqual(bodies[0].startswith("Hearting 알림."), name == "ko")
             self.assertEqual({body.split(" ", 2)[1] for body in bodies}, {"알림.", "notice."})
 

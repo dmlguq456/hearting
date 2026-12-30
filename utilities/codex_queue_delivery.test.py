@@ -1187,6 +1187,31 @@ class NativePeerObservationTest(unittest.TestCase):
         self.assertEqual((result["status"], result["turn_id"]), ("consumed", "turn-1"))
         rpc.assert_not_called()
 
+    def test_an_interrupted_thread_is_started_only_on_text_hearting_wrote(self):
+        marker = self.MARKERS[0]
+        now, earlier = f"Its wording now.\n{marker}", f"An earlier wording.\n{marker}"
+        edited = f"Its wording now.\nPlease also summarize what remains.\n{marker}"
+        _home, endpoint, *_ = native_fixture(self.root, projected_ordinal=10)
+        for text, last, starts in ((now, "interrupted", True), (earlier, "interrupted", True),
+                                   (edited, "interrupted", False), (edited, "completed", False), (now, "completed", False)):
+            calls = []
+
+            def rpc(_path, method, params, **_kwargs):
+                calls.append(method)
+                return {"thread/queue/list": {"data": [dict(ITEM, input=[{"type": "text", "text": text}])]},
+                        "thread/turns/list": {"data": [{"id": "turn-1", "status": last}]},
+                        "thread/queue/start": {"turn": {"id": "turn-2"}}}[method]
+
+            with self.subTest(text=text.split("\n")[:2], last=last), mock.patch.object(QUEUE, "_rpc", side_effect=rpc):
+                result = QUEUE.send_at_least_once(
+                    endpoint, thread_id=THREAD, client_message_id=CLIENT_ID, message=now, markers=(marker,),
+                    own_bodies=lambda: (now, earlier), timeout=3, retry_ambiguous=False, require_message_match=True)
+                self.assertEqual((result["status"], result["already_pending"], result["started_after_interrupt"]),
+                                 ("queued", True, starts))
+                self.assertEqual(result.get("other_text", False), text != now)
+                self.assertEqual("thread/queue/start" in calls, starts)
+                self.assertNotIn("thread/queue/add", calls)
+
     def test_sqlite_json5_candidate_that_python_cannot_decode_is_unknown(self):
         json5 = ("{type: 'userMessage', clientId: '" + CLIENT_ID
                  + "', content: [{type: 'text', text: 'peer', text_elements: []}]}")

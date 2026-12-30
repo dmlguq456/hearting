@@ -3214,6 +3214,54 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
                 run()
         self.assertEqual((waiting, set(self._states().values())), ([], {"acked"}))
 
+    def test_a_batch_that_would_now_be_split_or_joined_is_not_sent_again(self):
+        """A batch is known by the id it went out with: its text may since have passed the size limit, or fit it."""
+        for name, limits in (("grown", (15 * 1024, 4000)), ("shrunk", (4000, 15 * 1024))):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                self.root, self.ids = Path(tmp), []
+                self.jobs = self.root / "jobs.log"
+                self.jobs.write_text("")
+                _home, socket_path, _state, history, _rollout = _history_fixture()(self.root, thread_id=SESSION)
+                members, waiting, added = [self._create(index) for index in range(24)], [], []
+
+                def rpc(_path, method, params, **_kwargs):
+                    if method == "thread/queue/add":
+                        waiting.append({**params, "id": "item-%d" % len(added)}), added.append(params)
+                        return {"queuedSubmission": waiting[-1]}
+                    return {"thread/read": {"thread": {"id": SESSION}},
+                            "thread/queue/list": {"data": list(waiting)}}.get(method, {"data": []})
+
+                def look(limit, after, who=members[:1]):
+                    with mock.patch.object(self.module, "QUEUE_BODY_LIMIT", limit), \
+                         mock.patch.object(self.pending.time, "time_ns", return_value=time.time_ns() + after * 10**9):
+                        return self._run(who, real_queue=(socket_path, rpc))
+
+                def read():
+                    for item in waiting:
+                        _write_history(history, SESSION, item["clientUserMessageId"], item["input"][0]["text"],
+                                       turn="turn-" + item["id"])
+                    waiting.clear()
+
+                look(limits[0], 0)
+                sent = {part["clientUserMessageId"] for part in added}
+                self.assertEqual(len(added), 1)
+                look(limits[1], 120)
+                if name == "grown":
+                    self.assertEqual(len(added), 1, "still unread, not sent in other parts")
+                read()
+                look(limits[1], 600)
+                if name == "grown":
+                    self.assertEqual((len(added), set(self._states().values())), (1, {"acked"}))
+                # What its own first message did not carry goes out once, and nothing it carried goes again.
+                for attempt in range(12):
+                    read()
+                    look(limits[1], 1200 + 600 * attempt, who=members[-1:])
+                self.assertEqual(set(self._states().values()), {"acked"})
+                carried = [line for part in added for line in part["input"][0]["text"].split("\n")
+                           if line.startswith("HEARTING_RECEIPT_V1 ")]
+                self.assertEqual((len(carried), len(set(carried))), (24, 24))
+                self.assertTrue(sent <= {part["clientUserMessageId"] for part in added})
+
     def test_acceptance_of_a_larger_batch_does_not_hold_back_a_changed_unit(self):
         first, removed = self._create(0), self._create(1)
         queued = {"status": "queued", "queued_submission_id": "fixture-item"}
@@ -3392,7 +3440,7 @@ class ExpandedBatchAuthorityTest(unittest.TestCase):
                         mutate(int(mode.rsplit('-', 1)[1]))
                     if kwargs.get('before_add'):
                         kwargs['before_add']()
-                    sent.append(dict({k: v for k, v in kwargs.items() if k != 'before_add'}, actual_current_recipients=targets()))
+                    sent.append(dict({k: v for k, v in kwargs.items() if not callable(v)}, actual_current_recipients=targets()))
                     return {'status': 'queued', 'queued_submission_id': 'fixture-queue-item'}
                 args = SimpleNamespace(queue_socket=root / 'no-native.sock', thread_id=sid, jobs=jobs, timeout=2.0, delivery_retry_interval=0.01)
                 with mock.patch.object(mod.codex_queue_delivery, '_rpc', return_value={'thread': {'id': sid, 'cwd': '/fixture/repo'}}), mock.patch.object(mod.codex_queue_delivery, 'send_at_least_once', side_effect=send), mock.patch('dispatch_notice_state.keep_claim', side_effect=keep):
@@ -3498,7 +3546,7 @@ class QueuedCompletionFixture:
         self.jobs.write_text("2026-12-22T00:00:00Z\tdone\t/repo\t/wt\towner\t" + ",".join(
             "%s=%s" % item for item in self.meta.items()) + "\n")
         self.queue, self.history = {self.OLD: [], self.NEW: []}, {self.OLD: {}, self.NEW: {}}
-        self.refuse, self.unreadable = set(), set()
+        self.refuse, self.unreadable, self.interrupted, self.started = set(), set(), False, []
         queue = self.module.codex_queue_delivery
         for name, value in (("_rpc", self.rpc), ("_known_consumed", self.known_consumed),
                             ("native_history_unknown", lambda _path, thread, _id, **_kw: thread in self.unreadable),
@@ -3524,6 +3572,11 @@ class QueuedCompletionFixture:
             kept = [item for item in self.queue[thread] if item["id"] != params["queuedSubmissionId"]]
             deleted, self.queue[thread] = len(kept) < len(self.queue[thread]), kept
             return {"deleted": deleted}
+        if method == "thread/queue/start":
+            self.started.append(params["queuedSubmissionId"])
+            return {"turn": {"id": "turn-started"}}
+        if method == "thread/turns/list" and self.interrupted:
+            return {"data": [{"id": "turn-cut", "status": "interrupted"}]}
         return {"data": []}
 
     def known_consumed(self, _path, thread, client_id, *, expected_message=None, **_kwargs):
@@ -3689,6 +3742,22 @@ class KnownByItsMarkerTest(QueuedCompletionFixture, unittest.TestCase):
         self.reads(client_id, text)
         self.assertEqual(self.observer()["status"], "accepted")
         self.assertEqual((self.state(), self.queue[self.OLD]), ("acked", []))
+
+    def test_a_restarted_courier_never_starts_an_item_a_person_edited(self):
+        _client_id, text = self.queued()
+        item, = self.queue[self.OLD]
+        at = text.index("HEARTING_RECEIPT_V1 ")
+        item["input"] = [{"type": "text", "text": text[:at] + "Please also summarize what remains.\n" + text[at:]}]
+        self.interrupted = True
+        self.assertNotEqual(self.observer(1.0)["status"], "accepted")   # several passes, none by the id alone
+        self.assertEqual((self.started, self.queue[self.OLD]), ([], [item]))
+
+    def test_a_restarted_courier_starts_an_interrupted_thread_on_hearting_s_own_text(self):
+        self.queued()
+        self.interrupted = True
+        self.observer()
+        self.assertTrue(self.started)
+        self.assertEqual(len(self.queue[self.OLD]), 1)
 
     def test_the_same_id_under_another_marker_closes_nothing_and_sends_nothing(self):
         client_id, text = self.queued()

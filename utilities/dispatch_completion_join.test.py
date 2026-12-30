@@ -7336,7 +7336,7 @@ class WorkContinuationReceiptTest(unittest.TestCase):
         # What the earlier release put on each carrier, before anyone answered.
         single = JOIN.completion_followup_text(receipt, jobs=str(self.jobs))
         self.assertIn("\n" + line + "\n", single)
-        batch = codex_queue_delivery.native_batch_unit_bodies(root, session, [view])[0]
+        batch = codex_queue_delivery.producer_bodies(root, session, [view])[0]
         history = sweep.delivery_context([(root, [view])])
         single, batch, history = (text.replace(line, sent_line) for text in (single, batch, history))
         for text in (single, batch, history):
@@ -7351,7 +7351,7 @@ class WorkContinuationReceiptTest(unittest.TestCase):
                 variants = sent_followups(receipt, self.jobs)
                 self.assertEqual(variants[0], current)
                 self.assertIn(single, variants)
-                self.assertIn(batch, codex_queue_delivery.native_batch_unit_bodies(root, session, [view]))
+                self.assertIn(batch, codex_queue_delivery.producer_bodies(root, session, [view]))
                 self.assertEqual(
                     [item["text"] for item in sweep._opencode_delivery_expectations(
                         [root], "opencode-turn", session, messages)], [history])

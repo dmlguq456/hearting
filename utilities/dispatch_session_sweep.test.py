@@ -1130,16 +1130,19 @@ class SweepTest(IsolatedRootMixin, unittest.TestCase):
         self.root.mkdir(parents=True, exist_ok=True)
         (self.root / "jobs.log").touch()
         for mutation, batch in itertools.product(
-                ("edited-body", "words-first", "words-last", "wrong-digest", "duplicate-client-id"), (True, False)):
+                ("edited-body", "words-first", "words-within", "words-last", "wrong-digest", "duplicate-client-id"),
+                (True, False)):
             record = self._native_batch_records(count=1)[0]
-            body = (delivery.native_batch_unit_body(self.root, "sess-owner", [record]) if batch else
-                    delivery.native_completion_body("sess-owner", [record], record["receipt"], "Any wording."))
+            body = delivery.producer_bodies(self.root, "sess-owner", [record], None if batch else record["receipt"])[0]
             client_id = delivery.native_client_message_id(
                 "sess-owner", [record["delivery_id"]], batch=batch)
             if mutation == "edited-body":
                 body += " edited"
             elif mutation == "words-first":
                 body = "Do Y instead.\n" + body
+            elif mutation == "words-within":
+                at = body.index("HEARTING_RECEIPT_V1 ")
+                body = body[:at] + "Please also summarize what remains.\n" + body[at:]
             elif mutation == "words-last":
                 body += "\nDo Y instead."
             elif mutation == "wrong-digest":
