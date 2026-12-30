@@ -1044,6 +1044,20 @@ class WatchHeadLineTest(unittest.TestCase):
         self.assertRegex(tag or "", r"^[0-9a-f]{2}$")
         return f"[{tag}]"
 
+    def test_a_notice_ends_with_what_it_is_not_only_with_the_readers_own_number(self):
+        messages, number = self.watch.peer_message, self.number()
+        arm = {"steward": {"harness": "claude", "session_id": self.SID}, "steward_seat": {"kind": "pane", "key": "k"},
+               "agent": {"harness": "codex", "session_id": "x-sid", "name": "x-name"}, "wake": "none"}
+        for lang, what in (("ko", "지켜보기 알림"), ("en", "watch notice")):
+            with self.subTest(lang=lang):
+                os.environ["FLEET_NOW_LANG"] = lang
+                row = messages._read_pending(self.watch._prepare_watch_notice("w1" + lang, arm, {"state": "idle"}))
+                sender = row["from"]
+                tail = messages.display_tail(sender["harness"], sender["session_id"], sender["name"])
+                self.assertEqual(tail, f"— {number} {what}")
+                self.assertTrue(messages.looks_like_display_text("x\n\n" + tail))   # and is still read as a notice
+                self.assertTrue(messages._is_self_watch_notice(row))
+
     def test_a_name_that_only_repeats_the_session_or_pane_names_nobody(self):
         for name in ("", "-", self.SID, self.SID[:8], f"claude:{self.SID}", "w1:p5"):
             with self.subTest(name=name):
