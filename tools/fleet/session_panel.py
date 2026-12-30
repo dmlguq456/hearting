@@ -2037,7 +2037,7 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
         *("steward_" + why for why in ("limited", "target_gone", "not_on", "not_watched", "not_released", "not_off",
                                        "action_pending", "action_unavailable", "notice_waiting", "notice_failed")),
         # 12-09: what a SAVE or TURN OFF came to, under the popup's buttons (sian SIAN-STEWARD-PANEL-RESULT-1209).
-        *("steward_" + what for what in ("taken_from", "kept_by", "took", "let_go", "rewatched", "clear_pending", "handed_over_to",
+        *("steward_" + what for what in ("taken_from", "kept_by", "took", "let_go", "clear_pending", "handed_over_to",
                                          "limited_by", "on", "off", "off_count", "unchanged", "current_session_unverified",
                                          "result_unread")),
         # 12-08: the memo board popup's keys and what its edit came to.

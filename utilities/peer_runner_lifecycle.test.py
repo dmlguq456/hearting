@@ -100,9 +100,9 @@ class RunnerWaitSignalTest(unittest.TestCase):
             self.assertIsNone(peer_steward._owner_scan_proofs(context, ()))
         self.assertIsNone(peer_steward._owner_scan_proofs(object(), (("k", 1),)))   # no metrics: never raises
 
-    def test_the_watch_publish_pass_shares_one_process_table_walk_and_only_if_it_reads(self):
-        # Publishing readiness is observe-only; each pane's bound-work liveness otherwise
-        # walked /proc (~1,400 pids) by itself, 407 panes per pass on the operating state.
+    def test_one_scope_shares_one_process_table_walk_and_only_if_it_reads(self):
+        # Reading readiness is observe-only; each pane's bound-work liveness otherwise
+        # walked /proc (~1,400 pids) by itself.
         # An idle pass (nothing to read) must still walk nothing.
         import dispatch_contract_process as proc
         walks = []
@@ -461,12 +461,12 @@ console.log(JSON.stringify(calls[0]));
             "observer_generation": generation,
         }
 
-    def _v33533_watch_argv(self, watch_id, arm, *, rearm_count, initial):
-        """Reproduce the frozen v3.35.33 initial/restart builders verbatim."""
+    def _duty_argv(self, arm, *, generation=2, service_current=None):
+        """One observer's whole duty on its command line (what a watch's observer had up to v4.198)."""
         agent = arm["agent"]
         steward = arm["steward"]
         argv = [
-            "__watch-run", "--watch-id", watch_id,
+            "__watch-run", "--watch-id", arm["watch_id"],
             "--target", arm["target"], "--server", arm["server"],
             "--expected-harness", agent["harness"],
             "--expected-session-id", agent["session_id"],
@@ -474,19 +474,19 @@ console.log(JSON.stringify(calls[0]));
             "--steward-harness", steward["harness"],
             "--steward-session-id", steward["session_id"],
             "--steward-project", steward["project"],
-            "--armed-ts", arm["armed_ts"], "--rearm-count", str(rearm_count),
+            "--armed-ts", arm["armed_ts"], "--rearm-count", str(generation),
         ]
         for state in arm["until"]:
             argv.extend(("--until", state))
-        if initial and arm.get("timeout") is not None:
-            argv.extend(("--timeout", str(arm["timeout"])))
         for ref in arm["refs"]:
             argv.extend(("--ref", ref))
-        if not initial and arm.get("timeout") is not None:
-            argv.extend(("--timeout", str(arm["timeout"])))
-        if initial and arm.get("rearmed_from"):
-            argv.extend(("--rearmed-from", arm["rearmed_from"]))
-        return argv
+        argv.extend(("--timeout", str(arm["timeout"])))
+        return argv + (["--service-current", str(service_current)] if service_current else [])
+
+    def _accepted_argvs(self, arm):
+        """The layouts a takeover accepts for this duty: the current one, then an older one without its last option."""
+        argv = self._duty_argv(arm)
+        return [[*argv, "--rearmed-from", arm["rearmed_from"]], argv]
 
     def _fixture_watch_script(self, code_root, source):
         path = code_root / "utilities/peer-steward.py"
@@ -640,7 +640,6 @@ console.log(JSON.stringify(calls[0]));
             with mock.patch.object(obligations, "__file__",
                                    str(code_root / "utilities/peer_obligations.py")), \
                  mock.patch.dict(os.environ, callback_env, clear=True), \
-                 mock.patch.object(peer_steward, "_ensure_watch_observers"), \
                  mock.patch.object(peer_steward, "_resume_message_obligation"), \
                  mock.patch.object(peer_steward.dispatch_batch_obligations, "ensure_observers"), \
                  mock.patch.object(obligations.subprocess, "Popen") as runner_launch:
@@ -806,7 +805,6 @@ console.log(JSON.stringify(calls[0]));
                  mock.patch.object(obligations, "__file__",
                                    str(code_root / "utilities/peer_obligations.py")), \
                  mock.patch.dict(os.environ, env, clear=True), \
-                 mock.patch.object(peer_steward, "_ensure_watch_observers"), \
                  mock.patch.object(peer_steward, "_resume_message_obligation"), \
                  mock.patch.object(peer_steward.dispatch_batch_obligations, "ensure_observers"), \
                  mock.patch.object(obligations.subprocess, "Popen") as launch:
@@ -859,14 +857,11 @@ console.log(JSON.stringify(calls[0]));
         with mock.patch.object(obligations, "__file__",
                                str(self.a / "utilities/peer_obligations.py")), \
              mock.patch.dict(os.environ, self._environment(self.a), clear=True), \
-             mock.patch.object(peer_steward, "_watch_reconciliation_needed", return_value=True), \
-             mock.patch.object(peer_steward, "_ensure_watch_observers") as ensure_watches, \
              mock.patch.object(peer_steward.dispatch_batch_obligations,
                                "ensure_observers") as ensure_batches, \
              mock.patch.object(obligations.subprocess, "Popen") as launch:
             self.assertEqual(peer_steward.cmd_ensure_obligations(
                 SimpleNamespace(lifecycle_root=str(self.a))), 0)
-        ensure_watches.assert_not_called()
         ensure_batches.assert_not_called()
         argv = launch.call_args.args[0]
         self.assertIn("__obligation-runner", argv)
@@ -1038,213 +1033,12 @@ console.log(JSON.stringify(calls[0]));
                 process.wait(timeout=5)
 
     @unittest.skipUnless(_PIDFD_HANDOFF, "pidfd handoff unavailable")
-    def test_watch_takeover_accepts_complete_initial_and_advanced_legacy_argv(self):
-        self._point_current(self.b)
-        cases = (
-            (self._watch_arm(generation=1, rearm_count=4), 4, True),
-            # v3.35.33 persisted generation/count after spawn; the live
-            # generation-2 observer therefore carries rearm-count 1.
-            (self._watch_arm(generation=2, rearm_count=1), 1, False),
-            (self._watch_arm(generation=3, rearm_count=17), 2, False),
-        )
-        for index, (arm, accepted_generation, initial_layout) in enumerate(cases):
-            with self.subTest(observer_generation=arm["observer_generation"]):
-                # These arrays are copied from v3.35.33's cmd_watch and
-                # _spawn_watch_observer layouts, not generated by the current
-                # selector under test.
-                actual = self._v33533_watch_argv(
-                    arm["watch_id"], arm, rearm_count=accepted_generation,
-                    initial=initial_layout)
-                accepted = peer_steward._watch_observer_takeover_argvs(arm["watch_id"], arm)
-                self.assertIn(actual, accepted)
-                process, lock_path = self._start_fixture_watch(
-                    self.a, actual, suffix=f"watch-positive-{index}")
-                try:
-                    start = obligations._proc_start_identity(process.pid)
-                    self.assertTrue(obligations._process_holds_flock(
-                        process.pid, lock_path, str(self._fixture_fd(process.pid))))
-                    self.assertEqual(self._replace_fixture_watch(
-                        process, lock_path, arm, accepted, stored_start=None), "replaced")
-                    self.assertEqual(process.wait(timeout=5), -signal.SIGTERM)
-                finally:
-                    if process.poll() is None:
-                        process.terminate()
-                    process.wait(timeout=5)
-
-    @unittest.skipUnless(_PIDFD_HANDOFF and hasattr(os, "fork"),
-                         "Linux pidfd and inherited flock handoff")
-    def test_host_legacy_watch_without_agent_home_is_taken_over_under_inherited_lock(self):
-        host_home = self.base / "legacy-host-home"
-        host_data = host_home / ".local" / "share" / "hearting"
-        host_releases = host_data / "releases"
-        host_a = host_releases / "A"
-        host_b = host_releases / "B"
-        host_releases.mkdir(parents=True)
-        shutil.copytree(self.a, host_a)
-        shutil.copytree(self.b, host_b)
-        current = host_data / "current"
-        current.symlink_to(host_b, target_is_directory=True)
-
-        host_state = host_home / ".local" / "state" / "hearting" / "dispatch"
-        host_watch_root = host_state / "peer-watches"
-        watch_id = "legacy-host-watch"
-        arm = self._watch_arm(generation=2, rearm_count=1)
-        arm["watch_id"] = watch_id
-        actual_legacy_argv = self._v33533_watch_argv(
-            watch_id, arm, rearm_count=1, initial=False)
-        self.assertNotIn("--generation", actual_legacy_argv)
-
-        caller_env = self._environment(host_a)
-        caller_env.update({
-            "HOME": str(host_home),
-            "HARNESS_DATA_ROOT": str(host_data),
-            "XDG_STATE_HOME": str(host_home / ".local" / "state"),
-            "AGENT_PEER_LEDGER_ROOT": str(host_state),
-        })
-        legacy_env = {
-            "HOME": str(host_home),
-            "XDG_STATE_HOME": str(host_home / ".local" / "state"),
-            "PATH": "/usr/bin:/bin",
-        }
-        for absent in ("AGENT_HOME", "CLAUDE_HOME", "HARNESS_DATA_ROOT", "XDG_DATA_HOME"):
-            self.assertNotIn(absent, legacy_env)
-
-        paths = peer_steward._watch_paths(watch_id, host_watch_root)
-        paths.arm.parent.mkdir(parents=True, exist_ok=True)
-        old_source = (
-            "import sys, time\n"
-            "int(sys.argv[sys.argv.index('--lock-fd') + 1])\n"
-            "while True: time.sleep(0.1)\n"
-        )
-        self._fixture_watch_script(host_a, old_source)
-        new_ready = self.base / "host-current-watch-ready"
-        new_source = (
-            "import fcntl, sys, time\n"
-            "fd = int(sys.argv[sys.argv.index('--lock-fd') + 1])\n"
-            "fcntl.flock(fd, fcntl.LOCK_EX)\n"
-            f"open({str(new_ready)!r}, 'w', encoding='utf-8').write('ready')\n"
-            "while True: time.sleep(0.1)\n"
-        )
-        self._fixture_watch_script(host_b, new_source)
-
-        process, stale_owner_pid, _old_ready = self._start_inherited_fixture_watch(
-            host_a, actual_legacy_argv, lock_path=paths.lock,
-            environment=legacy_env, suffix="host-legacy-watch")
-        old_pid = process.pid
-        old_start = obligations._proc_start_identity(old_pid)
-        arm["watcher"] = {"pid": old_pid, "pid_start": old_start}
-        paths.arm.write_text(json.dumps(arm, sort_keys=True), encoding="utf-8")
-
-        spawned_current = []
-
-        class CapturingSubprocess:
-            def __getattr__(self, name):
-                return getattr(subprocess, name)
-
-            def Popen(self, *args, **kwargs):
-                proc = subprocess.Popen(*args, **kwargs)
-                spawned_current.append(proc)
-                return proc
-
-        def cleanup_fixture_watchers():
-            latest = peer_steward._read_json(paths.arm) or {}
-            current_pid = (latest.get("watcher") or {}).get("pid")
-            for current_process in spawned_current:
-                if current_process.poll() is None:
-                    current_process.terminate()
-                current_process.wait(timeout=5)
-            for pid in {old_pid, current_pid}:
-                if not isinstance(pid, int) or not obligations._proc_start_identity(pid):
-                    continue
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-            if process.poll() is None:
-                process.wait(timeout=5)
-            deadline = time.monotonic() + 5
-            while current_pid and obligations._proc_start_identity(current_pid) \
-                    and time.monotonic() < deadline:
-                time.sleep(0.01)
-        self.addCleanup(cleanup_fixture_watchers)
-
-        lock_stat = paths.lock.stat()
-        old_fdinfo = Path(f"/proc/{old_pid}/fdinfo/5").read_text(encoding="ascii")
-        flock = next(line.split() for line in old_fdinfo.splitlines()
-                     if line.startswith("lock:"))
-        self.assertEqual(flock[2], "FLOCK")
-        # The kernel's FLOCK owner-PID projection varies after fork/exit. The
-        # takeover proof relies on the live fd's exact open lock and inode.
-        self.assertEqual(flock[6],
-                         f"{os.major(lock_stat.st_dev):02x}:{os.minor(lock_stat.st_dev):02x}:"
-                         f"{lock_stat.st_ino}")
-        self.assertFalse(Path(f"/proc/{stale_owner_pid}").exists())
-        self.assertEqual(Path(f"/proc/{old_pid}/fd/5").resolve(), paths.lock.resolve())
-        self.assertTrue(obligations._process_holds_flock(old_pid, paths.lock, "5"))
-        self.assertEqual(old_start, obligations._proc_start_identity(old_pid))
-
-        accepted_argvs = peer_steward._watch_observer_takeover_argvs(watch_id, arm)
-        self.assertIn(actual_legacy_argv, accepted_argvs)
-        with mock.patch.object(obligations, "__file__",
-                               str(host_a / "utilities/peer_obligations.py")), \
-             mock.patch.object(peer_steward, "__file__",
-                               str(host_a / "utilities/peer-steward.py")), \
-             mock.patch.dict(os.environ, caller_env, clear=True), \
-             mock.patch.object(peer_steward, "_settle_terminal_watch_if_unobserved",
-                               return_value=False), \
-             mock.patch.object(peer_steward.herdr_observation,
-                               "socket_path_for_endpoint", return_value=None), \
-             patch_split(peer_steward, "_herdr_missing", return_value=False), \
-             patch_split(peer_steward, "subprocess", CapturingSubprocess()):
-            binding = obligations.managed_service_binding(host_a)
-            self.assertEqual(binding, str(current))
-            peer_steward._ensure_watch_observers(service_current=binding)
-
-        self.assertEqual(process.wait(timeout=5), -signal.SIGTERM)
-        updated_arm = peer_steward._read_json(paths.arm)
-        new_pid = (updated_arm.get("watcher") or {}).get("pid")
-        self.assertIsInstance(new_pid, int)
-        deadline = time.monotonic() + 5
-        while not new_ready.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertTrue(new_ready.exists(), "current release was not started after lock handoff")
-        self.assertFalse(obligations._proc_start_identity(old_pid))
-        self.assertEqual(Path(f"/proc/{new_pid}/cmdline").read_bytes()
-                         .decode().rstrip("\0").split("\0")[1],
-                         str(host_b / "utilities/peer-steward.py"))
-        self.assertTrue(obligations._process_holds_flock(
-            new_pid, paths.lock, self._fixture_fd(new_pid)))
-        new_fd = self._fixture_fd(new_pid)
-        new_fdinfo = Path(f"/proc/{new_pid}/fdinfo/{new_fd}").read_text(encoding="ascii")
-        new_flock = next(line.split() for line in new_fdinfo.splitlines()
-                         if line.startswith("lock:"))
-        self.assertEqual(new_flock[6], flock[6], "handoff changed the locked inode")
-        self.assertEqual((updated_arm["watch_id"], updated_arm["target"],
-                          updated_arm["server"], updated_arm["agent"],
-                          updated_arm["steward"], updated_arm["armed_ts"],
-                          updated_arm["until"], updated_arm["refs"]),
-                         (arm["watch_id"], arm["target"], arm["server"], arm["agent"],
-                          arm["steward"], arm["armed_ts"], arm["until"], arm["refs"]))
-        self.assertEqual(updated_arm["observer_generation"], 3)
-        self.assertEqual(updated_arm["rearm_count"], 2)
-        self.assertFalse(paths.receipt.exists(), "observer replacement must not settle the watch")
-        self.assertFalse(paths.ack.exists(), "observer replacement must not create an ACK")
-        probe = os.open(paths.lock, os.O_RDWR)
-        try:
-            with self.assertRaises(BlockingIOError):
-                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        finally:
-            os.close(probe)
-
-    @unittest.skipUnless(_PIDFD_HANDOFF, "pidfd handoff unavailable")
     @unittest.skipIf(_HOST_PROCESSES > _CENSUS_PROCESS_LIMIT,
                      f"host process table has {_HOST_PROCESSES} entries; the census CPU "
                      f"bound holds only up to {_CENSUS_PROCESS_LIMIT}")
     def test_managed_runner_reuses_external_discovery_for_real_legacy_process_census(self):
         import dispatch_batch_obligations as batch
 
-        watch_root = self.base / "watch-census"
-        watch_root.mkdir()
         ready_root = self.base / "observer-ready"
         ready_root.mkdir()
         fixture_source = (
@@ -1269,8 +1063,7 @@ console.log(JSON.stringify(calls[0]));
         self._point_current(self.b)
 
         # Retain the prior measurement's large registry input and model sixteen
-        # simultaneously live duties: nine watch owners and seven completion
-        # observers. The fixture processes hold real FLOCKs in this PID namespace.
+        # simultaneously live duties, each a completion observer. The fixture processes hold real FLOCKs in this PID namespace.
         self.jobs.parent.mkdir(parents=True, exist_ok=True)
         self.jobs.write_text("x" * 23_000_000, encoding="utf-8")
         # The runner window treats herdr as present (`_herdr_missing` is patched
@@ -1335,28 +1128,8 @@ console.log(JSON.stringify(calls[0]));
             lock_paths.append(lock_path)
             return process
 
-        watches = []
-        for index in range(9):
-            watch_id = f"watch-legacy-{index}"
-            arm = self._watch_arm(generation=3, rearm_count=17)
-            arm["watch_id"] = watch_id
-            lock_path = watch_root / f"{watch_id}.lock"
-            actual = self._v33533_watch_argv(watch_id, arm, rearm_count=2, initial=False)
-            process = start_old(
-                self.a / "utilities/peer-steward.py", actual, lock_path, "--lock-fd",
-                ready_root / f"watch-{watch_id}-PLACEHOLDER")
-            # The process name includes its PID; wait by the stable prefix.
-            self.assertTrue(any(ready_root.glob(f"watch-{watch_id}-*")))
-            arm["watcher"] = {
-                "pid": process.pid,
-                "pid_start": obligations._proc_start_identity(process.pid),
-            }
-            (watch_root / f"{watch_id}.json").write_text(
-                json.dumps(arm), encoding="utf-8")
-            watches.append((watch_id, lock_path, process))
-
         batches = []
-        for index in range(7):
+        for index in range(16):
             args = SimpleNamespace(
                 jobs=self.jobs, sealed_batch_id=f"sealed-legacy-{index}",
                 parent_attempt_id="att-parent", parent_session_id=None,
@@ -1391,21 +1164,15 @@ console.log(JSON.stringify(calls[0]));
         stop_at = time.monotonic() + 20.0
         real_sleep = time.sleep
         real_popen = subprocess.Popen
-        watch_scans = []
         batch_scans = []
         registry_reads = []
         process_table_walks = []
         passes = []
-        original_watch_entries = peer_steward._watch_entries
         original_batch_records = batch._read_only_records
         original_reconcile = peer_steward._reconcile_external_obligations
         original_read_text = Path.read_text
         original_process_table = contract.scan_process_table
         jobs_file = os.stat(self.jobs)
-
-        def count_watch_scan(root):
-            watch_scans.append(root)
-            return original_watch_entries(root)
 
         def count_batch_scan(path):
             batch_scans.append(path)
@@ -1474,9 +1241,7 @@ console.log(JSON.stringify(calls[0]));
         cpu_before = int(cpu_fields[11]) + int(cpu_fields[12])
         started = time.monotonic()
         try:
-            with patch_split(peer_steward, "_watch_root", return_value=watch_root), \
-                 patch_split(peer_steward, "_watch_entries", side_effect=count_watch_scan), \
-                 patch_split(contract, "scan_process_table",
+            with patch_split(contract, "scan_process_table",
                              side_effect=count_process_table_walk), \
                  patch_split(peer_steward, "_herdr_missing", return_value=False), \
                  mock.patch.object(peer_steward.herdr_observation,
@@ -1530,15 +1295,14 @@ console.log(JSON.stringify(calls[0]));
                             for process in census_reads), [p.args for p in census_reads])
         self.assertEqual(len(current_processes) - len(census_reads), 16,
                          [p.args for p in current_processes if p not in census_reads])
-        self.assertGreaterEqual(len(watch_scans), len(passes))
-        self.assertLessEqual(len(watch_scans), len(passes) + 1)
-        self.assertEqual(len(batch_scans), len(watch_scans))
+        self.assertGreaterEqual(len(batch_scans), len(passes))
+        self.assertLessEqual(len(batch_scans), len(passes) + 1)
         self.assertLessEqual(len(registry_reads), 1)
         print(
             f"runner_idle_window=20s one_core=100% child_cpu=excluded "
             f"cpu={cpu_percent:.3f}% steady={steady_seconds:.2f}s "
             f"window_cpu={window_percent:.3f}% passes={len(passes)} "
-            f"watch_scans={len(watch_scans)} batch_scans={len(batch_scans)} "
+            f"batch_scans={len(batch_scans)} "
             f"jobs_registry_reads={len(registry_reads)} live_legacy=16 "
             f"process_table_walks={len(process_table_walks)} "
             f"host_processes={min(host_processes)}-{max(host_processes)}"
@@ -1560,9 +1324,8 @@ console.log(JSON.stringify(calls[0]));
     def test_watch_takeover_leaves_every_full_duty_mismatch_untouched(self):
         self._point_current(self.b)
         arm = self._watch_arm(generation=3, rearm_count=17)
-        accepted = peer_steward._watch_observer_takeover_argvs(arm["watch_id"], arm)
-        actual = peer_steward._watch_observer_duty_argv(
-            arm["watch_id"], arm, rearm_generation=2, include_rearmed_from=False)
+        accepted = self._accepted_argvs(arm)
+        actual = self._duty_argv(arm)
 
         def set_value(argv, option, value, occurrence=0):
             result = list(argv)
@@ -1634,9 +1397,8 @@ console.log(JSON.stringify(calls[0]));
     def test_watch_takeover_preserves_fixed_and_foreign_process_roots(self):
         self._point_current(self.b)
         arm = self._watch_arm(generation=3)
-        accepted = peer_steward._watch_observer_takeover_argvs(arm["watch_id"], arm)
-        actual = peer_steward._watch_observer_duty_argv(
-            arm["watch_id"], arm, rearm_generation=2, include_rearmed_from=False)
+        accepted = self._accepted_argvs(arm)
+        actual = self._duty_argv(arm)
 
         checkout = self.base / "checkout"
         shutil.copytree(self.a, checkout)
@@ -1682,9 +1444,8 @@ console.log(JSON.stringify(calls[0]));
     def test_takeover_keeps_stale_identity_and_unlocked_observers_untouched(self):
         self._point_current(self.b)
         arm = self._watch_arm(generation=3, rearm_count=17)
-        accepted = peer_steward._watch_observer_takeover_argvs(arm["watch_id"], arm)
-        actual = peer_steward._watch_observer_duty_argv(
-            arm["watch_id"], arm, rearm_generation=2, include_rearmed_from=False)
+        accepted = self._accepted_argvs(arm)
+        actual = self._duty_argv(arm)
 
         def replace(process, lock_path, *, expected_start=Ellipsis, requested_lock=None,
                     missing_start=False):
@@ -1750,13 +1511,12 @@ console.log(JSON.stringify(calls[0]));
     def test_watch_takeover_keeps_exact_current_observer(self):
         self._point_current(self.b)
         arm = self._watch_arm(generation=3)
-        accepted = peer_steward._watch_observer_takeover_argvs(arm["watch_id"], arm)
+        accepted = self._accepted_argvs(arm)
         with mock.patch.object(obligations, "__file__",
                                str(self.a / "utilities/peer_obligations.py")), \
              mock.patch.dict(os.environ, self._environment(self.a), clear=True):
             binding = obligations.managed_service_binding(self.a)
-        actual = peer_steward._watch_observer_duty_argv(
-            arm["watch_id"], arm, rearm_generation=2, service_current=binding)
+        actual = self._duty_argv(arm, service_current=binding)
         process, lock_path = self._start_fixture_watch(self.b, actual, suffix="watch-current")
         try:
             start = obligations._proc_start_identity(process.pid)
@@ -1775,7 +1535,7 @@ console.log(JSON.stringify(calls[0]));
     def test_pre_signal_reinspection_keeps_same_pid_current_after_self_exec(self):
         self._point_current(self.b)
         arm = self._watch_arm(generation=3)
-        accepted = peer_steward._watch_observer_takeover_argvs(arm["watch_id"], arm)
+        accepted = self._accepted_argvs(arm)
         with mock.patch.object(obligations, "__file__",
                                str(self.a / "utilities/peer_obligations.py")), \
              mock.patch.dict(os.environ, self._environment(self.a), clear=True):
@@ -1800,8 +1560,7 @@ console.log(JSON.stringify(calls[0]));
             "while True: time.sleep(0.1)\n"
         )
         self._fixture_watch_script(self.b, source)
-        actual = peer_steward._watch_observer_duty_argv(
-            arm["watch_id"], arm, rearm_generation=2, service_current=binding)
+        actual = self._duty_argv(arm, service_current=binding)
         process, lock_path = self._start_fixture_watch(
             self.a, actual, suffix="watch-self-exec", program_source=source,
             extra_env={"FIXTURE_EXEC_TO": str(self.b / "utilities/peer-steward.py"),
@@ -1851,13 +1610,12 @@ console.log(JSON.stringify(calls[0]));
     def test_pre_signal_reinspection_uses_new_current_release_selection(self):
         self._point_current(self.a)
         arm = self._watch_arm(generation=3)
-        accepted = peer_steward._watch_observer_takeover_argvs(arm["watch_id"], arm)
+        accepted = self._accepted_argvs(arm)
         with mock.patch.object(obligations, "__file__",
                                str(self.a / "utilities/peer_obligations.py")), \
              mock.patch.dict(os.environ, self._environment(self.a), clear=True):
             binding = obligations.managed_service_binding(self.a)
-        actual = peer_steward._watch_observer_duty_argv(
-            arm["watch_id"], arm, rearm_generation=2, service_current=binding)
+        actual = self._duty_argv(arm, service_current=binding)
         process, lock_path = self._start_fixture_watch(
             self.b, actual, suffix="watch-selection-change")
         pid_start = obligations._proc_start_identity(process.pid)

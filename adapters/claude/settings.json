@@ -179,17 +179,6 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/run-hook.sh\" python3 peer-steward-rewake.py",
-            "asyncRewake": true,
-            "timeout": 21600
-          }
-        ]
-      },
-      {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
             "command": "sh \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/run-hook.sh\" python3 start-receipt-context.py",
             "timeout": 3
           }

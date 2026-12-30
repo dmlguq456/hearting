@@ -391,16 +391,6 @@ def _ledger_paths(roots, diagnostics, scan_status):
     return paths
 
 
-def _regular_file_exists(path, diagnostics, operation):
-    try:
-        return stat.S_ISREG(path.stat().st_mode)
-    except FileNotFoundError:
-        return False
-    except OSError as exc:
-        _note_diagnostic(diagnostics, operation, exc)
-        return None
-
-
 def _pending_obligations(roots, now, diagnostics=None):
     """Read a bounded, body-free view of accepted peer follow-through."""
     by_session = {}
@@ -477,47 +467,6 @@ def _pending_obligations(roots, now, diagnostics=None):
                 created = now
             add(key, label, duty.get("state"), created, ref)
 
-        watch_root = Path(state_root) / "peer-watches"
-        arms = _bounded_duty_paths(watch_root, _MAX_PENDING_DUTIES - examined,
-                                    diagnostics)
-        for path in arms:
-            if examined >= _MAX_PENDING_DUTIES:
-                break
-            if path.name.endswith((".receipt.json", ".ack.json", ".observation.json")):
-                continue
-            examined += 1
-            try:
-                if path.is_symlink() or path.stat().st_size > 128 * 1024:
-                    continue
-                arm = json.loads(path.read_text(encoding="utf-8"))
-            except OSError as exc:
-                _note_diagnostic(diagnostics, "read_peer_watch", exc)
-                continue
-            except (ValueError, UnicodeError) as exc:
-                _note_diagnostic(diagnostics, "parse_peer_watch", exc)
-                continue
-
-            if not isinstance(arm, dict):
-                _note_diagnostic(diagnostics, "parse_peer_watch", "MalformedRecord")
-                continue
-            watch_id = arm.get("watch_id")
-            if not isinstance(watch_id, str) or watch_id in seen:
-                continue
-            seen.add(watch_id)
-            receipt = watch_root / f"{watch_id}.receipt.json"
-            ack = watch_root / f"{watch_id}.ack.json"
-            receipt_exists = _regular_file_exists(receipt, diagnostics, "read_peer_watch")
-            ack_exists = _regular_file_exists(ack, diagnostics, "read_peer_watch")
-            if receipt_exists is None or ack_exists is None or (receipt_exists and ack_exists):
-                continue
-            agent = arm.get("agent") or {}
-            if not isinstance(agent, dict):
-                _note_diagnostic(diagnostics, "parse_peer_watch", "MalformedRecord")
-                continue
-            key = (str(agent.get("harness") or "").lower(), agent.get("session_id"))
-            created = _parse_ts(str(arm.get("armed_ts") or ""))
-            add(key, "watch", "receipt-pending" if receipt_exists else "watching",
-                created if created is not None else now, None)
     return by_session
 
 

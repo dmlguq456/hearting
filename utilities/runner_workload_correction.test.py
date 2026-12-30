@@ -31,7 +31,6 @@ import dispatch_pending_delivery  # noqa: E402
 import peer_obligations  # noqa: E402
 from dispatch_contract import process_namespace_identity  # noqa: E402
 from peer_read_context import PeerReadContext  # noqa: E402
-from split_module_fixture import patch_split  # noqa: E402
 
 _STEWARD_SPEC = importlib.util.spec_from_file_location(
     "runner_workload_correction_peer_steward", ROOT / "utilities/peer-steward.py")
@@ -588,7 +587,7 @@ class RunnerWorkloadCorrectionTest(unittest.TestCase):
             "replace_calls": 0, "unlink_calls": 0,
             "completed_retire_recoveries": 0, "handover_authority_calls": 0,
             "record_retire_calls": 0,
-            "service_runner_calls": 0, "watch_activation_calls": 0,
+            "service_runner_calls": 0,
             "batch_activation_calls": 0,
             "store_list_cpu_seconds": 0.0, "reconcile_cpu_seconds": 0.0,
             "external_cpu_seconds": 0.0,
@@ -620,7 +619,6 @@ class RunnerWorkloadCorrectionTest(unittest.TestCase):
         real_path_read_text = Path.read_text
         original_roots = peer_message.steward_marker_roots
         original_state_root = peer_message.peer_state_root
-        original_watch_root = peer_steward._watch_root
         original_jobs_paths = dispatch_batch_obligations._jobs_paths
         original_observer_root = dispatch_batch_obligations._observer_root
         original_obligations_root = peer_obligations.obligations_root
@@ -664,9 +662,6 @@ class RunnerWorkloadCorrectionTest(unittest.TestCase):
 
         def checked_state_root():
             return assert_fixture_path(original_state_root(), "peer state root")
-
-        def checked_watch_root():
-            return assert_fixture_path(original_watch_root(), "watch root")
 
         def checked_jobs_paths(jobs, *, strict=True):
             paths = original_jobs_paths(jobs, strict=strict)
@@ -864,11 +859,6 @@ class RunnerWorkloadCorrectionTest(unittest.TestCase):
                 counts["service_runner_calls"] += 1
                 self.assertTrue(args[2] if len(args) > 2 else kwargs.get("service_current"))
             return "same-release-noop"
-
-        def checked_watch_activation(*args, **kwargs):
-            if monitoring[0] and phase[0] == "runner":
-                counts["watch_activation_calls"] += 1
-            return None
 
         def checked_batch_activation(*args, **kwargs):
             if monitoring[0] and phase[0] == "runner":
@@ -1098,7 +1088,6 @@ class RunnerWorkloadCorrectionTest(unittest.TestCase):
                 patchers = (
                     mock.patch.object(peer_message, "steward_marker_roots", side_effect=checked_roots),
                     mock.patch.object(peer_message, "peer_state_root", side_effect=checked_state_root),
-                    patch_split(peer_steward, "_watch_root", side_effect=checked_watch_root),
                     mock.patch.object(dispatch_batch_obligations, "_jobs_paths",
                                       side_effect=checked_jobs_paths),
                     mock.patch.object(dispatch_batch_obligations, "_observer_root",
@@ -1163,8 +1152,6 @@ class RunnerWorkloadCorrectionTest(unittest.TestCase):
                                       side_effect=AssertionError("fixture attempted service activation")),
                     mock.patch.object(peer_obligations, "exec_service_runner",
                                       side_effect=checked_exec_service_runner),
-                    mock.patch.object(peer_steward, "_ensure_watch_observers",
-                                      side_effect=checked_watch_activation),
                     mock.patch.object(dispatch_batch_obligations, "ensure_observers",
                                       side_effect=checked_batch_activation),
                     mock.patch.object(peer_steward.subprocess, "run",
@@ -1253,7 +1240,6 @@ class RunnerWorkloadCorrectionTest(unittest.TestCase):
         self.assertGreaterEqual(counts["handover_authority_calls"], 1 if recurring_negative else 2)
         self.assertEqual(counts["service_runner_calls"], counts["passes"])
         self.assertEqual(counts["batch_activation_calls"], counts["passes"])
-        self.assertEqual(counts["watch_activation_calls"], 0)
         self.assertEqual(counts["jobs_file_reads"], 0,
                          "registry content is read through the fd generation reader")
         self.assertEqual(counts["write_atomic_without_dir_fd"], 0)

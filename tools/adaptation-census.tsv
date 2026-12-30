@@ -380,7 +380,7 @@ utility-deferred	peer_steward_base.py
 utility-deferred	peer_steward_duties.py
 utility-deferred	peer_steward_native.py
 utility-deferred	peer_steward_status.py
-utility-deferred	peer_steward_watch.py
+utility-deferred	peer_steward_seat.py
 utility-deferred	peer_obligations.py
 utility-deferred	peer_read_context.py
 utility-deferred	peer_request.py

@@ -3085,7 +3085,7 @@ try {
              "from": message["from"], "to": message["to"]})
         evidence = {"kind": "recipient-session-ended", "server": "default",
                     "harness": "opencode", "session_id": sid, "lifetime": "ended",
-                    "recipient_binding": PM.pending_delivery_binding(message, include_acked=True)}
+                    "recipient_binding": PM.pending_delivery_binding(message)}
         with mock.patch.object(native, "native_lifetime", return_value="ended"), \
              mock.patch.object(steward, "session_liveness", return_value="ended"):
             if direct:

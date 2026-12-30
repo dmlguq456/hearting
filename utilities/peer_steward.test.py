@@ -182,47 +182,6 @@ class _TmpRootMixin:
         return recs
 
 
-def _hold_receipt_transition_locks(mode, jobs_lock, pane, server, socket_path,
-                                   ready, jobs_released, release, hold_seconds):
-    """Hold the cooperating writer locks in a real process for receipt tests."""
-    import dispatch_seat_handover
-
-    fd = None
-    jobs_locked = False
-    seat_lock = None
-    try:
-        if mode in {"jobs", "both"}:
-            fd = os.open(jobs_lock, os.O_RDWR | os.O_CREAT, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            jobs_locked = True
-        if mode in {"seat", "both"}:
-            seat_lock = dispatch_seat_handover.readiness_transition_lock(
-                pane, server, socket_path)
-            seat_lock.__enter__()
-        ready.set()
-        if mode == "both":
-            time.sleep(hold_seconds)
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            jobs_locked = False
-            jobs_released.set()
-            release.wait(5)
-        elif mode == "jobs":
-            time.sleep(hold_seconds)
-            fcntl.flock(fd, fcntl.LOCK_UN)
-            jobs_locked = False
-            jobs_released.set()
-        else:
-            release.wait(5)
-    finally:
-        if seat_lock is not None:
-            seat_lock.__exit__(None, None, None)
-        if jobs_locked:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        if fd is not None:
-            os.close(fd)
-        jobs_released.set()
-
-
 def _herdr_json(payload):
     """Measured herdr 0.8.0 shape: success -> stdout + exit 0; an `error` payload
     -> STDERR + exit 1.  The fixture must reproduce the split, or a stdout-only
@@ -266,12 +225,14 @@ class _NativeSeat:
     STATUS = {"idle": "idle", "working": "busy", "blocked": "waiting"}
     cwd = None  # a test that needs Fleet's registry row for this session gives the record its directory
 
-    def __init__(self, test, *, sid, pane="w1:p9", status="idle", name=None):
+    def __init__(self, test, *, sid, pane="w1:p9", status="idle", name=None, server=None):
         import pane_ownership
         self.sid, self.pane, self.name = sid, pane, name
         env = {key: value for key, value in os.environ.items()
                if not key.startswith(("AGENT_", "HERDR_", "TMUX"))}
         env["HERDR_PANE_ID"] = pane
+        if server:
+            env["HERDR_SESSION"] = server
         self.proc = _spawn_fixture_claude(test, 3600, env)
         self.pid = self.proc.pid
         self.birth = str(pane_ownership._process(self.pid)[5])
@@ -421,217 +382,6 @@ class CompletionConsumerCorrectionTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual((observation["ref"], observation["reason"]),
                          (minted[0], "awaiting-native-receiver"))
         transport.assert_called_once()
-
-    def test_watch_completion_consumes_real_bound_readiness_but_working_remains_native(self):
-        from dispatch_contract import (ObservedAttemptLiveness, claim_attempt_row,
-                                       ATTEMPT_SCHEMA_VERSION, process_start_ticks)
-        from peer_read_context import PeerReadContext
-        class WatchExited(Exception):
-            pass
-        real_time = peer_steward.time
-
-        class FixtureClock:
-            """Advance only when this fixture delivers one runner event."""
-            def __init__(self):
-                self.reset()
-
-            def reset(self):
-                self.wall = real_time.time()
-                self.monotonic_value = real_time.monotonic()
-
-            def advance(self, seconds):
-                self.wall += seconds
-                self.monotonic_value += seconds
-
-            def time(self):
-                return self.wall
-
-            def monotonic(self):
-                return self.monotonic_value
-
-            def time_ns(self):
-                return int(self.wall * 1_000_000_000)
-
-            def monotonic_ns(self):
-                return int(self.monotonic_value * 1_000_000_000)
-
-            def gmtime(self, seconds=None):
-                return real_time.gmtime(self.wall if seconds is None else seconds)
-
-            def __getattr__(self, name):
-                # Keep sleep and other unrelated time operations real.
-                return getattr(real_time, name)
-
-        clock = FixtureClock()
-        with patch_split(peer_steward, "time", clock):
-            identity = {"harness": "codex", "session_id": "sid-peer", "pane": "w1:p9"}
-            for process_state, native in (("live", "idle"), ("unverifiable", "done"), ("live", "working")):
-                with self.subTest(process_state=process_state, native=native):
-                    clock.reset()
-                    self.jobs_path.write_text("")
-                    metadata = (f"attempt_schema_version={ATTEMPT_SCHEMA_VERSION},dispatch_depth=1,"
-                                "transport=headless,execution_surface=registered-headless,registered_worker=1,"
-                                "fallback_hop=same-harness-headless,attempt_id=att-watch,parent_sid=sid-peer,"
-                                "parent_harness=codex,harness=codex")
-                    claim_attempt_row(self.jobs_path, "att-watch",
-                                      f"now\topen\trepo\t-\tslug\t{metadata}", launch=True)
-                    watch_id = process_state + native
-                    paths = peer_steward._watch_paths(watch_id)
-                    fd = peer_steward._open_lock(paths.lock)
-                    args = SimpleNamespace(watch_id=watch_id, lock_fd=fd, server="secondary",
-                        expected_harness="codex", expected_session_id="sid-peer", expected_pane="w1:p9",
-                        target="peer", until=[native], timeout=500, rearm_count=0,
-                        steward_harness="codex", steward_session_id="sender", steward_project="fixture",
-                        armed_ts="now", rearmed_from=None, ref=[])
-                    # Durable arms and wait observations use normalized identity,
-                    # while Herdr's wire payload is normalized before persistence.
-                    own_birth = str(process_start_ticks(os.getpid()))
-                    agent = {**identity, "name": "peer", "pid": os.getpid(), "pid_start": own_birth,
-                             "pid_namespace": os.readlink("/proc/self/ns/pid")}
-                    arm = {
-                        "schema_version": peer_steward._WATCH_SCHEMA, "watch_id": watch_id,
-                        "target": "peer", "until": [native], "timeout": 500,
-                        "deadline": peer_steward._watch_deadline(500),
-                        "server": "secondary", "agent": agent, "initial_state": "working",
-                        "steward": {"harness": "codex", "session_id": "sender"},
-                        "observer_protocol": 3,
-                    }
-                    original_deadline = copy.deepcopy(arm["deadline"])
-                    self.assertIsNot(arm["deadline"], original_deadline)
-                    peer_steward._write_json_atomic(paths.arm, arm)
-                    # The child wait has already settled. This isolates this test to
-                    # readiness consumption and event wakeup; launch/result recovery
-                    # has its own collector and watcher coverage.
-                    peer_steward._write_json_atomic(paths.observation, {
-                        "schema_version": peer_steward._WATCH_SCHEMA, "watch_id": watch_id,
-                        "state": "waiting", "reason": "native-wait-result-consumed",
-                        "native_wait": {"state": "result", "agent_state": native,
-                                        "agent": agent, "reason": native},
-                    })
-                    store = peer_steward.peer_obligations.ObligationStore()
-                    incarnation = f"consumer-correction-{watch_id}"
-                    shell_start = str(process_start_ticks(os.getpid()))
-                    peer_steward.shared_readiness.publish_runner_incarnation(
-                        store.root, os.getpid(), shell_start, incarnation)
-                    checkpoints = []
-                    runner_passes = []
-                    runner_diagnostics = []
-                    deadline_remaining = []
-                    def release(_delay):
-                        checkpoint = peer_steward._read_json(paths.observation)
-                        checkpoints.append(checkpoint["reason"])
-                        self.assertFalse(paths.receipt.exists())
-                        self.jobs_path.write_text("")
-                    snapshot = {"watch_root": paths.arm.parent, "watches": ((watch_id,
-                        peer_steward._read_json(paths.arm)),)}
-
-                    def runner_readiness_pass():
-                        runner_passes.append(len(runner_passes) + 1)
-                        published = peer_steward._publish_watch_readiness(
-                            store, snapshot,
-                            read_context=PeerReadContext(registry_append_only=True),
-                            incarnation=incarnation)
-                        projection_identity = peer_steward._watch_readiness_identity(
-                            peer_steward._read_json(paths.arm), native)
-                        projection = (peer_steward.shared_readiness.target_result(
-                            store.root, projection_identity) if projection_identity else None)
-                        remaining_ms, remaining_state = peer_steward._watch_timeout_remaining_ms(arm)
-                        logical_remaining = arm["deadline"]["monotonic_deadline"] - clock.monotonic()
-                        deadline_remaining.append((remaining_ms, remaining_state, logical_remaining))
-                        runner_diagnostics.append({"published": published,
-                                                   "projection": projection,
-                                                   "deadline_remaining": deadline_remaining[-1]})
-
-                    selects = []
-
-                    def deliver_event(readers, _writers, _errors, _timeout=None):
-                        # Regression bound: the watch must end at its own deadline, never
-                        # spin. The fixture clock moves on every event, so a loop that did
-                        # not reach the deadline within a small number of waits is a defect.
-                        selects.append(1)
-                        if len(selects) > 100:
-                            raise AssertionError("the watch loop did not end at its deadline")
-                        if native != "working":
-                            if len(runner_passes) == 1:
-                                release(None)
-                            clock.advance(0.05)
-                            runner_readiness_pass()
-                            # The real runner wakes the watcher through its
-                            # existing SIGUSR1/self-pipe carrier after publishing.
-                            return [readers[0]], [], []
-                        clock.advance(0.05)
-                        return [], [], []
-
-                    try:
-                        with mock.patch.object(peer_steward.select, "select", side_effect=deliver_event), \
-                             mock.patch.object(peer_steward, "native_agent", return_value={
-                                 "result": {"type": "agent_info", "agent": {
-                                     "agent": "codex", "agent_status": native,
-                                     "agent_session": {"value": "sid-peer"}, "name": "peer",
-                                     "pane_id": "w1:p9", "pid": os.getpid(), "pid_start": own_birth,
-                                     "pid_namespace": os.readlink("/proc/self/ns/pid")}}}), \
-                             mock.patch.object(peer_steward, "_retire_pane_info",
-                                               side_effect=AssertionError("Herdr pane info")), \
-                             split_patch("dispatch_contract.observed_attempt_liveness", return_value=ObservedAttemptLiveness(
-                                 "alive" if process_state == "live" else "unverifiable", "fixture", process_state, "fixture")), \
-                             mock.patch.object(peer_steward.peer_obligations,
-                                               "ensure_normal_runner"), \
-                             mock.patch.object(peer_steward.os, "_exit", side_effect=WatchExited), \
-                             mock.patch.object(peer_steward, "_record"):
-                            with self.assertRaises(WatchExited):
-                                peer_steward.cmd_watch_run(args)
-                        if native == "working":
-                            # No meaningful change: only the original deadline ends it.
-                            self.assertEqual(peer_steward._read_json(paths.receipt)["state"], "timeout")
-                            self.assertEqual(checkpoints, [])
-                            self.assertEqual(runner_passes, [])
-                            self.assertLessEqual(len(selects), 20)
-                            continue
-                        self.assertEqual(peer_steward._read_json(paths.receipt)["state"], native)
-                        suffix = "pending" if process_state == "live" else "unknown"
-                        self.assertEqual(checkpoints, ["bound-registered-work-" + suffix],
-                                         f"runner passes={runner_passes}; diagnostics={runner_diagnostics}")
-                        self.assertEqual(len(runner_passes), 2,
-                                         f"the persisted refresh request is handled in the initial and changed passes: "
-                                         f"{runner_diagnostics}")
-                        projection_states = [
-                            (item.get("projection") or {}).get("state")
-                            for item in runner_diagnostics
-                        ]
-                        self.assertEqual(projection_states,
-                                         ["pending" if process_state == "live" else "unknown",
-                                          "ready"],
-                                         f"the second pass must consume changed registry authority: "
-                                         f"{runner_diagnostics}")
-                        self.assertEqual(arm["timeout"], 500)
-                        self.assertEqual(arm["deadline"]["requested_ms"], 500)
-                        self.assertEqual(arm["deadline"], original_deadline)
-                        self.assertEqual([row[1] for row in deadline_remaining],
-                                         ["active", "active"])
-                        clock_ulp = max(
-                            math.ulp(abs(arm["deadline"]["monotonic_deadline"])),
-                            math.ulp(abs(clock.monotonic())),
-                        )
-                        self.assertTrue(all(
-                            abs(row[2] - expected) <= 2 * clock_ulp
-                            for row, expected in zip(deadline_remaining, (0.45, 0.4))),
-                            f"the two events must leave 450ms then 400ms within two absolute-clock ULPs "
-                            f"(ULP={clock_ulp}): {deadline_remaining}")
-                        logical_remaining = [row[2] for row in deadline_remaining]
-                        self.assertLessEqual(
-                            abs((logical_remaining[0] - logical_remaining[1]) - 0.05),
-                            2 * clock_ulp,
-                            f"the two runner events must remain 50ms apart within two absolute-clock "
-                            f"ULPs (ULP={clock_ulp}): {deadline_remaining}")
-                        self.assertTrue(all(
-                            0 <= row[0] <= 500 for row in deadline_remaining),
-                            f"remaining-time observations must stay within the original budget: "
-                            f"{deadline_remaining}")
-                    finally:
-                        os.close(fd)
-
-        self.assertIs(peer_steward.time, real_time)
-
 
 class WaitTest(_TmpRootMixin, unittest.TestCase):
     """`wait` resolves and waits on Hearting's native session records; Herdr is never asked."""
@@ -1735,14 +1485,14 @@ class _WatchMixin(_TmpRootMixin):
 
     def setUp(self):
         super().setUp()
-        # Keep one real fixture-owned identity across CLI, detached watcher,
+        # Keep one real fixture-owned identity across CLI
         # and shared-runner observations. os.getppid() changes at every hop.
         self.shell = subprocess.Popen(
             ["/bin/sleep", "3600"], stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True)
         self.addCleanup(self._stop_fixture_shell)
-        # Registered after the tmp-dir cleanup so it runs first (LIFO): every watcher and
+        # Registered after the tmp-dir cleanup so it runs first (LIFO): every runner and
         # fake-herdr child is dead before the directory it writes into is removed.
         self.addCleanup(fixture_processes.reap, str(self.tmp_root),
                         fifo=str(self.tmp_root / "release.fifo"))
@@ -1781,8 +1531,8 @@ class _WatchMixin(_TmpRootMixin):
         stray = [call for call in calls if not call.startswith(tuple(self.herdr_allowed))]
         self.assertEqual(stray, [], "a communication or watch path called Herdr")
 
-    def native_seat(self, sid, *, pane="w1:p9", status="idle"):
-        return _NativeSeat(self, sid=sid, pane=pane, status=status)
+    def native_seat(self, sid, *, pane="w1:p9", status="idle", server=None):
+        return _NativeSeat(self, sid=sid, pane=pane, status=status, server=server)
 
     def _stop_fixture_shell(self):
         if self.shell.poll() is None:
@@ -1808,7 +1558,7 @@ class _WatchMixin(_TmpRootMixin):
         env["AGENT_DISPATCH_JOBS"] = str(self.jobs_path)
         env["AGENT_PEER_LEDGER_ROOT"] = str(self.tmp_root)
         env["FAKE_HERDR_CALLLOG"] = str(self.calllog)
-        # `held` is a target mid-turn: the watch only notifies on the change to idle.
+        # `held` is a target mid-turn.
         self.seat.set("working" if mode in {"held", "checkpoint"} else "idle")
         env["CLAUDE_CODE_SESSION_ID"] = session_id
         base = env.get("PATH", "")
@@ -1829,1072 +1579,223 @@ class _WatchMixin(_TmpRootMixin):
                 out[key] = value
         return out
 
-    def _arm_records(self):
-        return sorted(path for path in self.watch_root.glob("*.json")
-                      if re.fullmatch(r"[0-9a-f]{16}\.json", path.name))
-
-    def _directive(self, stdout):
-        """The `parent_next*` fields, read from the directive line only.
-
-        `parent_next_command` holds spaces, so it is the rest of its own line.
-        """
-        for line in stdout.splitlines():
-            if line.startswith("parent_next="):
-                head, _, command = line.partition("parent_next_command=")
-                fields = self._fields(head)
-                fields["parent_next_command"] = command.strip()
-                return fields
-        return {}
-
-    def _release(self, seat=None, status="idle"):
-        """The target finishes its turn: its runtime record changes, then the shared
-        runner is woken for its next pass (the runner reads native state; no poll here)."""
-        (seat or self.seat).set(status)
-        self._wake_runner()
-
     def _wake_runner(self):
         store = peer_steward.peer_obligations.ObligationStore()
         with contextlib.suppress(Exception):
             peer_steward.shared_readiness.wake_runner(store.root)
 
-    def _wait_for_lock(self, watch_id, seconds=30):
-        """Bound-wait until the watcher has actually taken its flock.
 
-        `watch` returns as soon as the watcher is spawned, so for a few hundred
-        milliseconds the watch is legitimately `armed` and not yet `alive` --
-        that ordering is the whole reason `join` must not decide `watcher-dead`
-        from lock acquisition alone.
-        """
-        lock = self.watch_root / f"{watch_id}.lock"
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
-            if peer_steward._lock_held(lock):
-                return
-            time.sleep(0.02)
-        self.fail(f"watcher never took its lock for {watch_id}")
+class ClosedTargetNoticeTest(unittest.TestCase):
+    """What counts as a listed window that closed: open at the last pass, its process gone now, and gone on nowhere."""
 
-    def _wait_for_watcher_exit(self, watch_id, seconds=30):
-        """The receipt precedes the notice record and the exit; wait for the real lock release."""
-        fd = os.open(str(self.watch_root / f"{watch_id}.lock"), os.O_RDWR | os.O_CREAT)
-        try:
-            deadline = time.monotonic() + seconds
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                    return
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        self.fail(f"watcher did not release its lock for {watch_id}")
-                    time.sleep(0.02)
-        finally:
-            os.close(fd)
+    STEWARD, TARGET = ("claude", "sid-steward"), ("codex", "sid-target")
 
-    def _wait_for_receipt(self, watch_id, seconds=30):
-        """Bound-wait in the TEST (allowed); the product waits on events only."""
-        path = self.watch_root / f"{watch_id}.receipt.json"
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
-            if path.exists():
-                return json.loads(path.read_text())
-            time.sleep(0.02)
-        arm_path = self.watch_root / f"{watch_id}.json"
-        observation_path = self.watch_root / f"{watch_id}.observation.json"
-        readiness_root = peer_steward.peer_obligations.ObligationStore().root / "readiness-v1"
-        diagnostic = {
-            "arm": peer_steward._read_json(arm_path),
-            "observation": peer_steward._read_json(observation_path),
-            "watcher_log": (self.watch_root / f"{watch_id}.log").read_text(
-                errors="replace")[-2000:]
-                if (self.watch_root / f"{watch_id}.log").exists() else "",
-            "readiness": [peer_steward.shared_readiness._read_json(item)
-                          for item in readiness_root.glob("*.json")]
-                if readiness_root.is_dir() else [],
-        }
-        self.fail(f"receipt never appeared for {watch_id}; diagnostics={diagnostic}")
-
-    def _wait_for_observation(self, watch_id, seconds=10, *, predicate=None):
-        path = self.watch_root / f"{watch_id}.observation.json"
-        deadline = time.monotonic() + seconds
-        observation = None
-        while time.monotonic() < deadline:
-            observation = peer_steward._read_json(path)
-            if observation is not None and (predicate is None or predicate(observation)):
-                return observation
-            time.sleep(0.02)
-        self.fail(f"observation checkpoint never appeared for {watch_id}: {observation}")
-
-    def _observation_file(self, watch_id):
-        """The observation's file identity; each observer write puts a new file in place."""
-        status = (self.watch_root / f"{watch_id}.observation.json").stat()
-        return status.st_dev, status.st_ino
-
-    def _wait_for_observation_replaced(self, watch_id, before, seconds=10, *, watcher_pid=None):
-        """Wait for the observer's next write itself, not for a changed timestamp.
-
-        An atomic write creates its file while the old one is still in place, so
-        one write always changes the identity; an mtime can repeat on a coarse
-        clock. On failure the observer's scheduler state tells a missed wake-up
-        (asleep in select with nothing pending) from a slow write (disk wait).
-        """
-        path = self.watch_root / f"{watch_id}.observation.json"
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
-            if self._observation_file(watch_id) != before:
-                return peer_steward._read_json(path)
-            time.sleep(0.02)
-        process = {}
-        if watcher_pid is not None:
-            for name in ("status", "wchan"):
-                try:
-                    text = Path(f"/proc/{watcher_pid}/{name}").read_text(errors="replace")
-                except OSError as exc:
-                    text = repr(exc)
-                process[name] = ([line for line in text.splitlines()
-                                  if line.startswith(("State:", "SigPnd:", "ShdPnd:"))]
-                                 if name == "status" else text)
-        self.fail(f"the observer did not handle its wake-up for {watch_id}: "
-                  f"observation={peer_steward._read_json(path)} watcher={process}")
-
-
-class WatchDeadlineTest(unittest.TestCase):
-    def test_receipt_transition_reuses_the_arm_monotonic_deadline(self):
-        absolute = peer_steward._watch_deadline(
-            60_000, wall=1_000, monotonic=100, boot_id="boot-a")
-        arm = {"timeout": 60_000, "deadline": absolute}
-        self.assertEqual(peer_steward._watch_monotonic_deadline(
-            arm, wall=1_001, monotonic=101, boot_id="boot-a"), 160)
-        self.assertEqual(peer_steward._watch_monotonic_deadline(
-            arm, wall=1_050, monotonic=150, boot_id="boot-a"), 160)
-
-    def test_same_boot_deadline_uses_monotonic_time_after_wall_clock_reversal(self):
-        deadline = peer_steward._watch_deadline(
-            60_000, wall=1_000, monotonic=100, boot_id="boot-a")
-        remaining, state = peer_steward._watch_timeout_remaining_ms(
-            {"timeout": 60_000, "deadline": deadline},
-            wall=100, monotonic=101, boot_id="boot-a")
-        self.assertEqual((remaining, state), (59_000, "active"))
-
-    def test_reboot_rebuilds_a_clamped_budget_from_the_wall_deadline(self):
-        deadline = peer_steward._watch_deadline(
-            60_000, wall=1_000, monotonic=100, boot_id="boot-a")
-        arm = {"timeout": 60_000, "deadline": deadline}
-        self.assertEqual(peer_steward._watch_timeout_remaining_ms(
-            arm, wall=1_010, monotonic=1, boot_id="boot-b"), (50_000, "active"))
-        self.assertEqual(peer_steward._watch_timeout_remaining_ms(
-            arm, wall=100, monotonic=1, boot_id="boot-b"), (60_000, "active"))
-
-    def test_incomplete_legacy_timeout_is_unknown_without_a_fresh_budget(self):
-        remaining, state = peer_steward._watch_timeout_remaining_ms(
-            {"timeout": 30_000, "armed_ts": "not-a-timestamp"},
-            wall=1_000, monotonic=100, boot_id="boot-a")
-        self.assertIsNone(remaining)
-        self.assertEqual(state, "unknown")
-
-
-class WatchWakeTest(unittest.TestCase):
-    def test_malformed_observer_protocol_does_not_interrupt_watch_sweep(self):
-        with mock.patch.object(peer_steward.os, "kill") as kill:
-            self.assertFalse(peer_steward._wake_watch_observer({"observer_protocol": "bad"}))
-        kill.assert_not_called()
-
-
-class WatcherIdentityTest(unittest.TestCase):
-    def test_exited_watcher_is_absent_even_when_its_row_vanishes_between_reads(self):
-        def stat_row(state, start):
-            return "4242 (python3) " + " ".join([state, *(["0"] * 18), start])
-
-        for state, present in (("S", True), ("R", True), ("Z", False), ("X", False)):
-            with self.subTest(state=state), mock.patch.object(
-                    peer_steward.Path, "read_text", return_value=stat_row(state, "800")):
-                self.assertIs(peer_steward._pid_identity_ok(4242, "800"), present)
-                self.assertFalse(peer_steward._pid_identity_ok(4242, "801"))
-        # The parent can reap an exited watcher between two reads of its row
-        # (CI: a replaced observer was then reported present and never respawned).
-        with mock.patch.object(peer_steward.Path, "read_text",
-                               side_effect=[stat_row("Z", "800"), FileNotFoundError()]):
-            self.assertFalse(peer_steward._watcher_present(
-                {"watcher": {"pid": 4242, "pid_start": "800"}}))
-
-    def test_observer_never_names_itself_without_its_own_start_ticks(self):
-        watch_id = "0123456789abcdef"
-        with tempfile.TemporaryDirectory() as tmp:
-            paths = peer_steward._watch_paths(watch_id, Path(tmp))
-            arm = {"watch_id": watch_id, "target": "peer-a",
-                   "steward": {"session_id": "steward-1"}, "watcher": {}}
-            paths.arm.write_text(json.dumps(arm), encoding="utf-8")
-            # An empty pid_start would make this live observer read as exited.
-            with patch_split(peer_steward, "_proc_start_ticks", return_value=None), \
-                    patch_split(peer_steward, "process_start_ticks", return_value=None):
-                peer_steward._record_own_watch_identity(watch_id, paths, "default")
-            self.assertEqual(json.loads(paths.arm.read_text())["watcher"], {})
-
-    def test_observer_never_overwrites_a_live_watcher_or_a_settled_watch(self):
-        watch_id = "0123456789abcdef"
-        other = subprocess.Popen(["/bin/sleep", "60"], stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.addCleanup(other.wait)
-        self.addCleanup(other.kill)
-        live = {"pid": other.pid, "pid_start": peer_steward._proc_start_ticks(other.pid)}
-        with tempfile.TemporaryDirectory() as tmp:
-            paths = peer_steward._watch_paths(watch_id, Path(tmp))
-            for watcher, settled in ((live, False), ({}, True)):
-                with self.subTest(watcher=watcher, settled=settled):
-                    arm = {"watch_id": watch_id, "target": "peer-a",
-                           "steward": {"session_id": "steward-1"}, "watcher": watcher}
-                    paths.arm.write_text(json.dumps(arm), encoding="utf-8")
-                    if settled:
-                        paths.receipt.write_text("{}", encoding="utf-8")
-                    peer_steward._record_own_watch_identity(watch_id, paths, "default")
-                    self.assertEqual(json.loads(paths.arm.read_text())["watcher"], watcher)
-
-
-class WatchArmTest(_WatchMixin, unittest.TestCase):
-    """A56-1."""
-
-    def test_second_server_watch_keeps_its_own_endpoint_and_is_not_finished_by_the_default_one(self):
-        env = self._env("held")
-        armed = self._run("--herdr-session", "second", "watch", self.target, env=env)
-        self.assertEqual(armed.returncode, 0, armed.stderr)
-        watch_id = self._fields(armed.stdout)["watch_id"]
-        arm = peer_steward._read_json(self.watch_root / f"{watch_id}.json")
-        self.assertEqual((arm["server"], arm["steward_server"], arm["readiness_endpoint"]),
-                         ("second", "default", "native:second"))
-        self.assertFalse((self.watch_root / f"{watch_id}.receipt.json").exists())
-        self._release()
-        self.assertEqual(self._wait_for_receipt(watch_id)["server"], "second")
-
-    def test_explicit_watch_timeout_is_terminal_and_sweep_does_not_restart_it(self):
-        env = self._env("held")
-        armed = self._run("watch", self.target, "--timeout", "500", env=env)
-        self.assertEqual(armed.returncode, 0, armed.stderr)
-        watch_id = self._fields(armed.stdout)["watch_id"]
-        arm_path = self.watch_root / f"{watch_id}.json"
-        original_deadline = peer_steward._read_json(arm_path)["deadline"]
-        receipt = self._wait_for_receipt(watch_id)
-        self.assertEqual(receipt["state"], "timeout")
-        self.assertEqual(receipt["reason"], "watch-deadline")
-        final_arm = peer_steward._read_json(arm_path)
-        self.assertEqual(final_arm["deadline"], original_deadline)
-        self.assertEqual(peer_steward._watch_timeout_remaining_ms(final_arm)[1], "expired")
-        receipt_path = self.watch_root / f"{watch_id}.receipt.json"
-        before = receipt_path.read_text()
-        self.assertEqual(self._run("__ensure-obligations", env=env).returncode, 0)
-        self.assertEqual(receipt_path.read_text(), before)
-        self.assertEqual(len(self._arm_records()), 1)
-
-    def test_zero_timeout_writes_a_terminal_receipt_without_waiting_on_the_target(self):
-        env = self._env("held")
-        armed = self._run("watch", self.target, "--timeout", "0", env=env)
-        self.assertEqual(armed.returncode, 0, armed.stderr)
-        watch_id = self._fields(armed.stdout)["watch_id"]
-        receipt = self._wait_for_receipt(watch_id)
-        self.assertEqual((receipt["state"], receipt["reason"]), ("timeout", "watch-deadline"))
-
-    def test_a_watch_armed_on_a_working_target_notifies_once_when_it_becomes_idle(self):
-        """d3: one notice for the meaningful change, none while the state is unchanged."""
-        armed = self._run("watch", self.target, "--wake", "none", env=self._env("held"))
-        watch_id = self._fields(armed.stdout)["watch_id"]
-        arm = peer_steward._read_json(self.watch_root / f"{watch_id}.json")
-        # The exact native birth rides with the arm; without it the runner can never
-        # tell the target from a replacement and no change would ever be published.
-        for key, value in (("pid", self.seat.pid), ("pid_start", self.seat.birth)):
-            self.assertEqual(str(arm["agent"][key]), str(value))
-        self.assertTrue(arm["agent"]["pid_namespace"])
-        self._wake_runner()
-        self.assertFalse((self.watch_root / f"{watch_id}.receipt.json").exists())
-        self._release()
-        receipt = self._wait_for_receipt(watch_id)
-        self.assertEqual((receipt["state"], receipt["agent"]["session_id"]), ("idle", "sid-peer"))
-        self._wait_for_watcher_exit(watch_id)
-        notices = [row for row in self._all_records() if row["kind"] == "notice"]
-        self.assertEqual(len(notices), 1)
-
-    def test_a_confirmed_end_of_the_target_settles_one_session_ended_receipt(self):
-        armed = self._run("watch", self.target, "--wake", "none", env=self._env("held"))
-        watch_id = self._fields(armed.stdout)["watch_id"]
-        self._wait_for_lock(watch_id)
-        self.seat.end()
-        self._wake_runner()
-        receipt = self._wait_for_receipt(watch_id)
-        self.assertEqual(receipt["state"], "session-ended")
-        self.assertEqual(len(list(self.watch_root.glob(f"{watch_id}.receipt.json"))), 1)
-
-    def test_a_session_change_in_the_same_process_without_lineage_stays_silent(self):
-        """Unknown is not an end: a runtime that now names another session for the same
-        process is neither ended nor replaced until a lineage record confirms it."""
-        armed = self._run("watch", self.target, "--wake", "none", env=self._env("held"))
-        watch_id = self._fields(armed.stdout)["watch_id"]
-        self._wait_for_lock(watch_id)
-        self.seat.rebind("sid-after-clear")
-        arm = peer_steward._read_json(self.watch_root / f"{watch_id}.json")
-        snapshot = {"watch_root": self.watch_root, "watches": [(watch_id, arm)]}
-        with mock.patch.object(peer_steward, "_wake_watch_observer") as wake:
-            peer_steward._publish_watch_readiness(
-                peer_steward.peer_obligations.ObligationStore(), snapshot,
-                read_context=None, incarnation="silent-pass")
-        wake.assert_not_called()
-        self.assertFalse((self.watch_root / f"{watch_id}.receipt.json").exists())
-        observation = peer_steward._read_json(self.watch_root / f"{watch_id}.observation.json") or {}
-        self.assertNotEqual(observation.get("state"), "terminal_pending")
-        self.assertNotEqual((observation.get("native_wait") or {}).get("state"), "result")
-
-    def test_a_confirmed_target_clear_moves_the_watch_on_and_the_new_sessions_idle_reaches_the_steward(self):
-        """Scene 5 (12-07): the same session change with its /clear confirmed by a succession edge ends the
-        watch `session-replaced` in its real observer, which arms the watch again on the successor for the
-        same steward, until and wake; that session's idle then settles the new watch's receipt."""
-        import session_tidy
-        armed = self._run("watch", self.target, "--until", "idle", "--wake", "none", env=self._env("held"))
-        watch_id = self._fields(armed.stdout)["watch_id"]
-        self._wait_for_lock(watch_id)
-        self.seat.rebind("sid-after-clear")
-        self.seat.set("working")
-        session_tidy._append_ledger_entry(session_tidy.Seat("pane", "e9" * 8), {
-            "ts": time.time(), "harness": "claude", "sid": "sid-after-clear", "event": "succession",
-            "from": "sid-peer", "source": "tidy-clear"})
-        arm = peer_steward._read_json(self.watch_root / f"{watch_id}.json")
-        peer_steward._publish_watch_readiness(
-            peer_steward.peer_obligations.ObligationStore(),
-            {"watch_root": self.watch_root, "watches": [(watch_id, arm)]},
-            read_context=None, incarnation="clear-pass")
-        receipt = self._wait_for_receipt(watch_id)
-        self.assertEqual((receipt["reason"], receipt["successor_session_id"]), ("session-replaced", "sid-after-clear"))
-        self._wait_for_watcher_exit(watch_id)  # the follow runs in that observer before it exits
-        (follow, again), = [(path.stem, json.loads(path.read_text())) for path in self._arm_records()
-                            if path.stem != watch_id]
-        self.assertEqual((again["steward"]["session_id"], again["agent"]["session_id"], again["until"],
-                          again["wake"], again["steward_seat"]),
-                         ("steward-1", "sid-after-clear", ["idle"], "none", arm["steward_seat"]))
-        markers = peer_steward.peer_message.read_steward_markers()
-        self.assertEqual(set(markers[("claude", "steward-1")]["targets"]), {"sid-after-clear"})  # moved, not added
-        self._wait_for_lock(follow)
-        self._release()
-        done = self._wait_for_receipt(follow)
-        self.assertEqual((done["state"], done["steward"]["session_id"], done["agent"]["session_id"]),
-                         ("idle", "steward-1", "sid-after-clear"))
-        # The follow read Fleet's screen once (`herdr agent list`; this Herdr does not answer): counted, then cleared.
-        self.assertEqual(self.calllog.read_text().splitlines(), ["agent list"])
-        self.calllog.unlink()
-
-    def test_a_no_change_pass_never_overwrites_a_pending_terminal_request(self):
-        """A confirmed end/replacement request waits in the observation for its watcher;
-        the runner's "native state, no notice" write must not replace it."""
-        armed = self._run("watch", self.target, "--wake", "none", env=self._env("held"))
-        watch_id = armed_id = self._fields(armed.stdout)["watch_id"]
-        self._wait_for_lock(watch_id)
-        paths = peer_steward._watch_paths(watch_id, self.watch_root)
-        # #1576 review follow-up F14: the background observer this test armed writes its own
-        # first observation once it holds the lock; under load that write could land after the
-        # request written below and replace it. The test is about the runner's no-change pass,
-        # so it waits for the observer's own first write before staging the request.
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline and not paths.observation.exists():
-            time.sleep(0.05)
-        arm = peer_steward._read_json(paths.arm)
-        pending = {"schema_version": 1, "watch_id": armed_id, "state": "terminal_pending",
-                   "reason": "session-replaced", "server": "default",
-                   "agent": {key: arm["agent"][key] for key in ("harness", "session_id", "pane")}}
-        peer_steward._write_json_atomic(paths.observation, pending)
-        snapshot = {"watch_root": self.watch_root, "watches": [(watch_id, arm)]}
-        with mock.patch.object(peer_steward, "_wake_watch_observer"):
-            peer_steward._publish_watch_readiness(
-                peer_steward.peer_obligations.ObligationStore(), snapshot,
-                read_context=None, incarnation="no-change-pass")
-        self.assertEqual(peer_steward._read_json(paths.observation)["state"], "terminal_pending")
-
-    def test_a_process_that_now_runs_another_unconfirmed_session_is_named_not_notified(self):
-        """#1576 review follow-up F1: the armed process runs a different session and no
-        lineage confirms it. The observation says so; there is no receipt and no wake."""
-        armed = self._run("watch", self.target, "--wake", "none", env=self._env("held"))
-        watch_id = self._fields(armed.stdout)["watch_id"]
-        self._wait_for_lock(watch_id)
-        paths = peer_steward._watch_paths(watch_id, self.watch_root)
-        arm = peer_steward._read_json(paths.arm)
-        pid = arm["agent"]["pid"]
-        snapshot = {"watch_root": self.watch_root, "watches": [(watch_id, arm)]}
-        row = {"harness": arm["agent"]["harness"], "pid": pid, "sid": "sid-someone-else"}
-        import peer_address
-        with mock.patch.object(peer_steward, "native_agent", return_value=None), \
-                mock.patch.object(peer_address, "native_sessions", return_value=[row]), \
-                mock.patch.object(peer_steward, "native_lifetime", return_value="live"), \
-                mock.patch.object(peer_steward, "_wake_watch_observer") as wake:
-            peer_steward._publish_watch_readiness(
-                peer_steward.peer_obligations.ObligationStore(), snapshot,
-                read_context=None, incarnation="changed-in-place")
-        wake.assert_not_called()
-        self.assertFalse(paths.receipt.exists())
-        observation = peer_steward._read_json(paths.observation) or {}
-        self.assertEqual(observation.get("reason"), "target-session-changed-unconfirmed")
-        self.assertNotEqual(observation.get("state"), "terminal_pending")
-        # The same session on the same process is not "changed".
-        row["sid"] = arm["agent"]["session_id"]
-        peer_steward._write_json_atomic(paths.observation, {"watch_id": watch_id, "state": "pending"})
-        with mock.patch.object(peer_steward, "native_agent", return_value=None), \
-                mock.patch.object(peer_address, "native_sessions", return_value=[row]), \
-                mock.patch.object(peer_steward, "native_lifetime", return_value="live"), \
-                mock.patch.object(peer_steward, "_wake_watch_observer"):
-            peer_steward._publish_watch_readiness(
-                peer_steward.peer_obligations.ObligationStore(), snapshot,
-                read_context=None, incarnation="same-session")
-        self.assertNotEqual((peer_steward._read_json(paths.observation) or {}).get("reason"),
-                            "target-session-changed-unconfirmed")
-
-    def test_a_cleared_steward_with_a_live_seat_holder_does_not_end_its_watch(self):
-        """#1576 review follow-up F7: a restarted watcher saw the steward sid it was armed
-        under as ended after the steward's `/clear` and settled `steward-exited`, though the
-        seat's current holder was alive. The seat relation decides first."""
+    def passes(self, *after, dead=(41,), end="no-handover", moves=False, retired_by=None):
+        """The texts told over one pass with both windows open and one per list of ``after`` (session, pid)."""
         import dispatch_seat_handover as handover
-        arm = {"steward": {"harness": "claude", "session_id": "sid-before-clear"},
-               "steward_seat": {"key": "seat-key"}}
-        live = {"holder": {"harness": "claude", "sid": "sid-after-clear"}}
-        lifetime = lambda harness, sid, **kw: "ended" if sid == "sid-before-clear" else "live"  # noqa: E731
-        with mock.patch.object(peer_steward, "native_lifetime", side_effect=lifetime), \
-                mock.patch.object(handover, "resolve_watch", return_value=live):
-            self.assertFalse(peer_steward._steward_session_gone("w", arm))
-        # A holder that is itself ended, an unreadable relation and a watch with no seat key
-        # keep the plain ended judgment.
-        with mock.patch.object(peer_steward, "native_lifetime", return_value="ended"), \
-                mock.patch.object(handover, "resolve_watch", return_value=live):
-            self.assertTrue(peer_steward._steward_session_gone("w", arm))
-        with mock.patch.object(peer_steward, "native_lifetime", side_effect=lifetime), \
-                mock.patch.object(handover, "resolve_watch", side_effect=OSError("unreadable")):
-            self.assertTrue(peer_steward._steward_session_gone("w", arm))
-        self.assertTrue(peer_steward._steward_session_gone("w", {"steward": arm["steward"]}))
+        import session_notice
+        windows, told = {}, []
+        role = {"holder": {"harness": self.STEWARD[0], "sid": self.STEWARD[1]},
+                "targets": [{"harness": self.TARGET[0], "session_id": self.TARGET[1], "name": "target"}]}
+        store = mock.Mock()
+        store.list.return_value = [{"intent": {"identity": {"session_id": self.TARGET[1]},
+                                               "requester": {"session_id": retired_by}}}] if retired_by else []
+        follows = SimpleNamespace(state=end, harness="codex", session_id="sid-next")
+        both = [(*self.STEWARD, 40), (*self.TARGET, 41)]
+        with mock.patch.object(peer_steward, "process_start_ticks", return_value="7"), \
+                mock.patch("dispatch_contract.process_identity_disposition",
+                           side_effect=lambda pid, _start: "dead" if pid in dead else "live"), \
+                mock.patch.object(handover, "resolved_steward_relations", return_value=[role]), \
+                mock.patch.object(handover, "resolve_recipient", return_value=follows), \
+                mock.patch.object(peer_steward, "_window_moves", return_value=moves), \
+                mock.patch.object(peer_steward.peer_message, "peer_alias", return_value="[?]"), \
+                mock.patch.object(session_notice, "notify",
+                                  side_effect=lambda *who, **said: told.append((who, said["text"]))):
+            for sessions in (both, *after):
+                rows = None if sessions is None else [dict(harness=h, sid=sid, pid=pid) for h, sid, pid in sessions]
+                with mock.patch.object(peer_steward, "_pass_native_sessions", return_value=rows):
+                    peer_steward._tell_closed_targets(store, windows, object())
+        return told
 
-    def test_a_working_or_unknown_target_never_notifies(self):
-        armed = self._run("watch", self.target, "--wake", "none", env=self._env("held"))
-        watch_id = self._fields(armed.stdout)["watch_id"]
-        arm = peer_steward._read_json(self.watch_root / f"{watch_id}.json")
-        snapshot = {"watch_root": self.watch_root, "watches": [(watch_id, arm)]}
-        for status in ("working", "mystery"):
-            with self.subTest(status=status):
-                self.seat.set(status)
-                with mock.patch.object(peer_steward, "_wake_watch_observer") as wake:
-                    peer_steward._publish_watch_readiness(
-                        peer_steward.peer_obligations.ObligationStore(), snapshot,
-                        read_context=None, incarnation="quiet-pass")
-                wake.assert_not_called()
-                self.assertFalse((self.watch_root / f"{watch_id}.receipt.json").exists())
+    def test_a_window_whose_process_ended_is_told_once(self):
+        alone = [(*self.STEWARD, 40)]
+        said = [(self.STEWARD, "Window target has closed. (codex:sid-target)")]
+        self.assertEqual(self.passes(alone, alone), said)
+        self.assertEqual(self.passes(None, alone), said, "a pass that could not read the windows forgets none")
+        self.assertEqual(self.passes(alone, retired_by="sid-other"), said, "somebody else closed it")
 
-    def test_a_hook_armed_watch_tells_the_caller_to_end_the_turn(self):
-        """Review round 2/3, M-B: the contract function was locked, its wiring
-        was not -- reverting either call site passed every suite."""
-        proc = self._run("watch", self.target, "--wake", "hook", env=self._env("idle"))
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        directive = self._directive(proc.stdout)
-        self.assertEqual(directive.get("parent_next"), "end-turn", proc.stdout)
-        self.assertEqual(directive.get("parent_next_reason"), "carrier-steward-watch")
-        self.assertEqual(directive.get("parent_next_command"), "-")
+    def test_what_is_no_close_is_not_told(self):
+        alone = [(*self.STEWARD, 40)]
+        for why, after, options in (
+                ("the same process goes on under another id", [*alone, ("codex", "sid-next", 41)], {"dead": ()}),
+                ("a confirmed successor is open", [*alone, ("codex", "sid-next", 42)], {"end": "confirmed"}),
+                ("it went to another server", alone, {"moves": True}),
+                ("this steward retired it", alone, {"retired_by": self.STEWARD[1]}),
+                ("the steward is gone too", [], {"dead": (40, 41)}),
+                ("it is open in another window", [*alone, (*self.TARGET, 43)], {})):
+            with self.subTest(why):
+                self.assertEqual(self.passes(after, after, **options), [])
 
-    def _codex_env(self, with_socket):
-        import socket as socket_module
-        env = self._env("idle")
-        env.pop("CLAUDE_CODE_SESSION_ID", None)
-        env["CODEX_THREAD_ID"] = "019a0000-0000-7000-8000-0000000000cc"
-        home = self.tmp_root / ("codex-home-socket" if with_socket else "codex-home-none")
-        (home / "app-server-control").mkdir(parents=True, exist_ok=True)
-        env["CODEX_HOME"] = str(home)
-        if with_socket:
-            sock = socket_module.socket(socket_module.AF_UNIX)
-            path = home / "app-server-control" / "app-server-control.sock"
-            try:
-                sock.bind(str(path))
-            except OSError:
-                sock.close()
-                self.skipTest("unix socket path too long here")
-            self.addCleanup(sock.close)
-        return env
 
-    def _codex_watch_with_seat(self, env, seat):
-        """`watch` as a Codex steward whose own seat proof is `seat` (None: unproven).
+class WatchListTest(_WatchMixin, unittest.TestCase):
+    """`watch` puts a session on the caller's list and ends; only the shared runner, already there, tells of its end."""
 
-        The seat proof itself needs a live Codex TUI in a pane; its own cases are in
-        `peer_steward_seat.test.py`. Here only what the watch does with the answer matters.
-        """
-        code = r"""
-import importlib.util, json, sys
-sys.path.insert(0, sys.argv[1])
-spec = importlib.util.spec_from_file_location("ps", sys.argv[1] + "/peer-steward.py")
-ps = importlib.util.module_from_spec(spec); spec.loader.exec_module(ps)
-seat = json.loads(sys.argv[3])
-ps._steward_seat = lambda harness, sid, caller=None: seat
-sys.exit(ps.main(["watch", sys.argv[2]]))
-"""
-        return subprocess.run([sys.executable, "-c", code, str(_HERE), self.target, json.dumps(seat)],
-                              capture_output=True, text=True, env=env, timeout=60)
+    def entries(self, steward="steward-1"):
+        return (peer_steward.peer_message.read_steward_markers().get(("claude", steward)) or {}).get("targets") or {}
 
-    _CODEX_SEAT = {"kind": "pane", "key": "codex-seat-k", "pane": "%7@/tmp/hbt-x/s",
-                   "harness": "codex", "project_key": ""}
+    def watches(self):
+        return [row for row in self._all_records() if row["kind"] == "watch"]
 
-    def test_a_codex_watch_with_its_native_queue_ends_the_turn(self):
-        proc = self._codex_watch_with_seat(self._codex_env(True), self._CODEX_SEAT)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("wake=queue", proc.stdout)
-        directive = self._directive(proc.stdout)
-        self.assertEqual(directive.get("parent_next"), "end-turn", proc.stdout)
-        self.assertEqual(directive.get("parent_next_reason"), "carrier-steward-watch-codex-queue")
+    def observers(self):
+        return [entry for entry in os.listdir("/proc") if entry.isdigit() and b"__watch-run" in self._argv(entry)
+                and str(self.tmp_root).encode() in self._argv(entry)]
 
-    def test_a_codex_watch_with_a_queue_but_no_proven_seat_never_promises_a_wake(self):
-        """The receipt notice that rides the queue needs the steward's seat; without one no
-        wake can come, so the line must print the bounded wait, not `end-turn`."""
-        for label, run in (
-                ("seat unproven in the watch", lambda env: self._codex_watch_with_seat(env, None)),
-                ("a real Codex caller with no window", lambda env: self._run("watch", self.target, env=env))):
-            with self.subTest(label):
-                proc = run(self._codex_env(True))
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                self.assertIn("wake=none", proc.stdout)
-                directive = self._directive(proc.stdout)
-                self.assertEqual(directive.get("parent_next"), "bounded-wait", proc.stdout)
-                self.assertIn("peer-steward.py join ", directive.get("parent_next_command", ""))
-
-    def test_a_codex_queue_watch_receipt_is_handed_to_the_message_courier(self):
-        code = r"""
-import importlib.util, json, sys
-sys.path.insert(0, sys.argv[1])
-spec = importlib.util.spec_from_file_location("ps", sys.argv[1] + "/peer-steward.py")
-ps = importlib.util.module_from_spec(spec); spec.loader.exec_module(ps)
-sid = "019a0000-0000-7000-8000-0000000000cc"
-steward = {"harness": "codex", "session_id": sid}
-_text, ref = ps.peer_message.prepare_peer_message(
-    "[peer-steward] watch_id=w1 state=done target=t; exact watch receipt is available",
-    steward, steward, defer=True, refs=["peer-watch:w1"], receipt="peer-steward-watch:w1")
-import peer_obligations
-peer_obligations.ensure_normal_runner = lambda *a, **k: None
-import peer_steward_watch
-queued = peer_steward_watch._queue_watch_notice(ref, {"wake": "queue", "server": "default"})
-duty = ps.peer_obligations.ObligationStore().get("message-" + ref)
-print(json.dumps({"queued": bool(queued), "kind": ((duty or {}).get("intent") or {}).get("kind"),
-                  "to": ((duty or {}).get("intent") or {}).get("to")}))
-"""
-        done = subprocess.run([sys.executable, "-c", code, str(_HERE)], capture_output=True,
-                              text=True, env=self._codex_env(True), timeout=60)
-        self.assertEqual(done.returncode, 0, done.stderr)
-        result = json.loads(done.stdout.strip().splitlines()[-1])
-        self.assertEqual((result["queued"], result["kind"]), (True, "message"), result)
-        self.assertEqual(result["to"]["harness"], "codex")
-
-    def _opencode_env(self, with_carrier, *, wake_marker=None):
-        """``with_carrier``: the completion carrier value every plugin since v3.2.10 puts on its
-        commands. ``wake_marker`` (default: with it): what only a plugin that can wake an idle
-        session with its watch receipts adds."""
-        env = self._env("idle")
-        env.pop("CLAUDE_CODE_SESSION_ID", None)
-        env["OPENCODE_SESSION_ID"] = "ses-oc-steward"
-        env.pop("AGENT_PARENT_COMPLETION_CARRIER", None)
-        env.pop("AGENT_STEWARD_WATCH_WAKE", None)
-        if with_carrier:
-            env["AGENT_PARENT_COMPLETION_CARRIER"] = "opencode-turn:ses-oc-steward"
-        if wake_marker if wake_marker is not None else with_carrier:
-            env["AGENT_STEWARD_WATCH_WAKE"] = "opencode"
-        return env
-
-    _OPENCODE_SEAT = {"kind": "pane", "key": "opencode-seat-k", "pane": "%7@/tmp/hbt-x/s",
-                      "harness": "opencode", "project_key": ""}
-
-    def test_an_opencode_watch_with_its_plugin_carrier_ends_the_turn(self):
-        """2026-11-14: OpenCode got `wake=none`, so a watch it left to rest never woke it."""
-        proc = self._codex_watch_with_seat(self._opencode_env(True), self._OPENCODE_SEAT)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("wake=opencode", proc.stdout)
-        directive = self._directive(proc.stdout)
-        self.assertEqual(directive.get("parent_next"), "end-turn", proc.stdout)
-        self.assertEqual(directive.get("parent_next_reason"), "carrier-steward-watch-opencode-turn")
-
-    def _assert_opencode_watch_waits(self, env, seat):
-        # One watch per test: a second `watch` of the same target reports the first one's arm.
-        proc = self._codex_watch_with_seat(env, seat)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("state=armed", proc.stdout)
-        self.assertIn("wake=none", proc.stdout)
-        self.assertEqual(self._directive(proc.stdout).get("parent_next"), "bounded-wait")
-
-    def test_an_opencode_watch_without_the_plugin_carrier_still_waits(self):
-        self._assert_opencode_watch_waits(self._opencode_env(False), self._OPENCODE_SEAT)
-
-    def test_an_opencode_watch_of_an_older_plugin_keeps_the_bounded_wait(self):
-        """RV-PR1645-1115: a plugin installed before the wake existed puts the completion carrier
-        value on its commands too, and cannot wake a session: the watch must not promise one."""
-        self._assert_opencode_watch_waits(self._opencode_env(True, wake_marker=False), self._OPENCODE_SEAT)
-
-    def test_an_opencode_watch_with_an_unproven_seat_still_waits(self):
-        self._assert_opencode_watch_waits(self._opencode_env(True), None)
-
-    def test_an_opencode_watch_receipt_leaves_no_queued_notice_to_hide_it_from_the_sweep(self):
-        import peer_steward_watch
-        arm = {"wake": "opencode", "steward": {"harness": "opencode", "session_id": "ses-oc-steward"},
-               "steward_seat": self._OPENCODE_SEAT, "agent": {"name": "w"}}
-        with mock.patch.object(peer_steward_watch.peer_message, "prepare_peer_message") as prepare:
-            self.assertIsNone(peer_steward_watch._prepare_watch_notice(
-                "0123456789abcdef", arm, {"state": "idle"}))
-        prepare.assert_not_called()
-
-    def test_a_codex_watch_without_a_queue_socket_still_waits(self):
-        proc = self._run("watch", self.target, env=self._codex_env(False))
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("wake=none", proc.stdout)
-        self.assertEqual(self._directive(proc.stdout).get("parent_next"), "bounded-wait")
-
-    def test_a_watch_with_no_carrier_tells_the_caller_to_wait_with_a_bound(self):
-        proc = self._run("watch", self.target, "--wake", "none", env=self._env("idle"))
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        directive = self._directive(proc.stdout)
-        self.assertEqual(directive.get("parent_next"), "bounded-wait", proc.stdout)
-        self.assertEqual(directive.get("parent_next_reason"), "steward-wake-none")
-        command = directive.get("parent_next_command", "")
-        self.assertIn("peer-steward.py join ", command)
-        self.assertIn("--timeout ", command)
-        self.assertNotIn("dispatch-wait", command)
-
-    def test_no_line_the_hook_cannot_arm_from_ever_says_end_turn(self):
-        """Dedupe and rearm reconnect the same validated hook carrier."""
-        first = self._run("watch", self.target, "--wake", "hook", env=self._env("held"))
-        self.assertEqual(first.returncode, 0, first.stderr)
-        watch_id = self._fields(first.stdout.splitlines()[0])["watch_id"]
-        self._wait_for_lock(watch_id)
-        for argv in (
-            ("watch", self.target, "--wake", "hook"),  # dedupe -> already-armed
-            ("rearm", watch_id),                    # live watcher -> alive
-        ):
-            with self.subTest(argv=argv):
-                proc = self._run(*argv, env=self._env("held"))
-                self.assertEqual(proc.returncode, 0, proc.stderr)
-                state = self._fields(proc.stdout.splitlines()[0]).get("state")
-                self.assertIn(state, {"already-armed", "alive"}, proc.stdout)
-                directive = self._directive(proc.stdout)
-                self.assertEqual(
-                    directive.get("parent_next"), "end-turn", proc.stdout
-                )
-                self.assertEqual(directive.get("parent_next_command"), "-")
-        self._release()
-        self._wait_for_receipt(watch_id)
-
-    def test_arm_emits_typed_line_immutable_record_and_one_ledger_row(self):
-        proc = self._run("watch", self.target, "--wake", "hook", env=self._env("held"))
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        fields = self._fields(proc.stdout)
-        self.assertEqual(fields["state"], "armed")
-        self.assertEqual(fields["target"], self.target)
-        self.assertEqual(fields["wake"], "hook")
-        for key in ("watch_id", "until", "pid", "pid_start", "receipt"):
-            self.assertIn(key, fields)
-        self.assertEqual(len(fields["watch_id"]), 16)
-
-        arm = json.loads((self.watch_root / f"{fields['watch_id']}.json").read_text())
-        self.assertEqual(arm["watch_id"], fields["watch_id"])
-        self.assertEqual(arm["steward"]["session_id"], "steward-1")
-        self.assertEqual(arm["watcher"]["pid"], int(fields["pid"]))
-        self.assertTrue(arm["watcher"]["pid_start"])
-
-        rows = [r for r in self._all_records() if r["kind"] == "watch"]
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["delivery"]["surface"], "herdr")
-        self.assertEqual(rows[0]["delivery"]["status"], "sent")
-        self.assertEqual(rows[0]["delivery"]["receipt"], fields["watch_id"])
-
-        # F-100c-2: arming a watcher on a resolved target is steward evidence (source=watch)
-        markers = peer_steward.peer_message.read_steward_markers()
-        self.assertIn(("claude", "steward-1"), markers)
-        entry = next(iter(markers[("claude", "steward-1")]["targets"].values()))
-        self.assertEqual((entry["name"], entry["kind"], entry["source"]), ("sid-peer", "watch", "watch"))
-
-        self._release()
-        self._wait_for_receipt(fields["watch_id"])
-
-    def test_watcher_runs_in_its_own_session_not_the_callers(self):
-        # `setsid`, proven exactly -- `os.getsid`, never a /proc/<pid>/stat field
-        # index (comm can contain spaces, and the session id is not field 6 of
-        # the whitespace split).
-        proc = self._run("watch", self.target, env=self._env("held"))
-        pid = int(self._fields(proc.stdout)["pid"])
-        self.assertNotEqual(os.getsid(pid), os.getsid(os.getpid()))
-        self.assertEqual(os.getsid(pid), pid)
-        self._release()
-        self._wait_for_receipt(self._fields(proc.stdout)["watch_id"])
-
-    def test_duplicate_arm_spawns_nothing(self):
-        first = self._run("watch", self.target, env=self._env("held"))
-        watch_id = self._fields(first.stdout)["watch_id"]
-        self._wait_for_lock(watch_id)
-        before = self._arm_records()
-        second = self._run("watch", self.target, env=self._env("held"))
-        self.assertEqual(second.returncode, 0)
-        fields = self._fields(second.stdout)
-        self.assertEqual(fields["state"], "already-armed")
-        self.assertEqual(fields["watch_id"], watch_id)
-        self.assertEqual(self._arm_records(), before)
-        self._release()
-        self._wait_for_receipt(watch_id)
-
-    def test_duplicate_arm_holds_during_the_spawn_latency_window(self):
-        """The regression the E2 fix exists for.
-
-        The second `watch` runs before the first watcher has taken its flock, so
-        a lock-based liveness test reports the healthy watch as dead and spawns a
-        duplicate. Dedupe must decide on PID identity alone.
-        """
-        first = self._run("watch", self.target, env=self._env("held"))
-        watch_id = self._fields(first.stdout)["watch_id"]
-        # The lock is held from before `watch` returned -- the caller takes it
-        # and hands the open description to the watcher, so no window exists in
-        # which a healthy watch looks unlocked.
-        self.assertTrue(peer_steward._lock_held(self.watch_root / f"{watch_id}.lock"))
-        second = self._run("watch", self.target, env=self._env("held"))
-        self.assertEqual(self._fields(second.stdout)["state"], "already-armed")
-        self.assertEqual(len(self._arm_records()), 1)
-        self._release()
-        self._wait_for_receipt(watch_id)
-
-    def test_watch_on_a_target_without_a_native_session_refuses_and_writes_nothing(self):
-        """Replaces the pane-before-its-first-session arms: a watch is armed only on an
-        exact native session, so a window with none yet is a refusal, never an arm."""
-        proc = self._run("watch", "w1:p77", env=self._env("held"))
-        self.assertEqual(proc.returncode, 4, proc.stdout)
-        self.assertIn("native-target-", proc.stdout)
-        self.assertEqual(list(self.watch_root.glob("*.json")) if self.watch_root.is_dir() else [], [])
-
-    def test_a_watch_marker_names_the_native_session_and_its_pane(self):
-        self._run("watch", self.target, "--wake", "none", env=self._env("held"))
-        markers = peer_steward.peer_message.read_steward_markers()
-        entry = markers[("claude", "steward-1")]["targets"]["sid-peer"]
-        self.assertEqual((entry["harness"], entry["session_id"], entry["name"], entry["pane"]),
-                         ("claude", "sid-peer", "sid-peer", "w1:p9"))
-
-    def test_a_new_session_in_the_same_pane_gets_a_separate_watch_and_the_old_one_is_replaced(self):
-        env = self._env("held")
-        first = self._run("watch", self.target, "--wake", "none", env=env)
-        old_id = self._fields(first.stdout)["watch_id"]
-        self._wait_for_lock(old_id)
-        second_seat = self.native_seat("sid-new", status="working")
-        second = self._run("watch", "claude:sid-new", "--wake", "none", env=env)
-        new_id = self._fields(second.stdout)["watch_id"]
-        self.assertNotEqual(old_id, new_id)
-        old_arm = json.loads((self.watch_root / f"{old_id}.json").read_text())
-        self.assertEqual(old_arm["agent"]["session_id"], "sid-peer")
-        old_receipt = self._wait_for_receipt(old_id)
-        self.assertEqual(old_receipt["reason"], "session-replaced")
-        duplicate = self._run("watch", "claude:sid-new", "--wake", "none", env=env)
-        self.assertIn("state=already-armed", duplicate.stdout)
-        self.assertEqual(self._fields(duplicate.stdout)["watch_id"], new_id)
-        self.assertEqual(json.loads((self.watch_root / f"{new_id}.json").read_text())["agent"]["session_id"],
-                         "sid-new")
-        self._release(second_seat)
-        self.assertEqual(self._wait_for_receipt(new_id)["agent"]["session_id"], "sid-new")
-
-    def test_watch_admission_fails_closed_when_pane_or_endpoint_changes(self):
-        import contextlib
-        import io
-
-        identity = {"harness": "claude", "session_id": "sid-peer", "pane": "w1:p9"}
-
-        def payload(harness, sid, pane=None, server=None):
-            return {"result": {"agent": {
-                "agent": harness, "agent_status": "working", "agent_session": {"value": sid},
-                "name": sid, "pane_id": pane, "pid": self.seat.pid, "pid_start": self.seat.birth,
-                "pid_namespace": os.readlink("/proc/self/ns/pid")}}}
-
-        for label, change in (("pane", {"pane": "w1:p10"}), ("harness", {"harness": "codex"})):
-            with self.subTest(change=label):
-                output = io.StringIO()
-                reads = []
-
-                def resolve(_target, **_kw):
-                    reads.append(1)
-                    return (dict(identity, **change) if len(reads) > 1 else dict(identity)), None
-
-                before = len(self._arm_records())
-                with mock.patch.dict(os.environ, self._env("held")), \
-                        mock.patch.object(peer_address, "resolve", side_effect=resolve), \
-                        mock.patch.object(peer_steward, "native_agent", side_effect=payload), \
-                        contextlib.redirect_stdout(output):
-                    rc = peer_steward.main(["watch", self.target])
-                self.assertEqual(rc, 4, output.getvalue())
-                self.assertIn("watch-target-pane-changed", output.getvalue())
-                self.assertEqual(len(self._arm_records()), before)
-
-        output = io.StringIO()
-        original_server = peer_steward._HERDR_SESSION
-
-        def moved(harness, sid, pane=None, server=None):
-            peer_steward._HERDR_SESSION = "changed-endpoint"
-            return payload(harness, sid, pane, server)
-
+    @staticmethod
+    def _argv(pid):
         try:
-            with mock.patch.dict(os.environ, self._env("held")), \
-                    mock.patch.object(peer_address, "resolve", return_value=(dict(identity), None)), \
-                    mock.patch.object(peer_steward, "native_agent", side_effect=moved), \
-                    contextlib.redirect_stdout(output):
-                rc = peer_steward.main(["watch", self.target])
-            self.assertEqual(rc, 4, output.getvalue())
-            self.assertIn("watch-endpoint-changed", output.getvalue())
-        finally:
-            peer_steward._HERDR_SESSION = original_server
+            return Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            return b""
 
-    def test_name_pane_and_native_id_aliases_share_one_watch(self):
+    def notices(self, steward="steward-1"):
+        """The Hearting notices kept for ``steward`` about its targets' windows."""
+        found = []
+        for path in (self.jobs_path.parent / "pending-delivery").glob("*/delivery-*.json"):
+            receipt = json.loads(path.read_text()).get("receipt") or {}
+            if receipt.get("subject") == "steward-target":
+                found.append(receipt["text"])
+        return found
+
+    def wait_until(self, check, seconds=40):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            found = check()
+            if found:
+                return found
+            self._wake_runner()
+            time.sleep(0.2)
+        return check()
+
+    def test_a_target_is_listed_with_no_process_and_its_closed_window_is_told_once(self):
         env = self._env("held")
-        first = self._run("watch", self.target, env=env)
-        self.assertEqual(first.returncode, 0, first.stderr)
-        watch_id = self._fields(first.stdout)["watch_id"]
-        self._wait_for_lock(watch_id)
-        original_arm = json.loads((self.watch_root / f"{watch_id}.json").read_text())
+        self.native_seat("steward-1", pane="w1:p1")
+        proc = self._run("watch", self.target, env=env)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        line, after = proc.stdout.splitlines()
+        self.assertEqual(line, "state=listed agent=claude session_id=sid-peer name=sid-peer pane=w1:p9")
+        self.assertIn("steward check", after)
+        entry = self.entries()["sid-peer"]
+        self.assertEqual((entry["harness"], entry["name"], entry["pane"], entry["kind"], entry["source"]),
+                         ("claude", "sid-peer", "w1:p9", "watch", "watch"))
+        self.assertEqual([(row["to"]["session_id"], row["delivery"]["status"]) for row in self.watches()], [("sid-peer", "sent")])
+        self.assertEqual((self.observers(), self.watch_root.exists()), ([], False))
+        self.seat.set("idle")                                    # a turn that ends tells nothing any more
+        store = peer_steward.peer_obligations.ObligationStore()
+        self.assertTrue(self.wait_until(lambda: (store.root / "readiness-v1" / "runner.json").exists()))
+        time.sleep(3)                                            # a pass or two of the runner sees the window open
+        self.assertEqual(self.notices(), [])
+        self.seat.end()
+        self.assertEqual(self.wait_until(self.notices), ["Window sid-peer has closed. (claude:sid-peer)"])
+        for _pass in range(5):
+            self._wake_runner()
+            time.sleep(0.3)
+        self.assertEqual((len(self.notices()), self.observers(), self.watch_root.exists()), (1, [], False))
+
+    def test_a_name_a_window_and_the_session_id_are_one_entry(self):
+        env = self._env("held")
+        self.assertIn("state=listed ", self._run("watch", self.target, env=env).stdout)
         for alias in ("w1:p9", "claude:sid-peer"):
             with self.subTest(alias=alias):
-                duplicate = self._run("watch", alias, env=env)
-                self.assertEqual(duplicate.returncode, 0, duplicate.stderr)
-                fields = self._fields(duplicate.stdout.splitlines()[0])
-                self.assertEqual((fields["state"], fields["watch_id"]),
-                                 ("already-armed", watch_id), duplicate.stdout)
-                self.assertEqual(fields["target"], self.target)
-                self.assertEqual(len(self._arm_records()), 1)
-                self.assertEqual(json.loads((self.watch_root / f"{watch_id}.json").read_text())[
-                    "deadline"], original_arm["deadline"])
-        rows = [row for row in self._all_records() if row["kind"] == "watch"]
-        self.assertEqual(len(rows), 1)
-        self._release()
-        receipt = self._wait_for_receipt(watch_id)
-        self.assertEqual(receipt["state"], "idle")
+                again = self._run("watch", alias, env=env)
+                self.assertEqual(again.returncode, 0, again.stderr)
+                self.assertTrue(again.stdout.startswith("state=already-listed agent=claude session_id=sid-peer "), again.stdout)
+        self.assertEqual((set(self.entries()), len(self.watches())), ({"sid-peer"}, 1))
 
-    def test_concurrent_alias_registration_is_serialized_to_one_arm(self):
-        env = self._env("held")
-        start = threading.Barrier(2)
+    def test_two_calls_at_once_leave_one_entry(self):
+        env, start = self._env("held"), threading.Barrier(2)
 
         def register(target):
             start.wait(timeout=10)
             return self._run("watch", target, env=env)
-
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            futures = [pool.submit(register, target) for target in (self.target, "w1:p9")]
-            results = [future.result(timeout=30) for future in futures]
-
+            results = [future.result(timeout=30) for future in [
+                pool.submit(register, target) for target in (self.target, "w1:p9")]]
         for result in results:
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        heads = [self._fields(result.stdout.splitlines()[0]) for result in results]
-        ids = {head["watch_id"] for head in heads}
-        states = sorted(head["state"] for head in heads)
-        self.assertEqual(len(ids), 1)
-        self.assertEqual(states, ["already-armed", "armed"])
-        watch_id = ids.pop()
-        self._wait_for_lock(watch_id)
-        self.assertEqual(len(self._arm_records()), 1)
-        self._release()
-        self._wait_for_receipt(watch_id)
+        self.assertEqual(set(self.entries()), {"sid-peer"})
 
-    def test_alias_reattachment_keeps_legacy_raw_claim_and_deadline(self):
-        env = self._env("held")
-        initial = self._fields(self._run(
-            "watch", self.target, "--timeout", "60000", env=env).stdout)
-        watch_id = initial["watch_id"]
-        arm_path = self.watch_root / f"{watch_id}.json"
-        arm = json.loads(arm_path.read_text())
-        original_deadline = arm["deadline"]
-        original_target_claim = self.watch_root / (
-            peer_steward._dedupe_key("steward-1", self.target, []) + ".arm")
-        self.assertEqual(original_target_claim.read_text().strip(), watch_id)
-        # A pre-fix arm has no logical claim key and is located through its raw claim.
-        arm.pop("claim_key", None)
-        arm_path.write_text(json.dumps(arm))
-
-        old_watcher = int(initial["pid"])
-        os.kill(old_watcher, signal.SIGKILL)
-        deadline = time.monotonic() + 10
-        while (time.monotonic() < deadline
-               and peer_steward._pid_identity_ok(old_watcher, initial["pid_start"])):
-            time.sleep(0.02)
-
-        duplicate = self._run("watch", "w1:p9", "--timeout", "120000", env=env)
-        self.assertEqual(duplicate.returncode, 0, duplicate.stdout + duplicate.stderr)
-        fields = self._fields(duplicate.stdout.splitlines()[0])
-        self.assertEqual((fields["state"], fields["watch_id"]),
-                         ("already-armed", watch_id), duplicate.stdout)
-        reattached = json.loads(arm_path.read_text())
-        self.assertNotEqual(reattached["watcher"]["pid"], old_watcher)
-        self.assertEqual(reattached["target"], self.target)
-        self.assertEqual(reattached["timeout"], 60000)
-        self.assertEqual(reattached["deadline"], original_deadline)
-        self.assertNotIn("claim_key", reattached)
-
-        self._release()
-        receipt = self._wait_for_receipt(watch_id)
-        self.assertEqual(receipt["target"], self.target)
-
-    def test_alias_scope_keeps_steward_endpoint_and_until_obligations_distinct(self):
-        other_endpoint_env = self._env("held", session_id="steward-1")
-        other_endpoint_env["AGENT_HERDR_SESSION"] = "other-endpoint"
-        other_endpoint = self._fields(self._run(
-            "watch", self.target, env=other_endpoint_env).stdout)
-        self.assertEqual(other_endpoint["state"], "armed")
-
-        first_env = self._env("held", session_id="steward-1")
-        first = self._fields(self._run("watch", self.target, env=first_env).stdout)
-
-        other_steward_env = self._env("held", session_id="steward-2")
-        other_steward = self._fields(self._run(
-            "watch", "w1:p9", env=other_steward_env).stdout)
-
-        other_until = self._fields(self._run(
-            "watch", "w1:p9", "--until", "idle", env=first_env).stdout)
-        explicit_default = self._fields(self._run(
-            "watch", self.target, "--until", "idle", "--until", "done", "--until", "blocked",
-            env=first_env).stdout)
-        reordered_default = self._fields(self._run(
-            "watch", self.target, "--until", "blocked", "--until", "idle", "--until", "done",
-            env=first_env).stdout)
-
-        default_ids = {first["watch_id"], other_steward["watch_id"],
-                       other_until["watch_id"], explicit_default["watch_id"]}
-        self.assertEqual(len(default_ids), 4)
-        self.assertNotIn(other_endpoint["watch_id"], default_ids)
-        self.assertEqual([first["state"], other_steward["state"],
-                          other_until["state"], explicit_default["state"]],
-                         ["armed", "armed", "armed", "armed"])
-        self.assertEqual((reordered_default["state"], reordered_default["watch_id"]),
-                         ("already-armed", explicit_default["watch_id"]))
-        arms = [json.loads(path.read_text()) for path in self._arm_records()]
-        self.assertEqual(len(arms), 5)
-        by_id = {arm["watch_id"]: arm for arm in arms}
-        self.assertEqual(by_id[first["watch_id"]]["server"], "default")
-        self.assertEqual(by_id[other_steward["watch_id"]]["steward"]["session_id"], "steward-2")
-        self.assertEqual(by_id[other_until["watch_id"]]["until"], ["idle"])
-        self.assertEqual(set(by_id[explicit_default["watch_id"]]["until"]),
-                         {"idle", "done", "blocked"})
-        self.assertEqual(by_id[other_endpoint["watch_id"]]["server"], "other-endpoint")
-        self.assertEqual(by_id[other_endpoint["watch_id"]]["readiness_endpoint"],
-                         "native:other-endpoint")
-        self.assertTrue(all(by_id[watch_id]["readiness_endpoint"] == "native:default"
-                            for watch_id in default_ids))
-        self._release()
-        for watch_id in (*default_ids, other_endpoint["watch_id"]):
-            self._wait_for_receipt(watch_id)
-
-        self.assertEqual(self._wait_for_receipt(other_endpoint["watch_id"])["server"],
-                         "other-endpoint")
-        from dispatch_seat_handover import acknowledge_watch
-        for watch_id in (*default_ids, other_endpoint["watch_id"]):
-            arm = by_id[watch_id]
-            self.assertEqual(acknowledge_watch(
-                watch_id, "claude", arm["steward"]["session_id"],
-                "concurrent-endpoint-test"), "created")
-            self.assertTrue(peer_steward._watch_paths(watch_id, self.watch_root).ack.exists())
-
-    def test_different_steward_seats_stay_independent_and_successor_retirement_is_separate(self):
-        import contextlib
-        import io
-        import session_tidy
-        seat_by_steward = {
-            "steward-1": "seat-A",
-            "steward-2": "seat-B",
-            "steward-3": "seat-A",
-        }
-        real_popen = subprocess.Popen
-        spawned = []
-
-        def tracked_popen(*args, **kwargs):
-            process = real_popen(*args, **kwargs)
-            spawned.append(process)
-            return process
-
-        def register(session_id, target):
-            output = io.StringIO()
-            env = self._env("held", session_id=session_id)
-            with mock.patch.dict(os.environ, env), \
-                    mock.patch.object(peer_steward.subprocess, "Popen", side_effect=tracked_popen), \
-                    mock.patch.object(
-                        peer_steward, "_steward_seat",
-                        side_effect=lambda _harness, sid, _caller=None: {
-                            "kind": "pane", "key": seat_by_steward[sid],
-                        }), \
-                    contextlib.redirect_stdout(output):
-                rc = peer_steward.main(["watch", target])
-            self.assertEqual(rc, 0, output.getvalue())
-            fields = self._fields(output.getvalue().splitlines()[0])
-            arm = json.loads((self.watch_root / f"{fields['watch_id']}.json").read_text())
-            watcher = next(process for process in spawned
-                           if process.pid == arm["watcher"]["pid"])
-            return fields, watcher
-
-        first, first_watcher = register("steward-1", self.target)
-        second, second_watcher = register("steward-2", self.target)
-        self.assertEqual((first["state"], second["state"]), ("armed", "armed"))
-        self.assertNotEqual(first["watch_id"], second["watch_id"])
-
-        # A durable same-seat handover transfers the original watch identity.
-        # A different seat stays independent even when Herdr reports the same pane.
-        first_arm_path = self.watch_root / f"{first['watch_id']}.json"
-        first_arm = json.loads(first_arm_path.read_text())
-        seat = session_tidy.Seat("pane", "seat-A", "w1:p9", "claude")
-        first_arm["steward_seat"] = seat.as_dict()
-        peer_steward._write_json_atomic(first_arm_path, first_arm)
-        steward = first_arm["steward"]
-        carried_watch = {
-            "watch_id": first["watch_id"],
-            "origin": {"harness": steward["harness"], "sid": steward["session_id"]},
-            "holder": {"harness": "claude", "sid": "steward-3"},
-            "seat_key": seat.key, "storage_root": str(peer_steward.peer_message.peer_state_root()),
-            "server": first_arm["server"], "target": first_arm["target"],
-            "agent": dict(first_arm["agent"]), "until": list(first_arm["until"]),
-            "armed_ts": first_arm["armed_ts"], "deadline": first_arm["deadline"],
-            "lineage": [{"from": "steward-1", "to": "steward-3", "snapshot_id": "fixture"}],
-        }
-        with mock.patch.dict(os.environ, self._env("held", session_id="steward-1")):
-            with session_tidy.seat_lock(seat.key):
-                session_tidy._append_ledger_entry(seat, {
-                    "ts": session_tidy.now_epoch(), "harness": "claude", "sid": "steward-3",
-                    "event": "handover", "source": "clear", "from": "steward-1", "seat_key": seat.key,
-                    "bindings": [], "steward": {"schema": 1, "roles": [],
-                                                   "watches": [carried_watch]},
-                })
-        successor, successor_watcher = register("steward-3", self.target)
-        self.assertEqual(successor["state"], "already-armed")
-        self.assertEqual(successor["watch_id"], first["watch_id"])
-        self.assertFalse((self.watch_root / f"{second['watch_id']}.receipt.json").exists())
-        self.assertEqual(len(self._arm_records()), 2)
-
-        self._release()
-        self._wait_for_receipt(first["watch_id"])
-        self._wait_for_receipt(second["watch_id"])
-        self.assertIs(first_watcher, successor_watcher)
-        for process in (first_watcher, second_watcher):
-            process.wait(timeout=10)
-        for process in spawned:
-            if process.poll() is None:
-                process.wait(timeout=10)
-
-    def test_watch_arms_without_a_herdr_binary(self):
-        proc = self._run("watch", self.target, "--wake", "none", env=self._env("held", with_herdr=False))
+    def test_a_target_on_another_server_keeps_that_server(self):
+        self.native_seat("sid-second", server="second")
+        proc = self._run("watch", "claude:sid-second", env=self._env("held"))
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertEqual(self._fields(proc.stdout.splitlines()[0])["state"], "armed")
+        self.assertEqual(self.entries()["sid-second"]["server"], "second")
 
-    def test_watch_from_a_herdr_window_arms_and_settles_natively_when_herdr_is_unreachable(self):
-        """The caller's own seat proof asks Herdr (the shared seat resolver) only when the
-        caller itself sits in a Herdr window. With Herdr absent or failing the seat stays
-        unknown, the watch still arms with no refusal, and it settles from native state."""
+    def test_the_options_of_earlier_releases_are_taken_and_said_to_do_nothing(self):
+        proc = self._run("watch", self.target, "--until", "idle", "--timeout", "600000", "--wake", "hook", "--ref", "r1",
+                         env=self._env("held"))
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn(" ignored=--until,--timeout,--wake,--ref ", proc.stdout.splitlines()[0])
+        self.assertEqual(set(self.entries()), {"sid-peer"})
+
+    def test_a_target_that_is_not_there_is_refused_and_leaves_nothing(self):
+        for target in ("ghost", "w1:p77"):
+            with self.subTest(target=target):
+                proc = self._run("watch", target, env=self._env("held"))
+                self.assertEqual(proc.returncode, 4, proc.stdout)
+                self.assertIn("native-target-", proc.stdout)
+        self.assertEqual((self.entries(), self.watch_root.exists()), ({}, False))
+
+    def test_a_caller_with_no_session_and_a_full_repository_change_nothing_and_say_why(self):
+        env = self._env("held")
+        env.pop("CLAUDE_CODE_SESSION_ID")
+        proc = self._run("watch", self.target, env=env)
+        self.assertEqual((proc.returncode, proc.stdout.strip()), (1, "steward-target=unchanged reason=no-session-identity"))
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "sid-steward"}), \
+                mock.patch.object(peer_steward, "_mark_observed", return_value={"status": "limited", "written": False, "reason": None}), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(peer_steward.main(["watch", self.target]), 1)
+        self.assertEqual(out.getvalue().strip(), "steward-target=unchanged harness=claude session_id=sid-peer reason=limited")
+
+    def test_it_needs_no_herdr(self):
         failing = self.tmp_root / "failing-herdr-bin"
         failing.mkdir()
         (failing / "herdr").write_text("#!/bin/sh\nexit 1\n")
         (failing / "herdr").chmod(0o755)
-        for label, path in (("absent", "/nonexistent"),
-                            ("failing", str(failing) + os.pathsep + "/usr/bin" + os.pathsep + "/bin")):
-            with self.subTest(herdr=label):
-                self.seat.set("working")
-                env = self._env("held", with_herdr=False)
-                env["PATH"] = path
-                env["HERDR_PANE_ID"] = "w1:p5"
-                env["CLAUDE_CODE_SESSION_ID"] = "steward-in-window-" + label
-                proc = self._run("watch", self.target, "--wake", "none", env=env)
-                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-                fields = self._fields(proc.stdout.splitlines()[0])
-                self.assertEqual(fields["state"], "armed")
-                self._release()
-                receipt = self._wait_for_receipt(fields["watch_id"])
-                self.assertEqual((receipt["state"], receipt["agent"]["session_id"]),
-                                 ("idle", "sid-peer"))
-                self._wait_for_watcher_exit(fields["watch_id"])
+        for label, path in (("absent", "/nonexistent"), ("failing", os.pathsep.join((str(failing), "/usr/bin", "/bin")))):
+            for window in ("", "w1:p5"):
+                with self.subTest(herdr=label, window=window):
+                    env = self._env("held", with_herdr=False)
+                    env.update(PATH=path, CLAUDE_CODE_SESSION_ID=f"steward-{label}-{bool(window)}", HERDR_PANE_ID=window)
+                    proc = self._run("watch", self.target, env=env)
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertTrue(proc.stdout.startswith("state=listed "), proc.stdout)
 
-    def test_absent_target_is_exit_4_with_zero_watch_files(self):
-        proc = self._run("watch", "ghost", env=self._env("held"))
-        self.assertEqual(proc.returncode, 4)
-        self.assertIn("native-target-", proc.stdout)
-        self.assertEqual(list(self.watch_root.glob("*.json")) if self.watch_root.is_dir() else [], [])
+    def test_an_observer_an_earlier_release_left_ends_once_asked_and_its_files_stay(self):
+        child = ("import signal, sys, time\nsignal.signal(signal.SIGUSR1, lambda *_: sys.exit(7))\n"
+                 "print('ready', flush=True)\ntime.sleep(60)\n")
+        running = {}
+        self.watch_root.mkdir(parents=True)
+        for name in ("open", "told", "another-process"):
+            process = subprocess.Popen([sys.executable, "-c", child], stdout=subprocess.PIPE)
+            self.addCleanup(process.stdout.close)
+            self.addCleanup(process.wait)
+            self.addCleanup(process.kill)
+            process.stdout.readline()
+            start = peer_steward.process_start_ticks(process.pid) if name != "another-process" else "1"
+            (self.watch_root / f"{name}.json").write_text(json.dumps({
+                "watch_id": name, "agent": {"harness": "claude", "session_id": "sid-peer", "pane": "w1:p9"},
+                "watcher": {"pid": process.pid, "pid_start": start}}), encoding="utf-8")
+            running[name] = process
+        (self.watch_root / "told.receipt.json").write_text("{}", encoding="utf-8")
+        before = {path.name: path.read_bytes() for path in self.watch_root.iterdir()}
+        peer_steward._end_old_watch_observers()
+        self.assertEqual(running["open"].wait(timeout=10), 7)
+        self.assertEqual([running[name].poll() for name in ("told", "another-process")], [None, None])
+        kept = {path.name: path.read_bytes() for path in self.watch_root.iterdir()}
+        asked = json.loads(kept.pop("open.observation.json"))
+        self.assertEqual((asked["state"], asked["reason"]), ("terminal_pending", "target-released"))
+        self.assertEqual(kept, before)
+        self.assertEqual(peer_steward.main(["__watch-run", "--watch-id", "open"]), 0)   # one more an old runner starts
 
     def test_product_modules_contain_no_sleep_or_poll_loop(self):
         """The user-facing constraint, asserted rather than left to review.
@@ -2923,18 +1824,7 @@ print(json.dumps({"queued": bool(queued), "kind": ((duty or {}).get("intent") or
             for node in ast.walk(tree):
                 if (isinstance(node, ast.While) and isinstance(node.test, ast.Constant)
                         and node.test.value is True):
-                    if enclosing_function(node) == "cmd_watch_run":
-                        event_wait = any(
-                            isinstance(call, ast.Call)
-                            and isinstance(call.func, ast.Attribute)
-                            and call.func.attr == "select"
-                            and isinstance(call.func.value, ast.Name)
-                            and call.func.value.id == "select"
-                            for statement in node.body for call in ast.walk(statement)
-                        )
-                        if not event_wait:
-                            found.append((node.lineno, "watch loop lacks blocking event wait"))
-                    elif enclosing_function(node) not in background_backoff:
+                    if enclosing_function(node) not in background_backoff:
                         found.append((node.lineno, "unbounded while"))
                 if not isinstance(node, ast.Call):
                     continue
@@ -2987,7 +1877,7 @@ print(json.dumps({"queued": bool(queued), "kind": ((duty or {}).get("intent") or
         # nothing, and a deadline cannot be refreshed inside its observed loop.
         bounded = "while time.monotonic() < deadline:\n    time.sleep(.05)\n"
         self.assertEqual(violations(bounded, bounded_ui=True), [])
-        self.assertTrue(violations(bounded, bounded_ui=False))  # wake hook never sleeps
+        self.assertTrue(violations(bounded, bounded_ui=False))
         self.assertEqual(violations("text = 'time.sleep(1)'  # while True\n", bounded_ui=True), [])
         for forbidden in (
             "time.sleep(1)\n",
@@ -3007,582 +1897,18 @@ print(json.dumps({"queued": bool(queued), "kind": ((duty or {}).get("intent") or
         # peer-steward.py and the modules it is split into (peer_steward_*.py).
         parts = [path.name for path in sorted(_HERE.glob("peer_steward_*.py"))
                  if "Split out of `peer-steward.py`" in path.read_text()]
-        for name in ("peer-steward.py", *parts, "../hooks/peer-steward-rewake.py"):
+        for name in ("peer-steward.py", *parts):
             path = (_HERE / name).resolve()
             self.assertTrue(path.exists(), f"{name} missing")
             source = path.read_text()
-            self.assertEqual(violations(source, bounded_ui=name != "../hooks/peer-steward-rewake.py"),
+            self.assertEqual(violations(source, bounded_ui=True),
                              [], f"{path.name}: foreground waits are fixed-deadline and task observers are event-driven")
             if name == "peer-steward.py":
                 self.assertIn("delay = min(15.0, delay * 1.7)", source)
 
 
-class UnwatchRewatchTest(_WatchMixin, unittest.TestCase):
-    """`unwatch` then `watch` of one target before the old observer settles (PR #2190 review)."""
-
-    def test_rewatch_before_the_old_observer_settles_arms_a_new_watch(self):
-        first = self._fields(self._run("watch", self.target, env=self._env("held")).stdout)
-        old_id, observer = first["watch_id"], int(first["pid"])
-        self._wait_for_lock(old_id)
-        os.kill(observer, signal.SIGSTOP)  # the old observer has not taken the request yet
-        try:
-            released = self._run("unwatch", self.target, env=self._env("held"))
-            again = self._fields(self._run("watch", self.target, env=self._env("held")).stdout)
-        finally:
-            os.kill(observer, signal.SIGCONT)
-        self.assertIn("steward-target=released harness=claude session_id=sid-peer watches=1 "
-                      "marker=removed", released.stdout)
-        self.assertEqual(again["state"], "armed")
-        self.assertNotEqual(again["watch_id"], old_id)
-        self.assertEqual(self._wait_for_receipt(old_id)["state"], "released")
-        marker = json.loads(peer_steward.peer_message.steward_marker_path(
-            "claude", "steward-1").read_text())
-        self.assertIn("sid-peer", marker["targets"])
-        self.assertFalse((self.watch_root / f"{again['watch_id']}.receipt.json").exists())
-        self._release()
-        self._wait_for_receipt(again["watch_id"])
-
-    def _watch_racing_a_release(self, point):
-        """`watch <target>` in this process; the steward's `unwatch` of the same target lands
-        once, right before the claim lock (`claim`) or right before the marker grant (`mark`)."""
-        open_lock, mark, landed = peer_steward._open_lock, peer_steward._mark_observed, []
-
-        def release(here):
-            if here == point and not landed:
-                landed.append(peer_steward.release_steward_target("claude", "steward-1", "claude", "sid-peer"))
-
-        def claim(path):
-            if str(path).endswith(".arm"):
-                release("claim")
-            return open_lock(path)
-
-        def grant(*args, **kwargs):
-            release("mark")
-            return mark(*args, **kwargs)
-
-        out = io.StringIO()
-        with mock.patch.dict(os.environ, self._env("held"), clear=True), \
-                mock.patch.object(peer_steward, "_open_lock", claim), \
-                mock.patch.object(peer_steward, "_mark_observed", grant), contextlib.redirect_stdout(out):
-            rc = peer_steward.cmd_watch(peer_steward.build_parser().parse_args(["watch", self.target]))
-        self.assertEqual((rc, [r["status"] for r in landed]), (0, ["released"]))
-        return self._fields(out.getvalue())
-
-    def _marked(self):
-        path = peer_steward.peer_message.steward_marker_path("claude", "steward-1")
-        return "sid-peer" in ((json.loads(path.read_text()) if path.exists() else {}).get("targets") or {})
-
-    def test_release_after_the_reuse_check_arms_a_fresh_watch_with_its_entry(self):
-        first = self._fields(self._run("watch", self.target, env=self._env("held")).stdout)
-        self._wait_for_lock(first["watch_id"])
-        again = self._watch_racing_a_release("claim")  # past the reuse check, before the lock
-        self.assertEqual(again["state"], "armed")
-        self.assertNotEqual(again["watch_id"], first["watch_id"])
-        self.assertEqual(self._wait_for_receipt(first["watch_id"])["state"], "released")
-        self.assertTrue(self._marked())
-        self.assertFalse((self.watch_root / f"{again['watch_id']}.receipt.json").exists())
-        self._release()
-        self._wait_for_receipt(again["watch_id"])
-
-    def test_release_between_arming_and_the_grant_leaves_no_entry(self):
-        armed = self._watch_racing_a_release("mark")
-        self.assertEqual(self._wait_for_receipt(armed["watch_id"])["state"], "released")
-        self.assertFalse(self._marked())
-
-    def test_a_watch_settled_before_its_grant_still_leaves_its_entry(self):
-        # Only a release refuses the grant. The observer settling first (the target turned
-        # idle, or the watch timed out or lost its pane) leaves the entry a finished watch keeps.
-        mark, marker = peer_steward._mark_observed, peer_steward.peer_message.steward_marker_path("claude", "steward-1")
-        for reason, state in (("watch-deadline", "timeout"), ("pane-exited", "pane-exited"), (None, "idle")):
-            seen = {path.stem for path in self._arm_records()}
-
-            def grant(*args, **kwargs):
-                watch_id = next(path.stem for path in self._arm_records() if path.stem not in seen)
-                if reason is None:
-                    self._wait_for_lock(watch_id)
-                    self._release()
-                else:
-                    peer_steward._write_terminal_watch_receipt(
-                        watch_id, json.loads((self.watch_root / f"{watch_id}.json").read_text()), reason)
-                self.assertEqual(self._wait_for_receipt(watch_id)["state"], state)
-                return mark(*args, **kwargs)
-
-            with self.subTest(state=state), mock.patch.dict(os.environ, self._env("held"), clear=True), \
-                    mock.patch.object(peer_steward, "_mark_observed", grant), \
-                    contextlib.redirect_stdout(io.StringIO()) as out:
-                rc = peer_steward.cmd_watch(peer_steward.build_parser().parse_args(["watch", self.target]))
-                self.assertEqual((rc, self._fields(out.getvalue())["state"]), (0, "armed"))
-                self.assertTrue(self._marked())
-            marker.unlink(missing_ok=True)
-
-
-class WorkerStartedRunnerWatchTest(_WatchMixin, unittest.TestCase):
-    """The shared runner is one service of this user. A registered Claude worker's hook may
-    start it while that worker reads its own private home (``CLAUDE_CONFIG_DIR`` = its
-    worker home); the steward's watch on a user session must still get its idle receipt."""
-
-    def _worker_env(self):
-        env = self._env("held", session_id="worker-owner")
-        home = self.tmp_root / "dispatch" / "homes" / "workers" / "claude-owner"
-        (home / "sessions").mkdir(parents=True, exist_ok=True)
-        (home / "worker-home.json").write_text("{}", encoding="utf-8")
-        env.update(CLAUDE_CONFIG_DIR=str(home), HEARTING_WORKER_HOME=str(home),
-                   HEARTING_MODEL_CONFIG_HOME=str(Path(os.environ["HOME"]) / ".claude"))
-        return env, home
-
-    def _fixture_runners(self):
-        """``{pid: environ}`` of this fixture's shared runners (its state root is in argv)."""
-        found = {}
-        for entry in os.listdir("/proc"):
-            if not entry.isdigit():
-                continue
-            try:
-                argv = Path(f"/proc/{entry}/cmdline").read_bytes().split(b"\0")
-                if b"__obligation-runner" not in argv or not any(
-                        str(self.tmp_root).encode() in item for item in argv):
-                    continue
-                raw = Path(f"/proc/{entry}/environ").read_bytes()
-            except OSError:
-                continue
-            found[int(entry)] = dict(item.decode("utf-8", "replace").split("=", 1)
-                                     for item in raw.split(b"\0") if b"=" in item)
-        return found
-
-    def _wait_for_runner(self, seconds=20):
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
-            runners = self._fixture_runners()
-            if runners:
-                return runners
-            time.sleep(0.05)
-        self.fail("the worker never started the shared runner")
-
-    def test_a_runner_a_claude_worker_starts_still_delivers_the_users_claude_watch(self):
-        worker_env, worker_home = self._worker_env()
-        # The worker's steward-check upkeep is what starts the shared runner here.
-        started = subprocess.run(
-            [sys.executable, "-c",
-             "import sys; sys.path[:0] = sys.argv[1:3]; import steward_check; "
-             "steward_check.register('claude', 'worker-owner')",
-             str(_HERE), str(_HERE.parent / "tools")],
-            env=worker_env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(started.returncode, 0, started.stderr)
-        runner_pid, = self._wait_for_runner()
-        armed = self._run("watch", self.target, "--wake", "none", env=self._env("held"))
-        self.assertEqual(armed.returncode, 0, armed.stderr)
-        watch_id = self._fields(armed.stdout)["watch_id"]
-        self._wait_for_lock(watch_id)
-        self._release()
-        receipt = self._wait_for_receipt(watch_id, seconds=20)
-        self.assertEqual((receipt["state"], receipt["agent"]["session_id"]), ("idle", "sid-peer"))
-        runners = self._fixture_runners()
-        # The runner the worker started is the one that served the watch.
-        self.assertIn(runner_pid, runners)
-        self.assertNotEqual(runners[runner_pid].get("CLAUDE_CONFIG_DIR"), str(worker_home))
-        self.assertNotIn("HEARTING_WORKER_HOME", runners[runner_pid])
-
-
-class WatcherReceiptTest(_WatchMixin, unittest.TestCase):
-    """A56-2."""
-
-    def test_recovered_native_result_refreshes_authority_without_replaying_wait(self):
-        watch_id = "recovered-ready-watch"
-        arm = {
-            "schema_version": 1, "watch_id": watch_id, "target": "claude:sid-a",
-            "server": "named", "armed_ts": "then", "timeout": 30_000,
-            "observer_protocol": 3, "rearmed_from": "old-watch", "rearm_count": 1,
-            "agent": {"harness": "claude", "session_id": "sid-a",
-                      "name": "peer-a", "pane": "w1:p1"},
-            "steward": {"harness": "claude", "session_id": "steward-a",
-                        "project": "fixture"},
-        }
-        paths = peer_steward._watch_paths(watch_id, self.watch_root)
-        self.watch_root.mkdir(parents=True, exist_ok=True)
-        peer_steward._write_json_atomic(paths.arm, arm)
-        native_result = {"state": "result", "agent_state": "idle",
-                         "agent": arm["agent"], "reason": "idle"}
-        peer_steward._write_json_atomic(paths.observation, {
-            "state": "pending", "native_wait": native_result,
-        })
-        store = peer_steward.peer_obligations.ObligationStore(self.tmp_root)
-        lock_fd = peer_steward._open_lock(paths.lock)
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        args = SimpleNamespace(
-            lock_fd=lock_fd, server="named", expected_harness="claude",
-            expected_session_id="sid-a", expected_pane="w1:p1", watch_id=watch_id,
-            target="claude:sid-a", until=["idle"], timeout=30_000, ref=["cycle-ref"],
-            steward_harness="claude", steward_session_id="steward-a",
-            steward_project="fixture", armed_ts="then", rearmed_from="old-watch",
-            rearm_count=1, service_current=None,
-        )
-        identity = {"server": "named", "pane": "w1:p1", "native_state": "idle"}
-        try:
-            with patch_split(peer_steward, "_watch_root", return_value=self.watch_root), \
-                    mock.patch.object(peer_steward.peer_obligations, "ObligationStore",
-                                      return_value=store), \
-                    mock.patch.object(peer_steward, "_watch_timeout_remaining_ms",
-                                      return_value=(30_000, "active")), \
-                    mock.patch.object(peer_steward, "_terminal_watch_request", return_value=None), \
-                    patch_split(peer_steward, "_watch_native_result_identity",
-                                      return_value=("match", "sid-a", "")), \
-                    mock.patch.object(peer_steward, "_watch_readiness_identity",
-                                      return_value=identity), \
-                    mock.patch.object(peer_steward.herdr_observation,
-                                      "socket_path_for_endpoint", return_value=None), \
-                    mock.patch.object(peer_steward.shared_readiness, "wake_runner",
-                                      return_value=True), \
-                    mock.patch.object(peer_steward.peer_obligations,
-                                      "ensure_normal_runner"), \
-                    mock.patch.object(peer_steward, "_watch_transition_readiness",
-                                      return_value=SimpleNamespace(state="ready",
-                                                                   reason="fresh-ready")) as refresh, \
-                    mock.patch.object(peer_steward, "_prepare_watch_notice"), \
-                    mock.patch.object(peer_steward, "_record"), \
-                    mock.patch.object(peer_steward.subprocess, "Popen",
-                                      side_effect=AssertionError("native wait replayed")), \
-                    mock.patch.object(peer_steward.os, "_exit", side_effect=SystemExit):
-                with self.assertRaises(SystemExit):
-                    peer_steward.cmd_watch_run(args)
-        finally:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            os.close(lock_fd)
-
-        receipt = json.loads(paths.receipt.read_text(encoding="utf-8"))
-        self.assertEqual((receipt["state"], receipt["rearmed_from"],
-                          receipt["observer_generation"]), ("idle", "old-watch", 2))
-        self.assertEqual(refresh.call_count, 2)
-        self.assertTrue(refresh.call_args.kwargs.get("authority_lock_held"))
-
-    def test_pending_receipt_recheck_waits_for_the_same_watch_refresh(self):
-        watch_id = "pending-receipt-refresh-watch"
-        arm = {
-            "schema_version": 1, "watch_id": watch_id, "target": "claude:sid-a",
-            "server": "named", "armed_ts": "then", "timeout": 30_000,
-            "observer_protocol": 3,
-            "agent": {"harness": "claude", "session_id": "sid-a",
-                      "name": "peer-a", "pane": "w1:p1"},
-            "steward": {"harness": "claude", "session_id": "steward-a",
-                        "project": "fixture"},
-        }
-        paths = peer_steward._watch_paths(watch_id, self.watch_root)
-        self.watch_root.mkdir(parents=True, exist_ok=True)
-        peer_steward._write_json_atomic(paths.arm, arm)
-        native_result = {"state": "result", "agent_state": "idle",
-                         "agent": arm["agent"], "reason": "idle"}
-        identity = {"server": "named", "pane": "w1:p1", "native_state": "idle"}
-        start = str(peer_steward.process_start_ticks(os.getpid()) or "")
-        token = "same-watch-delayed-refresh-token"
-        original_observation = {
-            "state": "pending", "native_wait": native_result,
-            "readiness_transition": {
-                "token": token, "identity": identity,
-                "consumer": {"pid": os.getpid(), "pid_start": start},
-                "requested_at": time.time(),
-            },
-        }
-        peer_steward._write_json_atomic(paths.observation, original_observation)
-        store = peer_steward.peer_obligations.ObligationStore(self.tmp_root)
-        lock_fd = peer_steward._open_lock(paths.lock)
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        args = SimpleNamespace(
-            lock_fd=lock_fd, server="named", expected_harness="claude",
-            expected_session_id="sid-a", expected_pane="w1:p1", watch_id=watch_id,
-            target="claude:sid-a", until=["idle"], timeout=30_000, ref=["cycle-ref"],
-            steward_harness="claude", steward_session_id="steward-a",
-            steward_project="fixture", armed_ts="then", rearmed_from=None,
-            rearm_count=0, service_current=None,
-        )
-        results = [
-            SimpleNamespace(state="ready", reason="first-runner-ready"),
-            SimpleNamespace(state="pending", reason="shared-readiness-revalidating"),
-            SimpleNamespace(state="ready", reason="fresh-runner-ready"),
-            SimpleNamespace(state="ready", reason="fresh-runner-ready"),
-        ]
-        lock_checks = []
-        observation_writes = []
-        write_observation = peer_steward._write_watch_observation
-
-        def delayed_refresh(*_args, **kwargs):
-            lock_checks.append(bool(kwargs.get("authority_lock_held")))
-            result = results.pop(0)
-            if result.state == "pending":
-                # Model the existing runner's response wake arriving while the
-                # observer owns its watch lock and is between authority checks.
-                wake_fd = peer_steward._WATCH_WAKE_FD
-                if wake_fd is None:
-                    raise AssertionError("watch observer wake pipe is unavailable")
-                os.write(wake_fd, b"ready")
-            return result
-
-        def capture_observation(write_paths, value, **kwargs):
-            observation_writes.append(dict(value))
-            return write_observation(write_paths, value, **kwargs)
-
-        try:
-            with patch_split(peer_steward, "_watch_root", return_value=self.watch_root), \
-                    mock.patch.object(peer_steward.peer_obligations, "ObligationStore",
-                                      return_value=store), \
-                    mock.patch.object(peer_steward, "_watch_timeout_remaining_ms",
-                                      return_value=(30_000, "active")), \
-                    mock.patch.object(peer_steward, "_terminal_watch_request", return_value=None), \
-                    patch_split(peer_steward, "_watch_native_result_identity",
-                                      return_value=("match", "sid-a", "")), \
-                    mock.patch.object(peer_steward, "_watch_readiness_identity",
-                                      return_value=identity), \
-                    patch_split(peer_steward, "_write_watch_observation",
-                                      side_effect=capture_observation), \
-                    mock.patch.object(peer_steward.herdr_observation,
-                                      "socket_path_for_endpoint", return_value=None), \
-                    mock.patch.object(peer_steward.shared_readiness, "wake_runner",
-                                      return_value=True), \
-                    mock.patch.object(peer_steward.peer_obligations,
-                                      "ensure_normal_runner"), \
-                    mock.patch.object(peer_steward, "_watch_transition_readiness",
-                                      side_effect=delayed_refresh) as refresh, \
-                    mock.patch.object(peer_steward, "_prepare_watch_notice") as prepare_notice, \
-                    mock.patch.object(peer_steward, "_record") as record, \
-                    mock.patch.object(peer_steward.subprocess, "Popen",
-                                      side_effect=AssertionError("native wait replayed")), \
-                    mock.patch.object(peer_steward.os, "_exit", side_effect=SystemExit):
-                with self.assertRaises(SystemExit):
-                    peer_steward.cmd_watch_run(args)
-        finally:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            os.close(lock_fd)
-
-        self.assertTrue(paths.receipt.exists(),
-                        "a pending receipt-edge authority check must leave the observer waiting")
-        receipt = json.loads(paths.receipt.read_text(encoding="utf-8"))
-        self.assertEqual((receipt["watch_id"], receipt["state"]), (watch_id, "idle"))
-        pending_writes = [value for value in observation_writes
-                          if value.get("reason") == "shared-readiness-revalidating"]
-        self.assertTrue(pending_writes, "receipt-edge pending state must be durably observed")
-        self.assertEqual(pending_writes[0]["native_wait"], native_result)
-        self.assertEqual(pending_writes[0]["readiness_transition"]["token"], token)
-        self.assertEqual(lock_checks, [False, True, False, True])
-        self.assertEqual((refresh.call_count, prepare_notice.call_count, record.call_count),
-                         (4, 1, 1))
-
-    def test_conflicting_native_session_stays_unknown_and_never_settles_a_watch(self):
-        """A runtime that now names another session for the watched process is neither a
-        result for this watch nor an end: the arm keeps its sid and nothing settles."""
-        armed = self._fields(self._run("watch", self.target, "--wake", "none",
-                                       env=self._env("held")).stdout)
-        watch_id = armed["watch_id"]
-        self._wait_for_lock(watch_id)
-        paths = peer_steward._watch_paths(watch_id, self.watch_root)
-        arm = peer_steward._read_json(paths.arm)
-        contradictory = {"state": "result", "agent_state": "idle", "reason": "native-turn-idle",
-                         "agent": dict(arm["agent"], session_id="sid-contradictory")}
-        self.assertFalse(peer_steward._record_watch_native_result(paths, arm, contradictory))
-        observation = peer_steward._read_json(paths.observation)
-        self.assertEqual((observation["state"], observation["reason"]),
-                         ("unknown", "target-identity-conflict"))
-        self.assertEqual(observation["native_wait"]["agent"]["session_id"], "sid-contradictory")
-        self.assertEqual(peer_steward._read_json(paths.arm)["agent"]["session_id"], "sid-peer")
-        self.assertFalse(paths.receipt.exists(),
-                         "a conflicting nonempty native SID must not settle a watch")
-        self._release()
-        # The runner still reads the real, unchanged session; the conflicting record is
-        # preserved as unknown evidence until a real change replaces it.
-        self.assertIn(self._wait_for_receipt(watch_id)["state"], {"idle"})
-
-    def test_receipt_is_atomic_complete_and_text_free(self):
-        env = self._env("held")
-        proc = self._run("watch", self.target, env=env)
-        watch_id = self._fields(proc.stdout)["watch_id"]
-        self._release()
-        receipt = self._wait_for_receipt(watch_id)
-
-        # Receipt publication precedes the notice write and process exit.
-        # Wait for the real lock release before asserting either one; seeing
-        # the receipt is not proof that the watcher has already exited.
-        lock = self.watch_root / f"{watch_id}.lock"
-        fd = os.open(str(lock), os.O_RDWR | os.O_CREAT)
-        try:
-            deadline = time.monotonic() + 30
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        self.fail(f"watcher did not release its lock for {watch_id}")
-                    time.sleep(0.02)
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
-
-        self.assertEqual(set(receipt), {
-            "schema_version", "watch_id", "target", "steward", "armed_ts", "done_ts",
-            "state", "agent", "watcher", "rearmed_from", "refs",
-            "server", "observer_generation",
-        })
-        self.assertEqual(receipt["state"], "idle")
-        self.assertEqual(receipt["steward"]["session_id"], "steward-1")
-        self.assertEqual(receipt["agent"]["name"], "sid-peer")
-        for key in receipt:
-            self.assertNotRegex(key, r"body|text|screen|output")
-
-        notices = [r for r in self._all_records() if r["kind"] == "notice"]
-        self.assertEqual(len(notices), 1)
-        self.assertEqual(notices[0]["delivery"]["status"], "received")
-        self.assertEqual(notices[0]["delivery"]["receipt"], watch_id)
-        self.assertEqual(notices[0]["from"]["session_id"], "steward-1")
-
-    def test_a_confirmed_end_receipt_is_terminal_and_not_resurrected(self):
-        env = self._env("held")
-        armed = self._run("watch", self.target, "--wake", "none", env=env)
-        self.assertEqual(armed.returncode, 0, armed.stderr)
-        watch_id = self._fields(armed.stdout)["watch_id"]
-        self._wait_for_lock(watch_id)
-        self.seat.end()
-        self._wake_runner()
-        receipt = self._wait_for_receipt(watch_id)
-        self.assertEqual(receipt["state"], "session-ended")
-        # A confirmed end is information for the supervisor, not a failed wait.
-        self.assertEqual(peer_steward._JOIN_EXIT[receipt["state"]], 0)
-        before = (self.watch_root / f"{watch_id}.receipt.json").read_text()
-        for _ in range(2):
-            self.assertEqual(self._run("__ensure-obligations", env=env).returncode, 0)
-        self.assertEqual((self.watch_root / f"{watch_id}.receipt.json").read_text(), before,
-                         "a terminal receipt must prevent observer resurrection")
-        self.assertEqual(len(self._arm_records()), 1)
-
-    def test_completed_retire_requests_terminal_receipt_under_existing_watch_lock(self):
-        self.watch_root.mkdir(parents=True, exist_ok=True)
-        watch_id = "closed-pane-watch"
-        arm = {"schema_version": 1, "watch_id": watch_id, "target": "claude:sid-a",
-               "server": "named", "armed_ts": "then", "agent": {
-                   "harness": "opencode", "session_id": "sid-9", "name": "peer-a",
-                   "pane": "w1:p9"}, "steward": {}, "watcher": {}, "refs": []}
-        paths = peer_steward._watch_paths(watch_id, self.watch_root)
-        paths.arm.write_text(json.dumps(arm), encoding="utf-8")
-        lock_fd = peer_steward._open_lock(paths.lock)
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            matched = peer_steward._request_watch_terminal({
-                "server": "named", "pane": "w1:p9", "harness": "opencode",
-                "session_id": "sid-9", "foreground": None,
-            }, "completed-retire")
-            self.assertEqual(matched, 1)
-            self.assertFalse(paths.receipt.exists())
-            self.assertEqual(json.loads(paths.observation.read_text())["state"], "terminal_pending")
-        finally:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            os.close(lock_fd)
-        self.assertTrue(peer_steward._settle_terminal_watch_if_unobserved(
-            watch_id, arm, self.watch_root))
-        receipt = json.loads(paths.receipt.read_text(encoding="utf-8"))
-        self.assertEqual((receipt["state"], receipt["reason"]),
-                         ("pane-exited", "completed-retire"))
-        self.assertFalse(paths.observation.exists())
-
-    def test_seatless_claude_watch_settles_only_on_complete_empty_census(self):
-        self.watch_root.mkdir(parents=True, exist_ok=True)
-        watch_id = "seatless-ended"
-        arm = {"schema_version": 1, "watch_id": watch_id, "target": "claude:sid-a",
-               "server": "default", "armed_ts": "then", "refs": ["attempt:one"],
-               "observer_generation": 4, "steward_seat": None,
-               "agent": {"harness": "codex", "session_id": "target-sid",
-                         "name": "peer-a", "pane": "-"},
-               "steward": {"harness": "claude", "session_id": "recipient-sid",
-                           "project": "ProjectA"},
-               "watcher": {}}
-        paths = peer_steward._watch_paths(watch_id, self.watch_root)
-        paths.arm.write_text(json.dumps(arm), encoding="utf-8")
-        native_home = Path.home() / ".claude"
-        (native_home / "history.jsonl").write_text(
-            json.dumps({"sessionId": "recipient-sid"}) + "\n", encoding="utf-8")
-
-        with mock.patch.object(claude_process_identity, "claude_session_census",
-                               return_value=(True, set(), set())):
-            settled = peer_steward._settle_ended_seatless_recipient(
-                watch_id, arm, self.watch_root)
-
-        self.assertTrue(settled)
-        receipt = json.loads(paths.receipt.read_text(encoding="utf-8"))
-        self.assertEqual((receipt["state"], receipt["reason"]),
-                         ("steward-exited", "steward-exited"))
-        self.assertEqual(receipt["refs"], ["attempt:one"])
-        self.assertEqual(receipt["observer_generation"], 4)
-        self.assertFalse(paths.observation.exists())
-
-    def test_seatless_claude_watch_without_native_existence_evidence_stays_pending(self):
-        self.watch_root.mkdir(parents=True, exist_ok=True)
-        watch_id = "seatless-unseen"
-        arm = {"schema_version": 1, "watch_id": watch_id, "target": "claude:sid-a",
-               "server": "default", "armed_ts": "then", "steward_seat": None,
-               "agent": {"harness": "codex", "session_id": "target-sid", "pane": "-"},
-               "steward": {"harness": "claude", "session_id": "never-seen-session"},
-               "watcher": {}}
-        paths = peer_steward._watch_paths(watch_id, self.watch_root)
-        paths.arm.write_text(json.dumps(arm), encoding="utf-8")
-
-        with mock.patch.object(claude_process_identity, "claude_session_census",
-                               return_value=(True, set(), set())):
-            self.assertFalse(peer_steward._settle_ended_seatless_recipient(
-                watch_id, arm, self.watch_root))
-
-        self.assertTrue(paths.arm.exists())
-        self.assertFalse(paths.receipt.exists())
-        self.assertFalse(paths.observation.exists())
-
-    def test_seatless_watch_alive_or_unknown_lifetime_remains_pending(self):
-        self.watch_root.mkdir(parents=True, exist_ok=True)
-        watch_id = "seatless-uncertain"
-        arm = {"schema_version": 1, "watch_id": watch_id, "target": "peer-a",
-               "server": "default", "armed_ts": "then", "steward_seat": None,
-               "agent": {"harness": "codex", "session_id": "target-sid", "pane": "-"},
-               "steward": {"harness": "claude", "session_id": "recipient-sid"},
-               "watcher": {}}
-        paths = peer_steward._watch_paths(watch_id, self.watch_root)
-        paths.arm.write_text(json.dumps(arm), encoding="utf-8")
-        for result in ("live", "unknown"):
-            with self.subTest(result=result), \
-                    mock.patch("peer_steward_native.native_lifetime", return_value=result):
-                self.assertFalse(peer_steward._settle_ended_seatless_recipient(
-                    watch_id, arm, self.watch_root))
-                self.assertFalse(paths.receipt.exists())
-
-    def test_terminal_pending_reason_is_written_before_a_busy_observer_is_woken(self):
-        self.watch_root.mkdir(parents=True, exist_ok=True)
-        watch_id = "seatless-lock-race"
-        arm = {"schema_version": 1, "watch_id": watch_id, "target": "peer-a",
-               "server": "default", "armed_ts": "then", "steward_seat": None,
-               "agent": {"harness": "codex", "session_id": "target-sid", "pane": "-"},
-               "steward": {"harness": "claude", "session_id": "recipient-sid"},
-               "watcher": {}}
-        paths = peer_steward._watch_paths(watch_id, self.watch_root)
-        paths.arm.write_text(json.dumps(arm), encoding="utf-8")
-        lock_fd = peer_steward._open_lock(paths.lock)
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            with mock.patch("peer_steward_native.native_lifetime", return_value="ended"):
-                self.assertTrue(peer_steward._settle_ended_seatless_recipient(
-                    watch_id, arm, self.watch_root))
-            observation = json.loads(paths.observation.read_text(encoding="utf-8"))
-            self.assertEqual((observation["state"], observation["reason"]),
-                             ("terminal_pending", "steward-exited"))
-            self.assertFalse(paths.receipt.exists())
-        finally:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            os.close(lock_fd)
-
-
-class WatchTerminalReconcileTest(unittest.TestCase):
-    def test_live_seatless_claude_watch_schedules_existing_reconciliation_pass(self):
-        root = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, root, True)
-        arm = {"watch_id": "seatless-live", "steward_seat": None,
-               "steward": {"harness": "claude", "session_id": "recipient-sid"},
-               "watcher": {"pid": 123, "pid_start": "456"}}
-        with patch_split(peer_steward, "_watch_root", return_value=root), \
-             patch_split(peer_steward, "_watch_entries", return_value=[("seatless-live", arm)]), \
-             patch_split(peer_steward, "_watcher_present", return_value=True):
-            self.assertTrue(peer_steward._watch_reconciliation_needed(entries=[("seatless-live", arm)]))
-
-    def test_server_rearm_drops_a_socket_path_bound_to_another_endpoint(self):
+class HerdrServerEnvironmentTest(unittest.TestCase):
+    def test_a_server_choice_drops_a_socket_path_bound_to_another_endpoint(self):
         module = peer_steward
         foreign = module._herdr_env_for_server("fourth", {
             "HERDR_SOCKET_PATH": "/default.sock"})
@@ -3604,188 +1930,28 @@ class WatchTerminalReconcileTest(unittest.TestCase):
             "AGENT_HERDR_SESSION": "fourth", "HERDR_SOCKET_PATH": "/default.sock"})
         self.assertEqual(same_default["HERDR_SOCKET_PATH"], "/default.sock")
 
-    def test_ensure_settles_an_ended_target_receipt_before_spawning_an_orphan_observer(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            watch_id = "terminal-reconcile"
-            arm = {"schema_version": 1, "watch_id": watch_id, "target": "peer",
-                   "server": "named", "armed_ts": "then", "agent": {
-                       "harness": "codex", "session_id": "sid-old", "name": "peer",
-                       "pane": "w1:p9"}, "steward": {}, "watcher": {}, "refs": []}
-            paths = peer_steward._watch_paths(watch_id, root)
-            paths.arm.write_text(json.dumps(arm), encoding="utf-8")
-            with patch_split(peer_steward, "_watch_root", return_value=root), \
-                 mock.patch("peer_steward_native.native_lifetime", return_value="ended"), \
-                 patch_split(peer_steward, "_watcher_present", return_value=False), \
-                 mock.patch.object(peer_steward, "_spawn_watch_observer") as spawn:
-                peer_steward._ensure_watch_observers()
-                spawn.assert_not_called()
-                receipt = json.loads(paths.receipt.read_text(encoding="utf-8"))
-                self.assertEqual((receipt["state"], receipt["reason"]),
-                                 ("session-ended", "session-ended"))
-                peer_steward._ensure_watch_observers()
-                spawn.assert_not_called()
-
-    def test_update_replaces_only_the_exact_live_watch_and_rearms_same_duty(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            watch_id = "legacy-watch"
-            arm = {"schema_version": 1, "watch_id": watch_id, "target": "fixture-target",
-                   "server": "named", "armed_ts": "then", "until": ["idle"],
-                   "agent": {"harness": "codex", "session_id": "sid-watch", "pane": "w1:p9"},
-                   "steward": {"harness": "claude", "session_id": "sid-steward"},
-                   "watcher": {"pid": 321, "pid_start": "654"}, "refs": ["attempt-one"],
-                   "rearm_count": 0, "observer_generation": 1}
-            paths = peer_steward._watch_paths(watch_id, root)
-            paths.arm.write_text(json.dumps(arm), encoding="utf-8")
-            binding = "/fixture/managed/current"
-            required = peer_steward._watch_observer_duty_argv(
-                watch_id, arm, rearm_generation=0, timeout_before_refs=True)
-            with patch_split(peer_steward, "_watch_root", return_value=root), \
-                 patch_split(peer_steward, "_watch_entries", return_value=[(watch_id, arm)]), \
-                 mock.patch.object(peer_steward, "_settle_terminal_watch_if_unobserved",
-                                   return_value=False), \
-                 patch_split(peer_steward, "_watcher_present", side_effect=[True, False]), \
-                 mock.patch.object(peer_steward.peer_obligations, "validate_service_binding",
-                                   return_value=binding), \
-                 mock.patch.object(peer_steward.peer_obligations,
-                                   "replace_managed_observer", return_value="replaced") as replace, \
-                 mock.patch.object(peer_steward.herdr_observation,
-                                   "socket_path_for_endpoint", return_value=None), \
-                 mock.patch.object(peer_steward, "_spawn_watch_observer") as spawn:
-                peer_steward._ensure_watch_observers(service_current=binding)
-            replace.assert_called_once_with(
-                321, "654", paths.lock, "utilities/peer-steward.py", required,
-                binding, lock_fd_option="--lock-fd", exact_arguments=True,
-                argument_variants=[])
-            spawn.assert_called_once_with(watch_id, arm, service_current=binding,
-                                          recipient_census=mock.ANY)
-
-
-class ClosedWatchBeforeRearmTest(unittest.TestCase):
-    """A watch whose supervisor closed or whose target was replaced ends on native proof only.
-
-    Exact process birth / the runtime's own record decide "ended"; a lineage record decides
-    "replaced"; anything else (unknown) leaves the watch to be re-armed as before."""
-
-    WATCH = "closed-before-rearm"
-
-    def setUp(self):
-        self.root = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, self.root, True)
-        self.arm = {"schema_version": 1, "watch_id": self.WATCH, "target": "peer", "server": "named",
-                    "armed_ts": "then", "until": ["idle"], "refs": [], "watcher": {},
-                    "agent": {"harness": "codex", "session_id": "sid-target", "pane": "w1:p9"},
-                    "steward": {"harness": "codex", "session_id": "sid-steward"},
-                    "steward_server": "named",
-                    "steward_seat": {"kind": "pane", "key": "seat-k", "pane": "w1:p1"},
-                    "rearm_count": 31}
-        self.paths = peer_steward._watch_paths(self.WATCH, self.root)
-        self.paths.arm.write_text(json.dumps(self.arm), encoding="utf-8")
-        self.liveness = {}
-        self.chain = {}
-        self.holder = {"harness": "codex", "sid": "sid-steward"}
-        self.present = False
-        import dispatch_seat_handover as handover
-        for target, name, replacement in (
-                (peer_steward, "_watch_root", lambda: self.root),
-                (peer_steward, "_watcher_present", lambda arm: self.present),
-                (peer_steward, "_wake_watch_observer", lambda arm: True),
-                (handover, "resolve_watch",
-                 lambda watch_id, **k: {"holder": dict(self.holder)} if self.holder else None),
-                (handover, "_chain_end",
-                 lambda graph, harness, sid: self.chain.get((harness, sid), (sid, "self"))),
-                (handover, "lineage_graph",
-                 lambda *a, **k: SimpleNamespace(seat_edges=(), seat_unresolved=frozenset(), unread={}))):
-            patcher = patch_split(target, name, side_effect=replacement)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        lifetime = mock.patch(
-            "peer_steward_native.native_lifetime",
-            side_effect=lambda harness, sid, **_kw: self.liveness.get((harness, sid), "unknown"))
-        lifetime.start()
-        self.addCleanup(lifetime.stop)
-        spawn = mock.patch.object(peer_steward, "_spawn_watch_observer")
-        self.spawn = spawn.start()
-        self.addCleanup(spawn.stop)
-
-    def run_pass(self):
-        peer_steward._ensure_watch_observers(entries=[(self.WATCH, self.arm)])
-        return (json.loads(self.paths.receipt.read_text()) if self.paths.receipt.exists() else None)
-
-    def test_target_with_a_confirmed_lineage_successor_is_replaced(self):
-        self.chain[("codex", "sid-target")] = ("sid-target-2", "successor")
-        self.assertEqual(self.run_pass()["reason"], "session-replaced")
-        self.spawn.assert_not_called()
-
-    def test_target_whose_native_session_ended_is_settled_as_ended(self):
-        self.liveness[("codex", "sid-target")] = "ended"
-        self.assertEqual(self.run_pass()["reason"], "session-ended")
-        self.spawn.assert_not_called()
-
-    def test_supervisor_session_ended_by_liveness(self):
-        self.liveness[("codex", "sid-steward")] = "ended"
-        self.assertEqual(self.run_pass()["reason"], "steward-exited")
-        self.spawn.assert_not_called()
-        self.assertEqual(json.loads(self.paths.arm.read_text())["rearm_count"], 31)
-
-    def test_a_live_successor_holder_keeps_the_watch_even_when_the_original_ended(self):
-        self.holder = {"harness": "codex", "sid": "sid-successor"}
-        self.liveness[("codex", "sid-steward")] = "ended"
-        self.liveness[("codex", "sid-successor")] = "live"
-        self.assertIsNone(self.run_pass())
-        self.spawn.assert_called_once()
-
-    def test_an_unresolved_holder_is_not_judged(self):
-        self.holder = None
-        self.liveness[("codex", "sid-steward")] = "ended"
-        self.assertIsNone(self.run_pass())
-        self.spawn.assert_called_once()
-
-    def test_unknown_liveness_is_not_evidence_and_the_watch_is_re_armed_as_before(self):
-        self.assertIsNone(self.run_pass())
-        self.spawn.assert_called_once()
-        self.assertFalse(self.paths.receipt.exists())
-
-    def test_a_live_observer_is_asked_to_settle_a_closed_watch(self):
-        self.present = True
-        self.liveness[("codex", "sid-steward")] = "ended"
-        fd = os.open(self.paths.lock, os.O_CREAT | os.O_RDWR, 0o600)
-        self.addCleanup(os.close, fd)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        with patch_split(peer_steward, "_wake_watch_observer", return_value=True) as wake:
-            self.assertIsNone(self.run_pass())
-        wake.assert_called_once()
-        observation = json.loads(self.paths.observation.read_text())
-        self.assertEqual((observation["state"], observation["reason"]),
-                         ("terminal_pending", "steward-exited"))
-        self.spawn.assert_not_called()
-
-
 class RetireReleasesClosedSessionTest(unittest.TestCase):
-    """A retired session lets go of its roles and supervision watches, once the pane is closed."""
+    """A retired session lets go of its roles, once the pane is closed."""
 
     IDENT = {"harness": "claude", "session_id": "sid-retired", "name": "old", "pane": "w1:p9",
              "server": "default"}
 
     def setUp(self):
-        for name, value in (("_request_watch_terminal", 0), ("_retire_followup_successor_pane", None)):
-            patcher = mock.patch.object(peer_steward, name, return_value=value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(peer_steward, "_retire_followup_successor_pane", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def ready(self, **kwargs):
         return peer_steward._retire_followup_ready({"id": "d"}, dict(self.IDENT), "completed-retire",
                                                    None, **kwargs)
 
     def test_follow_up_releases_the_retired_sessions_roles_and_records_the_summary(self):
-        summary = {"roles": 1, "marker": "removed", "watches": 2, "skipped": 0}
+        summary = {"roles": 1, "marker": "removed"}
         with mock.patch.object(peer_steward.peer_message, "release_closed_session",
                                return_value=summary) as release:
             record = {}
             self.assertTrue(self.ready(summary=record))
-        release.assert_called_once_with("claude", "sid-retired", reason="retired",
-                                        settle_watch=peer_steward.settle_steward_exited_watch)
+        release.assert_called_once_with("claude", "sid-retired", reason="retired")
         self.assertEqual(json.loads(record["steward_release"]), summary)
 
     def test_a_transient_failure_keeps_the_follow_up_pending_for_retry(self):
@@ -3805,739 +1971,6 @@ class RetireReleasesClosedSessionTest(unittest.TestCase):
             self.assertTrue(peer_steward._retire_followup_ready(
                 {"id": "d"}, {**self.IDENT, "session_id": "-"}, "completed-retire", None))
         release.assert_not_called()
-
-    def test_settle_steward_exited_watch_writes_the_receipt_once(self):
-        root = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, root, True)
-        arm = {"schema_version": 1, "watch_id": "exited-1", "target": "peer", "server": "default",
-               "armed_ts": "then", "refs": [], "steward": {"harness": "claude", "session_id": "sid-retired"},
-               "agent": {"harness": "codex", "session_id": "sid-t", "pane": "w1:p2"}}
-        paths = peer_steward._watch_paths("exited-1", root)
-        paths.arm.write_text(json.dumps(arm), encoding="utf-8")
-        with patch_split(peer_steward, "_watch_root", return_value=root):
-            self.assertTrue(peer_steward.settle_steward_exited_watch("exited-1"))
-            self.assertTrue(peer_steward.settle_steward_exited_watch("exited-1"))
-            self.assertFalse(peer_steward.settle_steward_exited_watch("no-such-watch"))
-        self.assertEqual(json.loads(paths.receipt.read_text())["reason"], "steward-exited")
-
-
-class JoinTest(_WatchMixin, unittest.TestCase):
-    """A56-3."""
-
-    def test_existing_receipt_returns_immediately_even_at_timeout_zero(self):
-        armed = self._run("watch", self.target, "--until", "idle", env=self._env("idle"))
-        watch_id = self._fields(armed.stdout)["watch_id"]
-        self._wait_for_receipt(watch_id)
-        proc = self._run("join", watch_id, "--timeout", "0")
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        fields = self._fields(proc.stdout)
-        self.assertEqual(fields["state"], "idle")
-        self.assertEqual(fields["watch_id"], watch_id)
-        self.assertTrue(fields["receipt"].endswith(f"{watch_id}.receipt.json"))
-
-    def test_join_returns_on_the_watcher_exit_event(self):
-        armed = self._run("watch", self.target, env=self._env("held"))
-        watch_id = self._fields(armed.stdout)["watch_id"]
-        joiner = subprocess.Popen(
-            [sys.executable, str(_HERE / "peer-steward.py"), "join", watch_id],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self._env("held"),
-        )
-        self._release()
-        out, err = joiner.communicate(timeout=30)   # the TEST bound-waits
-        self.assertEqual(joiner.returncode, 0, out + err)
-        self.assertEqual(self._fields(out)["state"], "idle")
-
-    def test_killed_watcher_is_watcher_dead_exit_5(self):
-        armed = self._run("watch", self.target, env=self._env("held"))
-        fields = self._fields(armed.stdout)
-        os.kill(int(fields["pid"]), signal.SIGKILL)
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and peer_steward._pid_identity_ok(
-            int(fields["pid"]), fields["pid_start"]
-        ):
-            time.sleep(0.02)
-        proc = self._run("join", fields["watch_id"], "--timeout", "5000")
-        self.assertEqual(proc.returncode, 5, proc.stdout + proc.stderr)
-        self.assertIn("state=watcher-dead", proc.stdout)
-
-    def test_bounded_join_that_misses_is_timeout_exit_6_with_the_watcher_alive(self):
-        armed = self._run("watch", self.target, env=self._env("held"))
-        fields = self._fields(armed.stdout)
-        started = time.monotonic()
-        # `_env()` with no mode sets the target idle. The join must see the same working target the watch
-        # armed on, or a watcher that is quick to notice the idle finishes the watch inside the 700 ms and
-        # the join returns the receipt (exit 0, `state=idle`) instead of timing out (CI 43664319284).
-        proc = self._run("join", fields["watch_id"], "--timeout", "700", env=self._env("held"))
-        elapsed = time.monotonic() - started
-        self.assertEqual(proc.returncode, 6, proc.stdout + proc.stderr)
-        self.assertIn("state=join-timeout", proc.stdout)
-        self.assertLess(elapsed, 15, "the SIGALRM bound must actually fire")
-        self.assertTrue(peer_steward._pid_identity_ok(int(fields["pid"]), fields["pid_start"]))
-        self._release()
-        self._wait_for_receipt(fields["watch_id"])
-
-
-class StatusRearmTest(_WatchMixin, unittest.TestCase):
-    """A56-4."""
-
-    def _arm(self, target=None, mode="held", session_id="steward-1", seat=None):
-        env = self._env(mode, session_id=session_id)
-        if seat is not None:
-            seat.set("working" if mode == "held" else "idle")
-        proc = self._run("watch", target or self.target, env=env)
-        return self._fields(proc.stdout)
-
-    def _settled(self, **kwargs):
-        """Arm on a working target, let it finish, and wait for the one receipt."""
-        seat = kwargs.get("seat")
-        fields = self._arm(mode="held", **kwargs)
-        self._release(seat)
-        self._wait_for_receipt(fields["watch_id"])
-        return fields
-
-    def test_alive_needs_pid_starttime_and_lock_together(self):
-        fields = self._arm()
-        self._wait_for_lock(fields["watch_id"])
-        arm = json.loads((self.watch_root / f"{fields['watch_id']}.json").read_text())
-        self.assertTrue(peer_steward._alive(arm, self.watch_root), "live watcher holding the lock")
-
-        # a reaped pid -> dead
-        dead = dict(arm, watch_id=arm["watch_id"], watcher={"pid": 2 ** 22 - 1, "pid_start": "1"})
-        self.assertFalse(peer_steward._alive(dead, self.watch_root))
-
-        # alive pid whose start ticks do not match -> dead
-        skewed = dict(arm, watcher={"pid": arm["watcher"]["pid"], "pid_start": "999999999"})
-        self.assertFalse(peer_steward._alive(skewed, self.watch_root))
-
-        # a live process that never flocks -> DEAD. This is the fixture that
-        # proves the lock condition is really ANDed and not decorative.
-        idle = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
-                                stdin=subprocess.PIPE)
-        def reap_idle_process():
-            if idle.poll() is None:
-                idle.kill()
-            try:
-                idle.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                idle.kill()
-                idle.wait(timeout=3)
-            finally:
-                if idle.stdin is not None:
-                    idle.stdin.close()
-        self.addCleanup(reap_idle_process)
-        never_locks = {
-            "watch_id": "deadbeefdeadbeef", "target": "x",
-            "watcher": {"pid": idle.pid, "pid_start": peer_steward.process_start_ticks(idle.pid)},
-        }
-        self.assertTrue(peer_steward._pid_identity_ok(idle.pid, never_locks["watcher"]["pid_start"]))
-        self.assertFalse(peer_steward._alive(never_locks, self.watch_root))
-
-        self._release()
-        self._wait_for_receipt(fields["watch_id"])
-
-    def test_undelivered_lists_only_this_sessions_unacked_receipts(self):
-        mine = self._settled()
-        seat_b = self.native_seat("sid-b", pane="w1:p8")
-        other = self._settled(target="claude:sid-b", session_id="steward-2", seat=seat_b)
-
-        proc = self._run("status", "--undelivered", "--json")
-        payload = json.loads(proc.stdout)
-        self.assertEqual(payload["watch_root"], str(self.watch_root))
-        ids = [row["watch_id"] for row in payload["watches"]]
-        self.assertEqual(ids, [mine["watch_id"]])
-
-        self.assertEqual(self._run("ack", mine["watch_id"], "--carrier", "t").returncode, 0)
-        after = json.loads(self._run("status", "--undelivered", "--json").stdout)
-        self.assertEqual(after["watches"], [])
-
-    def test_a_receipt_read_through_join_is_not_listed_as_undelivered_again(self):
-        mine = self._settled()
-        listed = lambda: [row["watch_id"] for row in json.loads(
-            self._run("status", "--undelivered", "--json").stdout)["watches"]]
-        self.assertEqual(listed(), [mine["watch_id"]])
-        joined = self._run("join", mine["watch_id"], "--timeout", "0")
-        self.assertEqual(joined.returncode, 0, joined.stdout + joined.stderr)
-        self.assertEqual(self._fields(joined.stdout)["watch_id"], mine["watch_id"])
-        self.assertEqual(joined.stdout.count("\n"), 1, joined.stdout)  # join prints the receipt only
-        self.assertEqual(listed(), [])
-        again = self._run("join", mine["watch_id"], "--timeout", "0")
-        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
-        self.assertEqual(listed(), [])
-
-    def test_the_rewake_hooks_join_leaves_the_ack_to_its_own_display(self):
-        mine = self._settled()
-        joined = self._run("join", mine["watch_id"], "--timeout", "0", "--no-ack")
-        self.assertEqual(joined.returncode, 0, joined.stdout + joined.stderr)
-        self.assertFalse((self.watch_root / f"{mine['watch_id']}.ack.json").exists())
-        listed = json.loads(self._run("status", "--undelivered", "--json").stdout)["watches"]
-        self.assertEqual([row["watch_id"] for row in listed], [mine["watch_id"]])
-
-    def test_join_by_a_session_that_is_not_the_recipient_acknowledges_nothing(self):
-        seat_b = self.native_seat("sid-b", pane="w1:p8")
-        other = self._settled(target="claude:sid-b", session_id="steward-2", seat=seat_b)
-        joined = self._run("join", other["watch_id"], "--timeout", "0")
-        self.assertEqual(joined.returncode, 0, joined.stdout + joined.stderr)
-        self.assertFalse((self.watch_root / f"{other['watch_id']}.ack.json").exists())
-
-    def test_ack_is_created_once_then_silently_skipped(self):
-        fields = self._settled()
-        with mock.patch.dict(os.environ, self._env("idle")):
-            import dispatch_seat_handover as handover
-            self.assertIsNotNone(handover.resolve_watch(fields["watch_id"]),
-                                 repr({"roots": handover._watch_roots(handover._peer_message()),
-                                       "arm": peer_steward._read_json(
-                                           peer_steward._watch_paths(fields["watch_id"]).arm),
-                                       "refs": handover.resolved_watch_references()}))
-        # Exercise cmd_ack's ordinary recovery of a canonical path left torn by
-        # an interrupted writer; the callback itself must revalidate the holder.
-        torn_ack = self.watch_root / f"{fields['watch_id']}.ack.json"
-        torn_ack.write_bytes(b'{"watch_id":')
-        first = self._run("ack", fields["watch_id"], "--carrier", "claude-async-rewake")
-        second = self._run("ack", fields["watch_id"], "--carrier", "userprompt-sweep")
-        self.assertEqual((first.returncode, second.returncode), (0, 0),
-                         first.stdout + first.stderr + second.stdout + second.stderr)
-        self.assertIn("ack=created", first.stdout, first.stdout + first.stderr)
-        self.assertIn("ack=already", second.stdout, second.stdout + second.stderr)
-        ack = json.loads((self.watch_root / f"{fields['watch_id']}.ack.json").read_text())
-        self.assertEqual(ack["carrier"], "claude-async-rewake")
-        self.assertEqual(ack["session_id"], "steward-1")
-
-    def test_ack_fsync_failure_does_not_settle_original_watch_ref_until_retry(self):
-        import contextlib
-        import io
-        import dispatch_seat_handover as handover
-
-        fields = self._settled()
-        ack = self.watch_root / f"{fields['watch_id']}.ack.json"
-        with mock.patch.dict(os.environ, self._env("idle")), \
-             mock.patch.object(peer_steward, "_current_session_identity",
-                               return_value=("steward-1", "claude")), \
-             mock.patch.object(peer_steward.peer_message, "settle_watch_transfers",
-                               return_value=False) as settle, \
-             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            with mock.patch.object(handover.os, "fsync",
-                                   side_effect=OSError("fixture ACK fsync failure")):
-                self.assertEqual(peer_steward.cmd_ack(SimpleNamespace(
-                    watch_id=fields["watch_id"], carrier="fixture-carrier")), 0)
-            settle.assert_not_called()
-            self.assertFalse(ack.exists())
-
-            self.assertEqual(peer_steward.cmd_ack(SimpleNamespace(
-                watch_id=fields["watch_id"], carrier="retry-carrier")), 0)
-            settle.assert_called_once_with(fields["watch_id"], "claude", "steward-1")
-            ack_data = json.loads(ack.read_text(encoding="utf-8"))
-            self.assertEqual((ack_data["watch_id"], ack_data["harness"], ack_data["session_id"]),
-                             (fields["watch_id"], "claude", "steward-1"))
-
-    def test_a_restarted_watch_line_does_not_claim_the_hook_either(self):
-        """`state=rearmed` — the branch B1-a was originally raised about.
-
-        Review round 4 found the code correct here and nothing asserting it:
-        flipping this branch back to `arms_hook=True` passed all 68 tests.
-        """
-        seat_dead = self.native_seat("sid-dead", pane="w1:p5")
-        dead = self._arm(target="claude:sid-dead", mode="held", seat=seat_dead)
-        self._wait_for_lock(dead["watch_id"])
-        os.kill(int(dead["pid"]), signal.SIGKILL)
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and peer_steward._pid_identity_ok(
-            int(dead["pid"]), dead["pid_start"]
-        ):
-            time.sleep(0.02)
-        proc = self._run("rearm", dead["watch_id"], env=self._env("held"))
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        head = self._fields(proc.stdout.splitlines()[0])
-        self.assertEqual(head["state"], "rearmed", proc.stdout)
-        directive = self._directive(proc.stdout)
-        self.assertEqual(directive.get("parent_next"), "end-turn", proc.stdout)
-        self.assertEqual(directive.get("parent_next_command"), "-")
-        # The carrier still owns the original logical watch.
-        self.assertEqual(head["watch_id"], dead["watch_id"])
-        self._release(seat_dead)
-        self._wait_for_receipt(dead["watch_id"])
-
-    def test_rearm_only_replaces_a_dead_unreceipted_watch(self):
-        done = self._settled()
-        self.assertIn("state=already-done", self._run("rearm", done["watch_id"]).stdout)
-
-        seat_live = self.native_seat("sid-live", pane="w1:p6")
-        live = self._arm(target="claude:sid-live", mode="held", seat=seat_live)
-        self._wait_for_lock(live["watch_id"])
-        self.assertIn("state=alive", self._run("rearm", live["watch_id"]).stdout)
-
-        seat_dead = self.native_seat("sid-dead", pane="w1:p5")
-        dead = self._arm(target="claude:sid-dead", mode="held", seat=seat_dead)
-        self.assertNotEqual(live["watch_id"], dead["watch_id"],
-                            f"live={live} dead={dead}")
-        self._wait_for_lock(dead["watch_id"])
-        os.kill(int(dead["pid"]), signal.SIGKILL)
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and peer_steward._pid_identity_ok(
-            int(dead["pid"]), dead["pid_start"]
-        ):
-            time.sleep(0.02)
-        out = self._run("rearm", dead["watch_id"], env=self._env("held")).stdout
-        fields = self._fields(out.splitlines()[0])
-        self.assertIn(fields["state"], {"rearmed", "alive"}, out)
-        self.assertEqual(fields["watch_id"], dead["watch_id"])
-        new_arm = json.loads((self.watch_root / f"{fields['watch_id']}.json").read_text())
-        self.assertEqual(new_arm["observer_generation"], 2)
-        self.assertNotEqual(new_arm["watcher"]["pid"], int(dead["pid"]))
-        self.assertTrue(peer_steward._pid_identity_ok(
-            new_arm["watcher"]["pid"], new_arm["watcher"]["pid_start"]))
-        self.assertTrue(peer_steward._lock_held(
-            self.watch_root / f"{fields['watch_id']}.lock"))
-
-        self._release(seat_dead)
-        self._wait_for_receipt(dead["watch_id"])
-
-
-    def test_rearm_waits_for_a_concurrent_observer_to_publish_its_generation(self):
-        seat_dead = self.native_seat("sid-dead", pane="w1:p5")
-        dead = self._arm(target="claude:sid-dead", mode="held", seat=seat_dead)
-        paths = peer_steward._watch_paths(dead["watch_id"], self.watch_root)
-        arm = peer_steward._read_json(paths.arm)
-        os.kill(int(dead["pid"]), signal.SIGKILL)
-        deadline = time.monotonic() + 10
-        while (peer_steward._pid_identity_ok(int(dead["pid"]), dead["pid_start"])
-               and time.monotonic() < deadline):
-            time.sleep(0.02)
-        self.assertFalse(peer_steward._watcher_present(arm))
-
-        ctx = multiprocessing.get_context("fork")
-        spawned, publish = ctx.Event(), ctx.Event()
-        real_popen = peer_steward.subprocess.Popen
-
-        def restart():
-            def delayed_publication(*args, **kwargs):
-                process = real_popen(*args, **kwargs)
-                spawned.set()
-                if not publish.wait(15):
-                    raise RuntimeError("fixture did not release observer publication")
-                return process
-
-            with mock.patch.dict(os.environ, self._env("held")), \
-                 mock.patch.object(peer_steward.subprocess, "Popen",
-                                   side_effect=delayed_publication):
-                if not peer_steward._spawn_watch_observer(dead["watch_id"], arm):
-                    raise RuntimeError("fixture observer restart failed")
-
-        contender = ctx.Process(target=restart)
-        contender.start()
-        finished = threading.Event()
-        release = threading.Thread(target=lambda: (finished.wait(1), publish.set()))
-        try:
-            self.assertTrue(spawned.wait(10), "first observer was not spawned")
-            # The observer exists but has not published its identity yet: the arm still
-            # names the dead one. Rearm must wait for it instead of spawning another.
-            self.assertEqual(peer_steward._read_json(paths.arm)["watcher"]["pid"], int(dead["pid"]))
-            release.start()
-            try:
-                with mock.patch.dict(os.environ, self._env("held")), \
-                     mock.patch("builtins.print") as output:
-                    result = peer_steward.cmd_rearm(SimpleNamespace(watch_id=dead["watch_id"]))
-                observed = peer_steward._read_json(paths.arm)
-            finally:
-                finished.set()
-            self.assertEqual(result, 0)
-            self.assertEqual(observed["observer_generation"], 2)
-            self.assertNotEqual(observed["watcher"]["pid"], int(dead["pid"]))
-            self.assertTrue(peer_steward._watcher_present(observed))
-            self.assertIn("state=rearmed", output.call_args_list[0].args[0])
-        finally:
-            publish.set()
-            finished.set()
-            if release.ident is not None:
-                release.join(3)
-            contender.join(10)
-            if contender.is_alive():
-                contender.kill()
-                contender.join(3)
-        self.assertEqual(contender.exitcode, 0)
-        self._release(seat_dead)
-        self._wait_for_receipt(dead["watch_id"])
-
-
-class WatchMessageTransportSettlementTest(_WatchMixin, unittest.TestCase):
-    _STEWARD_PANE = "w1:p8"
-
-    def _watch(self, target=None):
-        import session_tidy
-
-        # `target` only labels the subtest; the watched session is the native fixture.
-        env = self._env("held")
-        env["AGENT_DISPATCH_CALLER_HARNESS"] = "claude"
-        proc = self._run("watch", self.target, env=env)
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        fields = self._fields(proc.stdout.splitlines()[0])
-        self._release()
-        receipt = self._wait_for_receipt(fields["watch_id"])
-        self.assertEqual(receipt["state"], "idle", receipt)
-        seat = session_tidy.Seat("pane", "watch-transport-" + fields["watch_id"],
-                                 self._STEWARD_PANE, "claude")
-        arm_path = self.watch_root / f"{fields['watch_id']}.json"
-        arm = json.loads(arm_path.read_text(encoding="utf-8"))
-        arm["steward_seat"] = seat.as_dict()
-        peer_steward._write_json_atomic(arm_path, arm)
-        return fields, env, seat
-
-    _TRANSPORT_SENDER = {"harness": "claude", "session_id": "transport-sender", "name": "sender"}
-    _TRANSPORT_RECIPIENT = {"harness": "claude", "session_id": "steward-1", "name": "steward"}
-
-    def _transfer(self, watch_id, *, old_transfer):
-        _text, ref = peer_steward.peer_message.prepare_peer_message(
-            "[peer-steward] watch receipt transport", self._TRANSPORT_SENDER,
-            self._TRANSPORT_RECIPIENT, defer=True, refs=[f"peer-watch:{watch_id}"])
-        if old_transfer:
-            path = peer_steward.peer_message._transfer_path(ref)
-            transfer = json.loads(path.read_text(encoding="utf-8"))
-            transfer.pop("refs", None)
-            path.write_text(json.dumps(transfer), encoding="utf-8")
-        return ref
-
-    def _message_duty(self, ref):
-        row = peer_steward.peer_message._read_pending(ref)
-        store = peer_steward.peer_obligations.ObligationStore()
-        duty = store.create("message-" + ref, "message",
-            {"server": "default", "pane": self._STEWARD_PANE,
-             **self._TRANSPORT_RECIPIENT},
-            {"ref": ref, "body_digest": row["body_sha256"], "from": self._TRANSPORT_SENDER,
-             "to": row["to"], "refs": row["refs"]})
-        return row, store, duty
-
-    def _transfer_duty(self, watch_id, *, old_transfer):
-        ref = self._transfer(watch_id, old_transfer=old_transfer)
-        row, store, duty = self._message_duty(ref)
-        return ref, row, store, duty
-
-    def _resume_until(self, store, duty_id, settled):
-        # The detached shared runner may checkpoint this duty from a read taken
-        # before the ACK; a stale revision then skips our CAS write. Resume from
-        # the current row, as the runner's next pass would (2026-10-21, after #719).
-        deadline = time.monotonic() + 10
-        while True:
-            peer_steward._resume_message_obligation(store.get(duty_id), store)
-            latest = store.get(duty_id)
-            if settled(latest) or time.monotonic() >= deadline:
-                return latest
-            time.sleep(0.05)
-
-    def test_cmd_ack_settles_old_and_new_watch_transport_without_body_receipt(self):
-        for target, old_transfer in (("watch-old-transfer", True),
-                                     ("watch-new-transfer", False)):
-            with self.subTest(old_transfer=old_transfer):
-                fields, env, _seat = self._watch(target)
-                ref, _row, store, duty = self._transfer_duty(
-                    fields["watch_id"], old_transfer=old_transfer)
-                first = self._run("ack", fields["watch_id"], "--carrier", "fixture-test",
-                                  env=env)
-                self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-                self.assertIn("ack=created", first.stdout)
-                second = self._run("ack", fields["watch_id"], "--carrier", "fixture-replay",
-                                   env=env)
-                self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
-                self.assertIn("ack=already", second.stdout)
-
-                row = peer_steward.peer_message._read_pending(ref)
-                self.assertEqual((row["state"], row["receipt"]),
-                                 ("received", "watch-receipt-displayed"))
-                self.assertNotIn("exact_receiver_receipt", row)
-                self.assertEqual(row["watch_receipt_binding"]["recipient"],
-                                 {"harness": "claude", "session_id": "steward-1"})
-
-                settled = self._resume_until(
-                    store, duty["id"], lambda latest: latest["state"] == "complete")
-                self.assertEqual((settled["state"], settled["result"], settled["delivery"]),
-                                 ("complete", None, "not-required"))
-                self.assertNotIn("receiver_receipt", settled["observation"])
-                self.assertEqual(settled["observation"]["watch_transport_receipt"]["receipt"],
-                                 "watch-receipt-displayed")
-
-                with mock.patch.object(peer_steward, "_resume_message_obligation",
-                                       wraps=peer_steward._resume_message_obligation) as resume:
-                    peer_steward._reconcile_obligations(store)
-                resume.assert_not_called()
-
-    def test_watch_transport_rejects_ack_from_a_stale_handover_generation(self):
-        import session_tidy
-        import dispatch_seat_handover as handover
-
-        fields, env, seat = self._watch("watch-stale-transport")
-        # The message duty is created only after the handover below. While it
-        # exists, the detached shared runner may resume it at any moment; one
-        # pass between the ACK and the handover settles it with the ACK's then
-        # still current binding (complete, which is correct), and this test
-        # would never see the stale-generation case it is about.
-        ref = self._transfer(fields["watch_id"], old_transfer=True)
-        ack = self._run("ack", fields["watch_id"], "--carrier", "fixture-test", env=env)
-        self.assertEqual(ack.returncode, 0, ack.stdout + ack.stderr)
-        pending = peer_steward.peer_message._read_pending(ref)
-        old_binding = pending["watch_receipt_binding"]
-
-        with mock.patch.dict(os.environ, env):
-            current = handover.resolve_watch(fields["watch_id"], include_acked=True)
-            self.assertEqual(current["seat_key"], seat.key)
-            successor = dict(current,
-                holder={"harness": "claude", "sid": "steward-2"},
-                lineage=[{"from": "steward-1", "to": "steward-2",
-                          "snapshot_id": "fixture-stale-ack"}])
-            with session_tidy.seat_lock(seat.key):
-                session_tidy._append_ledger_entry(seat, {
-                    "ts": session_tidy.now_epoch(), "harness": "claude", "sid": "steward-2",
-                    "event": "handover", "from": "steward-1", "seat_key": seat.key,
-                    "bindings": [],
-                    "steward": {"schema": 1, "roles": [], "watches": [successor]},
-                })
-            current_binding = peer_steward.peer_message.pending_delivery_binding(
-                pending, include_acked=True)
-            self.assertNotEqual(current_binding, old_binding)
-
-        _row, store, duty = self._message_duty(ref)
-        latest = self._resume_until(
-            store, duty["id"],
-            lambda row: row["observation"].get("reason") == "received-binding-unverified")
-        # CI still saw 'complete' here after the duty moved behind the handover
-        # (run 41551665759). The record's observation names the settling path.
-        self.assertEqual(latest["state"], "unknown", latest)
-        self.assertEqual(latest["observation"]["reason"], "received-binding-unverified")
-        self.assertEqual(latest["delivery"], "pending")
-
-
-class ReviewRoundOneTest(_WatchMixin, unittest.TestCase):
-    def test_rearm_keeps_the_original_steward_identity_without_env(self):
-        # M1: a rearm issued from a process that carries no session id (the
-        # hook) must not rewrite steward.session_id to "".
-        dead = self._fields(self._run("watch", self.target, env=self._env("held")).stdout)
-        os.kill(int(dead["pid"]), signal.SIGKILL)
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and peer_steward._pid_identity_ok(
-            int(dead["pid"]), dead["pid_start"]
-        ):
-            time.sleep(0.02)
-        env = self._env("held")
-        env.pop("CLAUDE_CODE_SESSION_ID", None)
-        out = self._run("rearm", dead["watch_id"], env=env).stdout
-        fields = self._fields(out)
-        self.assertEqual(fields["state"], "rearmed", out)
-        new_arm = json.loads((self.watch_root / f"{fields['watch_id']}.json").read_text())
-        self.assertEqual(new_arm["steward"]["session_id"], "steward-1")
-        self.assertEqual(new_arm["steward"]["harness"], "claude")
-        # Same dedupe key: a third `watch` for the target is `already-armed`, not a second watcher.
-        again = self._run("watch", self.target, env=self._env("held"))
-        self.assertIn("state=already-armed", again.stdout)
-        self._release()
-        self._wait_for_receipt(fields["watch_id"])
-
-    def test_restart_reattaches_one_observer_and_the_change_notifies_once(self):
-        armed = self._fields(self._run("watch", self.target, env=self._env("held")).stdout)
-        watch_id = armed["watch_id"]
-        self._wait_for_lock(watch_id)
-        arm_path = self.watch_root / f"{watch_id}.json"
-        original_deadline = json.loads(arm_path.read_text())["deadline"]
-        old_watcher = int(armed["pid"])
-        os.kill(old_watcher, signal.SIGKILL)
-        deadline = time.monotonic() + 10
-        while (time.monotonic() < deadline
-               and peer_steward._pid_identity_ok(old_watcher, armed["pid_start"])):
-            time.sleep(0.02)
-        env = self._env("held")
-        env.pop("CLAUDE_CODE_SESSION_ID", None)
-        self.assertEqual(self._run("__ensure-obligations", env=env).returncode, 0)
-        deadline = time.monotonic() + 10
-        while True:
-            updated = json.loads(arm_path.read_text())
-            watcher = updated.get("watcher") or {}
-            if (watcher.get("pid") != old_watcher and watcher.get("pid")
-                    and peer_steward._pid_identity_ok(watcher["pid"], watcher.get("pid_start", ""))):
-                break
-            if time.monotonic() >= deadline:
-                break
-            time.sleep(.02)
-        self.assertNotEqual(updated["watcher"]["pid"], old_watcher)
-        self.assertEqual((updated["deadline"], updated["observer_protocol"]), (original_deadline, 3))
-        self.assertEqual(len(self._arm_records()), 1)
-
-        self._release()
-        receipt = self._wait_for_receipt(watch_id)
-        self.assertEqual((receipt["state"], receipt["agent"]["session_id"]),
-                         ("idle", "sid-peer"))
-        self._wait_for_watcher_exit(watch_id)
-        self.assertEqual(len([row for row in self._all_records() if row["kind"] == "notice"]), 1)
-
-    def test_exact_terminal_request_settles_only_its_watch_and_sweep_keeps_receipt(self):
-        armed = self._fields(self._run("watch", self.target, env=self._env("held")).stdout)
-        watch_id = armed["watch_id"]
-        self._wait_for_lock(watch_id)
-        other = self.native_seat("sid-other", pane="w1:p5", status="working")
-        other_watch = self._fields(self._run("watch", "claude:sid-other", env=self._env("held")).stdout)
-        self._wait_for_lock(other_watch["watch_id"])
-        request = {"server": "default", "pane": "w1:p9", "harness": "claude",
-                   "session_id": "sid-peer"}
-        self.assertEqual(peer_steward._request_watch_terminal(
-            request, "completed-retire"), 1)
-        receipt = self._wait_for_receipt(watch_id)
-        self.assertEqual((receipt["state"], receipt["reason"]),
-                         ("pane-exited", "completed-retire"))
-        self.assertFalse((self.watch_root / f"{other_watch['watch_id']}.receipt.json").exists())
-        before = (self.watch_root / f"{watch_id}.receipt.json").read_text()
-        self.assertEqual(self._run("__ensure-obligations", env=self._env("held")).returncode, 0)
-        self.assertEqual((self.watch_root / f"{watch_id}.receipt.json").read_text(), before)
-        self._release(other)
-        self._wait_for_receipt(other_watch["watch_id"])
-
-
-class NativeResultRunnerWakeTest(_WatchMixin, unittest.TestCase):
-    def test_native_result_over_a_pending_cached_projection_wakes_the_runner(self):
-        self._check_pending_result_wake(reattach=False, cache="pending")
-
-    def test_recovered_native_result_wakes_the_runner_only_once(self):
-        self._check_pending_result_wake(reattach=True, cache="pending")
-
-    def test_native_result_over_a_ready_cached_projection_wakes_once(self):
-        self._check_pending_result_wake(reattach=False, cache="ready")
-
-    def test_recovered_native_result_over_a_ready_cached_projection_wakes_once(self):
-        self._check_pending_result_wake(reattach=True, cache="ready")
-
-    def test_native_result_without_a_cached_projection_wakes_once(self):
-        self._check_pending_result_wake(reattach=False, cache="unavailable")
-
-    def test_recovered_native_result_without_a_cached_projection_wakes_once(self):
-        self._check_pending_result_wake(reattach=True, cache="unavailable")
-
-    def _check_pending_result_wake(self, *, reattach, cache):
-        """Both the pending and refresh paths owe one initial FIFO wake."""
-        store = peer_steward.peer_obligations.ObligationStore()
-        # Hold the runner lock and the wake input ourselves: no runner starts,
-        # and every wake the watcher sends lands here. This test is the runner pass.
-        lock_fd = os.open(store.root / peer_steward.peer_obligations.RUNNER_LOCK_NAME,
-                          os.O_RDWR | os.O_CREAT, 0o600)
-        self.addCleanup(os.close, lock_fd)
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        wake_fd = peer_steward.shared_readiness.open_runner_wake(store.root)
-        self.addCleanup(os.close, wake_fd)
-
-        env = self._env("held")
-        proc = self._run("watch", self.target, env=env)
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        watch_id = self._fields(proc.stdout)["watch_id"]
-        paths = peer_steward._watch_paths(watch_id, self.watch_root)
-        # The spawner's flock reaches the observer before its event loop does.
-        # Wait for its armed checkpoint so the new result takes the signal path.
-        # Each wait below is an event; its bound only has to outlast a slow disk.
-        armed = self._wait_for_observation(watch_id, seconds=30)
-        self.assertEqual(armed["native_wait"]["state"], "armed", armed)
-        arm = json.loads(paths.arm.read_text())
-        if reattach:
-            watcher = arm["watcher"]
-            self.assertTrue(peer_steward._pid_identity_ok(watcher["pid"], watcher["pid_start"]))
-            os.kill(watcher["pid"], signal.SIGKILL)
-            self._wait_for_watcher_exit(watch_id)
-        start = str(peer_steward.process_start_ticks(os.getpid()))
-        peer_steward.shared_readiness.publish_runner_incarnation(
-            store.root, os.getpid(), start, "fixture-runner")
-        with contextlib.suppress(BlockingIOError):
-            while os.read(wake_fd, 4096):
-                pass
-
-        # Supply the native result with the selected cache state.
-        self.seat.set("idle")
-        snapshot = {"watch_root": self.watch_root, "watches": [(watch_id, arm)]}
-        with contextlib.ExitStack() as patches:
-            patches.enter_context(mock.patch.object(
-                peer_steward, "_pane_readiness", return_value=SimpleNamespace(
-                    state=cache, reason=f"fixture-cached-{cache}")))
-            if cache == "unavailable":
-                patches.enter_context(mock.patch.object(
-                    peer_steward.shared_readiness, "publish_target_projection", return_value=None))
-            self.assertTrue(peer_steward._publish_watch_readiness(
-                store, snapshot, read_context=None, incarnation="fixture-runner"))
-        if reattach:
-            self.assertTrue(peer_steward._spawn_watch_observer(watch_id, arm))
-            arm = json.loads(paths.arm.read_text())
-            self.assertEqual(arm["observer_generation"], 2)
-        reason = ("fixture-cached-pending" if cache == "pending"
-                  else "shared-readiness-revalidating")
-        self._wait_for_observation(watch_id, seconds=30,
-                                   predicate=lambda obs: obs.get("reason") == reason)
-        ready, _, _ = select.select([wake_fd], [], [], 30)
-        self.assertEqual(ready, [wake_fd], "the runner was not woken for the native result")
-        self.assertEqual(os.read(wake_fd, 4096), b"\0", "the runner was woken more than once")
-
-        # At most once per observer: later wake-ups re-read the same cached
-        # projection without waking the runner again.
-        watcher = arm["watcher"]
-        for _attempt in range(3):
-            before = self._observation_file(watch_id)
-            os.kill(watcher["pid"], signal.SIGUSR1)
-            self._wait_for_observation_replaced(watch_id, before, watcher_pid=watcher["pid"])
-        self.assertTrue(peer_steward._pid_identity_ok(watcher["pid"], watcher["pid_start"]))
-        self.assertEqual(select.select([wake_fd], [], [], 0)[0], [],
-                         "a later wake-up woke the runner again")
-
-
-class DefaultWatchBoundWorkTest(_WatchMixin, unittest.TestCase):
-    def test_idle_receipt_waits_for_bound_registered_work_to_finish(self):
-        from dispatch_contract import ATTEMPT_SCHEMA_VERSION, claim_attempt_row
-
-        attempt_id = "att-watch"
-        metadata = (f"attempt_schema_version={ATTEMPT_SCHEMA_VERSION},dispatch_depth=1,"
-                    "transport=headless,execution_surface=registered-headless,registered_worker=1,"
-                    f"fallback_hop=same-harness-headless,attempt_id={attempt_id},"
-                    "parent_sid=sid-peer,parent_harness=claude,harness=claude")
-        self.assertTrue(claim_attempt_row(
-            self.jobs_path, attempt_id, f"now\topen\trepo\t-\tslug\t{metadata}", launch=True))
-        armed = self._run("watch", self.target, env=self._env("held"))
-        self.assertEqual(armed.returncode, 0, armed.stdout + armed.stderr)
-        watch_id = self._fields(armed.stdout)["watch_id"]
-        observation = self._wait_for_observation(watch_id, seconds=30)
-        self.assertEqual(observation["native_wait"]["state"], "armed", observation)
-
-        self._release()
-        pending = self._wait_for_observation(
-            watch_id, seconds=30,
-            predicate=lambda obs: obs.get("reason") == "bound-registered-work-unknown")
-        self.assertEqual(pending["state"], "pending", pending)
-        self.assertEqual(pending["native_wait"]["agent_state"], "idle", pending)
-        self.assertNotIn("readiness_transition", pending)
-        paths = peer_steward._watch_paths(watch_id, self.watch_root)
-        self.assertFalse(paths.receipt.exists(), "open work must keep the watch pending")
-
-        # The runner now rechecks this pending watch on its passes and wakes the
-        # watcher to judge again. Both must stay silent while the work is open,
-        # across two such rechecks. Each runner pass rewrites the target
-        # projection, and its `observed_at` names that one write.
-        identity = peer_steward._watch_readiness_identity(json.loads(paths.arm.read_text()), "idle")
-        projection = peer_steward.shared_readiness._target_path(
-            peer_steward.peer_obligations.ObligationStore().root, identity)
-
-        def runner_write():
-            return (peer_steward._read_json(projection) or {}).get("observed_at")
-
-        judged = runner_write()
-        self.assertIsNotNone(judged, "the pending judgment came without a runner projection")
-        rechecks = set()
-        deadline = time.monotonic() + 30
-        while len(rechecks) < 2 and not paths.receipt.exists() and time.monotonic() < deadline:
-            rechecks.add(runner_write())
-            rechecks -= {None, judged}
-            time.sleep(0.02)
-        self.assertFalse(paths.receipt.exists(),
-                         "open work must keep the watch pending across runner rechecks")
-        self.assertGreaterEqual(len(rechecks), 2, "the runner did not recheck the pending watch")
-        still = peer_steward._read_json(paths.observation)
-        self.assertEqual((still["state"], still["reason"]),
-                         ("pending", "bound-registered-work-unknown"), still)
-
-        # The finished fixture work is no longer bound. Replace the registry
-        # atomically and wake the same shared runner.
-        completed = self.jobs_path.with_suffix(".completed")
-        completed.touch()
-        completed.replace(self.jobs_path)
-        self._wake_runner()
-        receipt = self._wait_for_receipt(watch_id, seconds=15)
-        self.assertEqual((receipt["state"], receipt["agent"]["session_id"]), ("idle", "sid-peer"))
-
 
 def _agent_json(harness, sid, name, status="idle"):
     return {"id": "cli:agent:get", "result": {"agent": {

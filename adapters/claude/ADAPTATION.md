@@ -202,8 +202,7 @@ main/orchestrator chooses per job and the wrapper only reflects that choice:
   conversation, or a fresh row no Bash call armed) and wake once for the first
   due; a conversation reopened in a new process carries the wake once its
   launch-time process is provably gone.
-  Since SD-122 v56, a separate `asyncRewake` hook watches an exact steward
-  watch armed by `peer-steward.py watch`. The completion hook waits for terminal
+  The completion hook waits for terminal
   quiescence outside the model and wakes once with an exact receipt (a harvest
   command when one is required); an ordinary Bash call arms nothing unless a
   fresh or re-armable row of this session is waiting, and no Background Bash monitor,

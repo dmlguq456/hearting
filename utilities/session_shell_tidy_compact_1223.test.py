@@ -1,4 +1,4 @@
-"""A booked tidy and a watch reach a window through Hearting's own shell (12-23).
+"""A booked tidy reaches a window, and `watch` lists one, through Hearting's own shell (12-23).
 
 A session in a plain terminal (no Herdr, no tmux, no window value in any process) had its tidy
 answered ``clear=manual`` and could not be watched. Real host, entry and PTY of this checkout over
@@ -301,29 +301,20 @@ class BookedCompactInShellTest(AnswerReachesIdleShellTest):
         spec.loader.exec_module(peer)
         return peer
 
-    def test_a_watch_reaches_the_session_by_its_shell_window(self):
+    def test_a_watch_lists_the_session_by_its_shell_window(self):
         rig = self.rig("watched")
         peer = self.steward()
-        args = peer.build_parser().parse_args(["watch", f"claude:{SID}", "--wake", "none", "--timeout", "90000"])
-        # The real observer and obligation runner follow the arm; both inherit this suite's private root.
+        args = peer.build_parser().parse_args(["watch", f"claude:{SID}"])
         with mock.patch.object(peer, "_current_session_identity", return_value=("steward-sid", "codex")), \
-             mock.patch.object(peer, "_steward_seat", return_value=None), \
+             mock.patch.object(peer, "_ensure_steward_runner"), \
              mock.patch.object(peer, "_herdr_missing", side_effect=AssertionError("Herdr probe")), \
              mock.patch.object(peer, "_mark_observed", wraps=peer._mark_observed) as mark, \
              contextlib.redirect_stdout(io.StringIO()) as output:
             code = peer.cmd_watch(args)
         self.assertEqual(code, 0, output.getvalue())
-        self.assertIn("state=armed", output.getvalue())
+        self.assertIn("state=listed", output.getvalue())
         # A shell window is no terminal's pane: the supervision record names none.
-        self.assertIsNone(mark.call_args.kwargs["pane"])
-        root = peer._watch_root()
-        (watch_id, arm), = [(w, a) for w, a in peer._watch_entries(root) if (a.get("agent") or {}).get("session_id") == SID]
-        self.assertTrue(arm["agent"]["pane"].startswith("shell:"), arm["agent"])
-        rig.type("a turn to watch\r")
-        rig.wait(lambda: rig.prompts(), "the turn never ran")
-        receipt = peer._watch_paths(watch_id, root).receipt
-        rig.wait(receipt.exists, "the watch never told the turn's end", 90.0)
-        self.assertEqual(json.loads(receipt.read_text())["state"], "idle")
+        self.assertIn(mark.call_args.kwargs["pane"], (None, "-"))
 
 
 if __name__ == "__main__":

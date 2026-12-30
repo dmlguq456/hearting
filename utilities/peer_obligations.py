@@ -72,13 +72,6 @@ _DIRECTORY_FLAGS = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
 _ACTIVE_INDEX_FLOCK = fcntl.flock
 
 
-def _message_watch_ids(refs):
-    if not isinstance(refs, list) or any(not isinstance(ref, str) for ref in refs):
-        return None
-    return [ref[len("peer-watch:"):]
-            for ref in refs if ref.startswith("peer-watch:")]
-
-
 def _message_intent_matches_transfer(record, message):
     if not isinstance(message, dict):
         return False
@@ -120,28 +113,6 @@ def _message_cancelled_for_recipient_end(record, message, recipient):
             and isinstance(evidence, dict) and evidence.get("kind") == "recipient-session-ended"
             and all(original.get(key) == target.get(key) == evidence.get(key) == recipient.get(key)
                     for key in ("harness", "session_id")))
-
-
-def _with_current_message_watch_binding(message, binding, action, failure):
-    refs = message.get("refs", []) if isinstance(message, dict) else None
-    watch_ids = _message_watch_ids(refs)
-    if watch_ids is None:
-        return failure
-    watches = binding.get("watches") if isinstance(binding, dict) else None
-    if not watch_ids:
-        return failure if isinstance(watches, list) and watches else action()
-    if (not isinstance(watches, list)
-            or [watch.get("watch_id") for watch in watches if isinstance(watch, dict)] != watch_ids):
-        return failure
-    try:
-        import dispatch_seat_handover as handover
-        guard = handover.watch_delivery_binding_lock(binding)
-    except (ImportError, OSError, ValueError, RuntimeError):
-        return failure
-    with guard as current:
-        if not current:
-            return failure
-        return action()
 
 
 class ObligationError(ValueError):
@@ -3947,9 +3918,6 @@ class ObligationStore:
                 target_keys = ("harness", "session_id", "pane_id")
                 if any(original.get(key) != saved_target.get(key) for key in target_keys):
                     return False
-                watch_ids = _message_watch_ids(message.get("refs", []))
-                if watch_ids is None:
-                    return False
                 # A letter another session took over from the one it names (a background session, or
                 # the seat's next one): the receipt's binding names the id the row carries.
                 from_id, named = binding.get("parked_from"), message.get("bound_to") or saved_target
@@ -3963,9 +3931,7 @@ class ObligationStore:
                                     for item in message.get("refs", []))
                             and all((binding.get("recipient") or {}).get(key) == recipient.get(key)
                                     for key in ("harness", "session_id")))
-                if not watch_ids and (followed or parked_follow):
-                    pass
-                elif not watch_ids:
+                if not (followed or parked_follow):
                     if original.get("harness") != recipient.get("harness"):
                         return False
                     pane_bound = original.get("session_id") is None
@@ -3977,10 +3943,6 @@ class ObligationStore:
                             return False
                     elif original.get("session_id") != recipient.get("session_id"):
                         return False
-                elif (not isinstance(binding.get("watches"), list)
-                        or [watch.get("watch_id") for watch in binding["watches"]
-                            if isinstance(watch, dict)] != watch_ids):
-                    return False
                 received = {
                     "ref": ref,
                     "body_digest": body_digest,
@@ -4014,91 +3976,7 @@ class ObligationStore:
                 os.close(fd)
                 self._invalidate_list_record(duty_id)
 
-        return _with_current_message_watch_binding(message, binding, mutate, False)
-
-    def settle_message_transport(self, duty_id: str, message: dict, binding: dict) -> bool:
-        """Close transport only after the exact current watch holder durably ACKed."""
-        if (not isinstance(message, dict) or message.get("state") != "received"
-                or message.get("receipt") != "watch-receipt-displayed"):
-            return False
-        ref, body_digest = message.get("ref"), message.get("body_sha256")
-        if not isinstance(ref, str) or not isinstance(body_digest, str):
-            return False
-        refs = message.get("refs")
-        watch_ids = _message_watch_ids(refs)
-        watches = binding.get("watches") if isinstance(binding, dict) else None
-        recipient = binding.get("recipient") if isinstance(binding, dict) else None
-        if (not watch_ids or not isinstance(watches, list) or not isinstance(recipient, dict)
-                or [watch.get("watch_id") for watch in watches if isinstance(watch, dict)] != watch_ids):
-            return False
-        saved_binding = message.get("watch_receipt_binding")
-        if saved_binding is not None and saved_binding != binding:
-            return False
-        path = self._record_path(duty_id)
-        if not path.exists():
-            return False
-
-        def mutate():
-            try:
-                import dispatch_seat_handover as handover
-                if not handover.watch_acknowledgements_valid(binding):
-                    return False
-            except (ImportError, OSError, ValueError, RuntimeError):
-                return False
-            fd = self._lock(duty_id)
-            try:
-                record = _read_record(path)
-                if record is None:
-                    return False
-                intent = record.get("intent") or {}
-                observation = record.get("observation") or {}
-                if (intent.get("kind") != "message" or intent.get("handoff_acceptance")
-                        or not _message_intent_matches_transfer(record, message)):
-                    return False
-                expected_sender, saved_sender = intent.get("from") or {}, message.get("from") or {}
-                sender_keys = ("harness", "session_id", "name") if "name" in expected_sender \
-                    else ("harness", "session_id")
-                if expected_sender and any(expected_sender.get(key) != saved_sender.get(key)
-                                           for key in sender_keys):
-                    return False
-                if intent.get("producer_binding") != message.get("producer_binding"):
-                    return False
-                original, saved_target = intent.get("to") or {}, message.get("to") or {}
-                if any(original.get(key) != saved_target.get(key)
-                       for key in ("harness", "session_id", "pane_id")):
-                    return False
-                if (not isinstance(recipient.get("harness"), str)
-                        or not isinstance(recipient.get("session_id"), str)
-                        or not recipient.get("session_id")):
-                    return False
-                if record.get("delivery") == "acknowledged":
-                    return record.get("state") in {"complete", "cancelled"}
-                receipt = {
-                    "ref": ref,
-                    "recipient": dict(recipient),
-                    "receipt": "watch-receipt-displayed",
-                    "recipient_binding": copy.deepcopy(binding),
-                    "received_at": message.get("received_at"),
-                }
-                updated_observation = dict(observation)
-                if (updated_observation.get("watch_transport_receipt") == receipt
-                        and record.get("delivery") == "not-required"):
-                    return True
-                updated_observation["watch_transport_receipt"] = receipt
-                record["observation"] = updated_observation
-                record["delivery"] = "not-required"
-                record["cleanup"] = "complete"
-                if record.get("state") not in {"complete", "cancelled"}:
-                    record["state"] = "complete"
-                record["revision"] = int(record.get("revision", 0)) + 1
-                record["updated_at"] = time.time()
-                self._write_record(path, record)
-                return True
-            finally:
-                os.close(fd)
-                self._invalidate_list_record(duty_id)
-
-        return _with_current_message_watch_binding(message, binding, mutate, False)
+        return mutate()
 
     def cancel_message_delivery(self, duty_id: str, *, expected_revision: int,
                                 ref: str, body_digest: str, identity: dict,
@@ -4143,19 +4021,7 @@ class ObligationStore:
                 if kind in UNDELIVERABLE_REASONS and not undeliverable_due(record.get("accepted_at")):
                     return record
                 endpoint = identity.get("server") or "default"
-                recipient_binding = evidence.get("recipient_binding")
-                effective = ((recipient_binding or {}).get("recipient")
-                             if isinstance(recipient_binding, dict) else None)
-                watch_ids = _message_watch_ids((message or {}).get("refs", []))
-                if watch_ids is None:
-                    return record
-                if watch_ids:
-                    if (not isinstance(recipient_binding, dict)
-                            or [watch.get("watch_id") for watch in recipient_binding.get("watches", [])
-                                if isinstance(watch, dict)] != watch_ids):
-                        return record
-                else:
-                    effective = (message or {}).get("handed_to") or (message or {}).get("bound_to") or original
+                effective = (message or {}).get("handed_to") or (message or {}).get("bound_to") or original
                 if not isinstance(effective, dict):
                     return record
                 if evidence.get("kind") == "recipient-session-absent":
@@ -4236,8 +4102,7 @@ class ObligationStore:
                 os.close(fd)
                 self._invalidate_list_record(duty_id)
 
-        binding = evidence.get("recipient_binding") if isinstance(evidence, dict) else None
-        return _with_current_message_watch_binding(message, binding, mutate, None)
+        return mutate()
 
     def claim_phase(self, duty_id: str, expected: set[str], new_phase: str,
                     *, state: str = "pending", extra: dict | None = None) -> dict | None:
@@ -4824,9 +4689,6 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
                         retiring: bool = False,
                         read_context=None,
                         registry_append_only: bool = False,
-                        authority_out: dict | None = None,
-                        selected_rows: list[dict] | tuple[dict, ...] | None = None,
-                        expected_handover_keys: list | tuple | None = None,
                         ) -> tuple[tuple[RegisteredWorkObservation | RetireWorkBlocker, ...], str]:
     """Read exact executor, registered-parent or handed-over attempt bindings.
 
@@ -4850,69 +4712,29 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
     else:
         jobs_path = Path(jobs).expanduser().resolve()
         state_root = jobs_path.parent
-    if selected_rows is None:
-        try:
-            context_view = getattr(read_context, "registry_view", None)
-            view = (context_view(jobs_path, append_only=registry_append_only)
-                    if callable(context_view)
-                    else registry_view(jobs_path, append_only=registry_append_only))
-            if view is not None:
-                view.require_complete_text()
-        except FileNotFoundError:
-            view = None
-        except (OSError, UnicodeError):
-            return (), "unknown"
-        if view is None:
-            return (), "observed"
-        if view.malformed_rows:
-            return (), "unknown"
-    elif retiring:
-        return (), "unknown"  # Retirement needs the current registry, including route peers.
-    else:
+    try:
+        context_view = getattr(read_context, "registry_view", None)
+        view = (context_view(jobs_path, append_only=registry_append_only)
+                if callable(context_view)
+                else registry_view(jobs_path, append_only=registry_append_only))
+        if view is not None:
+            view.require_complete_text()
+    except FileNotFoundError:
         view = None
-        if not isinstance(selected_rows, (list, tuple)):
-            return (), "unknown"
-        normalized_rows = []
-        for row in selected_rows:
-            if (not isinstance(row, dict)
-                    or not isinstance(row.get("status"), str)
-                    or not isinstance(row.get("metadata"), dict)
-                    or not isinstance(row.get("completion_metadata"), dict)
-                    or not isinstance(row.get("fields"), (list, tuple))):
-                return (), "unknown"
-            normalized_rows.append({
-                "status": row["status"],
-                "metadata": row["metadata"],
-                "completion_metadata": row["completion_metadata"],
-                "fields": list(row["fields"]),
-            })
-        try:
-            expected_keys = ([] if expected_handover_keys is None else
-                             [list(key) for key in expected_handover_keys])
-        except (TypeError, ValueError):
-            return (), "unknown"
-        import shared_readiness
-        if not shared_readiness.valid_watch_authority(
-                {"rows": normalized_rows, "handover_keys": expected_keys}):
-            return (), "unknown"
-        selected_rows = normalized_rows
+    except (OSError, UnicodeError):
+        return (), "unknown"
+    if view is None:
+        return (), "observed"
+    if view.malformed_rows:
+        return (), "unknown"
 
     if read_context is None:
         from peer_read_context import PeerReadContext
         read_context = PeerReadContext(registry_append_only=registry_append_only)
     candidates = {}
-    if selected_rows is None:
-        for attempt_id in execution_attempt_ids:
-            for record in view.completion_attempt_records(attempt_id):
-                candidates[record.order] = (record.status, record)
-    else:
-        for order, row in enumerate(selected_rows):
-            candidates[order] = (row["status"], {
-                "metadata": row["metadata"],
-                "completion_metadata": row["completion_metadata"],
-                "fields": row["fields"],
-            })
-    binding_keys = ()
+    for attempt_id in execution_attempt_ids:
+        for record in view.completion_attempt_records(attempt_id):
+            candidates[record.order] = (record.status, record)
     if include_parent:
         try:
             from dispatch_seat_handover import _handover_binding_keys_for_session
@@ -4920,16 +4742,6 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
                 jobs_path, session_id, read_context=read_context)
         except (OSError, ValueError, TypeError):
             return (), "unknown"
-        if authority_out is not None:
-            authority_out["handover_keys"] = [list(key) for key in binding_keys]
-        if expected_handover_keys is not None:
-            try:
-                expected_keys = tuple(sorted(tuple(key) for key in expected_handover_keys))
-            except (TypeError, ValueError):
-                return (), "unknown"
-            if expected_keys != tuple(sorted(binding_keys)):
-                return (), "unknown"
-    if include_parent and selected_rows is None:
         for record in view.completion_parent_records(session_id):
             candidates[record.order] = (record.status, record)
         try:
@@ -4940,10 +4752,9 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
             # handover observation cannot grant inherited ownership.
             pass
 
-    if view is not None and selected_rows is None and include_parent:
+    if include_parent:
         for status, record in tuple(candidates.values()):
-            metadata = (record.completion_metadata() if not isinstance(record, dict)
-                        else record["metadata"])
+            metadata = record.completion_metadata()
             if (metadata.get("workflow_completion") != "runtime-v1"
                     or metadata.get("worker_type") != "owner"):
                 continue
@@ -4954,50 +4765,12 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
                 for related in view.completion_related(attempt_id, route_id, route_hash):
                     candidates[related.order] = (related.status, related)
 
-    selected_registry_rows = []
-    authority_rows = []
-    authority_complete = authority_out is not None
-    authority_size = None
-    if authority_complete:
-        import shared_readiness
-        authority_size = shared_readiness.bounded_json_size(
-            {"handover_keys": authority_out.get("handover_keys", []), "rows": []},
-            shared_readiness.MAX_WATCH_AUTHORITY_BYTES)
-        authority_complete = authority_size is not None
-    for status, record in (candidates[key] for key in sorted(candidates)):
-        if isinstance(record, dict):
-            metadata = dict(record["metadata"])
-            fields = list(record["fields"])
-            completion_metadata = dict(record["completion_metadata"])
-        else:
-            fields = list(record.fields)
-            metadata = parse_registry_metadata(record.fields[5])
-            completion_metadata = record.completion_metadata()
-        selected_registry_rows.append((fields, completion_metadata))
-        if authority_complete:
-            row = {"status": status, "metadata": metadata,
-                   "completion_metadata": completion_metadata, "fields": fields}
-            separator_size = 1 if authority_rows else 0
-            row_size = shared_readiness.bounded_json_size(
-                row, shared_readiness.MAX_WATCH_AUTHORITY_BYTES - authority_size - separator_size)
-            if row_size is None:
-                # Do not publish a valid-looking prefix of the selected rows.
-                authority_complete = False
-                authority_rows.clear()
-            else:
-                authority_rows.append(row)
-                authority_size += separator_size + row_size
-    if authority_out is not None:
-        authority_out["rows"] = authority_rows if authority_complete else None
-
+    selected_registry_rows = [(list(candidates[key][1].fields), candidates[key][1].completion_metadata())
+                              for key in sorted(candidates)]
     result: list[RegisteredWorkObservation | RetireWorkBlocker] = []
     retire_rows = []
     for status, record in (candidates[key] for key in sorted(candidates)):
-        if isinstance(record, dict):
-            metadata = record["metadata"]
-        else:
-            fields = record.fields
-            metadata = parse_registry_metadata(fields[5])
+        metadata = parse_registry_metadata(record.fields[5])
         executor = (metadata.get("attempt_id") in execution_attempt_ids
                     and metadata.get("harness") == harness)
         if include_parent:
@@ -5038,7 +4811,7 @@ def bound_work_for_pane(pane: str, harness: str, session_id: str, *,
             except (OSError, ValueError, KeyError, TypeError, RuntimeError):
                 pass
         if parent and not (executor and cancelled):
-            # Parent watch readiness is derived from the exact result
+            # Parent readiness is derived from the exact result
             # delivery below; owner closure is a separate completion controller.
             closure_state = "pending"
         else:

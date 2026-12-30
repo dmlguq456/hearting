@@ -35,6 +35,7 @@ _RETIRED_HOOKS = (
     "material-route-guard.py", "artifact-guard.sh", "core-first-guard.sh",
     "spec-skill-gate.sh", "worktree-path-guard.sh", "runtime-root-guard.sh",
     "git-state-guard.sh", "core-read-marker.sh", "pretooluse-write-guard.py",
+    "peer-steward-rewake.py",
 )
 
 # These entrypoints still serve prompts. Retire only their former startup
