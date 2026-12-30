@@ -8019,11 +8019,11 @@ def open_roles_of(harness, session_id):
 
 
 def hand_over_steward(harness, session_id, successor_harness, successor_id, *, seat=None):
-    """Carry the roles this session holds into its same-seat successor's own marker.
+    """Carry the roles this session holds into its handoff successor's own marker.
 
     The predecessor closes, so its place moves: this is no new grant and asks the repository census
-    for none. Targets keep their evidence and times; the two sessions of the seat are no targets of
-    it. The caller lets the predecessor's roles go afterwards (`release_closed_session`), so a crash
+    for none. Targets keep their evidence and times; the two sessions of the handoff are no targets
+    of it. The caller lets the predecessor's roles go afterwards (`release_closed_session`), so a crash
     in between loses none and a rerun finishes it. False when there is no role to carry; a role that
     cannot be read raises, it is not "none"."""
     import dispatch_seat_handover as handover

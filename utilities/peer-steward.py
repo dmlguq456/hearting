@@ -4706,7 +4706,7 @@ def session_reopened(harness, sid):
 
 
 def hand_over_role(predecessor, successor, seat):
-    """A same-seat handoff carries the predecessor's supervision: its role, and its open watches
+    """An accepted handoff carries the predecessor's supervision: its role, and its open watches
     whether or not it holds one.
 
     Each watch ends here only once the successor's own stands, so it is always on one side; a failure

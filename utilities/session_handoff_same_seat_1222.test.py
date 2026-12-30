@@ -407,7 +407,7 @@ class OneCommandTest(OwnSeatBase):
             line, row = self.accept("codex")
         self.assertNotIn("same_seat", row["handoff"])
         self.assertIn("say=이 자리를 이어받았고 앞 창이 저절로 닫히도록 예약했습니다.", line)
-        role.assert_not_called()
+        role.assert_called_once()  # it closes the old window too, so the supervision goes with it
 
 
 class WatchBase(OwnSeatBase):
@@ -892,6 +892,123 @@ class SupervisorRoleTest(WatchBase):
         granted.assert_not_called()
 
 
+class OpenWindowRoleTest(WatchBase):
+    """12-29, the person: "인계할때 감독 관계는 인계 안하니?". A supervisor handed its work to a window already open;
+    the old window closed like after any handoff and its supervision was let go with it."""
+
+    def supervises(self, harness, sid, target, pane):
+        seat = self.tidy._pane_seat_of(pane).as_dict()
+        self.assertTrue(peer_message.grant_steward(
+            harness, sid, target, "watch", "2026-12-28T01:36:07Z", "watch", steward_seat=seat)["written"])
+
+    def supervised(self, harness, sid):
+        return sorted(entry["session_id"] for row in self.handover.resolved_steward_relations(harness, sid)
+                      for entry in row["targets"])
+
+    def hand_to_the_open_window(self, old="claude", new="claude"):
+        """``old`` supervises ``child`` (with a watch on it) and the window it then hands to, which has one
+        target of its own."""
+        self.seat(old, new)
+        self.watch("codex:child", "--until", "idle", "--ref", "r1")
+        self.supervises(old, "predecessor", {"harness": new, "session_id": "successor", "name": "new"}, "w1:p1")
+        self.supervises(new, "successor", {"harness": "codex", "session_id": "its-own", "name": "own"}, "w1:p2")
+        with mock.patch.object(self.steward, "_retire_subject_state", return_value="same"):
+            code, lines, err = self._run(["handoff", "w1:p2", "--text", "원래 목표: 인계\n진행 중: 카드"])
+        self.assertEqual((code, self.start_calls), (0, []), (lines, err))
+        self.assertEqual(self.supervised(old, "predecessor"), ["child", "successor"], "not before it is accepted")
+
+    def panel_peers(self, harness):
+        """The PEERS line of the window that took over, from the steward records as Fleet reads them."""
+        from fleet.explorer.live import session_peers
+        import session_shell
+        ends = [("1", harness, "successor"), ("2", "codex", "child")]
+        sessions = [SimpleNamespace(harness=h, session_id=sid, cwd=str(self.tmp_root), slug=sid, runtime_name=sid)
+                    for _tag, h, sid in ends]
+        fleet = peer_message._fleet_steward()
+        with mock.patch.object(fleet, "_repository_key", return_value="/repo/.git"):  # the two share a repository
+            fleet.enrich(sessions, record_supervision=False)
+        records = ([{"tag": tag, "harness": h} for tag, h, _sid in ends],
+                   {tag: {"session": s, "ids": [s.session_id]} for (tag, _h, _sid), s in zip(ends, sessions)})
+        found = session_peers({}, records=records).get(harness + "\0successor")
+        return [[m["tag"] for m in group["members"]] for group in
+                (session_shell.peer_groups(found, "1", harness) or {}).get("groups", ())]
+
+    def checked(self, harness):
+        import steward_check
+        with mock.patch.object(steward_check, "register", return_value=None), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(steward_check.cmd_check(harness, "successor"), 0)
+        return out.getvalue()
+
+    def goes_to_the_open_window(self, old, new):
+        self.hand_to_the_open_window(old, new)
+        _line, row = self.accept(new)
+        self.assertEqual((self.supervised(new, "successor"), self.supervised(old, "predecessor")),
+                         (["child", "its-own"], []))  # it is no target of its own
+        self.assertFalse(peer_message.steward_marker_path(old, "predecessor").exists())
+        self.assertEqual(self.watches(), [("predecessor", "released", "working", "t1"), ("successor", "-", "working", "t1")])
+        self.assertEqual(self.panel_peers(new), [["2"]])
+        said = self.checked(new)
+        self.assertIn("steward-check role=yes", said)
+        self.assertIn("target name=child harness=codex", said)
+        self.child.update(status="idle", mark="t2")
+        self.assertEqual(self.runner_pass(), [("successor", "idle")])
+        self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)  # a replay adds nothing
+        self.assertEqual((len(self.watches()), self.supervised(new, "successor")), (2, ["child", "its-own"]))
+
+    def test_a_handoff_stopped_while_the_watches_move_finishes_it_once(self):
+        self.hand_to_the_open_window()
+        write = self.steward._write_json_atomic
+
+        def full(path, value):
+            if (value.get("steward") or {}).get("session_id") == "successor":
+                raise OSError("no space")
+            return write(path, value)
+        with mock.patch.object(self.steward, "_write_json_atomic", side_effect=full), \
+             self.assertRaisesRegex(ValueError, "handoff-role-unsettled"):
+            self.accept()
+        self.assertEqual(self.watches(), [("predecessor", "-", "working", "t1")])
+        row, = self._pending_handoffs()
+        for _ in range(2):
+            self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
+            self.assertEqual(self.watches(), [("predecessor", "released", "working", "t1"), ("successor", "-", "working", "t1")])
+            self.assertEqual((self.supervised("claude", "successor"), self.supervised("claude", "predecessor")),
+                             (["child", "its-own"], []))
+
+    def test_a_handoff_stopped_after_the_move_moves_nothing_again(self):
+        self.hand_to_the_open_window()
+        with mock.patch.object(peer_message, "schedule_acceptance_reply", side_effect=OSError("busy")), \
+             self.assertRaises((OSError, ValueError)):
+            self.accept()
+        self.assertEqual(self.supervised("claude", "successor"), ["child", "its-own"])
+        self.watch("codex:child", "--until", "idle")  # the old window, still open, takes up one of its own
+        row, = self._pending_handoffs()
+        self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
+        self.assertEqual(self.supervised("claude", "predecessor"), ["child"])
+
+    def test_a_request_moves_no_supervision(self):
+        self.seat("claude", "claude")
+        self.watch("codex:child", "--until", "idle")
+        chosen = self.supervised("claude", "predecessor")
+
+        def carrier(args, *, resolved_recipient=None, on_prepared=None, request=None, **_kwargs):
+            _text, ref = peer_message.prepare_peer_message(
+                args.text, {"harness": "claude", "session_id": "predecessor"},
+                {key: resolved_recipient[key] for key in ("harness", "session_id")},
+                defer=True, request=request, transfer_ref=request.get("ref"), refs=args.ref)
+            on_prepared(ref)
+            print("prompted=true ref=" + ref)
+            return 0
+        with mock.patch.object(self.steward, "cmd_prompt", side_effect=carrier), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            code = self.steward.main(["request", "w1:p2", "이 한 조각만 맡아 주세요"])
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("delivery=delivered", out.getvalue())
+        self.assertEqual((self.supervised("claude", "predecessor"), self.supervised("claude", "successor")), (chosen, []))
+        self.assertEqual(self.watches(), [("predecessor", "-", "working", "t1")])
+        self.assertEqual(self.store.list(kinds={"retire"}), [])
+
+
 class RunningRoute(without_its_tests(routes.Cases)):
     """A route still running at the handoff reports its completion to the successor, once."""
 
@@ -934,6 +1051,9 @@ for _old, _new in PAIRS:  # one case each: every one needs its own state root
 for _old, _new in PAIRS:
     setattr(SupervisorRoleTest, f"test_the_role_and_watches_of_{_old}_go_on_in_{_new}",
             lambda self, old=_old, new=_new: self.role_goes_on(old, new))
+for _old, _new in PAIRS:
+    setattr(OpenWindowRoleTest, f"test_the_role_and_watches_of_{_old}_go_to_an_open_{_new}_window",
+            lambda self, old=_old, new=_new: self.goes_to_the_open_window(old, new))
 for _harness in ("claude", "codex", "opencode"):
     for _closed in (False, True):
         setattr(GivenBackTest, f"test_a_{_harness}_route_given_back_goes_on_when_the_successor_is_{'closed' if _closed else 'there'}",
