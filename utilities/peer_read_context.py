@@ -43,6 +43,7 @@ class PeerReadContext:
         self._peer_notice_records = None
         self._end_observation = _UNOBSERVED
         self._native_sessions = _UNOBSERVED
+        self._process_scan = {}
 
     def native_sessions(self, loader):
         """Reuse one native-session census (a ``/proc`` walk) for this read pass.
@@ -62,6 +63,13 @@ class PeerReadContext:
         if self._end_observation is _UNOBSERVED:
             self._end_observation = loader()
         return self._end_observation
+
+    def process_scan(self):
+        """One ``/proc`` walk for every notice this pass asks about: whether it still holds.
+
+        An observation like ``end_observation``; what is sent or closed on it is checked afresh."""
+        from dispatch_contract import process_table_scan_scope
+        return process_table_scan_scope(kept=self._process_scan)
 
     def transfer_roots(self, loader):
         """Reuse candidate ledger roots for exact per-message transfer reads.
