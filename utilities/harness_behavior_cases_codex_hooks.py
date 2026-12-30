@@ -121,6 +121,7 @@ class InterruptChangeRecord(Scenario):
     name = "interrupt-change-record"
     summary = ("The user interrupts a turn after its command changed a tracked file; the "
                "turn's automatic change record still closes with that change.")
+    known_gaps = {"claude": "| PG-36 | Claude, OpenCode |"}
 
     def prepare(self, run):
         _git_repo(run)
@@ -179,9 +180,14 @@ class InterruptChangeRecord(Scenario):
 
         data = wait_for(ended, 40, 1)
         ev["turn_ended_after_interrupt"] = bool(data)
-        reports = run.home.workspace / ".agent_reports"
+        # The record stands beside the state file until it is closed, then in the artifact root the state names.
+        state_now = {}
+        with contextlib.suppress(OSError, ValueError):
+            state_now = json.loads(state.read_text(encoding="utf-8"))
+        roots = [run.home.workspace / ".agent_reports", *map(Path, state_now.get("records") or {}),
+                 *state.parent.glob(f"{sid}.*.record")]
         mentioned = []
-        for path in [state, *(reports.rglob("*") if reports.is_dir() else [])]:
+        for path in [state, *(path for root in roots if root.is_dir() for path in root.rglob("*"))]:
             with contextlib.suppress(OSError, UnicodeError):
                 if path.is_file() and "tracked.txt" in path.read_text(encoding="utf-8"):
                     mentioned.append(str(path.relative_to(run.home.root)))

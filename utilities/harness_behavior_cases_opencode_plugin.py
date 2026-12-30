@@ -8,7 +8,8 @@
     stage-dispatch reminder (``hooks/stage-dispatch-reminder.sh``) reaches the
     model with that skill load (Claude ``PreToolUse[Skill]``; OpenCode decides in
     ``tool.execute.before`` on ``skill`` and delivers with its result).  Codex has
-    no skill tool; its router realization belongs to ``preflight.sh route``.
+    no skill tool; its router (``preflight.sh route code-execute``) prints the same
+    text, so its model runs that.
 
 ``skill-grounding``
     The person starts ``autopilot-code`` by name (``/autopilot-code``).  Pass: the
@@ -39,6 +40,12 @@ def skill_call(protocol: str, names, skill: str, args: str = ""):
         # OpenCode V2 names the skill `id` (https://opencode.ai/docs/skills/#loading).
         return ("skill", {"id": skill})
     return None
+
+
+def codex_route(run, capability: str, intensity: str) -> str:
+    """The router command that stands for a skill load on Codex, which has no skill tool."""
+    router = shlex.quote(str(Path(run.home.env["AGENT_HOME"]) / "adapters" / "codex" / "bin" / "preflight.sh"))
+    return f'sh {router} route {capability} "$PWD" "${{CODEX_THREAD_ID:-codex}}" dev {intensity}'
 
 
 class SkillStageReminderScenario(Scenario):
@@ -77,6 +84,8 @@ class SkillStageReminderScenario(Scenario):
                 call = skill_call(record["protocol"], record.get("tools") or [], "code-execute")
                 if call:
                     return Reply(tool=call)
+                if run.harness == "codex":
+                    return Reply(shell=codex_route(run, "code-execute", "standard"))
                 return Reply("no skill tool")
             return Reply("skill observed")
         return answer
@@ -85,7 +94,7 @@ class SkillStageReminderScenario(Scenario):
         run.prompt("SCENARIO-SKILL-STAGE go")
         run.wait_idle(6, 120)
         requests = run.main_requests()
-        loaded = any(r["reply"].get("tool") for r in requests)
+        loaded = any(r["reply"].get("tool") or r["reply"].get("shell") for r in requests)
         run.evidence["skill_loaded"] = loaded
         if not loaded:
             run.note("the harness has no skill-load tool")
@@ -109,10 +118,7 @@ class SkillGroundingScenario(Scenario):
                 if record["protocol"] != "responses":
                     return Reply("grounding observed")
                 # Codex: no skill tool; its entry router records the grounding (F-43).
-                router = shlex.quote(str(Path(run.home.env["AGENT_HOME"]) / "adapters"
-                                         / "codex" / "bin" / "preflight.sh"))
-                return Reply(shell=f'sh {router} route autopilot-code "$PWD" '
-                                   f'"${{CODEX_THREAD_ID:-codex}}" dev quick >/dev/null')
+                return Reply(shell=codex_route(run, "autopilot-code", "quick") + " >/dev/null")
             return Reply("grounding observed")
         return answer
 

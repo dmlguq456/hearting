@@ -156,6 +156,7 @@ class SubagentModelScenario(Scenario):
     summary = ("Headless: a built-in sub-agent spawned with no model and a pinned catalog agent; "
                "the model each sub-agent's own request names.")
     needs_tui = False
+    known_gaps = {"opencode": "| PG-13 | Codex, OpenCode |"}
 
     def __init__(self):
         self.nonce = uuid.uuid4().hex[:8]

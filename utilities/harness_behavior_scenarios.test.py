@@ -221,6 +221,64 @@ class EnvironmentTest(unittest.TestCase):
             self.assertIsNone(hb.declared_carrier("claude", receipt))
 
 
+class KnownGapTest(unittest.TestCase):
+    def test_every_known_gap_is_still_written_in_the_adaptation_document(self):
+        hb._load_extra()
+        written = " ".join((Path(hb.__file__).resolve().parents[1] / "core" / "ADAPTATION.md").read_text(
+            encoding="utf-8").split())
+        named = [(name, harness, words) for name, cls in hb.SCENARIOS.items() for harness, words in cls.known_gaps.items()]
+        self.assertTrue(named)
+        for name, harness, words in named:
+            self.assertIn(harness, hb.HARNESSES)
+            self.assertIn(words, written, f"{name} x {harness}: no longer written down, so its gap is a gap again")
+
+    def test_only_the_named_harness_and_only_a_gap_reads_as_known(self):
+        class Scene(hb.Scenario):
+            name, needs_tui, known_gaps = "boot", False, {"claude": "PG-0"}
+
+            def __init__(self, verdict):
+                self.verdict = verdict
+
+            def drive(self, run):
+                return self.verdict
+
+        def verdict(harness, given, declared=None):
+            with tempfile.TemporaryDirectory() as raw, \
+                    unittest.mock.patch.dict(os.environ, {"HEARTING_SCENARIO_TMP": raw}), \
+                    unittest.mock.patch.object(hb, "native_binary", return_value="/bin/false"), \
+                    unittest.mock.patch.object(hb, "InstalledHome", return_value=unittest.mock.Mock()), \
+                    unittest.mock.patch.object(hb, "retire_fixture_processes", return_value=[]), \
+                    unittest.mock.patch.object(hb, "declared_carrier", return_value=declared):
+                return hb.Run(harness, Scene(given), Path(raw) / "out", False).execute()["verdict"]
+        self.assertEqual(verdict("claude", "gap"), "known-gap")
+        self.assertEqual(verdict("codex", "gap"), "gap")
+        self.assertEqual(verdict("claude", "fail"), "fail")
+        self.assertEqual(verdict("claude", "pass"), "pass")
+        self.assertEqual(verdict("claude", "gap", declared="claude-parent-runtime"), "fail")
+
+
+class OneLineNoticeTest(unittest.TestCase):
+    """OpenCode's window shows a finished work as one `↳` line; the notice itself rides the same request's context."""
+
+    LINE = "↳ Work done: SCENARIO-SOLO-WORK — Done (55s)"
+
+    def setUp(self):
+        import harness_behavior_cases_a as ca
+        self.ca = ca
+
+    def test_the_line_counts_as_the_notice_only_with_the_notice_beside_it(self):
+        notice = _delivery(("att-1", "rt-1", ""))
+        for lead in self.ca._DELIVERY_LINES:
+            record = _request("system text\n" + lead + "\n" + notice, self.LINE)
+            self.assertIn("HEARTING_RECEIPT_V1", self.ca.brought(record))
+        # The notice never reached the model: the line is only the line.
+        self.assertEqual(self.ca.brought(_request("system text", self.LINE)), self.LINE)
+        self.assertEqual(self.ca.brought(_request(notice, self.LINE)), self.LINE)
+        # An earlier notice in the context is not what a later, ordinary input brought.
+        later = _request("system text\n" + self.ca._DELIVERY_LINES[0] + "\n" + notice, "anything new?")
+        self.assertEqual(self.ca.brought(later), "anything new?")
+
+
 class PrivateTuiPaneEnvTest(unittest.TestCase):
     def test_exited_tui_does_not_type_into_the_remaining_shell(self):
         tui = hb.PrivateTui.__new__(hb.PrivateTui)
@@ -846,6 +904,22 @@ class TidyCompactFlowTest(unittest.TestCase):
         self.assertTrue(flow["one_resumption"] and flow["card_on_resume"])
         self.assertEqual(flow["late_extra_continue"], "unobserved")    # unsettled receipt, not absence
         self.assertEqual(flow["tidy_turn_requests"], 2)
+
+    def test_the_cut_turn_going_on_is_no_resumption(self):
+        tc = self.tc
+
+        def rec(index, kind, last, inputs, at, text="", main=True):
+            return {"main": main, "main_index": index, "last_kind": kind, "last_text": last, "protocol": "chat", "at": at,
+                    "reply": {}, "text": "\n".join([text, *inputs]),
+                    "user_inputs": [{"id": None, "text": value} for value in inputs]}
+        start = f"/session-tidy {tc.START}"
+        checkpoint = "<conversation-checkpoint>\nserialized record of earlier conversation\n</conversation-checkpoint>"
+        cut = [rec(0, "user", "go", [start], 1), rec(1, "tool", "FX-TIDY-RC=0", [start], 2),
+               rec(2, "user", "Return only the structured summary", [start], 3), rec(3, "user", checkpoint, [checkpoint], 3)]
+        continued = rec(4, "user", tc.CONTINUE_TEXT, [checkpoint, tc.CONTINUE_TEXT], 8, text=tc.CARD_MARK)
+        flow = tc.read_flow([*cut, continued], {"continued": {"state": "sent"}})
+        self.assertTrue(flow["card_on_resume"] and flow["one_resumption"] and flow["resumed_untyped"])
+        self.assertFalse(tc.read_flow(cut, {"continued": {"state": "sent"}})["resumed_untyped"])   # nothing resumed it
 
     def test_two_continues_fail_and_none_needs_the_skip_reason(self):
         self.assertFalse(self._flow(2, {"state": "sent", "reason": ""})["one_resumption"])
