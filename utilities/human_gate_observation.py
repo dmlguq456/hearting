@@ -21,6 +21,9 @@ import frame_interview as FI
 import workflow_state as WS
 
 _CACHE_LIMIT = 16384
+# A route's judgment is kept with the identity of the journal it was made from (``_WAIT_MEMO``), so
+# only the journals just read are held for the second reader of the same judgment.
+_JOURNAL_CACHE_LIMIT = 64
 _JOURNAL_CACHE = OrderedDict()
 _JSON_CACHE = OrderedDict()
 _OBSERVATION_CACHE = OrderedDict()
@@ -48,14 +51,14 @@ def _stamp(path):
         return None
 
 
-def _cached(cache, key, loader):
+def _cached(cache, key, loader, limit=_CACHE_LIMIT):
     if key in cache:
         cache.move_to_end(key)
         return cache[key]
     value = loader()
     cache[key] = value
     cache.move_to_end(key)
-    while len(cache) > _CACHE_LIMIT:
+    while len(cache) > limit:
         cache.popitem(last=False)
     return value
 
@@ -240,7 +243,7 @@ def _journal(ledger):
         return []
     key = (str(ledger.journal_path), stamp)
     def parse():
-        raw = _stable_read(ledger.journal_path, _JOURNAL_CACHE)
+        raw = _stable_read(ledger.journal_path)
         if raw is None:
             return []
         entries = []
@@ -252,7 +255,7 @@ def _journal(ledger):
             if isinstance(item, dict):
                 entries.append(item)
         return entries
-    return _cached(_OBSERVATION_CACHE, ("journal", key), parse)
+    return _cached(_JOURNAL_CACHE, key, parse, _JOURNAL_CACHE_LIMIT)
 
 
 def _json_file(path):

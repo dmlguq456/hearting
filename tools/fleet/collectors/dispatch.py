@@ -64,7 +64,7 @@ from dispatch_completion_join import read_supervisor_phase_state, read_join_obse
 from dispatch_subsession_advance import row_is_registered_only  # noqa: E402
 from dispatch_attempt_policy import decide_attempt, terminal_conflict_pending  # noqa: E402
 import dispatch_registry_cache as _dispatch_registry_cache  # noqa: E402
-from runtime_observation import ProjectionCache, retained_size, observe_once  # noqa: E402
+from runtime_observation import ProjectionCache, retained_size, observe_once, share_text  # noqa: E402
 from codex_dispatch_terminal import terminal_envelope_observed  # noqa: E402
 from claude_project_dir import encode_project_dir  # noqa: E402
 from attempt_view import owned_attempt_log_path as _shared_owned_attempt_log_path  # noqa: E402
@@ -231,8 +231,10 @@ def _route_display_row(key, record):
     meta = record.completion_metadata()
     routes = tuple(meta[name] for name in ("route_id", "owner_route_id") if meta.get(name))
     parent = meta.get("parent_attempt_id")
-    row = (record.order, record.fields, _registry_record_metadata(record))
-    return record.fields, routes, parent, row
+    metadata = _registry_record_metadata(record)
+    if isinstance(metadata, RegistryMetadata):
+        metadata = RegistryMetadata(share_text(metadata._values), metadata._raw_overrides)
+    return record.fields, routes, parent, (record.order, record.fields, metadata)
 
 
 def _pinned_registry_lines(path):
@@ -6200,7 +6202,7 @@ def _observed_legacy_campaign_title(root, campaign, reader):
 def _read_cycle_record(path):
     try:
         with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
+            return share_text(json.load(fh))
     except Exception:
         return None
 
