@@ -764,7 +764,7 @@ def stop(payload: dict, stream) -> int:
     module, watches = None, []
     # The reason is never cut: each part is sized so that every record and
     # watch row it names is whole, and only those are ACKed.
-    from notice_text import text as notice_words
+    from notice_text import headed, text as notice_words
     header = notice_words("notice.header.stop", STOP_HEADER)
     room = MAX_REASON_CHARS - len(header)
     watch_block = ""
@@ -793,7 +793,7 @@ def stop(payload: dict, stream) -> int:
     if watch_block:
         parts.append(watch_block)
     if parts:
-        reason = "\n\n".join([header, *parts])
+        reason = headed(header, "\n\n".join(parts))
         if _emit({"decision": "block", "reason": reason}, stream):
             with contextlib.suppress(Exception):
                 _settle_shown(sid, tid, batches, shown)

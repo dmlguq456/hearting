@@ -17,6 +17,7 @@ ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 
 import codex_queue_delivery  # noqa: E402
+import delivery_first_line  # noqa: E402
 import dispatch_completion_join as join  # noqa: E402
 import dispatch_recipient_receipt as recipient_receipt  # noqa: E402
 import dispatch_session_sweep as sweep  # noqa: E402
@@ -57,9 +58,10 @@ class Catalog(unittest.TestCase):
             "notice.followup.finished_summary": join.RUNTIME_V1_FOLLOWUP_PREFIXES[True],
             "notice.followup.finished": join.RUNTIME_V1_FOLLOWUP_PREFIXES[False],
             "notice.peer.secret_answer": peer._SECRET_ANSWER_NOTE,
+            **{"notice.first." + name: english for name, english in delivery_first_line.WORDS.items()},
             **{"notice.servers." + reason.replace("-", "_"): english for reason, english in peer_servers._WORDS.items()},
         }
-        sources = [HERE / name for name in ("dispatch_session_sweep.py", "dispatch_supervision.py", "dispatch_recipient_receipt.py",
+        sources = [HERE / name for name in ("dispatch_session_sweep.py", "delivery_first_line.py", "notice_text.py", "dispatch_supervision.py", "dispatch_recipient_receipt.py",
                                          "peer-message.py", "peer-steward.py", "peer_servers.py", "peer_request_cmd.py",
                                          "workflow-supervisor.py")]
         sources.append(ROOT / "hooks/dispatch-owner-rewake.py")
@@ -157,7 +159,8 @@ class Delivery(unittest.TestCase):
         for name in ("ko", "en"):
             with language(name):
                 body = codex_queue_delivery.native_batch_unit_body(self.root, "ses-1", records)
-            self.assertEqual(body.startswith("Hearting 알림."), name == "ko")
+            self.assertEqual(body.startswith("Hearting 알림 — "), name == "ko")
+            self.assertEqual(notice_text.under_first_line(body).startswith("Hearting 알림."), name == "ko")
 
     def test_a_finished_owner_line_is_matched_across_languages(self):
         with language("ko"):

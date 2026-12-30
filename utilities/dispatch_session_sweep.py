@@ -20,6 +20,7 @@ this module never scans unrelated session directories and never reads ``jobs.log
 
 from __future__ import annotations
 
+import functools
 import json
 import hashlib
 import os
@@ -1695,16 +1696,26 @@ def _notice_layout(notice_records: list[tuple[Path, dict]], lang: str | None = N
     return {"places": places, "routine": folded, "routine_line": line, "attached": attached}
 
 
-def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider_failure: bool = True,
-                     ignore_answer: bool = False, legacy_refusal_tail: bool = False,
-                     lang: str | None = None) -> str:
+def delivery_context(batches: list[tuple[Path, list[dict]]], *, first_line: bool = True,
+                     lang: str | None = None, **options) -> str:
     """The one text a parent receives for its delivered records, whichever runtime carries it.
 
     ``batches`` pairs each state root with the records claimed there. Gate notices are
     answered, completions are consumed, so they get separate instructions. Headings are in ``lang``
     (default: the declared language); receipt lines are the same bytes in every language.
+    Its first line tells the person what happened (`delivery_first_line`); without ``first_line`` it is
+    the text under that line, as releases before it sent the whole. ``options``: an earlier release's
+    wording, for a reader of sent text (``COMPLETION_MATCH_VARIANTS``).
     """
+    from dispatch_registry_cache import registry_read_scope
+    with registry_read_scope():         # the text and its line read the registry once
+        text = _delivery_text(batches, lang=lang, **options)
+        return _under_its_line(batches, text, lang) if first_line else text
 
+
+def _delivery_text(batches: list[tuple[Path, list[dict]]], *, include_provider_failure: bool = True,
+                   ignore_answer: bool = False, legacy_refusal_tail: bool = False,
+                   lang: str | None = None) -> str:
     lang = lang or notice_text.language()
     gate_lines: list[tuple[str, str]] = []
     notice_records: list[tuple[Path, dict]] = []
@@ -1813,6 +1824,12 @@ def delivery_context(batches: list[tuple[Path, list[dict]]], *, include_provider
     return "\n\n".join(blocks)
 
 
+def _under_its_line(batches, text: str, lang: str | None = None) -> str:
+    """``text`` of these records under the line that says what happened."""
+    import delivery_first_line
+    return notice_text.with_first_line(delivery_first_line.first_line(batches, text, lang), text)
+
+
 def _headline(record: dict) -> str:
     """A run notice's first line (`session_notice.HEADLINE`), as its producer worded it; "" for any other."""
     value = (record.get("receipt") or {}).get("headline")
@@ -1863,8 +1880,8 @@ def moved_delivery_text(root: Path, record: dict, server: str, *, lang: str | No
     where = notice_text.text(
         "notice.moved.where", "This work is on {server}, which this window has left: commands that name it work only "
         "there. Give what is left to fix or to do as new work.", lang, server=server)
-    return "\n".join(filter(None, [_headline(record), head, "- " + line, receipt_marker(record, record[STORAGE_KEY]),
-                                    rest, where]))
+    text = "\n".join(filter(None, [head, "- " + line, receipt_marker(record, record[STORAGE_KEY]), rest, where]))
+    return _under_its_line([(root, [record])], text, lang)
 
 
 def split_carried(batches: list[tuple[Path, list[dict]]], text: str) -> tuple[list, set[int], str]:
@@ -1952,6 +1969,15 @@ def _answered_question_secret(binding) -> bool:
     return _answered_question_info(binding)[0]
 
 
+def answered_line(binding, t) -> str:
+    """The window's line for an answer; a secret question's answer never reaches it."""
+    import human_wait_state as waits
+    if _answered_question_secret(binding):
+        return t("delivery_line.answered", answer=SECRET_ANSWER_LINE)
+    shown, question_head = _answer_line(waits.message_answer_body(binding), t), _answered_question_info(binding)[1]
+    return t("delivery_line.answered", answer=f"{shown} ({question_head})" if question_head else shown)
+
+
 def delivery_holds_secret_answer(batches: list[tuple[Path, list[dict]]]) -> bool:
     """Whether the delivery carries the answer to a question asked as a secret one (or one whose
     secrecy cannot be read: :func:`_answered_question_secret` hides a doubtful one). Its body then
@@ -1978,7 +2004,6 @@ def delivery_display_text(batches: list[tuple[Path, list[dict]]]) -> str | None:
     A run notice that says what happened in one line (`_headline`) shows that line, for every part of it; one its
     run's end overtook shows none."""
     try:
-        import human_wait_state as waits
         import work_intent
         from dispatch_registry_cache import registry_read_scope
         t = work_intent.ui_translator()
@@ -2006,16 +2031,7 @@ def delivery_display_text(batches: list[tuple[Path, list[dict]]]) -> str | None:
                             elif _event(record) not in told:
                                 return None
                             continue
-                        binding = receipt["answer_binding"]
-                        # A secret question's answer never reaches the person's window line.
-                        secret = _answered_question_secret(binding)
-                        shown = (SECRET_ANSWER_LINE if secret
-                                 else _answer_line(waits.message_answer_body(binding), t))
-                        if not secret:
-                            question_head = _answered_question_info(binding)[1]
-                            if question_head:
-                                shown = f"{shown} ({question_head})"
-                        answers.append((ident, t("delivery_line.answered", answer=shown)))
+                        answers.append((ident, answered_line(receipt["answer_binding"], t)))
                         continue
                     lines = [work_intent.completion_line(summary, t)
                              for summary in work_intent.split_completion_summaries(_followup(root, record))]
@@ -2120,7 +2136,7 @@ def overflow_pointer(text: str, root: Path, max_size: int, *, measure=len,
                      keep_last_lines: int = 0) -> str:
     """A text over the inline limit as a head excerpt plus the path of its whole copy.
 
-    The receipt markers stay inline, so the recipient still sees what it is
+    The first line and the receipt markers stay inline, so the recipient still sees what it is
     consuming; the body it cannot see inline is one ``Read`` away instead of
     silently cut by the runtime. Without a writable copy the whole text is
     returned unchanged (the runtime's own spill is then the only fallback).
@@ -2141,9 +2157,10 @@ def overflow_pointer(text: str, root: Path, max_size: int, *, measure=len,
     if keep_last_lines > 0:
         markers.extend(line for line in lines[-keep_last_lines:] if line not in markers)
     tail = f"\n[... {len(text)} characters in all; full text: {path}]\n" + "\n".join(markers)
-    header = notice_text.text("notice.header.overflow", OVERFLOW_HEADER)
+    body = notice_text.under_first_line(text)
+    header = text[:len(text) - len(body)] + notice_text.text("notice.header.overflow", OVERFLOW_HEADER)
     head_budget = max(0, max_size - measure(header + "\n") - measure(tail))
-    head = text[:head_budget]
+    head = body[:head_budget]
     while head and measure(head) > head_budget:
         head = head[:max(0, len(head) - max(1, (measure(head) - head_budget) // 3 + 1))]
     return header + "\n" + head + tail
@@ -2156,13 +2173,22 @@ def fit(batches, render, max_size: int, *, measure=len):
     only what it contains whole is ACKed, and the rest stays pending for the
     next boundary. The first unit is always chosen so a single large receipt
     still moves; :func:`fit_inline` handles that unit for a hard native limit.
+    The first line of a delivery takes no record's room: it goes on where it fits.
     """
     units = _units(batches)
     if not units:
         return "", [], []
+    lined = render is delivery_context
+    if lined:
+        render = functools.partial(delivery_context, first_line=False)
+
+    def finished(text, chosen):
+        shown = _under_its_line(chosen, text) if lined else text
+        return shown if measure(shown) <= max_size or measure(text) > max_size else text
+
     whole = render(_batches(units))
     if measure(whole) <= max_size or len(units) == 1:
-        return whole, _batches(units), []
+        return finished(whole, _batches(units)), _batches(units), []
     best_n, best_text = 1, render(_batches(units[:1]))
     lo, hi = 2, len(units) - 1
     while lo <= hi:
@@ -2172,7 +2198,8 @@ def fit(batches, render, max_size: int, *, measure=len):
             best_n, best_text, lo = mid, text, mid + 1
         else:
             hi = mid - 1
-    return best_text, _batches(units[:best_n]), _batches(units[best_n:])
+    chosen = _batches(units[:best_n])
+    return finished(best_text, chosen), chosen, _batches(units[best_n:])
 
 
 def fit_inline(batches, max_size: int, *, measure=len, render=None):
@@ -2604,12 +2631,14 @@ def _opencode_delivery_expectations(roots: list[Path], recipient_kind: str,
             # with this exact body. Compare whole messages under the existing bindings.
             from dispatch_completion_join import COMPLETION_MATCH_VARIANTS, with_sent_wordings
             # Every variant in every language it may have been sent in is an exact match
-            # candidate. The prior-delivery derivations are built from the English
-            # no-provider-line legacy body: earlier releases sent English only.
+            # candidate, with the text under its first line or, from a release before that line, alone:
+            # the conversation holds the whole either way. The prior-delivery derivations are built from the
+            # English no-provider-line legacy body: earlier releases sent English only.
+            sent = {native_text, notice_text.under_first_line(native_text)}
             exact = (form for language in notice_text.LANGUAGES for options in COMPLETION_MATCH_VARIANTS
-                     for form in with_sent_wordings((delivery_context(batches, lang=language, **options),)))
-            if native_text not in exact and native_text not in _opencode_prior_delivery_bodies(
-                    delivery_context(batches, lang="en", **COMPLETION_MATCH_VARIANTS[1]), selected):
+                     for form in with_sent_wordings((delivery_context(batches, lang=language, first_line=False, **options),)))
+            if not any(form in sent for form in exact) and native_text not in _opencode_prior_delivery_bodies(
+                    delivery_context(batches, lang="en", first_line=False, **COMPLETION_MATCH_VARIANTS[1]), selected):
                 continue
         candidate = _opencode_expected_message(native_text, identities)
         key = (candidate["text"], tuple(candidate["bindings"]))

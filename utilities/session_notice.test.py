@@ -68,7 +68,7 @@ class SessionNoticeTest(unittest.TestCase):
         claimed, _count = sweep.sweep_deliver(self.jobs.parent, "claude-parent-runtime", "sid-1")
         self.assertEqual([record["delivery_id"] for record in claimed], [first["delivery_id"]])
         text = sweep.delivery_context([(self.jobs.parent, claimed)])
-        self.assertTrue(text.startswith(sweep.NOTICE_DELIVERY_HEADER))
+        self.assertTrue(sweep.notice_text.under_first_line(text).startswith(sweep.NOTICE_DELIVERY_HEADER))
         self.assertIn("compute run host-1: finished with exit 0", text)
         self.assertNotIn(sweep.COMPLETION_DELIVERY_HEADER, text)
         self.assertEqual(sweep.ack_delivered(self.jobs.parent, "sid-1", claimed, acked_by="test"), 1)

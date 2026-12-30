@@ -117,6 +117,20 @@ class PromptTimelineTests(unittest.TestCase):
         # kept because the existing classifier calls it the person's; the text is the panel's line
         self.assertEqual([row["text"] for row in rows], [st.prompt_first_line(text)])
 
+    def test_a_question_under_a_pasted_notice_is_told_by_the_question(self):
+        """12-30 15:57: the panel's line of it was the pasted heading, words the person never said."""
+        pasted = {"new": "Hearting 알림 — 「학습」 실행이 5분 만에 잘 끝났습니다.\nHearting 알림. 줄의 required_action이 요구할 때만 움직이세요.",
+                  "earlier": "Hearting 알림. 줄의 required_action이 요구할 때만 움직이세요.\n확인 필요(1건), 먼저 표시:",
+                  "english": "Hearting notice. Act only where a line's required_action asks for it.\nNeeds attention (1), shown first:"}
+        for harness in st.HARNESSES:
+            for number, (name, notice) in enumerate(pasted.items()):
+                for gap in ("\n", "\n\n"):
+                    with self.subTest(harness=harness, name=name, gap=gap):
+                        sid = f"quoted-{harness}-{name}-{len(gap)}"
+                        self.prompt("먼저 한 말", harness, sid, 1000)
+                        row = self.prompt(notice + gap + "이거 무슨 알림이야?", harness, sid, 1010)[-1]
+                        self.assertEqual((row["text"], row["said"]), ("이거 무슨 알림이야?", True))
+
     def test_the_answer_to_an_open_question_is_marked(self):
         open_wait = {"id": "q1", "mode": "message", "lifecycle": "open", "question": "고를까요?"}
         with mock.patch("human_wait_state._read", return_value=open_wait), \

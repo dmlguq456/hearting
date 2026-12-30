@@ -53,7 +53,8 @@ class AnswerRecallQueryTest(unittest.TestCase):
                 signal, envelope = self.f.ask(harness, sid, text=QUESTION, choices=[ANSWER, OTHER])
                 self.assertEqual(self.f.submit(envelope, ANSWER, action="act-" + harness)["state"], "submitted")
                 body, _ref, _recipient = self.f.prepare(signal)
-                self.assertNotIn("OrchardDB", body, "the delivered prompt carries the answer, not the question")
+                self.assertNotIn("OrchardDB", body.split("\n", 1)[1],
+                                 "the delivered prompt carries the answer; only its first line names the question")
                 # Before the receipt is applied (Claude runs the hooks side by side) ...
                 self.assert_question_search(self.decide(harness, sid, body))
                 self.f.consume(signal, body)

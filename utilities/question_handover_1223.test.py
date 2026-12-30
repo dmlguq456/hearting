@@ -110,7 +110,8 @@ class QuestionFollowsTheSeatTest(unittest.TestCase):
         self.assertEqual((len(calls), sorted(self.sent_to())), (1, sorted([holder, *earlier])))
         self.assertIn(CHOICES[0], row["text"])
         asked_there = holder == (signal["harness"], signal["session_id"])
-        self.assertEqual(" ".join(signal["question"].split())[:1200] in row["text"], not asked_there,
+        # (The first line, for the person, names the question by its first words in either.)
+        self.assertEqual(" ".join(signal["question"].split())[:1200] in row["text"].split("\n", 1)[1], not asked_there,
                          "the question comes along only for a session that did not ask it")
         self.assertEqual(self.f.courier(signal, to=holder)[0], [])
         self.f.consume(dict(signal, harness=holder[0]), row["text"], sid=holder[1])

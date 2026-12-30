@@ -299,7 +299,7 @@ class CollectTest(CarrierCase):
                 mock.patch.object(dispatch_session_sweep, "delivery_context", return_value="CTX"), \
                 mock.patch.object(carrier, "native_receiving_turn", return_value=None):
             text, batches = carrier.collect("thread-1", "turn-1", budget_seconds=1.0)
-        self.assertEqual(text, "CTX")
+        self.assertEqual(text.splitlines()[1:], ["CTX"])     # under the line that says what happened
         self.assertEqual(batches, [(self.root, [record])])
 
 

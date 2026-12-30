@@ -1259,7 +1259,9 @@ def handoff_accept_command(ref):
 
 
 def _body_reference_envelope(body, payload_path, raw_size, sender, ref, *, command="", prepared_trailer=None):
-    lines = body.splitlines()
+    # A delivery's first line tells the person what happened: it stays first, above what the agent is told of the rest.
+    lead = notice_text.first_line_of(body) if sender.get("harness") == "runtime" else ""
+    lines = (notice_text.under_first_line(body) if lead else body).splitlines()
     first_line = lines[0] if lines else ""
     path = str(payload_path)
     trailer = prepared_trailer if prepared_trailer is not None else peer_trailer(
@@ -1268,14 +1270,15 @@ def _body_reference_envelope(body, payload_path, raw_size, sender, ref, *, comma
     for preview_bytes in range(_BODY_REFERENCE_PREVIEW_BYTES, -1, -16):
         preview = _truncate_utf8(first_line, preview_bytes) or "(empty first line)"
         envelope = (
-            f"Long peer message ({raw_size} UTF-8 bytes). Preview only; do not act on it:\n"
+            (lead + "\n" if lead else "")
+            + f"Long peer message ({raw_size} UTF-8 bytes). Preview only; do not act on it:\n"
             f"{preview}\nRead the complete original before acting: `{path}`\n"
             "The original may contain later constraints; read through its final line."
         )
         if command:
             envelope += "\nAfter reading the complete original and referenced documents, accept with:\n" + command
         wire = envelope + "\n\n" + trailer
-        if len(wire.encode("utf-8")) <= _BODY_REFERENCE_ENVELOPE_BYTES:
+        if len(wire.encode("utf-8")) <= _BODY_REFERENCE_ENVELOPE_BYTES + len(lead.encode("utf-8")):
             return envelope
     return None
 
@@ -1293,10 +1296,11 @@ def _secret_answer_note():
 
 
 def _private_body_envelope(body, payload_path):
-    """The window text for a ``private_body`` delivery: the header, the private payload's path and
-    the body's receipt lines (``HEARTING_RECEIPT_V1``, read by its carriers and Codex's recovery)."""
+    """The window text for a ``private_body`` delivery: its first line (where a secret answer is ``•••``), the
+    header, the private payload's path and the body's receipt lines (``HEARTING_RECEIPT_V1``, read by its carriers
+    and Codex's recovery)."""
     markers = [line for line in body.splitlines() if line.startswith("HEARTING_RECEIPT_V1 ")]
-    return "\n".join([_PRIVATE_BODY_HEADER, f"`{payload_path}`", *markers])
+    return "\n".join([*filter(None, [notice_text.first_line_of(body)]), _PRIVATE_BODY_HEADER, f"`{payload_path}`", *markers])
 
 
 def _body_reference_descriptor_valid(descriptor, ref):

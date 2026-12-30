@@ -523,32 +523,41 @@ def completion_messages(path: Path, thread_id: str, storage_key: str, *, waiting
 
 
 def native_completion_body(storage_key: str, records: list[dict], receipt: dict,
-                           followup: str) -> str:
-    """Build producer bytes from the canonical receipt and immutable markers."""
+                           followup: str, *, root: Path | None = None, first_line: bool = True) -> str:
+    """Build producer bytes from the canonical receipt and immutable markers, under the line that says what
+    happened (`delivery_first_line`); without ``first_line`` as releases before it sent them."""
     envelope = "AGENT_HARNESS_COMPLETION_V1\n" + json.dumps(
         receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"
-    return "\n".join((envelope + followup, *receipt_markers(storage_key, records)))
+    body = "\n".join((envelope + followup, *receipt_markers(storage_key, records)))
+    if not first_line:
+        return body
+    import delivery_first_line
+    import notice_text
+    root = root or Path(receipt.get("job_registry") or "/").parent
+    return notice_text.with_first_line(delivery_first_line.first_line(_batch_view(root, storage_key, records), body), body)
 
 
-def native_batch_unit_body(root: Path, storage_key: str, records: list[dict], *,
-                           include_provider_failure: bool = True, ignore_answer: bool = False,
-                           legacy_refusal_tail: bool = False, lang: str | None = None) -> str:
-    """Render one producer-identical sibling batch unit."""
+def native_batch_unit_body(root: Path, storage_key: str, records: list[dict], **options) -> str:
+    """Render one producer-identical sibling batch unit; ``options`` as ``delivery_context`` takes them."""
     import dispatch_session_sweep as sweep
-    members = sorted(records, key=lambda record: record["delivery_id"])
-    return sweep.delivery_context([(root, [
-        {**record, "attempts": 0, sweep.STORAGE_KEY: storage_key} for record in members])],
-        include_provider_failure=include_provider_failure, ignore_answer=ignore_answer,
-        legacy_refusal_tail=legacy_refusal_tail, lang=lang)
+    return sweep.delivery_context(_batch_view(root, storage_key, records), **options)
+
+
+def _batch_view(root: Path, storage_key: str, records: list[dict]) -> list:
+    import dispatch_session_sweep as sweep
+    return [(root, [{**record, "attempts": 0, sweep.STORAGE_KEY: storage_key}
+                    for record in sorted(records, key=lambda record: record["delivery_id"])])]
 
 
 def wholly_ours(root: Path, storage_key: str, client_id: object, content: object,
                 receipt: dict | None = None) -> bool:
     """Whether a waiting completion message is, to the letter, one Hearting wrote for the records it carries, in any
-    language or earlier wording. A person can edit an item that waits, so any other text may hold their words.
+    language or earlier wording, its first line included (a release before that line sent the text alone). A person
+    can edit an item that waits, so any other text may hold their words.
     ``receipt``: what an observer of several records put in its own message."""
     import dispatch_pending_delivery as pending
     from dispatch_completion_join import COMPLETION_MATCH_VARIANTS, completion_followup_text, with_sent_wordings
+    import delivery_first_line
     import notice_text
 
     markers = carried_markers(storage_key, client_id, content)
@@ -562,13 +571,17 @@ def wholly_ours(root: Path, storage_key: str, client_id: object, content: object
 
     def body(one, **options):
         if one is None:
-            return native_batch_unit_body(root, storage_key, members, **options)
+            return native_batch_unit_body(root, storage_key, members, first_line=False, **options)
         jobs = str(one.get("job_registry") or Path(root) / "jobs.log")
-        return native_completion_body(storage_key, members, one, completion_followup_text(one, jobs=jobs, **options))
+        return native_completion_body(storage_key, members, one, completion_followup_text(
+            one, jobs=jobs, **options), first_line=False)
 
-    return content[0]["text"] in with_sent_wordings(
-        body(one, lang=lang, **options)
-        for one in receipts for lang in notice_text.languages() for options in COMPLETION_MATCH_VARIANTS)
+    text = content[0]["text"]
+    under = notice_text.under_first_line(text)
+    return (text == under or delivery_first_line.is_its_line(text, _batch_view(root, storage_key, members))) \
+        and under in with_sent_wordings(
+            body(one, lang=lang, **options)
+            for one in receipts for lang in notice_text.languages() for options in COMPLETION_MATCH_VARIANTS)
 
 
 def retire_acked_completion(root: Path, path: Path, thread_id: str, seed: dict | list[dict],

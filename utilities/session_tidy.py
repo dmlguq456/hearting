@@ -3418,8 +3418,29 @@ _PROMPT_PASTE_BLOCK = re.compile(
     r'</pasted_content(?: id="(?P=id)")?>', re.DOTALL)
 
 
-def prompt_first_line(text: str) -> str:
-    """Bound display text after source classification; this never decides its source."""
+def _under_a_quoted_delivery(value: str) -> str:
+    """What the person wrote under the first lines of a Hearting delivery they pasted (12-30: 「이거 무슨 알림이야?」):
+    the last paragraph, or the last line where no blank line parts it. Any other text, a whole delivery too, as it is."""
+    if not value.lstrip().startswith(("Hearting ", "AGENT_HARNESS_")):
+        return value
+    tools = str(Path(__file__).resolve().parents[1] / "tools")
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    from fleet import refresh_title
+    from notice_text import first_line_of
+    quoted = value.strip()
+    if (not (first_line_of(quoted) or quoted.startswith(refresh_title._DELIVERY_HEADS))
+            or refresh_title._DELIVERY_END.search(quoted) or refresh_title._sent_by_hearting(quoted)):
+        return value
+    above, _blank, last = re.sub(r"(?m)^[ \t]+$", "", quoted.replace("\r\n", "\n")).rpartition("\n\n")
+    return last if above else quoted.splitlines()[-1]
+
+
+def prompt_first_line(text: str, *, received: bool = False) -> str:
+    """Bound display text after source classification; this never decides its source.
+
+    A text the person wrote is told by their own words, not by a delivery they quote above them; one ``received``
+    from another session or the runtime by its first line."""
     import work_intent
     value = text if isinstance(text, str) else ""
     # Display uses the whole-paste grammar accepted by peer-message's reader.
@@ -3475,6 +3496,8 @@ def prompt_first_line(text: str) -> str:
         wrapped = _PROMPT_PASTE_BLOCK.fullmatch(value.strip())
         if wrapped:
             value = wrapped.group("body")
+    if not received:
+        value = _under_a_quoted_delivery(value)
     value = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", value)
     line = next((line.strip() for line in value.splitlines() if line.strip()), "")
     line = "".join(char for char in work_intent.redact_secrets(line) if char.isprintable())
@@ -3501,10 +3524,10 @@ def _received_prompt_line(prompt_text: str, origin: dict, read_payload=None) -> 
                     and (payload.get("descriptor") or {}).get("presentation_mode") != "request-body"):
                 # A request's sealed body is not a preview: the display keeps the
                 # one-line notice the conversation received.
-                return prompt_first_line(payload["body"])
+                return prompt_first_line(payload["body"], received=True)
         except (OSError, ValueError, TypeError, ImportError, AttributeError):
             pass
-    return prompt_first_line(prompt_text)
+    return prompt_first_line(prompt_text, received=True)
 
 
 def _prompt_shape(text: str, lines=None) -> tuple:

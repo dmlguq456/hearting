@@ -3080,7 +3080,7 @@ def _complete_gone_retire(store, duty):
                 and (requester := _retire_result_requester(settled, ident)) is not None):
             try:
                 _retain_retire_result(requester, settled, ident.get("name"), handover,
-                                      outcome="target-already-gone", waited=waited)
+                                      outcome="target-already-gone")
             except (OSError, ValueError, KeyError, TypeError):
                 pass  # The completed duty itself remains the record.
         print(f"retired=true reason=target-already-gone agent={ident.get('harness', '-')} "
@@ -3550,8 +3550,35 @@ def _retire_result_requester(duty, identity):
     return requester
 
 
-def _retain_retire_result(requester, duty, retired_name, handover="", *,
-                          outcome="normal-exit", waited=None):
+def _retire_heir_words(duty, requester, handover):
+    """Which window took the closed one's place, in one sentence to the person of ``requester``'s window; "" when none did.
+
+    It is the window that accepted the handoff the close was booked by, else the asking one when it was recorded as
+    the closed session's successor (``_seat_handover``: how many works went over, 0 as well)."""
+    row, ref = None, (duty.get("intent") or {}).get("handoff_ref")
+    with contextlib.suppress(OSError, ValueError):
+        row = peer_message._read_pending(ref) if ref else None
+    if row and (row.get("acceptance") or {}).get("read_and_accepted") is True:
+        heir = peer_message.pending_delivery_recipient(row) or row.get("to") or {}
+    elif str(handover or "").isdigit():
+        heir = requester
+    else:
+        return ""
+    harness, sid = heir.get("harness"), heir.get("session_id")
+    if (harness, sid) == (requester.get("harness"), requester.get("session_id")):
+        return " " + _retire_text("retire.result.taken_here", "This window took over from it.")
+    tag = None
+    with contextlib.suppress(Exception):    # no number read: the name alone
+        tools_dir = str(Path(__file__).resolve().parent.parent / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from fleet.session_tags import assigned_tag
+        tag = assigned_tag(harness, sid)
+    name = (f"[{tag}]" if tag else "") or heir.get("name") or harness
+    return " " + _retire_text("retire.result.taken", "{name} took over from it.", name=name) if name else ""
+
+
+def _retain_retire_result(requester, duty, retired_name, handover="", *, outcome="normal-exit"):
     """Retain the one result message the booked requester will actually receive.
 
     A ledger row alone never enters a resting session's input, so the result
@@ -3559,8 +3586,10 @@ def _retain_retire_result(requester, duty, retired_name, handover="", *,
     deferred pending row addressed to the requester, scheduled on the normal
     message obligation whose runner delivers it into that session. The ref
     key is the retire duty id, so reprocessing the same completion reuses the
-    pending row instead of announcing twice. ``outcome="held"`` reports a booking
-    that stays open on a stale card; it is keyed by that card.
+    pending row instead of announcing twice, however an earlier release worded it.
+    ``outcome="held"`` reports a booking that stays open on a stale card; it is keyed
+    by that card. The text is the person's: what became of the window. The reason, the
+    handover count and the last wait stay on the duty and on the command's own line.
     """
     sid, harness = requester.get("session_id"), requester.get("harness")
     if not peer_message.usable_session_id(sid) or harness not in _PROMPT_HARNESSES:
@@ -3578,30 +3607,25 @@ def _retain_retire_result(requester, duty, retired_name, handover="", *,
                 and (row.get("to") or {}).get("session_id") == sid):
             _schedule_message_obligation(row, "")
             return True
-    tail = f" handover={handover}" if handover else ""
     identity = (duty.get("intent") or {}).get("identity") or {}
     # A window with no name is told by its pane address; "-" only when no pane is known either.
     named = retired_name if retired_name not in (None, "", "-") else identity.get("pane") or "-"
-    body = _retire_text(
-        "notice.retire.result",
-        "[retire] {name} normal-exit{tail} — the retire you booked has completed; "
-        "continue with the successor seat.", name=named, tail=tail)
     receipt = "retire-complete"
-    if outcome != "normal-exit":
-        if outcome == "held":
-            receipt = "retire-held"
-            body = _retire_text(
-                "retire.result.held",
-                "[retire] {name} is still open: it got input after its handoff card "
-                "({waited}), so the retire you booked will not run on that card. Ask it "
-                "for a new handoff, or close its window by hand after reading what it added.",
-                name=named, waited=waited)
-        else:
-            body = _retire_text(
-                "retire.result.gone",
-                "[retire] {name} target-already-gone{tail} — the retire you booked is "
-                "closed: that session had already ended (last wait: {waited}).",
-                name=named, tail=tail, waited=waited or "-")
+    if outcome == "held":
+        receipt = "retire-held"
+        body = _retire_text(
+            "retire.result.held",
+            "The window ‘{name}’ is still open. It got input after its handoff was written, so it "
+            "is not closed on that handoff. Ask it for a new handoff, or read what it added and close "
+            "the window by hand.", name=named)
+    elif outcome == "normal-exit":
+        body = _retire_text("notice.retire.result", "The window ‘{name}’ was closed.", name=named)
+    else:
+        body = _retire_text(
+            "retire.result.gone",
+            "The window ‘{name}’ had already ended, so there was nothing left to close.", name=named)
+    if outcome != "held":
+        body += _retire_heir_words(duty, requester, handover)
     _text, ref = peer_message.prepare_peer_message(
         body, sender, sender, defer=True, refs=[ref_key], receipt=receipt)
     with peer_message.pending_lock(ref):
@@ -3629,8 +3653,7 @@ def _report_held_retire(store, duty_id, identity):
     if requester is None or _handoff_retire_deferral(duty) not in _CARD_STALE_WAITS:
         return
     try:
-        if _retain_retire_result(requester, duty, identity.get("name"),
-                                 outcome="held", waited=reason):
+        if _retain_retire_result(requester, duty, identity.get("name"), outcome="held"):
             store.update(duty_id, expected_phases={"waiting"},
                          observation={**observation, "retire_held_told": card})
     except (OSError, ValueError, KeyError, TypeError):

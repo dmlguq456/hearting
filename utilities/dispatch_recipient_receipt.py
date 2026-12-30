@@ -108,8 +108,8 @@ def receipt_marker_for_identity(delivery_id: str, identity: dict) -> str:
 def _delivery_heads() -> tuple[str, ...]:
     """Openings only Hearting's own delivery text starts with, each with its separator:
     every shipped ``delivery_context`` block header and its overflow pointer, the
-    completion and gate envelopes, and the fixed first words of a needs-attention notice
-    and of a run notice's own first line."""
+    completion and gate envelopes, and the fixed first words of a needs-attention notice.
+    The line that says to the person what happened stands above them (``_under_its_lines``)."""
     import dispatch_session_sweep as sweep
     import dispatch_supervision
     import human_gate_receipt
@@ -123,17 +123,22 @@ def _delivery_heads() -> tuple[str, ...]:
                "AGENT_HARNESS_COMPLETION_V1", human_gate_receipt.NATIVE_HEAD)
     headers += sweep.delivery_header_forms()
     return (tuple(header + "\n" for header in headers)
-            + notice_text.forms("notice.header.supervision_attention", dispatch_supervision.NEEDS_ATTENTION_HEAD)
-            + notice_text.forms("notice.headline.opening", "Hearting notice — ")
-            + notice_text.forms("notice.headline.batch_opening", "Hearting notices — "))
+            + notice_text.forms("notice.header.supervision_attention", dispatch_supervision.NEEDS_ATTENTION_HEAD))
 
 
-def _bound_record(delivery_id: str, digest: str, storage_recipient: str, roots) -> dict | None:
+def _under_its_lines(text: str) -> str:
+    """``text`` from its fixed heading on: less its first line, and the runs' own line a text of several kinds has next."""
+    import notice_text
+    return notice_text.under_first_line(notice_text.under_first_line(text))
+
+
+def _bound_record(delivery_id: str, digest: str, storage_recipient: str, roots) -> tuple[Path, dict] | None:
+    """``(state root, record)`` of the stored delivery a marker names."""
     for root in roots:
         try:
             record = pending.read(Path(root), storage_recipient, delivery_id)
             if record is not None and binding_digest(record, storage_recipient) == digest:
-                return record
+                return Path(root), record
         except (OSError, ValueError, TypeError, pending.PendingDeliveryError):
             continue
     return None
@@ -158,10 +163,11 @@ def bound_delivery_ids(text: str, storage_recipient: str, roots) -> list[str]:
     person can paste it with words of their own, so the prompt as a whole must be what
     Hearting sent: every marker line outside the answers its records carry (a person's words,
     ``without_answer_text``) is complete (the Codex queue recovery's fullmatch), one ends the prompt, each binds to a record stored for this recipient, and the text
-    above the last one opens with a fixed Hearting delivery heading or is exactly a session
+    above the last one opens with a fixed Hearting delivery heading, alone or under the very line
+    Hearting puts above these records' text, or is exactly a session
     notice's native text (rendered from its stored receipt alone; other notices re-render
     from live registry state, so their fixed opening is the comparison). Anything else
-    stays the person's prompt.
+    stays the person's prompt, one that opens with a line like Hearting's included.
     """
     if not isinstance(text, str) or "HEARTING_RECEIPT_V1" not in text or not storage_recipient:
         return []
@@ -180,7 +186,7 @@ def bound_delivery_ids(text: str, storage_recipient: str, roots) -> list[str]:
             if found and found.group(1) not in named:
                 bound = _bound_record(found.group(1), found.group(2), storage_recipient, roots)
                 if bound is not None:
-                    named[found.group(1)] = bound
+                    named[found.group(1)] = bound[1]
         lines = [line for line in without_answer_text(body, named.values()).split("\n")
                  if "HEARTING_RECEIPT_V1" in line]
     matches = [MARKER_LINE_RE.fullmatch(line) for line in lines]
@@ -196,18 +202,22 @@ def bound_delivery_ids(text: str, storage_recipient: str, roots) -> list[str]:
             return []
         records.append(record)
     try:
-        if body.startswith(_delivery_heads()):
-            return ids
+        if _under_its_lines(body).startswith(heads := _delivery_heads()):
+            import delivery_first_line
+            if body.startswith(heads) or delivery_first_line.is_its_line(body, [(root, [one]) for root, one in records]):
+                return ids
     except Exception:  # noqa: BLE001 - no heading to compare is no proof
         pass
-    return ids if len(records) == 1 and above == _sent_notice_text(records[0]) else []
+    return ids if len(records) == 1 and above == _sent_notice_text(records[0][1]) else []
 
 
 def delivered_in(texts, record: dict, storage_recipient: str) -> list[tuple[str, str]]:
     """This record's binding when one of ``texts`` is a Hearting delivery that carries its exact marker line."""
-    marker, heads = receipt_marker(record, storage_recipient), _delivery_heads()
+    marker, heads, own = receipt_marker(record, storage_recipient), _delivery_heads(), _sent_notice_text(record)
     return MARKER_LINE_RE.findall(marker) if any(
-        text.startswith(heads) and marker in text.split("\n") for text in texts) else []
+        marker in text.split("\n") and (text.startswith(heads) or _under_its_lines(text).startswith(heads)
+                                        or own is not None and text.startswith(own + "\n"))
+        for text in texts) else []
 
 
 def without_answer_text(text: str, records) -> str:

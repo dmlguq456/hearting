@@ -245,7 +245,7 @@ class QuestionAnswerLine(unittest.TestCase):
         return signal, calls[0], ref, transfer, self.f.bodies[-1]
 
     def assert_pointer(self, signal, window, ref, body, secret="SECRET-SENTINEL-VALUE"):
-        # The window gets the header, the private copy's path, the receipt lines and the trailer;
+        # The window gets the first line with the answer hidden, the header, the private copy's path, the receipt lines and the trailer;
         # the agent gets the very body the courier rendered through its own harness's context
         # (no file read), and the answer settles.
         self.assertNotIn(secret, window)
@@ -256,8 +256,9 @@ class QuestionAnswerLine(unittest.TestCase):
         self.assertEqual(Path(payload["path"]).stat().st_mode & 0o777, 0o600)
         markers = [line for line in body.splitlines() if line.startswith("HEARTING_RECEIPT_V1 ")]
         self.assertTrue(markers)
+        self.assertRegex(body.splitlines()[0], "^Hearting notices? — .*Answered: •••$")
         self.assertEqual(window, "\n".join([
-            "Hearting delivery holding a private answer: the person's window shows only this pointer. "
+            body.splitlines()[0], "Hearting delivery holding a private answer: the person's window shows only this pointer. "
             "Its full text comes to you as context with this message; the same text is in the file below.",
             "`" + payload["path"] + "`", *markers])
             + "\n\n(runtime-from: runtime [?] Hearting runtime ; ref=" + ref + ")")

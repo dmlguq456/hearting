@@ -554,9 +554,10 @@ class NoticeWatcher:
                         client_message_id=claimed["delivery_id"], message=body, markers=markers,
                         timeout=5.0, allow_add=allow_add, retry_ambiguous=False,
                         require_message_match=True, before_add=before_add,
-                        own_text=lambda waiting: any(codex_queue_delivery._peer_text_input(
-                            waiting, self._native_notice_text(claimed, storage_key, lang)[0])
-                            for lang in notice_text.languages()),
+                        own_text=lambda waiting: any(codex_queue_delivery._peer_text_input(waiting, text)
+                            for lang in notice_text.languages()
+                            for sent in self._native_notice_text(claimed, storage_key, lang)[:1]
+                            for text in (sent, notice_text.under_first_line(sent))),
                     )
                 except codex_queue_delivery.QueueDeliveryError as exc:
                     if (prepared_attempt is not None and not exc.ambiguous
@@ -1212,8 +1213,9 @@ def _batch_units(root: Path, thread_id: str, members: list[dict]) -> list[tuple[
     body = codex_queue_delivery.native_batch_unit_body(root, thread_id, members)
     # The parts' client ids identify the batch across passes, so the split must not follow the
     # declared language: the English size decides, and every other wording must still be sendable.
+    # The first line is left out of it: it goes on where it fits.
     size = {lang: len(codex_queue_delivery.native_batch_unit_body(
-        root, thread_id, members, lang=lang).encode("utf-8")) for lang in notice_text.LANGUAGES}
+        root, thread_id, members, lang=lang, first_line=False).encode("utf-8")) for lang in notice_text.LANGUAGES}
     if len(members) == 1 or (size["en"] <= QUEUE_BODY_LIMIT and max(size.values()) <= 16 * 1024):
         return [(members, body)]
     middle = len(members) // 2
@@ -1645,10 +1647,14 @@ def _native_queue_delivery_once(
                                "native-queue-completion-deferred"),
                     "thread_id": args.thread_id}
         own_ids = [record["delivery_id"] for record in records]
+        from dispatch_registry_cache import registry_read_scope
+
         def new_units(members):
             if set(kept) == set(own_ids) and len(members) == len(kept):
-                return [(client_message_id, members, codex_queue_delivery.native_completion_body(
-                    args.thread_id, records, receipt, completion_followup_text(receipt, jobs=str(args.jobs))))]
+                with registry_read_scope():     # the text and its first line read the registry once
+                    return [(client_message_id, members, codex_queue_delivery.native_completion_body(
+                        args.thread_id, records, receipt, completion_followup_text(receipt, jobs=str(args.jobs)),
+                        root=root))]
             return [(_batch_client_id(args.thread_id, [record["delivery_id"] for record in part]), part, body)
                     for part, body in _batch_units(root, args.thread_id, members)] if members else []
         units = new_units(list(kept.values()))

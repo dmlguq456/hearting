@@ -800,7 +800,9 @@ def _own_line(text: str) -> bool:
     """One typed line with nobody else's words in it.  A Codex record marks no paste, and the others only
     one of four lines or more, so a row of several lines may hold one anywhere and never counts."""
     line = text.strip()
+    from notice_text import first_line_openings
     return (0 < len(line) <= OWN_LINE_MAX and len(line.splitlines()) == 1 and not _OWN_DOUBT.search(line)
+            and not line.startswith((*_rt._DELIVERY_HEADS, *first_line_openings()))   # a line of a delivery, quoted
             and not _quotes(line) and bool(_rt._human_language_text(line)) and not _typed_by_hearting(line))
 
 
