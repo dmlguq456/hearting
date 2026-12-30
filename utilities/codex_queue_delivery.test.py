@@ -1097,6 +1097,19 @@ class NativePeerObservationTest(unittest.TestCase):
         self.assertEqual(QUEUE.received_texts(endpoint, THREAD, "delivery-" + "b" * 64, labelled=True), [])
         self.assertIn("a peer who quotes " + name, QUEUE.received_texts(endpoint, THREAD, name))
 
+    def test_a_message_whose_turn_failed_is_there_and_was_not_answered(self):
+        name = "delivery-" + "a" * 64
+        entries = [self.entry("turn-1", "item-1", 1, "delivery-peer-1", message="once " + name),
+                   self.entry("turn-1", "item-2", 2, "delivery-peer-2", message="again " + name),
+                   self.entry("turn-2", "item-3", 3, "delivery-peer-3", message="again " + name)]
+        _home, endpoint, _state, history, _rollout = native_fixture(self.root, entries=entries, projected_ordinal=10)
+        self.assertEqual(QUEUE.unanswered_texts(endpoint, THREAD, name), [])
+        with sqlite3.connect(history) as db:
+            db.execute("UPDATE thread_turns SET status = 'failed' WHERE turn_id = 'turn-1'")
+        self.assertEqual(QUEUE.unanswered_texts(endpoint, THREAD, name), ["once " + name])
+        self.assertEqual(len(QUEUE.received_texts(endpoint, THREAD, name)), 3)
+        self.assertEqual(QUEUE.unanswered_texts(endpoint.with_name("nothing-here"), THREAD, name), [])
+
     def test_only_a_group_with_nobody_else_in_it_is_the_users_own(self):
         import grp
         import pwd

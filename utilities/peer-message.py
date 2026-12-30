@@ -8340,7 +8340,7 @@ def observe_steward_resume(harness, session_id):
         try:
             context = _steward_process_context()
             same_context = all(marker["session_process"].get(k) == v for k, v in context.items())
-            if same_context and steward_session_end_proof(harness, session_id) != "ended":
+            if same_context and _written_end(marker)[0] != "ended":
                 return
         except OSError:
             pass
@@ -8351,40 +8351,46 @@ def observe_steward_resume(harness, session_id):
         pass
 
 
-def steward_session_end_proof(harness, session_id, *, observation=None):
-    """Ended only from native SessionEnd or an exact, locally fenced process birth."""
-    marker = _steward_marker(harness, session_id) or {}
+def _written_end(marker):
+    """``("ended" | "unknown", process)``: what this marker alone says, by its end receipt or by the exact, locally
+    fenced birth of the process it names."""
     receipt = marker.get("session_end")
     process = receipt.get("process") if isinstance(receipt, dict) else marker.get("session_process")
-
-    def ended_unless_other_holder():
-        # A census can refute exit; it adds nothing when this birth is still live.
-        if harness != "codex":
-            fleet = _fleet_steward()
-            if fleet and fleet.other_session_process_live(harness, session_id, process,
-                                                          observation=observation):
-                return "live"
-        return "ended"
-
     if receipt:
-        return ended_unless_other_holder()
+        return "ended", process
     if (not isinstance(process, dict) or not all(process.get(key) for key in
             ("host", "boot_id", "pid_namespace", "pid", "pid_start"))
             or type(process.get("pid")) is not int or process["pid"] <= 1):
-        return "unknown"
+        return "unknown", process
     try:
         context = _steward_process_context()
         if process.get("host") != context["host"]:
-            return "unknown"
+            return "unknown", process
         if process.get("boot_id") != context["boot_id"]:
-            return ended_unless_other_holder()
+            return "ended", process
         if process.get("pid_namespace") != context["pid_namespace"]:
-            return "unknown"
+            return "unknown", process
         from dispatch_contract import process_identity_disposition
         verdict = process_identity_disposition(int(process["pid"]), str(process["pid_start"]))
-        return ended_unless_other_holder() if verdict == "dead" else "unknown"
+        return ("ended" if verdict == "dead" else "unknown"), process
     except (OSError, KeyError, TypeError, ValueError):
-        return "unknown"
+        return "unknown", process
+
+
+def steward_session_end_proof(harness, session_id, *, observation=None):
+    """Ended only from native SessionEnd or an exact, locally fenced process birth, and only until a window has the
+    session open again: what was written about its last window says nothing of this one."""
+    state, process = _written_end(_steward_marker(harness, session_id) or {})
+    if state != "ended":
+        return state
+    # A census can refute exit; it adds nothing when this birth is still live. Codex's own service holds a
+    # conversation long after its window closed, so there only a window counts.
+    fleet = _fleet_steward()
+    if fleet and (fleet.window_shows(harness, session_id, observation=observation)
+                  or harness != "codex" and fleet.other_session_process_live(harness, session_id, process,
+                                                                            observation=observation)):
+        return "live"
+    return "ended"
 
 
 def release_closed_session(harness, session_id, *, reason, settle_watch=None):

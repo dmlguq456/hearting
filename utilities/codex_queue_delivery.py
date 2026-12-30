@@ -872,12 +872,16 @@ def _observe_peer_message(path, thread_id, client_message_id, *, timeout,
         projection_complete = projected_offset == rollout_size
 
         if naming is not None:
-            items = [json.loads(row["item_json"]) for row in history_db.execute(
-                "SELECT item_json FROM thread_items WHERE thread_id = ? AND item_type = 'userMessage' "
-                "AND json_extract(item_json, '$.clientId') LIKE 'delivery-%' AND instr(item_json, ?) > 0",
+            found = [(json.loads(row["item_json"]), row["status"]) for row in history_db.execute(
+                "SELECT ti.item_json, tt.status FROM thread_items AS ti LEFT JOIN thread_turns AS tt "
+                "ON tt.thread_id = ti.thread_id AND tt.turn_id = ti.turn_id "
+                "WHERE ti.thread_id = ? AND ti.item_type = 'userMessage' "
+                "AND json_extract(ti.item_json, '$.clientId') LIKE 'delivery-%' AND instr(ti.item_json, ?) > 0",
                 (thread_id, naming))]
-            return _PeerObservation("matched", {"items": [
-                item for item in items if _peer_text_input(item.get("content"), item["content"][0].get("text"))]})
+            found = [(item, status) for item, status in found
+                     if _peer_text_input(item.get("content"), item["content"][0].get("text"))]
+            return _PeerObservation("matched", {"items": [item for item, _status in found],
+                                                "failed": [item for item, status in found if status == "failed"]})
         rows = history_db.execute(
             "SELECT ti.turn_id, ti.item_id, ti.item_type, ti.item_json, "
             "tt.turn_id AS confirmed_turn_id, tt.status AS confirmed_turn_status "
@@ -947,6 +951,14 @@ def received_texts(path: Path, thread_id: str, delivery_id: str, *, labelled: bo
     observed = _observe_peer_message(path, thread_id, delivery_id if labelled else None, timeout=1.0,
                                      naming=None if labelled else delivery_id)
     return [item["content"][0]["text"] for item in (observed.turn or {}).get("items", ())]
+
+
+def unanswered_texts(path: Path, thread_id: str, delivery_id: str) -> list[str]:
+    """Those of :func:`received_texts` whose turn ended ``failed``, as at the usage limit, in every copy."""
+    seen = _observe_peer_message(path, thread_id, None, timeout=1.0, naming=delivery_id).turn or {}
+    kept = [item for item in seen.get("items", ()) if item not in seen["failed"]]
+    texts = {item["content"][0]["text"] for item in kept}
+    return [text for item in seen.get("failed", ()) if (text := item["content"][0]["text"]) not in texts]
 
 
 def _start_interrupted_owned_item(

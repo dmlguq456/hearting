@@ -1797,6 +1797,9 @@ class _StubObservation:
     def opencode(self):
         return self._opencode
 
+    def window(self, _harness, _session_id):
+        return False
+
 
 class StewardCheckProcessProofTest(CheckBase):
     """The real ``_session_liveness`` seam: an ended Codex/OpenCode holder retires its duty."""

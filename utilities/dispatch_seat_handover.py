@@ -2928,7 +2928,28 @@ def _run_end_recipient(record: dict, kept: tuple, holder: tuple, jobs, *, attemp
     return (harness, sid) if sid else holder
 
 
-def supervised_end(record: dict, taker: tuple) -> dict:
+def notice_sessions(record: dict, storage: str, kept: str, taker: tuple, jobs, *, read_context=None) -> set:
+    """Every ``(harness, session id)`` a notice kept for session ``storage`` of ``kept`` may have reached before
+    ``taker``, whose it is now: that session, each that had the job whose run it tells of, those their seats went on
+    to, and the one a supervisor takes it for."""
+    import session_notice
+    from dispatch_completion_join import JoinContractError, current_attempt_row
+    found = {(kept, storage)}
+    jobs, lineage = session_notice.pending_lineage(record, kept, storage, jobs)
+    if lineage["kind"] == "attempt-parent":
+        try:
+            row = current_attempt_row(Path(jobs), lineage["attempt_id"])
+        except JoinContractError:
+            row = None
+        found |= job_sessions(row.metadata, jobs, read_context=read_context) if row is not None else set()
+    for one in [pair for pair in found if all(pair)]:
+        found |= set(seat_way(one[1], one[0], read_context=read_context) or ())
+    if taken := supervised_end(record, taker, read_context=read_context):
+        found.add(tuple(taken[SUPERVISED_KEY].split(":", 1)))
+    return {pair for pair in found if all(pair)} - {tuple(taker)}
+
+
+def supervised_end(record: dict, taker: tuple, *, read_context=None) -> dict:
     """:func:`supervised_from` for a run's end notice, which names no job: whose it is, is read from its own stored
     lineage, and ``taker`` got it as a supervisor's when it is neither that session nor one the seat went on to."""
     receipt = record.get("receipt") if isinstance(record.get("receipt"), dict) else {}
@@ -2941,8 +2962,8 @@ def supervised_end(record: dict, taker: tuple) -> dict:
                                  if str(value).startswith(prefix))[len(prefix):])
         lineage = stored.get("binding", stored)
         kept = (lineage["harness"], lineage["session_id"])
-        way = seat_way(kept[1], kept[0])
-        holder = _notice_recipient_binding(lineage, stored.get("jobs"), kept[0])
+        way = seat_way(kept[1], kept[0], read_context=read_context)
+        holder = _notice_recipient_binding(lineage, stored.get("jobs"), kept[0], read_context=read_context)
         if way is None or holder is None or tuple(taker) in way or tuple(taker) == holder:
             return {}
     except (ImportError, OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, StopIteration):
@@ -4037,10 +4058,10 @@ def holder_environment(meta, jobs, environ=None) -> dict:
     return child_env(holder.harness, holder.session_id, env)
 
 
-def job_sessions(meta: dict, jobs) -> set:
+def job_sessions(meta: dict, jobs, *, read_context=None) -> set:
     """Every ``(harness, session)`` this job's results may have reached: the registered parent, each session a row
     moved it from or to, and what a ``/clear`` made of them."""
-    graph, key = _pass_lineage_graph(), (_jobs_key(jobs), *route_identity(meta))
+    graph, key = _pass_lineage_graph(read_context), (_jobs_key(jobs), *route_identity(meta))
     held = {(_registered_parent_harness(meta), str(meta.get("parent_sid") or ""))}
     for row in (row for rows in graph.ledger_rows.values() for row in rows):
         if key in map(_lineage_identity_key, row.get("bindings") or ()):

@@ -1146,6 +1146,16 @@ def _registry_record(harness, session_id, observation=None):
     return None
 
 
+def _utility(name):
+    """A module of ``utilities/``, which this package does not have on its path by itself."""
+    import importlib
+    import sys
+    utilities = str(_utilities_dir())
+    if utilities not in sys.path:
+        sys.path.insert(0, utilities)
+    return importlib.import_module(name)
+
+
 class _EndObservation:
     """One pass's reading of the live Claude/Codex/OpenCode session holders, taken lazily
     and at most once per harness, so a pass whose holders all have herdr rows reads no
@@ -1163,14 +1173,7 @@ class _EndObservation:
         return self._seen[harness]
 
     def claude(self):
-        def read():
-            import sys
-            utilities = str(_utilities_dir())
-            if utilities not in sys.path:
-                sys.path.insert(0, utilities)
-            import recipient_lifetime
-            return recipient_lifetime.RecipientCensus()
-        return self._once("claude", read)
+        return self._once("claude", lambda: _utility("recipient_lifetime").RecipientCensus())
 
     def codex(self):
         from . import codex
@@ -1201,6 +1204,45 @@ class _EndObservation:
             import recipient_lifetime
             return recipient_lifetime.conversation_absent(harness, session_id)
         return self._once(("gone", harness, session_id), read) is True
+
+    def windows(self, harness):
+        """``{native pid: sid}``: the conversation each open Hearting window of this harness shows now."""
+        def read():
+            return {row["native_pid"]: row["sid"] for row in _utility("session_shell").bindings(harness=harness)
+                    if row["sid"] != "-"}       # "-": it shows none yet
+        return self._once(("windows", harness), read) or {}
+
+    def window(self, harness, session_id):
+        """Whether an open window shows this conversation now.
+
+        A Hearting window says itself which one it shows, for every harness; a Claude window whose conversation went
+        on under another id still names the old one, which the Claude census tells. A Codex TUI in no such window is
+        named by the app-server for each thread it opened (``codex.process_for_thread``), so the one its ``/new`` left
+        counts no more once a confirmed replacement of it is there too."""
+        def read():
+            windows = self.windows(harness)
+            if session_id in windows.values():
+                census = self.claude() if harness == "claude" else None
+                return census is None or census.state("claude", session_id) != "ended"
+            if harness != "codex":
+                return False
+            from . import codex
+            owner = codex.process_for_thread(session_id)
+            if owner is None:
+                return session_id in (self.codex() or {}).get("open", ()) and session_id in self.codex_tuis()
+            if owner[0] in windows:             # that window shows another one
+                return False
+            replaced_by, state = _utility("dispatch_seat_handover").chain_end(harness, session_id)
+            return state != "successor" or codex.process_for_thread(replaced_by) != owner
+        return self._once(("window", harness, session_id), read) is True
+
+    def codex_tuis(self):
+        """The conversations Codex TUIs without an app-server hold open themselves."""
+        def read():
+            from . import codex, procscan
+            return {sid for pid in procscan._visible_pids() or () if codex._live_tui_start(pid)
+                    for sid in codex.threads_of_process(pid, None)}
+        return self._once("codex-tuis", read) or set()
 
     def registry(self, harness):
         def read():
@@ -1265,6 +1307,14 @@ def _process_proof(harness, session_id, observation):
     except Exception:
         pass
     return "unknown"
+
+
+def window_shows(harness, session_id, *, observation=None):
+    """Whether an open window shows this conversation now, whatever was written about it before.
+
+    A window Hearting does not run is its process's, for Claude and OpenCode: ``other_session_process_live`` and
+    ``_process_proof`` read that one."""
+    return (end_observation() if observation is None else observation).window(harness, session_id)
 
 
 def other_session_process_live(harness, session_id, ended_process, *, observation=None):
@@ -1338,14 +1388,15 @@ def other_session_process_live(harness, session_id, ended_process, *, observatio
 
 
 def session_liveness(harness, session_id, *, agents=None, observation=None):
-    """``"live"`` | ``"ended"`` | ``"unknown"``. Only proof of exit says ``ended``:
-    a herdr row means live; Claude, Codex and OpenCode then answer from the processes that
-    hold the session (``_process_proof``); otherwise the registry record's process is checked
-    (dead pid, recycled pid, or an ``exited`` status). Anything unobserved is
-    ``unknown``; the per-repository count takes only ``live``."""
+    """``"live"`` | ``"ended"`` | ``"unknown"``. Only proof of exit says ``ended``, and never of a
+    session an open window shows (``window_shows``): a herdr row means live; Claude, Codex and
+    OpenCode then answer from the processes that hold the session (``_process_proof``); otherwise
+    the registry record's process is checked (dead pid, recycled pid, or an ``exited`` status).
+    Anything unobserved is ``unknown``; the per-repository count takes only ``live``."""
     harness = str(harness or "").lower()
     if not session_id:
         return "unknown"
+    observation = end_observation() if observation is None else observation
     mod = _peer_message_module()
     end_proof = getattr(mod, "steward_session_end_proof", None)
     if end_proof is not None:
@@ -1364,12 +1415,11 @@ def session_liveness(harness, session_id, *, agents=None, observation=None):
                 and identity.get("value") == session_id):
             return "live"
     if harness in ("claude", "codex", "opencode"):
-        observation = end_observation() if observation is None else observation
         proof = _process_proof(harness, session_id, observation)
         if proof == "live":
             return "live"
         if proof == "ended" and _registry_record(harness, session_id, observation) is None:
-            return "ended"
+            return "live" if window_shows(harness, session_id, observation=observation) else "ended"
     try:
         record = _registry_record(harness, session_id, observation)
         if record is None:
@@ -1377,13 +1427,12 @@ def session_liveness(harness, session_id, *, agents=None, observation=None):
         pid = record.get("pid")
         if isinstance(pid, bool) or not isinstance(pid, int):
             return "unknown"
-        if record.get("status") == "exited":
-            return "ended"
         from . import liveness
         alive, match = liveness._proc_evidence(pid, record.get("procStart"))
     except Exception:
         return "unknown"
-    return "ended" if (not alive or match is False) else "live"
+    ended = record.get("status") == "exited" or not alive or match is False
+    return "live" if not ended or window_shows(harness, session_id, observation=observation) else "ended"
 
 
 def repository_for_session(harness, session_id, *, sessions=None, _cwds_by_session=None):

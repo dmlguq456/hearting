@@ -1583,16 +1583,16 @@ class Native:
             return {"deleted": len(kept) < len(waiting)}
         return {"data": []}
 
-    def codex_reads(self, sid, *, hook=False):
+    def codex_reads(self, sid, *, hook=False, status="inProgress"):
         """The thread goes idle and takes what its queue holds, each into its history. ``hook``: the prompt hook runs
-        for that turn, as it does in Codex; without it, nothing has acknowledged the item yet."""
+        for that turn, as it does in Codex; without it, nothing has acknowledged the item yet. ``status``: the turn's."""
         items = self.queue.pop(sid, [])
         for item in items:
             self.turns += 1
             message = {"type": "userMessage", "clientId": item["clientUserMessageId"],
                        "content": [{"type": "text", "text": item["input"][0]["text"], "text_elements": []}]}
             with sqlite3.connect(self.history) as db:
-                db.execute("INSERT INTO thread_turns VALUES (?, ?, 'inProgress')", (sid, "turn-%d" % self.turns))
+                db.execute("INSERT INTO thread_turns VALUES (?, ?, ?)", (sid, "turn-%d" % self.turns, status))
                 db.execute("INSERT INTO thread_items VALUES (?, ?, ?, ?, 'userMessage', ?)",
                            (sid, "turn-%d" % self.turns, "item-%d" % self.turns, json.dumps(message), self.turns))
         if items and hook:
