@@ -10192,13 +10192,22 @@ def _sync_filing(exchange, replica):
         readable=lambda data: structure.filing_version(data) <= structure.FILING_VERSION)
 
 
-def _sync_recovery(exchange, replica):
-    """Exchange the Herdr recovery records' own file (D-120); no operation is involved."""
+def _sync_recovery(replica):
+    """Exchange the Herdr recovery records' own file (D-120). None when this store uses no remote.
+
+    It carries no operation, so nothing about the operations is asked: not their readiness, fences or last
+    confirmed state, and nothing is folded. The stated intent to use a remote and its address decide."""
     try:
+        if not sync_v2.remote_policy(_sync_environment()).get("enabled"):
+            return None
+        root, remote, ref, dump_repo = _sync_exchange_config()
+        if not remote:
+            return None
         import recovery_slot
 
         return _sync_side(
-            exchange, replica, "recovery", max_bytes=recovery_slot.MAX_BYTES, error=recovery_slot.SlotError,
+            _exchange_client(root, remote, ref, dump_repo), replica, "recovery",
+            max_bytes=recovery_slot.MAX_BYTES, error=recovery_slot.SlotError,
             tips=recovery_slot.tips, receive=recovery_slot.receive, forget=recovery_slot.forget,
             snapshot=recovery_slot.own_data,
             readable=lambda data: recovery_slot.version(data) <= recovery_slot.VERSION, sent=recovery_slot.sent)
@@ -10206,13 +10215,13 @@ def _sync_recovery(exchange, replica):
         return "failed"
 
 
-def _exchange_client(root, remote, ref, dump_repo):
+def _exchange_client(root, remote, ref, dump_repo, guard_tip=None):
     return git_exchange_v2.GitExchange(
         root,
         remote,
         ref=ref,
         forbidden_roots=(*_synchronized_project_roots(), dump_repo),
-        guard_tip=_persistent_remote_guard(ref),
+        guard_tip=guard_tip,
     )
 
 
@@ -10243,6 +10252,12 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
     identity_con = get_con()
     try:
         replica = _exchange_replica(identity_con)
+    finally:
+        identity_con.close()
+    # Ahead of everything else: neither a failed local step nor a blocked operation exchange keeps it back.
+    recovery = _sync_recovery(replica)
+    identity_con = get_con()
+    try:
         early_policy = sync_v2.remote_policy(_sync_environment(), connection=identity_con)
     finally:
         identity_con.close()
@@ -10275,6 +10290,9 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
         "remote-push": "pending",
         "remote-confirm": "pending",
     }
+    operation_phases = tuple(name for name in phases if name.startswith("remote-"))
+    if recovery is not None:
+        phases["remote-recovery"] = recovery     # its own outcome: no state of the operations changes it
 
     def expire_working():
         if phases["lifecycle"] != "not-reached":
@@ -10333,27 +10351,24 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
               "warning": policy.get("warning"), "migration_count": n,
               "transport": "v2", "dump_push": False, "phases": phases,
               "repository_rekeys": _repository_rekey_status(repair_outcomes)}
-    if any(outcome == "failed" for outcome in phases.values()):
+    if any(outcome == "failed" for name, outcome in phases.items() if name != "remote-recovery"):
         return local_phase_failed(status)
     if not policy["enabled"] and policy.get("reason"):
-        for phase in phases:
-            if phase.startswith("remote-"):
-                phases[phase] = "blocked"
+        for phase in operation_phases:
+            phases[phase] = "blocked"
         status.update(common, status="hard-failure", reason=policy["reason"],
                       exit_code=2)
         return _emit_sync(status, json_output)
     if not policy["enabled"]:
-        for phase in phases:
-            if phase.startswith("remote-"):
-                phases[phase] = "disabled"
+        for phase in operation_phases:
+            phases[phase] = "disabled"
         status.update(common)
         if int(status.get("exit_code", 0)) == 0:
             status.update(status="local-only", reason=None, exit_code=0)
         return _emit_sync(status, json_output)
     if not policy["allowed"]:
-        for phase in phases:
-            if phase.startswith("remote-"):
-                phases[phase] = "blocked"
+        for phase in operation_phases:
+            phases[phase] = "blocked"
         status.update(common)
         return _emit_sync(status, json_output)
 
@@ -10363,9 +10378,7 @@ def _sync_locked(json_output=False, routine=False, apply_expiry=False,
         return _emit_sync({**common, "status": "hard-failure", "exit_code": 2,
                            "reason": "remote-url-unavailable"}, json_output)
     try:
-        exchange = _exchange_client(root, remote, ref, dump_repo)
-        # Ahead of the operations, so that nothing that happens to them keeps the recovery records back.
-        phases["remote-recovery"] = _sync_recovery(exchange, replica)
+        exchange = _exchange_client(root, remote, ref, dump_repo, guard_tip=_persistent_remote_guard(ref))
 
         def pending_operations():
             con = get_con()
@@ -11035,13 +11048,9 @@ def _exchange_run_recovery():
             con = get_con()
             try:
                 replica = _exchange_replica(con)
-                allowed = sync_v2.remote_policy(_sync_environment(), connection=con).get("allowed")
             finally:
                 con.close()
-            root, remote, ref, dump_repo = _sync_exchange_config()
-            if not (allowed and remote):
-                return False
-            return _sync_recovery(_exchange_client(root, remote, ref, dump_repo), replica) == "ok"
+            return _sync_recovery(replica) == "ok"
     except _SyncLockBusy:
         return None
     except Exception:

@@ -52,14 +52,10 @@ def _record(rules, body) -> dict:
         raise SlotError(getattr(exc, "code", "record-malformed")) from exc
 
 
-def _order(entry) -> tuple[str, str]:
-    """How new an entry ``(boot, body, record)`` is: when it was captured, then its generation."""
-    return entry[2]["captured_at"], entry[2]["generation"]
-
-
-def _ahead(captured_at: str) -> bool:
-    """Dated ahead of this clock: taken while a clock was wrong, so the date does not say it is newer."""
-    return captured_at > _now()
+def _order(record: dict, now: str | None = None) -> tuple[bool, str, str]:
+    """How new a record is. One dated ahead of the clock was taken while a clock was wrong, so it is older than
+    any that is not; then the later capture, then the later generation."""
+    return record["captured_at"] <= (now or _now()), record["captured_at"], record["generation"]
 
 
 def version(data: bytes) -> int:
@@ -126,10 +122,10 @@ def _own_sources(data) -> dict:
 
 
 def write(con, body: str, boot: str) -> str:
-    """Put this device's current record. ``written`` | ``unchanged`` | ``stale`` (older than the one held, unless
-    that one is dated ahead of the clock).
+    """Put this device's current record. ``written`` | ``unchanged`` | ``stale`` (older than the one held).
 
-    A record of another boot keeps the held one as that boot's last; with either boot unknown nothing is kept."""
+    A record of another boot keeps the held one as that boot's last; an unknown boot (``""``) is a mark like any
+    other."""
     record = _record(_rules(), body)
     boot = boot if _BOOT.fullmatch(boot or "") else ""
     entry, source = (boot, body, record), record["source"]
@@ -142,14 +138,16 @@ def write(con, body: str, boot: str) -> str:
         if held:
             if held[0][:2] == entry[:2]:
                 return "unchanged"
-            if _order(entry) < _order(held[0]) and not _ahead(held[0][2]["captured_at"]):
+            now = max(_now(), record["captured_at"])          # what is being written is from now
+            if _order(record, now) < _order(held[0][2], now):
                 return "stale"
         earlier = held[1:]
-        if held and boot and held[0][0] and held[0][0] != boot:
+        if held and held[0][0] != boot:
             earlier = [held[0], *earlier]
         sources[source] = [entry, *[old for old in earlier if old[0] != boot][:EARLIER]]
         while len(sources) > MAX_SOURCES:
-            del sources[min((name for name in sources if name != source), key=lambda name: _order(sources[name][0]))]
+            del sources[min((name for name in sources if name != source),
+                            key=lambda name: _order(sources[name][0][2]))]
         data = dump(sources)
         if len(data) > MAX_BYTES:
             raise SlotError("recovery file exceeds the byte limit")
@@ -220,24 +218,23 @@ def view(con) -> dict:
             earlier.extend(entries[1:])
     out = {}
     for source, (currents, earlier) in found.items():
-        currents.sort(key=lambda item: (_order(item[0]), item[1]), reverse=True)
+        currents.sort(key=lambda item: (_order(item[0][2]), item[1]), reverse=True)
         (entry, _own, exchange, changed_at), boot = currents[0], currents[0][0][0]
         # Another device's (an earlier store's) current record of another boot is an earlier one too.
-        others = [item[0] for item in currents[1:] if boot and item[0][0] not in ("", boot)]
+        others = [item[0] for item in currents[1:] if item[0][0] != boot]
         kept, boots = [], {boot}
-        for old in sorted(earlier + others, key=_order, reverse=True):
+        for old in sorted(earlier + others, key=lambda item: _order(item[2]), reverse=True):
             if old[0] not in boots and len(kept) < EARLIER:
                 kept.append(old)
                 boots.add(old[0])
-        out[source] = {"body": entry[1], "order": _order(entry), "earlier": [old[1] for old in kept],
+        out[source] = {"body": entry[1], "order": _order(entry[2]), "earlier": [old[1] for old in kept],
                        "exchange": exchange, "updated": changed_at}
     return out
 
 
 def merge_rows(con, rows: list[dict]) -> list[dict]:
-    """``rows`` of the memory records (`recovery-records`) with this place read along: per source the newer one by
-    ``captured_at``. One record in each place is the ordinary mixed-release state, never two records. A memory
-    record dated ahead of this clock does not outrank the place's record."""
+    """``rows`` of the memory records (`recovery-records`) with this place read along: per source the newer one
+    (``_order``). One record in each place is the ordinary mixed-release state, never two records."""
     held = view(con)
     if not held:
         return rows
@@ -248,11 +245,11 @@ def merge_rows(con, rows: list[dict]) -> list[dict]:
         except SlotError:
             continue          # stays listed, so the reader reports it
         if row["source"] == f"herdr-recovery:{record['source'].replace('/', ':')}":
-            known.setdefault(record["source"], []).append((index, (record["captured_at"], record["generation"])))
+            known.setdefault(record["source"], []).append((index, _order(record)))
     dropped, added = set(), []
     for source, entry in sorted(held.items()):
         older = known.get(source, [])
-        if any(order > entry["order"] and not _ahead(order[0]) for _index, order in older):
+        if any(order > entry["order"] for _index, order in older):
             for index, _order_ in older:      # an earlier release wrote later than this place holds
                 rows[index]["earlier"] = entry["earlier"]
             continue

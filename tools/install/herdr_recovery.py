@@ -1508,6 +1508,15 @@ def fetch_remote(env, mem_cli=None, timeout=FETCH_TIMEOUT_SECONDS) -> dict:
     if not isinstance(data, dict):
         return {"status": "fetch-failed", "reason": f"sync-output-unreadable (exit {done.returncode})", **fallback}
     status, code, reason = data.get("status"), data.get("exit_code"), data.get("reason")
+    place = data["phases"].get("remote-recovery") if isinstance(data.get("phases"), dict) else None
+    if place:
+        # The recovery files travel on their own, so they answer for themselves; what happened to the memory
+        # operations is a warning beside it.
+        result = {"status": "fetched", "sync_status": status} if place == "ok" else \
+            {"status": "fetch-failed", "reason": "recovery-exchange-failed", **fallback}
+        if status not in ("remote-confirmed", "folded"):
+            result["warning"] = str(reason or status)[:120]
+        return result
     if status in ("remote-confirmed", "folded") and code == 0:
         return {"status": "fetched", "sync_status": status}
     if status == "fetched":
@@ -2629,4 +2638,6 @@ def _remote_line(remote: dict) -> str:
 def _fetch_line(fetch: dict | None) -> str:
     fetch = fetch or {"status": "fetch-skipped"}
     extra = f" ({fetch['reason']}; using local state)" if fetch.get("fallback") else ""
+    if fetch.get("warning"):
+        extra += f" (memory sync: {fetch['warning']})"
     return fetch["status"] + extra

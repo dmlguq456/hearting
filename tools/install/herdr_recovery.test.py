@@ -2127,7 +2127,8 @@ class RecoveryPlaceTests(ExchangeFixture):
 
     def setUp(self):
         super().setUp()
-        self.t0 = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+        # Ticks name their own times: all past, unless a test means a date ahead of the clock.
+        self.t0 = dt.datetime.now(dt.timezone.utc).replace(microsecond=0) - dt.timedelta(hours=2)
 
     tick = CadenceTests.tick
     edit = CadenceTests.edit
@@ -2230,7 +2231,7 @@ class RecoveryPlaceTests(ExchangeFixture):
         self.assertEqual((offline["fetch"]["status"], {p["native_id"]: p["payload"] for p in offline["panes"]}),
                          ("fetch-failed", ready))
 
-    def test_three_earlier_boots_are_kept_and_an_unknown_boot_adds_none(self):
+    def test_three_earlier_boots_are_kept_and_an_unknown_boot_counts_as_one(self):
         self.without_opencode()
         kept = lambda: [json.loads(body)["state"]["workspaces"][0]["custom_name"]  # noqa: E731
                         for body in json.loads(self.mem("a", "recovery-records").stdout)["records"][0].get("earlier", [])]
@@ -2242,11 +2243,28 @@ class RecoveryPlaceTests(ExchangeFixture):
         with self.boot(""):
             self.bare("unknown")
             self.tick(600)
-        self.assertEqual(kept(), ["b4", "b3", "b2"])
+            self.assertEqual(kept(), ["b5", "b4", "b3"])
+            self.bare("unknown again")
+            self.tick(630)
+        self.assertEqual(kept(), ["b5", "b4", "b3"])          # one record a mark, the unknown one included
         with self.boot("b6"):
             self.bare("b6")
             self.tick(660)
-        self.assertEqual(kept(), ["b4", "b3", "b2"])          # what an unknown boot held is not a boot's last record
+        self.assertEqual(kept(), ["unknown again", "b5", "b4"])
+
+    def test_a_save_of_unknown_boot_does_not_cost_the_record_before_it(self):
+        self.without_opencode()
+        with self.boot("boot-a"):
+            first = self.tick(0)
+        for boot, at in (("", 60), ("boot-b", 120)):
+            with self.boot(boot):
+                self.bare(boot or "unknown")
+                self.tick(at)
+        self.sync("a", "b")
+        self.assertEqual([old["agent_panes"] for old in self.listed()["earlier"]], [0, 3])
+        old = rec.restore(into=self.host_b["base"] / "r0", record="host-a/default", generation=first["generation"],
+                          env=self.reader())
+        self.assertEqual(old["layout"]["agent_panes"], 3)
 
     def test_the_newer_of_the_two_places_is_given_and_one_in_each_is_no_conflict(self):
         self.without_opencode()
@@ -2414,6 +2432,154 @@ class RecoveryPlaceTests(ExchangeFixture):
             ratio("beside an old one")
             self.assertEqual(self.tick(120)["record"]["status"], "published")
         now_is_listed(120)
+
+    COUNT_FOLDS = """
+import protocol_v2
+calls = []
+def counted(name, real):
+    def count(*args, **kwargs):
+        calls.append(name)
+        return real(*args, **kwargs)
+    setattr(protocol_v2, name, count)
+for name in ("fold_operations", "fold_once"):
+    if hasattr(protocol_v2, name):
+        counted(name, getattr(protocol_v2, name))
+mem.put_recovery_record(%r, "boot-a")
+mem._exchange_after_command()
+print(__import__("json").dumps({"calls": calls}))
+"""
+
+    def on_remote(self, generation):
+        return any(generation in self.git(self.remote, "show", f"{ref}:recovery.json")
+                   for ref in self.git(self.remote, "for-each-ref", "--format=%(refname)", self.REF).split())
+
+    def test_a_pass_for_this_place_alone_folds_nothing_at_all(self):
+        doc, digest = self.generation()
+        self.mem("a", "add", "durable", "lesson", "an ordinary record for the store to hold", "--headline", "held")
+        self.sync("a")                                    # just received: the write below goes alone
+        self.assertEqual(self.inline("a", self.COUNT_FOLDS % self.body(doc, digest)), {"calls": []})
+        self.assertTrue(self.on_remote(doc["generation"]))
+
+    def just_tried(self, name):
+        """As if this store asked the remote a moment ago: a recovery write now goes alone."""
+        path = self.root / f"store-{name}" / ".exchange-state.json"
+        state = json.loads(path.read_text()) if path.exists() else {}
+        state["last_receive_attempt"] = time.time()
+        path.write_text(json.dumps(state))
+
+    def publish_as(self, name, doc, digest, endpoint, captured=None):
+        """A record of this generation under another source, written into store ``name`` and not yet sent."""
+        made = {**doc, "source": {**doc["source"], "endpoint": endpoint}, "captured_at": captured or rec._iso(rec._now())}
+        body = rec.build_record(made, digest, f"host-a/{endpoint}/{doc['generation']}").decode()
+        self.mem(name, "recovery-records", "--put", body, "--boot", "boot-a")
+        return made["captured_at"]
+
+    def received(self, name):
+        records = [json.loads(row["body"]) for row in json.loads(self.mem(name, "recovery-records").stdout)["records"]]
+        return {record["source"]: record["captured_at"] for record in records}
+
+    def sent(self, source, captured):
+        self.sync("a")                                    # the healthy store receives it
+        return self.received("a").get(source) == captured
+
+    def blocked_stores(self):
+        """``b``: records that no operation states. ``c``: never fenced."""
+        self.mem("b", "add", "durable", "lesson", "captured operation state", "--headline", "captured")
+        con = sqlite3.connect(self.root / "store-b" / "memory.db")
+        try:
+            con.execute("UPDATE records SET body='uncaptured old-writer mutation'")
+            con.commit()
+        finally:
+            con.close()
+        self.mem("c", "index", "--rebuild")
+        return {"b": "semantic-state-without-v2-objects", "c": "fresh-or-sealed-seed-required"}
+
+    def status_of(self, name):
+        done = self.mem(name, "sync", "--json", remote=True, ok=False)
+        return json.loads(done.stdout.splitlines()[-1])
+
+    def test_blocked_operations_do_not_hold_this_place_back(self):
+        doc, digest = self.generation()
+        self.publish_as("a", doc, digest, "other")
+        self.mem("a", "add", "durable", "lesson", "an operation the healthy store sends", "--headline", "sent")
+        self.sync("a")
+        ops = lambda: self.git(self.remote, "rev-parse", "refs/heads/memory-v2").strip()  # noqa: E731
+        for name, reason in self.blocked_stores().items():
+            with self.subTest(store=name):
+                # The pass of this place alone.
+                self.just_tried(name)
+                captured = rec._iso(rec._now())
+                made = {**doc, "source": {**doc["source"], "endpoint": f"{name}-alone"}, "captured_at": captured}
+                body = rec.build_record(made, digest, f"host-a/{name}-alone/{doc['generation']}").decode()
+                self.assertEqual(self.inline(name, self.PUT % body), {"folds": 0})
+                self.assertIn("host-a/other", self.received(name))
+                self.assertTrue(self.sent(f"host-a/{name}-alone", captured))
+                # The full pass: the operations stay blocked, the place does not.
+                newer = self.publish_as("a", doc, digest, "other")
+                self.sync("a")
+                captured = self.publish_as(name, doc, digest, f"{name}-full")
+                before = ops()
+                status = self.status_of(name)
+                self.assertEqual((status["reason"], status["phases"]["remote-recovery"],
+                                  status["phases"]["remote-fetch-validate"], status["phases"]["remote-push"]),
+                                 (reason, "ok", "blocked", "blocked"))
+                self.assertEqual(ops(), before)
+                self.assertEqual(self.received(name)["host-a/other"], newer)
+                self.assertTrue(self.sent(f"host-a/{name}-full", captured))
+        # A local step of the sync that fails does not hold it back either.
+        # destructive-ok: reason=make this fixture's own dump step fail; boundary=the one dump file of the private store-c
+        (self.root / "store-c" / "dump.jsonl").unlink(missing_ok=True)
+        (self.root / "store-c" / "dump.jsonl").mkdir()
+        newer = self.publish_as("a", doc, digest, "other")
+        self.sync("a")
+        status = self.status_of("c")
+        self.assertEqual((status["reason"], status["phases"]["remote-recovery"]), ("local-phase-failed", "ok"))
+        self.assertEqual(self.received("c")["host-a/other"], newer)
+
+    def test_list_fetch_speaks_for_this_place_and_warns_of_the_operations(self):
+        self.without_opencode()
+        self.tick(0, remote=True)
+        self.sync("a", "b")
+        ref = self.git(self.remote, "for-each-ref", "--format=%(refname)", self.REF).strip()
+        good = self.git(self.remote, "rev-parse", ref).strip()
+        # Only this place fails: the other server's file is not one.
+        filing = self.git(self.remote, "for-each-ref", "--format=%(objectname)", "refs/heads/memory-v2-filing/").split()
+        self.git(self.remote, "update-ref", ref, filing[0])
+        found = rec.discover(self.reader(), fetch=True)
+        self.assertEqual((found["fetch"]["status"], found["fetch"]["reason"], found["fetch"]["fallback"]),
+                         ("fetch-failed", "recovery-exchange-failed", "local-state"))
+        self.assertNotIn("warning", found["fetch"])
+        self.assertEqual([s["source"] for s in found["sources"]], ["host-a/default"])
+        # Only the operations are blocked: this place was received.
+        self.git(self.remote, "update-ref", ref, good)
+        self.mem("b", "add", "durable", "lesson", "captured operation state", "--headline", "captured")
+        con = sqlite3.connect(self.root / "store-b" / "memory.db")
+        try:
+            con.execute("UPDATE records SET body='uncaptured old-writer mutation'")
+            con.commit()
+        finally:
+            con.close()
+        found = rec.discover(self.reader(), fetch=True)
+        self.assertEqual((found["fetch"]["status"], found["fetch"]["warning"], found["fetch"].get("fallback")),
+                         ("fetched", "semantic-state-without-v2-objects", None))
+        lines = rec.render_lines("list", {**found, "status": "ok"})
+        self.assertIn("  fetch: fetched (memory sync: semantic-state-without-v2-objects)", lines)
+
+    def test_another_devices_record_dated_ahead_does_not_win(self):
+        doc, digest = self.generation()
+        pointer = f"host-a/default/{doc['generation']}"
+        day = rec._iso(rec._now() + dt.timedelta(days=1))
+        env_a, env_b = self.with_store(self.host, "a"), self.with_store(self.host_b, "b")
+        rec.publish_record_for({**doc, "captured_at": day}, digest, pointer, env_a)   # its clock is a day ahead
+        self.sync("a")
+        now = rec._iso(rec._now())                                                   # another store, the same source
+        rec.publish_record_for({**doc, "captured_at": now}, digest, pointer, env_b)
+        self.sync("b", "a")
+        for env in (env_a, env_b):
+            self.assertEqual(rec.discover(env)["sources"][0]["captured_at"], now)
+        later = rec._iso(rec._now())
+        self.assertEqual(rec.publish_record_for({**doc, "captured_at": later}, digest, pointer, env_b)["status"],
+                         "published")
 
     INLINE = """
 import os, sys

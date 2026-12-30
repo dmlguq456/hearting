@@ -14,14 +14,15 @@ The record is built from an explicit allowlist and rebuilds the layout and the n
 the source host or the restricted store. It never carries transcripts, terminal output or history, argv or
 commands, environment, credentials, or raw Herdr JSON, and an oversize record is refused, never truncated. It is
 published only after the generation is complete and verified, so background sync never advertises a partial
-backup, and an older record can never replace or outrank a newer one for the same source; a date ahead of the clock
-(taken while a clock was wrong) holds no later save back. It is not a memory record,
+backup, and an older record can never replace or outrank a newer one for the same source. A record dated ahead of
+the clock (taken while a clock was wrong) counts as older than any that is not, when a save is written and when
+records of several servers or releases are compared, so it holds nothing back. It is not a memory record,
 so routine recall never sees it; `mem recovery-records` is its only reader.
 
 **Earlier boots.** A record saved after a reboot does not remove the one from before it: the first write of another
 boot keeps the held record as that boot's last one, and three earlier boots are kept, so two reboots in a row with
-nearly empty layouts do not push out the one needed. Saves of the same boot replace each other, and with an unknown
-boot nothing is added. The boot marker is stored beside the record, not in it. `list` shows each earlier one under its
+nearly empty layouts do not push out the one needed. Saves of the same boot replace each other; a save whose boot
+cannot be told counts as one boot of its own, so it does not cost the record before it. The boot marker is stored beside the record, not in it. `list` shows each earlier one under its
 source (generation name, when it was captured, panes and conversations, whether the store has it), and `restore
 --record SOURCE --generation NAME` restores from it. Without `--generation` the newest record is used; when an earlier
 one holds more resumable conversations, a finding names it and the command. An earlier generation is kept only as
@@ -109,8 +110,8 @@ sees a save; every output reports **measured ages** instead.
 | Phase | What it is | Reported as |
 |---|---|---|
 | **(a) local detection and capture** | A tick reads the saved Herdr state, compares its portable digest, and writes the record and/or a full generation to the restricted store | `saved_age_minutes` (age of the state the record carries), `transcript_saved_age_minutes` (age of the newest full generation), `last_tick_age_minutes` (when a tick last confirmed the save still covers the source) |
-| **(b) remote confirmation** | The record waits in the memory store until this server's recovery file is on the remote. The tick starts a background pass and ends without waiting for it. The pass carries that file alone and fetches and folds no memory operation, unless this server has not received from the remote for the memory read interval (10 minutes by default): then it is a full exchange, so an idle server stays current and an operation that failed to go out is sent again; a tick with nothing new starts it again (at most every two minutes) while the record still waits. Every full memory exchange carries the file first, so it travels also while the operation exchange fails or is blocked | `remote`: `confirmed` + `remote_confirmed_age_minutes`, `pending` (queued, not yet confirmed), `remote-not-configured`, or the typed `remote-confirmation-unsupported` (the record came from another host, so only `fetched_age_minutes`, when this store folded it, is known; or memory could not be read). Never guessed |
-| **(c) restore-time fetch** | `list` and `restore --record` first run `mem sync` (the existing memory sync command), which receives the other servers' recovery files and then folds recent remote state, instead of waiting for lazy read sync | `fetch`: `fetched`, `fetch-not-configured` or `fetch-failed` with `fallback: local-state`, which says discovery used what the local store already held. `--no-fetch` skips it |
+| **(b) remote confirmation** | The record waits in the memory store until this server's recovery file is on the remote. The tick starts a background pass and ends without waiting for it. The pass carries that file alone and fetches and folds no memory operation, unless this server has not received from the remote for the memory read interval (10 minutes by default): then it is a full exchange, so an idle server stays current and an operation that failed to go out is sent again; a tick with nothing new starts it again (at most every two minutes) while the record still waits. Every full memory sync carries the file before anything else, so it travels also while a local step fails or the operation exchange fails or is blocked: only a configured remote and its address are needed | `remote`: `confirmed` + `remote_confirmed_age_minutes`, `pending` (queued, not yet confirmed), `remote-not-configured`, or the typed `remote-confirmation-unsupported` (the record came from another host, so only `fetched_age_minutes`, when this store folded it, is known; or memory could not be read). Never guessed |
+| **(c) restore-time fetch** | `list` and `restore --record` first run `mem sync` (the existing memory sync command), which receives the other servers' recovery files and then folds recent remote state, instead of waiting for lazy read sync. `fetch` speaks for the recovery files; trouble with the memory operations is a warning beside it (`memory sync: …`) | `fetch`: `fetched`, `fetch-not-configured` or `fetch-failed` with `fallback: local-state`, which says discovery used what the local store already held. `--no-fetch` skips it |
 
 **Portable record cadence (layout + pane → native ID).** `snapshot --publish-record --cadence` is a tick:
 
