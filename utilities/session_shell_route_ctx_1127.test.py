@@ -130,6 +130,22 @@ class RouteContextTest(unittest.TestCase):
                 self.assertRegex(next(line for line in rows if "review" in line), r"\breview\b .*3m +│")
                 self.assertTrue(all(cell_width(row) == width for row in panel))
 
+    def test_the_gauge_goes_from_the_whole_route_before_one_row_loses_its_harness(self):
+        """12-30 (the person asked the rows to name their harness alike): where one row holds its harness beside its model only without
+        the gauge, no row of that route has one; a row that cannot hold both either way decides nothing."""
+        workers = [worker("opencode", "Muse Ember 1.1", "max", 9, "Run tests", 4),
+                   worker("codex", "gpt-6.2-sol", "high", 63, "Read labels", 12)]
+        widths = range(50, 80)
+        seen = set()
+        for width, panel in zip(widths, render_panels([{"width": w, "height": 52, "model": model_for(w, workers)} for w in widths])):
+            with self.subTest(width=width):
+                doers = [row for row in route_rows(panel) if re.search(r"\b(owner|worker)\b", row)]
+                self.assertEqual([re.search(r"claude|opencode|codex", row)[0] for row in doers], ["claude", "opencode", "codex"])
+                gauges = {bool(re.search(r"[━─]+ +\d+%", row)) for row in doers}
+                self.assertEqual(len(gauges), 1, doers)
+                seen |= gauges
+        self.assertEqual(seen, {True, False})
+
     def test_workers_with_missing_context_or_now_and_wide_characters(self):
         extras = [
             worker("claude", "Short", "high", None, "Keep notes", 5),

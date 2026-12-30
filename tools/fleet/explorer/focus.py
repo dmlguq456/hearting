@@ -1285,6 +1285,8 @@ def read_model_config(refresh=True):
                                         "observed_at": catalog.observed_at}
             if adapter == "opencode" and catalog.variants:
                 catalog_sources[adapter]["variants"] = dict(catalog.variants)
+            if catalog.aliases:
+                catalog_sources[adapter]["aliases"] = dict(catalog.aliases)
             if catalog.models or catalog.state in ("available", "empty"):
                 choices[adapter] = list(catalog.models)
     except Exception:

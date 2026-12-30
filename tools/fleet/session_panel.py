@@ -2033,7 +2033,7 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
         # 12-02: the tab row's names (the panel draws `작업 │ 소통 │ 기록` when a backend sends none).
         "tab_work", "tab_requests", "tab_records",
         # 12-24: the work tab's headings (what is under no goal, 12-26 the windows that launched work for one in the last day; 12-27 the SAID popup).
-        "goal_none", "goal_running", "goal_worked", "said_title", "said_answer",
+        "goal_none", "goal_running", "goal_worked", "goal_worked_short", "said_title", "said_answer",
         # 12-29: where a goal nobody works on stands, and the one row that counts them.
         "goal_stalled", "goal_resting", "goal_achieved", "goal_stopped", "goal_folded",
         # 12-07: the steward popup's keys, lines and reasons (its title and buttons are fixed words, as a section's name).

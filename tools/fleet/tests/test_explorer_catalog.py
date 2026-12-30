@@ -368,6 +368,8 @@ class ModelCatalogTests(unittest.TestCase):
         self.assertEqual((catalog.state, catalog.models), ("available", (
             "opus", "sonnet", "claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-4-6")))
         self.assertTrue(catalog.source.endswith("cache-cc.json"))
+        # 12-30: each alias with the model it stands for now, which the settings window names
+        self.assertEqual(catalog.aliases, {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5", "unlisted": "not-in-this-catalog"})
 
         config = self._models_config()
         self.assertEqual(config["catalog_sources"]["claude"]["state"], "available")

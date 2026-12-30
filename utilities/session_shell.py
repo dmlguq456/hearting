@@ -418,12 +418,17 @@ def _model_controls(data):
     following = follow.Follow.read(data, None)
     controls = {}
     for harness, profiles in data["profile_map"].items():
-        cells = {}
+        cells, newest = {}, {}
+        aliases = ((data.get("catalog_sources") or {}).get(harness) or {}).get("aliases") or {}
         for profile in data["profiles"]:
-            cell = following.cell(harness, profile) if following else None
+            named = (profiles.get(profile) or ("",))[0]
+            if named in aliases:       # a name for the newest of its family: nothing to follow or keep
+                newest[profile] = aliases[named]
+                continue
+            cell = following.settable(harness, profile) if following else None
             if cell:
-                cells.setdefault(cell["target"], {"profile": profile, "state": cell["state"],
-                                                  "undo": follow.undo_request(cell)})
+                cells.setdefault(cell["target"], {"profile": profile, "profiles": [], "state": cell["state"],
+                                                  "undo": follow.undo_request(cell)})["profiles"].append(profile)
         names = data["model_choices"].get(harness, ())
         controls[harness] = {
             "profiles": {key: profiles.get(key) for key in data["profiles"]},
@@ -432,6 +437,8 @@ def _model_controls(data):
             "context": data["context"].get(harness),
             "windows": [data["token_units"][k] for k in models.CONTEXT_CHOICES if k in data["token_units"]],
             "follow": cells,
+            "newest": newest,
+            "aliases": {name: model for name, model in aliases.items() if name in names},
         }
     return controls
 
@@ -490,7 +497,7 @@ def panel_model_settings(updates=None):
         if kind in ("profile", "profile-off") and (harness, name) in marks:
             mark_index, source, preference = marks[harness, name]
             if (kind != "profile" or preference not in ("keep", "follow")
-                    or view["follow"].get(source, {}).get("profile") != name):
+                    or name not in view["follow"].get(source, {}).get("profiles", ())):
                 continue
             profile_mark = (source, preference)
             indices.append(mark_index)

@@ -4339,8 +4339,24 @@
    "ko": "찾기"
   },
   "fleet.session_panel.gear_follow": {
-   "en": "Automatic updates · follow",
-   "ko": "자동 갱신 · follow"
+   "en": "When a newer version comes",
+   "ko": "새 판이 나오면"
+  },
+  "fleet.session_panel.gear_follow_follow": {
+   "en": "follow",
+   "ko": "따라감"
+  },
+  "fleet.session_panel.gear_follow_held": {
+   "en": "held",
+   "ko": "보류"
+  },
+  "fleet.session_panel.gear_follow_keep": {
+   "en": "keep",
+   "ko": "그대로"
+  },
+  "fleet.session_panel.gear_follow_restore": {
+   "en": "restore",
+   "ko": "되돌림"
   },
   "fleet.session_panel.gear_harness_off": {
    "en": "{name} · disconnected — it gets no work. Open it to connect.",
@@ -4374,6 +4390,14 @@
    "en": "Model",
    "ko": "모델"
   },
+  "fleet.session_panel.gear_newest": {
+   "en": "Newest",
+   "ko": "늘 최신"
+  },
+  "fleet.session_panel.gear_newest_now": {
+   "en": "now {model}",
+   "ko": "지금 {model}"
+  },
   "fleet.session_panel.gear_none": {
    "en": "None",
    "ko": "없음"
@@ -4389,6 +4413,10 @@
   "fleet.session_panel.gear_pick_hint": {
    "en": "↑↓ Move · ←→ Read full name",
    "ko": "↑↓ 이동 · ←→ 전체 이름 보기"
+  },
+  "fleet.session_panel.gear_pinned": {
+   "en": "One version",
+   "ko": "판을 정해 두기"
   },
   "fleet.session_panel.gear_placement": {
    "en": "Layout & size",
@@ -4441,6 +4469,14 @@
   "fleet.session_panel.gear_preview_hide": {
    "en": "Hide scenes",
    "ko": "장면 접기"
+  },
+  "fleet.session_panel.gear_profile_keys": {
+   "en": "Enter Model · ←→ When a newer version comes",
+   "ko": "Enter 모델 고르기 · ←→ 새 판이 나오면"
+  },
+  "fleet.session_panel.gear_profile_keys_newest": {
+   "en": "Enter Model · this name is always the newest version",
+   "ko": "Enter 모델 고르기 · 이 이름은 늘 최신 판입니다"
   },
   "fleet.session_panel.gear_profiles": {
    "en": "Profiles",
@@ -4591,8 +4627,12 @@
    "ko": "그만둠"
   },
   "fleet.session_panel.goal_worked": {
-   "en": "WORKED BY",
-   "ko": "일한 창"
+   "en": "Also worked on it in the last day",
+   "ko": "지난 하루에 함께 일한 창"
+  },
+  "fleet.session_panel.goal_worked_short": {
+   "en": "Also worked",
+   "ko": "함께 일한 창"
   },
   "fleet.session_panel.height": {
    "en": "Bottom rows",

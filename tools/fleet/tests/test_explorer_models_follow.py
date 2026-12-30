@@ -373,6 +373,9 @@ class AnotherListDay(unittest.TestCase):
         models = _models(answer=answer)
         self.assertEqual(models["follow"]["cells"]["codex"], [])
         self.assertEqual(len(models["follow"]["cli"]), 1)
+        # 12-30: the settings window still names the state of each of them, and a person can set it there
+        self.assertEqual([cell["target"] for cell in models["follow"]["settable"]["codex"]],
+                         [cell["target"] for cell in samples.plain_codex()])
 
 
 class Box(unittest.TestCase):

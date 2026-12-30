@@ -23,6 +23,12 @@ const edits=s=>Object.keys(s.value).filter(k=>changed(s,k));
 const profileKey=(h,p)=>h+'/profile/'+p;
 const followKey=(h,target)=>h+'/follow/'+target;
 const windowKey=h=>h+'/context-window';
+// Two profiles may read one shared line (`cell.profiles`). One whose model is changed here gets a line of its own when it is
+// saved: what a newer version does to it is from then on its own too (`ownFollow`), and goes with its model.
+const cellOf=(s,h,name)=>Object.entries(s.models?.[h]?.follow||{}).find(([,cell])=>(cell.profiles||[cell.profile]).includes(name));
+const ownFollow=(s,h,name)=>cellOf(s,h,name)?.[1].profiles?.length>1&&s.value[profileKey(h,name)]&&changed(s,profileKey(h,name))?
+  followKey(h,'profile/'+name):'';
+const readersOf=(s,h,cell)=>(cell.profiles||[cell.profile]).filter(name=>!ownFollow(s,h,name));
 // Whether a harness is connected (`harnesses.enabled`). What `hearting connect` may connect, and why
 // not, is the backend's to say: this editor only holds the choice until `s`.
 const connectKey=h=>'connect:'+h;
@@ -120,7 +126,7 @@ const tokens=n=>n===1000000?'1M':n&&n%1000===0?n/1000+'k':String(n??'—');
 function create(before,labels={}){
   const base={...panel.defaults,...before};
   return {before,base,value:{...base},labels,page:'',index:0,query:null,pick:null,offset:0,
-    models:null,readings:null,said:{},fleetBefore:null,decoder:new StringDecoder('utf8'),saved:[],failed:[],
+    models:null,readings:null,said:{},setBy:{},fleetBefore:null,decoder:new StringDecoder('utf8'),saved:[],failed:[],
     policyData:null,policyDraft:null,policyCaret:0,policyOpen:false,policySaving:false,
     policyFailed:false,policyColumns:60,policyGoal:null,policyRows:null,editorScroll:null,_editorView:null,
     tierLoaded:false,tierGrade:'',
@@ -200,7 +206,10 @@ function format(s,key,value){
   if(PREF_KEYS.includes(key))return value==='none'?text(s,'none','None'):value;
   if(NUMERIC_CHOICE_KEYS.includes(key))return numText(value);
   if(key in units)return value+(units[key]==='%'?'%':text(s,units[key]));
-  if(key.includes('/follow/')&&!['keep','follow','held'].includes(value))return text(s,'restore','Restore')+' '+value;
+  if(key.includes('/follow/')){
+    const back=!['keep','follow','held'].includes(value),word=back?'restore':value;
+    return text(s,'follow_'+word,word)+(back?' '+value:'');
+  }
   if(key.includes('/'))return value;
   const name=['theme','shade','position'].includes(key)?key+'_'+value:value;
   return s.labels?.[name]||String(value);
@@ -279,17 +288,23 @@ function rowsFor(s,page){
   if(!harnesses[page])return [];
   const connection=connectionRows(s,page),data=s.models?.[page];
   if(!data)return [...connection,{key:'models:'+page,page,name:text(s,'profiles'),group:'profiles',locked:true,models:true}];
-  const profiles=Object.keys(data.profiles).map(name=>({key:profileKey(page,name),page,name,group:'profiles',profile:true}));
-  const follow=Object.entries(data.follow).map(([target,cell])=>({key:followKey(page,target),page,name:cell.profile,
-    group:'follow',target,options:['keep','follow',cell.undo].filter(Boolean)}));
-  return [...connection,...profiles,...follow,{key:windowKey(page),page,name:text(s,'context_window'),group:'window_group',options:data.windows}];
+  // One row for each profile: its model (Enter), and beside it what a newer version does to it (`←→`). A name that stands for the
+  // newest model (`newest`: the model it is now) has nothing to set there.
+  const profiles=Object.keys(data.profiles).map(name=>{
+    const key=profileKey(page,name),held=s.value[key]?.[0],newest=held===s.base[key]?.[0]?data.newest?.[name]:data.aliases?.[held],found=newest?null:cellOf(s,page,name),own=ownFollow(s,page,name);
+    return {key,page,name,group:'profiles',profile:true,newest,
+      ...(found?{target:found[0],follow:own||followKey(page,found[0]),options:['keep','follow',!own&&found[1].undo].filter(Boolean)}:{})};
+  });
+  return [...connection,...profiles,{key:windowKey(page),page,name:text(s,'context_window'),group:'window_group',options:data.windows}];
 }
 function items(s){
   const query=s.query?.trim().toLowerCase();
   if(s.pick){
     const {page,name,model}=s.pick,data=s.models[page],efforts=data.choices.find(([id])=>id===model)?.[1];
     const choices=efforts||[...data.choices.map(([id])=>id),...(data.clearable.includes(name)?['off']:[])];
-    return choices.filter(id=>!query||id.toLowerCase().includes(query)).map(id=>({name:id,group:efforts?'effort':'model'}));
+    const newest=id=>efforts?undefined:data.aliases?.[id],some=!efforts&&choices.some(newest);
+    return choices.filter(id=>!query||id.toLowerCase().includes(query))
+      .map(id=>({name:id,group:efforts?'effort':newest(id)?'newest':some?'pinned':'model',newest:newest(id)}));
   }
   if(s.query==null)return rowsFor(s,s.page);
   const all=[...rowsFor(s,'').filter(r=>!r.folder),...Object.keys({...pages,...harnesses}).flatMap(p=>rowsFor(s,p))];
@@ -323,12 +338,19 @@ function choose(s,r){
       p.model=r.name;
       s.index=findIndex(items(s),item=>item.name===s.value[p.key]?.[1]);return;
     }
+    const linked=cellOf(s,p.page,p.name),shared=linked&&followKey(p.page,linked[0]);
+    const held=linked&&s.value[ownFollow(s,p.page,p.name)||shared];
     s.value[p.key]=p.model?[p.model,r.name]:null;
-    // Restoring the preceding model and choosing a new one edit the same line.
-    const linked=Object.entries(s.models[p.page].follow).find(([,cell])=>cell.profile===p.name);
-    if(linked){
-      const follow=followKey(p.page,linked[0]);
-      if(!p.model||!['keep','follow'].includes(s.value[follow]))s.value[follow]=s.base[follow];
+    if(linked?.[1].profiles?.length>1){
+      // The row keeps the state it showed, on the line it will have; back at its old model it reads the shared line again.
+      // A state set on this very row goes with it, and the other rows of the shared line read what they had.
+      const own=followKey(p.page,'profile/'+p.name);
+      s.base[own]=s.base[shared];
+      s.value[own]=ownFollow(s,p.page,p.name)&&['keep','follow'].includes(held)?held:s.base[own];
+      if(s.setBy[shared]===p.name&&changed(s,p.key)||!readersOf(s,p.page,linked[1]).length)s.value[shared]=s.base[shared];
+    }else if(linked){
+      // Restoring the preceding model and choosing a new one edit the same line.
+      if(!p.model||!['keep','follow'].includes(s.value[shared]))s.value[shared]=s.base[shared];
     }
     s.pick=null;s.index=p.index;
   }else if(r.policy){openPolicy(s);}
@@ -342,8 +364,8 @@ function choose(s,r){
   }else return adjust(s,r,1);
 }
 function adjust(s,r,step){
-  if(!r||r.locked||r.folder||r.profile||r.policy||r.previewAll||r.tiers||r.tierList||r.cells)return;
-  const k=r.key;
+  if(!r||r.locked||r.folder||r.profile&&!r.follow||r.policy||r.previewAll||r.tiers||r.tierList||r.cells)return;
+  const k=r.follow||r.key;
   if(r.connect){s.value[k]=!s.value[k];delete s.said[k];return;}
   if(r.tierHarness){
     const g=r.tierGrade,h=r.tierHarness,cur=tierBandOf(s,g,h);
@@ -364,6 +386,7 @@ function adjust(s,r,step){
     if(r.target){
       const profile=profileKey(r.page,r.name);
       if(!s.value[profile]||!['keep','follow'].includes(s.value[k]))s.value[profile]=s.base[profile];
+      s.setBy[k]=r.name;
     }
   }else{
     s.value=panel.change(s.value,k,step);
@@ -394,7 +417,7 @@ function key(s,k){
   }
   if(['\x1b[C','\x1b[D','+','-'].includes(k)){
     const step=k==='-'||k.endsWith('D')?-1:1;
-    if(s.pick||r?.profile){
+    if(s.pick||r?.profile&&!r.follow){
       const id=s.pick?.model||(r?.profile?format(s,r.key,s.value[r.key]):r?.name)||'';
       s.offset=Math.max(0,Math.min([...id].length+24,s.offset+step*8));return;
     }
@@ -573,7 +596,9 @@ function panelValues(s){return Object.fromEntries(Object.keys(panel.defaults).ma
 function modelChange(s,key){
   const [h,kind,...parts]=key.split('/'),name=parts.join('/'),value=s.value[key];
   if(kind==='profile')return value?[h,kind,name,...value]:[h,'profile-off',name,'off'];
-  return kind==='follow'?[h,kind,name,value,s.models[h].follow[name].profile]:[h,kind,value];
+  if(kind!=='follow')return [h,kind,value];
+  const cell=s.models[h].follow[name],own=name.replace('profile/','');
+  return cell?[h,kind,name,value,readersOf(s,h,cell)[0]||cell.profile]:[h,kind,cellOf(s,h,own)[0],value,own];
 }
 async function save(s,write){
   const keys=edits(s),fleet=keys.filter(k=>fleetKeys.includes(k)),models=keys.filter(k=>k.includes('/'));
@@ -611,8 +636,8 @@ async function save(s,write){
         for(const [k] of pending){
           const [h,kind,...parts]=k.split('/');
           fresh[h]??=s.models[h];
-          if(kind==='follow'){
-            const target=parts.join('/');
+          const target=parts.join('/');
+          if(kind==='follow'&&s.models[h].follow[target]){
             fresh[h]={...fresh[h],follow:{...fresh[h].follow,[target]:s.models[h].follow[target]}};
           }
         }
@@ -802,11 +827,16 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
   }
   const lines=[];
   let selected=0;
+  // The column for what a newer version does to a profile stands only where every profile's name and a piece of its model fit before it.
+  const stateWide=Math.max(...['keep','follow','held','restore'].map(w=>measure(t('follow_'+w,w))),measure(t('newest','Newest'))-2);
+  const profileNames=p?[]:rows.filter(r=>r.profile).map(r=>measure(r.name)),beside=inner-stateWide-6;
+  const stated=profileNames.length>0&&beside>=3+Math.max(...profileNames)+7;
   for(const [i,r] of rows.entries()){
     const active=i===index,k=r.key,group=r.group;
     if(!i||rows[i-1].group!==group||search&&rows[i-1].page!==r.page){
       const word=(search&&r.page?harnessTitle(s,r.page)+' · ':'')+(group==='Fleet'?group:named(s,group));
-      lines.push({parts:parts(word+' '+'─'.repeat(Math.max(0,inner-measure(word)-1)),{dim:true})});
+      const end=group==='profiles'&&!search&&stated?' '+t('follow','When a newer version comes'):'';
+      lines.push({parts:parts(word+' '+'─'.repeat(Math.max(0,inner-measure(word)-1-measure(end)))+end,{dim:true})});
     }
     if(r.policy&&s.page==='allocation'){
       const word=t('allocation_policy','Policy text');
@@ -823,12 +853,12 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
       for(const value of shown)lines.push({parts:parts(value,{dim:true})});
     }
     if(active)selected=lines.length;
-    const prefix=(active?'▶':' ')+(r.dirty||k&&changed(s,k)?'*':s.saved.includes(k)?'✓':' ')+' ';
+    const prefix=(active?'▶':' ')+(r.dirty||k&&changed(s,k)||r.follow&&changed(s,r.follow)?'*':s.saved.includes(k)||s.saved.includes(r.follow)?'✓':' ')+' ';
     const buttons=[],arrow=!p&&!search&&!r.folder&&!r.profile&&!r.locked&&!r.policy&&!r.previewAll&&!r.tiers&&!r.tierList&&!r.cells;
     let value;
     if(p){
       const pair=s.base[p.key],saved=p.model?pair?.[0]===p.model&&pair[1]===r.name:(pair?.[0]||'off')===r.name;
-      value=saved?'✓ '+t('saved','Saved'):'';
+      value=[r.newest&&fill(t('newest_now','now {model}'),{model:r.newest}),saved&&'✓ '+t('saved','Saved')].filter(Boolean).join('   ');
     }else if(r.locked){
       value=waiting(s,r.models?s.models:s.fleetBefore);
     }else if(r.folder)value=r.summary+'  ›';
@@ -838,12 +868,21 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
     else if(r.tierList)value=r.summary+'  ›';
     else if(r.tierHarness)value=bandWord(s,tierBandOf(s,r.tierGrade,r.tierHarness));
     else value=format(s,k,s.value[k]);
+    // The model to put back stands in the place of the one it has.
+    const f=r.follow&&s.value[r.follow],back=!!f&&!['keep','follow','held'].includes(f);
+    if(back)value=f;
     let str;
     if(arrow){
       const v=fit(value,Math.max(1,inner-Math.min(16,Math.ceil(inner*.45))-5)),button='‹ '+v+' ›';
       const left=inner-measure(button);
       str=fit(prefix+r.name,left-1);str+=' '.repeat(Math.max(0,left-measure(str)))+button;
       buttons.push({left,right:left+1,action:'row:'+i+':down'},{left:inner-2,right:inner-1,action:'row:'+i+':up'});
+    }else if(r.profile&&stated){
+      const say=(w,wide)=>w+' '.repeat(Math.max(0,wide-measure(w))),head=prefix+r.name;
+      const end=r.newest?'  '+say(t('newest','Newest'),stateWide+2):f?'‹ '+say(t('follow_'+(back?'restore':f),f),stateWide)+' ›':'';
+      const v=fit(value,beside-measure(head)-1);
+      str=head+' '.repeat(Math.max(1,beside-measure(head)-measure(v)))+v+'  '+end;
+      if(f)buttons.push({left:beside+2,right:beside+3,action:'row:'+i+':down'},{left:inner-2,right:inner-1,action:'row:'+i+':up'});
     }else str=value?join(prefix+r.name,value):prefix+r.name;
     buttons.push({left:0,right:inner-1,action:'row:'+i+':select'});
     lines.push({parts:r.cells?stateRow(prefix,r,{tint:active,bold:active}):
@@ -867,7 +906,9 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
     if(connectOf(k))return harnesses[connectOf(k)]+' '+named(s,'connect_connected','connected to Hearting');
     if(!k.includes('/'))return itemName(s,k);
     const [h,kind,...name]=k.split('/');
-    return harnesses[h]+' '+(kind==='context-window'?t('context_window'):kind==='profile'?name[0]:'follow '+name.join('/'));
+    if(kind!=='follow')return harnesses[h]+' '+(kind==='context-window'?t('context_window'):name[0]);
+    const cell=s.models?.[h]?.follow[name.join('/')];
+    return harnesses[h]+' '+(cell?readersOf(s,h,cell).join(' · '):name.at(-1))+' · '+t('follow','When a newer version comes');
   }
   const delta=k=>keyName(k)+'   '+format(s,k,s.base[k])+(changed(s,k)?' → '+format(s,k,s.value[k]):'');
   if(foot>=4)body.push(parts('─'.repeat(inner),{dim:true}));
@@ -891,6 +932,12 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
       else if(current.tiers||current.tierList)detail=current.summary;
       else if(current.harness)detail=s.value[connectKey(current.harness)]===false?fill(t('harness_off','{name} · disconnected'),{name:current.name}):
         s.readings?.[current.harness]?.hint||current.summary;
+      else if(current.newest)detail=delta(current.key)+'   '+fill(t('newest_now','now {model}'),{model:current.newest});
+      else if(current.follow&&changed(s,current.follow))detail=[!stated&&'→ '+format(s,current.follow,s.value[current.follow]),
+        changed(s,current.key)&&delta(current.key),delta(current.follow)].filter(Boolean).join('   ');
+      // No column for it here: what the arrows set is said below, its value first.
+      else if(current.follow&&!stated&&!changed(s,current.key))
+        detail=format(s,current.follow,s.value[current.follow])+' · '+t('follow','When a newer version comes');
       else if(current.folder)detail=current.locked?waiting(s,s.fleetBefore):current.summary;
       else if(current.cells)detail=current.detail||current.name+'   '+current.cells.map(cell=>Array.isArray(cell)?cell[0]:cell.text).join('');
       else if(current.connect&&!current.locked&&!changed(s,current.key)){
@@ -905,13 +952,13 @@ function draw({width,height,settings,model={},configuration,cellWidth,background
       (from?'…':'')+chars.slice(from).join('')));
   }
   if(foot>=2){
-    const other=dirty.find(k=>k!==current?.key);
+    const other=dirty.find(k=>k!==current?.key&&k!==current?.follow);
     const obstacle=current?.connect&&changed(s,current.key)&&s.value[current.key]&&s.readings?.[current.connect]?.why!=='ready'&&
       s.readings?.[current.connect]?.hint;
     const note=why.length?why.at(-1):search&&!p?t('search_hint','↑↓ Move · Enter Go to setting'):p?t('pick_hint','↑↓ Move · ←→ Read full name'):
       s.failed.length?'* '+t('save_failed','Save failed')+'   '+s.failed.map(keyName).join(', '):
       obstacle?obstacle:current?.key==='steward_interval'?t('interval_hint','10 min steps · 10 min–24 h'):
-      other?'* '+delta(other):t('keys','↑↓ Move · Tab Group · ←→ Adjust · Enter Open');
+      other?'* '+delta(other):current?.profile?t(current.follow?'profile_keys':'profile_keys_newest','Enter Model · ←→ When a newer version comes'):t('keys','↑↓ Move · Tab Group · ←→ Adjust · Enter Open');
     body.push(parts(note,{dim:true}));
   }
   if(foot){
