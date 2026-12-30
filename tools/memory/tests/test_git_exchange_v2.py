@@ -207,7 +207,10 @@ class BareGitExchangeTest(unittest.TestCase):
         self.assertEqual(set(snapshot.files), set(files))
         self.assertEqual(len(snapshot.classification.operations), 40)
         store[held[-1]["op_id"]] = canonical_bytes(held[-1])
-        new = self._op(REPLICA_A, "record-new", "new")
+        # Into a folder the remote already has, which is what every push meets once all 256 exist.
+        shards = {op["op_id"][:2] for op in held}
+        new = next(op for number in range(10_000)
+                   if (op := self._op(REPLICA_A, f"record-new-{number}", "new"))["op_id"][:2] in shards)
         store[new["op_id"]] = canonical_bytes(new)
         written, run = [], exchange._run
         exchange._run = lambda *args, **how: (
@@ -216,6 +219,7 @@ class BareGitExchangeTest(unittest.TestCase):
         self.assertEqual(exchange.publish_operations([new]).confirmed, (new["op_id"],))
         # Files listed again: the sent one twice (render and union) and its own shard's neighbours.
         neighbours = sum(op["op_id"][:2] == new["op_id"][:2] for op in held)
+        self.assertGreater(neighbours, 0)
         self.assertEqual(sum(written), 2 + neighbours)
         files[operation_path(new["op_id"])] = ("100644", canonical_bytes(new))
         whole = commit_bare_tree(self.remote, files)
