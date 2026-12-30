@@ -176,6 +176,35 @@ class Gates(Asked):
                         self.at_work = set()
                         self.assertEqual(self.rounds(meta), [to] * (then == "rests"))
 
+    def test_a_question_a_window_at_work_could_not_take_is_due_again_at_once(self):
+        """The runner's next pass comes for it as soon as before, however long it may rest otherwise (12-30)."""
+        from peer_read_context import PeerReadContext
+        consumer = peer_steward._resume_registered_obligation
+        for to in (A, X):
+            if self.sessions[to] == "opencode":
+                continue    # its plugin takes a question whatever its window does
+            meta = self.asking("due-" + to, holder=to)
+            for at_work in (True, False):
+                with self.subTest(holder=self.sessions[to], at_work=at_work):
+                    self.at_work = {to} if at_work else set()
+                    said, retry = [], {}
+
+                    def one_pass(duty, store):
+                        with mock.patch.object(peer_steward, "_pass_native_sessions", return_value=[
+                                {"harness": self.sessions[to], "sid": to}]), \
+                             mock.patch.object(peer_steward, "_resume_registered_obligation", side_effect=lambda *a, **k: (
+                                 said.append(consumer(*a, **k)) or said[-1])):
+                            peer_steward._reconcile_obligations(
+                                store, [duty], read_context=PeerReadContext(registry_append_only=True), retry_state=retry)
+
+                    with mock.patch.object(peer_steward, "_resume_registered_obligation", side_effect=one_pass):
+                        self.lease_ends()
+                        self.runner_sends(meta, **({"state": "busy"} if at_work else {}))
+                    held = [wait[1] for wait in retry.values() if wait[0] is None]
+                    self.assertEqual((set(said), len(held)),
+                                     ({peer_steward._HELD_HERE}, len(said)) if at_work else ({None}, 0))
+                    self.assertTrue(all(due <= peer_steward.time.monotonic() for due in held))
+
     def test_a_question_the_launchs_own_carrier_told(self):
         """The hook, the courier or the plugin told it and is gone, and nothing has acknowledged it. What that window has
         read goes to nobody again, whoever holds the route by then. What it has not is the holder's, once; only a
