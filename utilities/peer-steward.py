@@ -4012,7 +4012,7 @@ def cmd_retire(args):
             return finish(_retire_send_stopped(store, duty_id, wait, sent), pending=True)
         for work in stays or ():  # the runner tells the session of its end from now on
             if (work.told and not peer_obligations.retain_registered_completion(
-                    _watch_selected_jobs_path(), work.attempt_id, ident["session_id"])
+                    _watch_selected_jobs_path(), work.answers, ident["session_id"])
                     and (work.process != "quiescent" or work.delivery)):
                 return finish(_retire_send_stopped(store, duty_id, "registered-delivery-unknown", sent), pending=True)
         sent, stop, unknown = _send_retire_keys(store, duty, pane, harness, identity, seat, seen.get("epoch"))

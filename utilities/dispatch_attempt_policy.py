@@ -266,7 +266,7 @@ class RetireWorkBlocker:
     ``state`` and ``reason`` are the retire's. The rest are the facts of this one row, which say whether a window that
     goes on elsewhere needs it (``peer_obligations.without_window``): ``process`` is ``live``, ``quiescent`` or what
     could not be told, ``delivery`` is ``unread``, ``unknown`` or ``""``, ``told`` whether its end reaches the
-    seat's session by itself, as a completion, and ``answers`` the attempt it reports to: a stage's owner."""
+    seat's session by itself, as a completion, and ``answers`` whose completion that is: a stage's is its owner's."""
 
     attempt_id: str
     route_id: str
