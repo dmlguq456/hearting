@@ -22,6 +22,7 @@ sys.path.insert(0, str(HERE.parent))
 
 from test_mem_heads import HeadsCase, PLACED, PLAIN  # noqa: E402
 from test_mem_reach import ELSEWHERE, ReachCase, day  # noqa: E402
+from test_mem_structure import MEM  # noqa: E402
 
 LATEST = "# The user's latest shared rules, title and ID only"
 ALSO = "# Also matching, title and ID only"
@@ -187,6 +188,30 @@ class ShareTest(WorkerCase):
         self.assertNotEqual(self.boot("field:lab", turn="rt-2"), first)
         self.assertEqual(self.boot("field:lab"), self.boot("field:lab"))
         self.assertEqual(self.parts(self.boot("field:lab"))[0][3], self.strong[0])   # no turn: the strongest
+
+    def test_rules_near_what_the_task_is_for_come_first(self):
+        said = {name: self.shared(body, "field:lab") for name, body in (
+            ("slides", "발표 슬라이드 문구는 짧은 명사구로 쓴다"), ("plot", "스펙트로그램 색은 어두운 바탕에 맞춘다"),
+            ("words", "문장 끝을 줄표로 잇지 않는다"))}
+        far = self.shared("색인표 이름은 영어로 쓴다", "unit:analysis/analyze", "field:lab")
+        labels = ("--topic", "field:lab", "--turn=rt-1", "--examples-stdin")
+
+        def got(task, *more):
+            done = self.iso.run([sys.executable, str(MEM), "bootstrap-context", *more, *labels], input=task, cwd=self.proj)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return self.parts(done.stdout.split("\0")[0])
+
+        task = "Assignment: Intent: 발표 슬라이드의 문구를 다듬는다\nWhy: 문장이 길다\nScope: 스펙트로그램 색 이름"
+        near = got(task)
+        self.assertEqual(near[1][:2], [said["slides"], said["words"]])      # Scope is not what the work is for
+        self.assertEqual(near, got(task))
+        self.assertEqual((len(near[0]), len(near[1]), near[2]), (4, 8, []))  # as many lines as before
+        self.assertIn(near[0][3], self.strong)                               # what the user said still comes in full
+        titles = got(task, "--topic", "unit:analysis/analyze")[1]             # the unit's own still come before
+        self.assertEqual((set(titles[:2]), titles[2]), ({far, self.unit}, said["slides"]))
+        # A task without those lines, and an unreadable one, are shared out as before.
+        for other in ("Assignment:\nRun the requested portable harness work.\nscope=발표 슬라이드", ""):
+            self.assertEqual(got(other), self.parts(self.boot("field:lab", turn="rt-1")))
 
     def test_the_units_own_record_is_never_left_out_by_the_share(self):
         for n in range(12):

@@ -20,6 +20,7 @@ take the ``mem`` module and an open connection, as ``structure`` does, and retur
 
 from __future__ import annotations
 
+import collections
 import datetime
 import hashlib
 import json
@@ -402,7 +403,33 @@ def _for_the_window(mem, con):
     return marked - other
 
 
-def worker(mem, con, project, labels, *, bodies, turn=""):
+_PURPOSE = re.compile(r"^(?:Assignment:\s*)?(?:Intent|Why):(.*)$", re.M)     # the task's own lines of what it is for
+
+
+def _pieces(text):
+    """Counts of what two texts are compared by: whole Latin words, and letter pairs of any other script."""
+    found = collections.Counter()
+    for word in re.findall(r"[a-z0-9]{2,}|[^\W\d_a-z]{2,}", (text or "").casefold()):
+        found.update([word] if word.isascii() else (word[at:at + 2] for at in range(len(word) - 1)))
+    return found
+
+
+def _nearness(task, rows):
+    """``{id: how near the rule is to what the work is for}`` (BM25 against the task's ``Intent:`` and ``Why:`` lines);
+    nothing without them: a stage's task is one fixed text, and would bring the same few rules every time."""
+    wanted = _pieces(" ".join(_PURPOSE.findall(task or "")))
+    if not wanted or not rows:
+        return {}
+    texts = {meta["id"]: _pieces(" ".join((meta.get("headline") or "", *(meta.get("aliases") or ()), body[:900])))
+             for meta, body, _matched in rows}
+    holding = collections.Counter(piece for text in texts.values() for piece in text)
+    usual = sum(sum(text.values()) for text in texts.values()) / len(texts) or 1
+    return {rid: sum(math.log(1 + (len(texts) - holding[piece] + .5) / (holding[piece] + .5)) * text[piece] * 2.2
+                     / (text[piece] + 1.2 * (.4 + .6 * sum(text.values()) / usual)) for piece in wanted if piece in text)
+            for rid, text in texts.items()}
+
+
+def worker(mem, con, project, labels, *, bodies, turn="", task=""):
     """What a worker's first text chooses from: ``(chosen, latest)``, each a list of
     ``(meta, body, matched)`` in the order it is shown.
 
@@ -414,10 +441,11 @@ def worker(mem, con, project, labels, *, bodies, turn=""):
     no reader and is filed only in groups marked for a person's window is not among them (``_for_the_window``).
 
     Labelled records go direct words first, then no stated origin, then observed; inside that the unit's
-    before the field's, then strength and update. When more match than the text holds, that order would
-    leave the same ones out every time. So ``turn`` (one piece of work: its route) shuffles where the first
-    two are equal, and shares the titles out evenly whatever their origin: every worker of that work gets
-    the same order, another piece of work another one, and nothing records what was handed over.
+    before the field's, then strength and update. When more match than the text holds, the nearest to what
+    ``task`` says it is for come first (``_nearness``), titles whatever their origin. Where that says nothing
+    ``turn`` (one piece of work: its route) shuffles instead, or the same ones would be left out every time:
+    every worker of that work gets the same order, another piece of work another one, and nothing records
+    what was handed over.
 
     A record for everyone, or the latest, must have every condition it states answered; a labelled one was
     asked for by a label, so a kind this worker has no label for does not rule it out.
@@ -454,9 +482,11 @@ def worker(mem, con, project, labels, *, bodies, turn=""):
                     for meta, body, matched in _answered(mem, con, _by_strength(rows), known)
                     if meta["id"] not in taken]
 
+    near = _nearness(task, labelled)
+
     def share(row):
         shuffled = hashlib.sha256(f"{turn}\0{row[0]['id']}".encode()).hexdigest() if turn else ""
-        return not any(label.startswith("unit:") for label in row[2]), shuffled
+        return not any(label.startswith("unit:") for label in row[2]), -near.get(row[0]["id"], 0), shuffled
 
     labelled.sort(key=lambda row: (
         mem._BOOTSTRAP_ORIGIN_RANK.get(mem._bootstrap_origin(row[0].get("tags")), 1), *share(row)))
