@@ -16,14 +16,17 @@ import re
 import sys
 import tempfile
 import time
+from typing import NamedTuple
 import uuid
 
 from dispatch_completion_join import JoinContractError, exact_attempt_row
-from dispatch_contract import supervisor_lease_is_held, supervisor_lease_path
+from dispatch_contract import (dispatch_state_root, parse_registry_metadata, supervisor_lease_is_held,
+                               supervisor_lease_path)
 import route_authority
 
 
 PLACEHOLDER_THREAD = "pending-native-session"
+OWNER_ENDED = "owner-input-owner-not-live"
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -122,7 +125,7 @@ def _require_live_target(jobs, row, target, expected):
     if target != expected:
         raise InputError("owner-input-target-changed")
     if row.status not in {"open", "running"}:
-        raise InputError("owner-input-owner-not-live")
+        raise InputError(OWNER_ENDED)
     route_id = meta.get("owner_route_id") or meta.get("route_id")
     route_hash = meta.get("owner_route_hash") or meta.get("route_hash")
     route_file = Path(meta.get("owner_route_file") or meta.get("route_file") or "")
@@ -264,6 +267,22 @@ def _owner_waits_on_review(metadata):
         return False
 
 
+# When an owner takes a queued text, by ``delivery_timing``.
+TIMING_WORDS = {
+    "active-turn": ("A queued correction goes into the owner's running turn when its current tool call "
+                    "ends; with no call left, it waits for the next owner turn."),
+    "phase-unavailable": ("Delivery timing is unknown because the exact owner phase is unavailable. "
+                          "Queued corrections may wait for the next owner turn."),
+    "next-owner-turn": ("Queued corrections are delayed until the next owner turn. "
+                        "An owner parked on its children gets that turn at its next wait checkpoint, "
+                        "within about 30 seconds, and the children keep running; an owner waiting only on "
+                        "resources gets it within seconds. A serial sub-session chain starts no further "
+                        "sub-session while a correction waits, so there it waits for the running sub-session."),
+}
+ONE_SHOT_WORDS = (" This is a one-shot owner: another turn is not guaranteed. "
+                  "A next-owner-turn correction may remain undelivered when this turn ends.")
+
+
 def _public(value, *, live=False, reachable=None, owner_phase=None, metadata=None, jobs=None):
     reachable = live if reachable is None else reachable
     phase = owner_phase or _owner_phase(value["attempt_id"], jobs)
@@ -272,25 +291,14 @@ def _public(value, *, live=False, reachable=None, owner_phase=None, metadata=Non
     in_turn = value["transport"].endswith("-active-turn")
     timing = ({"running-turn": "active-turn", "unknown": "phase-unavailable"}.get(phase, "next-owner-turn")
               if in_turn and live else "next-owner-turn")
-    lead = {"active-turn": ("A queued correction goes into the owner's running turn when its current tool call "
-                            "ends; with no call left, it waits for the next owner turn."),
-            "phase-unavailable": ("Delivery timing is unknown because the exact owner phase is unavailable. "
-                                  "Queued corrections may wait for the next owner turn.")}.get(timing, (
-                "Queued corrections are delayed until the next owner turn. "
-                "An owner parked on its children gets that turn at its next wait checkpoint, "
-                "within about 30 seconds, and the children keep running; an owner waiting only on "
-                "resources gets it within seconds. A serial sub-session chain starts no further "
-                "sub-session while a correction waits, so there it waits for the running sub-session."))
-    notice = (lead + " A bound correction is never replayed after a sending or "
+    notice = (TIMING_WORDS[timing] + " A bound correction is never replayed after a sending or "
               "delivery-unknown receipt; consumer recovery requires the effective parent and "
               "positive quiescence evidence.")
     metadata = metadata or {}
     one_shot = (metadata.get("intensity") == "quick" or metadata.get("route_node") == "one-shot"
                 ) and not _owner_waits_on_review(metadata)
     if one_shot:
-        notice += (" This is a one-shot owner: another turn is not guaranteed. "
-                   "A next-owner-turn correction may remain undelivered when this turn ends. "
-                   "Delivery receipts do not verify that the correction was applied.")
+        notice += ONE_SHOT_WORDS + " Delivery receipts do not verify that the correction was applied."
     return {"attempt_id": value["attempt_id"], "thread_id": value["thread_id"],
             "transport": value["transport"], "accepting": value["accepting"] and reachable,
             "supervisor_live": live, "owner_phase": phase,
@@ -326,8 +334,12 @@ def inspect(jobs, attempt):
         return result
 
 
-def submit(jobs, attempt, text, request_id=None, unit=None, *, expected_live_target=None, runtime_notice=False):
-    """Submit a correction, optionally restricted to the displayed live owner."""
+def submit(jobs, attempt, text, request_id=None, unit=None, *, expected_live_target=None, runtime_notice=False,
+           running_only=False):
+    """Submit a correction, optionally restricted to the displayed live owner.
+
+    ``running_only`` keeps nothing for an owner that has ended, also when it ended just now: an answer kept for
+    its replacement is `capability-route correct`'s to give."""
     if not text.strip() or len(text.encode()) > 65536:
         raise InputError("correction-text-empty-or-oversized")
     row, target = _target(jobs, attempt)
@@ -354,6 +366,8 @@ def submit(jobs, attempt, text, request_id=None, unit=None, *, expected_live_tar
             raise InputError("owner-input-target-changed")
         if expected_live_target is not None:
             _require_live_target(jobs, row, target, expected_live_target)
+        if running_only and row.status not in OPEN_STATES:
+            raise InputError(OWNER_ENDED)
         duplicate_item = None
         for item in value["requests"]:
             if item["id"] == request_id:
@@ -363,7 +377,7 @@ def submit(jobs, attempt, text, request_id=None, unit=None, *, expected_live_tar
                 break
         live = supervisor_lease_is_held(jobs, row.metadata)
         if expected_live_target is not None and not live:
-            raise InputError("owner-input-owner-not-live")
+            raise InputError(OWNER_ENDED)
         if duplicate_item is not None:
             result = {**_public(value, live=live, reachable=_reachable(row, value, live), metadata=row.metadata,
                                 jobs=jobs),
@@ -431,6 +445,186 @@ def submit(jobs, attempt, text, request_id=None, unit=None, *, expected_live_tar
             "to restore this same owner's consumer; do not start a replacement."
         )
     return result
+
+
+# --- Letters: a native session address and the registered owner behind it ---------------------------------
+#
+# An address names a native session, these records an attempt. `supervisor-state/owner-sessions.index` lists
+# `[attempt, native session]` for every owner, in binding order. Each supervisor adds the one it binds, and every pass
+# of the obligation runner adds the owners an earlier release's supervisor bound. A send reads this one file; an ended
+# owner's own record is opened by a send only while there is no index at all, once (`session_owner`).
+
+OPEN_STATES = frozenset({"open", "running"})
+_SESSION_INDEX = {}   # index path -> (its writing, its rows): a runner pass looks up many letters
+_CAUGHT_UP = {}       # index path -> the registry generation and the writing it was last completed for
+
+
+def _session_index(jobs):
+    return dispatch_state_root(jobs) / "supervisor-state" / "owner-sessions.index"
+
+
+def _indexed(path):
+    """The index's rows, or None when there is none to read."""
+    try:
+        info = os.stat(path)
+        stamp = info.st_ino, info.st_size, info.st_mtime_ns
+        held = _SESSION_INDEX.get(path)
+        if held is None or held[0] != stamp:
+            rows = [(attempt, session) for attempt, session in json.loads(path.read_text())]
+            held = _SESSION_INDEX[path] = stamp, rows
+        return held[1]
+    except (FileNotFoundError, ValueError, TypeError):
+        return None
+
+
+def _bound_session(jobs, attempt):
+    """The native session this owner's input record names, None before one is bound."""
+    session = correction_receipt(_path(jobs, attempt)).get("thread_id")
+    return session if isinstance(session, str) and session != PLACEHOLDER_THREAD else None
+
+
+def _owner_states(jobs, append_only=False):
+    """`{attempt: status}` of the registered owners in registry order, and the registry generation read."""
+    from dispatch_registry_cache import registry_view
+    try:
+        view = registry_view(Path(jobs), append_only=append_only)
+    except FileNotFoundError:
+        return {}, None
+    return {attempt: record.status for attempt, record in view.answer_wait_owner_keyed()
+            if isinstance(attempt, str)}, view.signature
+
+
+def index_owner_sessions(jobs, *bound, append_only=False):
+    """The index's rows with ``bound`` (`(attempt, session)`) added; without ``bound``, completed first.
+
+    With no index yet, all earlier owners' input records are listed, once. After that only the registered owners the
+    index lacks are read, and one that ended without a session is noted as such, so no record is read twice.
+    ``append_only`` is `registry_view`'s."""
+    path = _session_index(jobs)
+    if not path.parent.is_dir():
+        return []
+    states, generation = ({}, None) if bound else _owner_states(jobs, append_only)
+    if not bound and (written := _indexed(path)) is not None and (
+            _CAUGHT_UP.get(path) == (generation, _SESSION_INDEX[path][0])):
+        return written
+    with open(str(path) + ".lock", "a+b") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        written = _indexed(path)
+        rows = list(written or ())
+        if written is None:
+            for record in sorted(path.parent.glob("*.input.json"), key=lambda one: one.stat().st_mtime_ns):
+                attempt = record.name.removesuffix(".input.json")
+                if session := _bound_session(jobs, attempt):
+                    rows.append((attempt, session))
+        known = {attempt for attempt, _session in rows}
+        for attempt, status in states.items():
+            if attempt not in known and ((session := _bound_session(jobs, attempt)) or status not in OPEN_STATES):
+                rows.append((attempt, session))
+        rows += [row for row in bound if row not in rows]
+        if rows != written:
+            _write(path, rows)
+        if not bound and _indexed(path) is not None:
+            _CAUGHT_UP[path] = generation, _SESSION_INDEX[path][0]
+    return rows
+
+
+def _index_session(jobs, attempt, session):
+    """Best effort: an owner the index lacks is still found from the registry (``session_owner``)."""
+    if session and session != PLACEHOLDER_THREAD:
+        try:
+            index_owner_sessions(jobs, (attempt, session))
+        except (OSError, ValueError, TypeError) as exc:
+            sys.stderr.write(f"owner-session-index-pending attempt_id={attempt} reason={type(exc).__name__}\n")
+
+
+class Owner(NamedTuple):
+    attempt: str
+    status: str
+    metadata: dict
+    session: str | None   # the native session it runs now
+
+    @property
+    def running(self):
+        return self.status in OPEN_STATES
+
+
+def owner_attempt(jobs, attempt):
+    """The owner's registry row as it is now, from the archive once it moved there; None without one."""
+    from dispatch_registry_cache import registry_view
+    record, error = registry_view(Path(jobs)).completion_attempt(attempt)
+    if error:
+        return None
+    if record is not None:
+        return Owner(attempt, record.status, record.completion_metadata(), _bound_session(jobs, attempt))
+    from dispatch_registry_archive import archived_rows
+    for line in reversed(archived_rows(jobs, attempt)):
+        fields = line.split("\t")
+        metadata = parse_registry_metadata(fields[5]) if len(fields) == 6 else {}
+        if metadata.get("attempt_id") == attempt:
+            return Owner(attempt, fields[1], metadata, _bound_session(jobs, attempt))
+    return None
+
+
+def session_owner(jobs, harness, session):
+    """The registered owner that ran this native session: the one running it, else the latest; None without one.
+
+    Read from the index and, for an owner that runs under an earlier release's supervisor, its own input record. Only
+    without any index are the ended owners' records read here: nothing else says whose a session of theirs was."""
+    if not session:
+        return None   # (an index row without a session is an owner that never had one)
+    rows = _indexed(_session_index(jobs))
+    if rows is None:
+        rows = index_owner_sessions(jobs)
+    states, known = _owner_states(jobs)[0], {attempt for attempt, _session in rows}
+    late = [attempt for attempt, status in states.items() if status in OPEN_STATES and attempt not in known
+            and _bound_session(jobs, attempt) == session]
+    for attempt in late:
+        _index_session(jobs, attempt, session)
+    ran = {*late, *(attempt for attempt, held in rows if held == session)}
+    order = {attempt: place for place, attempt in enumerate(states)}
+    for attempt in sorted(ran, key=lambda one: (states.get(one) in OPEN_STATES, order.get(one, -1)), reverse=True):
+        owner = owner_attempt(jobs, attempt)
+        if owner is not None and owner.metadata.get("harness") == harness:
+            return owner
+    return None
+
+
+def session_ended(jobs, harness, session):
+    """Whether the registry says that the owner this session ran is over, or goes on in another session. The runner's
+    question: it completes the index first."""
+    index_owner_sessions(jobs)
+    owner = session_owner(jobs, harness, session)
+    return owner is not None and (not owner.running or owner.session not in (None, session))
+
+
+def _letter_id(jobs, attempt, text):
+    """One id while the same words wait for the owner; words it already took, sent again, are a new letter."""
+    digest = _digest(text)
+    over = [item for item in correction_receipt(_path(jobs, attempt)).get("requests", ())
+            if item["digest"] == digest and item.get("state") in {"accepted", "turn-completed", "undelivered"}]
+    return "letter-" + _digest([attempt, digest, len(over)])[:32]
+
+
+def send_letter(jobs, owner, text):
+    """Give a letter to this running owner on `capability-route correct`'s own path, or say why it is not taken.
+
+    ``(owner, refusal, receipt)``: ``refusal`` is None with ``receipt`` from `submit`, else ``{"reason", "holder",
+    "retry_when"}``, and then nothing was kept. A letter is for the session it names: unlike a correction it is not
+    passed on to a replacement. `correct` takes a text from any session, a route handed on (`request --route`) only
+    from its holder; the same judgment is asked here."""
+    from work_start import handed_route_refusal
+    if not owner.running:
+        return owner, {"reason": OWNER_ENDED}, None
+    route = owner.metadata.get("owner_route_id") or owner.metadata.get("route_id")
+    refusal = handed_route_refusal(route, jobs) if route else None
+    if refusal:
+        return owner, refusal, None
+    try:
+        return owner, None, submit(jobs, owner.attempt, text, _letter_id(jobs, owner.attempt, text), running_only=True)
+    except InputError as exc:
+        if str(exc) == OWNER_ENDED:
+            owner = owner_attempt(jobs, owner.attempt) or owner
+        return owner, {"reason": str(exc), "retry_when": getattr(exc, "retry_when", "")}, None
 
 
 def _respawn_adapter(harness):
@@ -891,6 +1085,7 @@ class OwnerInput:
             value.update(thread_id=thread_id, transport=transport, accepting=True,
                          generation=self.generation)
             _write(path, value)
+        _index_session(jobs, attempt, thread_id)
         self.thread_id = thread_id
         self.active_turn = ""
         self.prepared = []
@@ -925,6 +1120,7 @@ class OwnerInput:
         with self.state() as (path, value):
             value["thread_id"] = thread
             _write(path, value)
+        _index_session(self.jobs, self.attempt, thread)
         self.thread_id = thread
 
     def pending(self):

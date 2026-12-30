@@ -5718,9 +5718,9 @@ def cancel_message_obligation(ref, *, duty_id, expected_revision, identity,
                         graph, effective.get("harness"), effective.get("session_id"))
                     if disposition != ("successor" if replaced else "self"):
                         return "changed" if disposition in {"self", "successor"} else "unknown"
-                    from peer_steward_native import native_lifetime
-                    if native_lifetime(effective.get("harness"),
-                                       effective.get("session_id")) != "ended":
+                    from peer_steward_native import letter_lifetime, native_lifetime
+                    recipient = effective.get("harness"), effective.get("session_id")
+                    if letter_lifetime(current, *recipient, native_lifetime(*recipient)) != "ended":
                         return "unknown"
                 except Exception:
                     return "unknown"
