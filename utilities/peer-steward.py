@@ -10807,6 +10807,8 @@ RUNNER_WATCH_REST_LIMIT_S = 5.0
 # what only a pass starts.
 RUNNER_REST_SHARE = 3
 RUNNER_REST_LOOK_S = 2.0
+# How long a message with no session to go to counts as the first input of a window that is just opening.
+NEW_WINDOW_S = 600.0
 # How often the notice process looks for a new notice: one stat of a local folder.
 RUNNER_NOTICE_LOOK_S = 0.25
 # After a wake that found nobody here to take what is open, the next one waits this many times the
@@ -10871,11 +10873,14 @@ def _woken_duties(store, passed, since, read_context, retry_state=None):
 
 def _only_a_pass_moves(duties, retry_state, facts):
     """Whether an open duty goes on only by the next pass: a retire's next step (or what follows its end), the first
-    input of a window that has no session yet, a message a Codex window keeps behind an interrupted turn, an accepted
-    handoff not settled yet, or the end of a job that is not in a message on its way. (What else a session running
-    here could not take yet is due at once in ``retry_state``.)"""
+    input of a new window that has no session yet, a message a Codex window keeps behind an interrupted turn, an
+    accepted handoff not settled yet, or the end of a job that a session running here is not told yet by a message on
+    its way. (What else a session running here could not take yet is due at once in ``retry_state``.) What waits for
+    nobody here is not among them: a session that opens changes ``facts``, and one end left over for a session long
+    gone would keep every rest short."""
     if facts is None:
         return True   # nobody is known to be away
+    from dispatch_seat_handover import completion_recipient
     from peer_read_context import PeerReadContext
     from peer_request import codex_queue_hold
     read_context = PeerReadContext(registry_append_only=True)
@@ -10890,14 +10895,19 @@ def _only_a_pass_moves(duties, retry_state, facts):
         recipient, state = _message_recipient(duty, facts, read_context)
         if kind == "message":
             if duty.get("state") != "pending" or recipient is None:
-                return duty.get("state") == "pending"
+                return duty.get("state") == "pending" and time.time() - duty["accepted_at"] < NEW_WINDOW_S
             _stamp, row = _message_record(_duty_transfer(duty), facts)
             return bool(codex_queue_hold(row) or intent.get("handoff_acceptance")
                         and (row.get("acceptance") or {}).get("read_and_accepted"))
         if state in {"pending", "queued", "unverified"}:
             return False
-        row = read_context.current_attempt_row(Path(intent["identity"]["jobs"]), intent["identity"]["attempt_id"])
-        return row is not None and row.status == "done"
+        jobs = Path(intent["identity"]["jobs"])
+        row = read_context.current_attempt_row(jobs, intent["identity"]["attempt_id"])
+        if row is None or row.status != "done":
+            return False
+        sid, harness = completion_recipient(
+            row.metadata, jobs, status="" if intent.get("notice_delivery_id") else "done", read_context=read_context)
+        return (harness or intent["identity"].get("harness"), sid) in facts.running
 
     with read_context.pinned_lineage():
         return any(next_step(duty) for duty in duties)

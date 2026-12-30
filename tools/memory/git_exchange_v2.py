@@ -24,8 +24,10 @@ from typing import Callable, Iterable, Iterator, Mapping
 from urllib.parse import unquote, urlparse
 
 from protocol_v2 import (
+    Classification,
     MAX_ENVELOPE_BYTES,
     ProtocolError,
+    ValidatedOperation,
     canonical_bytes,
     classify_operations,
     operation_path,
@@ -154,6 +156,8 @@ class ExchangeSnapshot:
     ``files`` lists every operation path in the tree with its blob id. ``operations`` and
     ``raw_objects`` hold only what was read: all of it, or, beside a local store, what the store
     does not have. ``classification`` judges the whole set, stored and read together.
+    An indexed store already knows its prefix, so only checked additions are
+    carried in that snapshot's classification.
     ``shards`` are the listed folders whose tree can stand unchanged in a new commit.
     """
 
@@ -193,6 +197,8 @@ class GitExchange:
         max_objects: int = MAX_TREE_OBJECTS,
         stored: Callable[[], Mapping[str, bytes]] | None = None,
         receive: Callable[[Mapping[str, object]], None] | None = None,
+        stored_blobs: Callable[[], Mapping[str, str] | None] | None = None,
+        classify_append: Callable[..., Mapping[str, object] | None] | None = None,
     ):
         self.root = Path(root).expanduser()
         self.remote = str(remote)
@@ -200,7 +206,10 @@ class GitExchange:
         self.max_objects = int(max_objects)
         # The device's own store: ``stored`` gives the envelope of every operation it holds, by ID,
         # and ``receive`` adds operations to it. Without them every fetch reads the whole tree.
+        # The optional blob index gives the SHA-1 and SHA-256 Git blob IDs for each stored operation.
         self._store_envelopes = stored
+        self._store_blobs = stored_blobs
+        self._classify_append = classify_append
         self._receive = receive
         if guard_tip is not None and not re.fullmatch(r"[0-9a-f]{40,64}", guard_tip):
             raise ExchangeError("persistent remote guard tip is invalid", check="guard-tip-invalid")
@@ -835,10 +844,11 @@ class GitExchange:
         return entries, {folder: oid for folder, oid in shards.items() if folder in used}
 
     def _read_operations(
-        self, entries: list[tuple[str, str, str]]
-    ) -> Iterator[dict[str, object]]:
+        self, entries: list[tuple[str, str, str]],
+        *, checked: Mapping[str, ValidatedOperation] | None = None,
+    ) -> Iterator[dict[str, ValidatedOperation]]:
         """Read and check these files, in parts of at most ``MAX_TREE_BYTES``."""
-        part: dict[str, object] = {}
+        part: dict[str, ValidatedOperation] = {}
         total = 0
         blobs = self._batch_blobs(oid for _path, _op_id, oid in entries)
         for (path, op_id, oid), raw in zip(entries, blobs):
@@ -847,7 +857,11 @@ class GitExchange:
                 part, total = {}, 0
             total += len(raw)
             try:
-                operation = validate_operation(raw, path=path)
+                known = checked.get(path) if checked is not None else None
+                if known is not None and known.raw == raw:
+                    operation = known
+                else:
+                    operation = validate_operation(raw, path=path)
             except ProtocolError as exc:
                 raise ExchangeError(
                     f"invalid protocol operation: {exc.code}"
@@ -864,6 +878,17 @@ class GitExchange:
             codes = ",".join(item.code for item in classification.hard_failures[:8])
             raise ExchangeError(f"whole-set protocol validation failed: {codes}")
         return classification
+
+    def _judge_beside_store(self, operations, *, included=None, held=None):
+        if self._classify_append:
+            additions = self._classify_append(operations, included=included)
+            if additions is not None:
+                return Classification(additions, tuple(sorted(additions)), {}, {})
+        if held is None:
+            held = self._store_envelopes() if self._store_envelopes else {}
+        kept = [raw for op_id, raw in held.items()
+                if op_id not in operations and (included is None or op_id in included)]
+        return self._judge([*kept, *operations.values()])
 
     @staticmethod
     def _blob_id(raw: bytes, width: int) -> str:
@@ -890,14 +915,22 @@ class GitExchange:
         if tip is None:
             return ExchangeSnapshot(None, {}, {})
         entries, shards = self._listing(tip)
-        held = self._store_envelopes() if beside_store and self._store_envelopes else {}
+        indexed = self._store_blobs() if beside_store and self._store_blobs else None
+        held = (self._store_envelopes() if beside_store and indexed is None
+                and self._store_envelopes else None)
+
+        def holds(op_id, oid):
+            if indexed is not None:
+                blobs = indexed.get(op_id, "")
+                return oid == (blobs[:40] if len(oid) == 40 else blobs[40:])
+            raw = held.get(op_id) if held is not None else None
+            return raw is not None and self._blob_id(raw, len(oid)) == oid
+
         # An operation the store holds is read again only if the listed file is not that very one.
         wanted = [
             (path, op_id, oid) for path, op_id, oid in entries
-            if (raw := held.get(op_id)) is None or self._blob_id(raw, len(oid)) != oid
+            if not holds(op_id, oid)
         ]
-        wanted_ids = {op_id for _path, op_id, _oid in wanted}
-        kept = [raw for op_id, raw in held.items() if op_id not in wanted_ids]
         parts = self._read_operations(wanted)
         operations = next(parts, {})
         if next(parts, None) is not None:
@@ -907,13 +940,14 @@ class GitExchange:
                 raise ExchangeError("exchange operation bytes exceed configured limit")
             # More than one read may hold: judge all of it first, so a bad file anywhere
             # leaves the store as it was, then store it part by part and read the store.
-            outlines = [self._outline(item) for part in self._read_operations(wanted)
-                        for item in part.values()]
-            self._judge([*kept, *outlines])
+            outlines = {item.op_id: self._outline(item) for part in self._read_operations(wanted)
+                        for item in part.values()}
+            self._judge_beside_store(outlines, held=held)
             for part in self._read_operations(wanted):
                 self._receive(part)
             return self._tree(tip, beside_store=True)
-        classification = self._judge([*kept, *operations.values()])
+        classification = (self._judge_beside_store(operations, held=held) if beside_store
+                          else self._judge(operations.values()))
         raw_objects = {   # the same bytes, held once for every snapshot
             operation.path: operation.raw for operation in operations.values()
         }
@@ -1073,8 +1107,9 @@ class GitExchange:
         self._run("update-ref", INTEGRATION_REF, commit)
         return commit
 
-    def _render_local(self, objects: Mapping[str, bytes]) -> str:
+    def _render_local(self, operations: Mapping[str, ValidatedOperation]) -> str:
         """Make local operation bytes durable and reachable before remote I/O."""
+        objects = {path: op.raw for path, op in operations.items()}
         self._write_render_evidence(objects)
         tree = self._write_tree(objects)
         commit = self._run(
@@ -1084,7 +1119,8 @@ class GitExchange:
         self._run("update-ref", RENDERED_REF, commit)
         # These are this device's own writes, not something received: every part, no limit.
         entries, _shards = self._listing(commit)
-        rendered = [item for part in self._read_operations(entries) for item in part.values()]
+        rendered = [item for part in self._read_operations(entries, checked=operations)
+                    for item in part.values()]
         self._judge(rendered)
         if {item.path: item.raw for item in rendered} != dict(objects):
             raise ExchangeError("rendered operation evidence differs from local bytes")
@@ -1186,25 +1222,24 @@ class GitExchange:
             os.close(directory_fd)
 
     def _validated_local_objects(
-        self, operations: Iterable[Mapping]
-    ) -> tuple[dict[str, bytes], set[str]]:
-        local: dict[str, bytes] = {}
+        self, operations: Iterable[Mapping | ValidatedOperation]
+    ) -> tuple[dict[str, ValidatedOperation], set[str]]:
+        local: dict[str, ValidatedOperation] = {}
         op_ids: set[str] = set()
         for operation in operations:
-            validated = validate_operation(dict(operation))
+            validated = validate_operation(operation)
             op_id = validated.op_id
             path = operation_path(op_id)
-            raw = validated.raw
             previous = local.get(path)
-            if previous is not None and previous != raw:
+            if previous is not None and previous.raw != validated.raw:
                 raise ExchangeError(f"local immutable path collision: {path}")
-            local[path] = raw
+            local[path] = validated
             op_ids.add(op_id)
         return local, op_ids
 
     def render_operations(
         self,
-        operations: Iterable[Mapping],
+        operations: Iterable[Mapping | ValidatedOperation],
         *,
         phase_callback: Callable[[str, str, tuple[str, ...]], None] | None = None,
     ) -> RenderResult:
@@ -1220,7 +1255,7 @@ class GitExchange:
 
     def publish_operations(
         self,
-        operations: Iterable[Mapping],
+        operations: Iterable[Mapping | ValidatedOperation],
         *,
         max_attempts: int = 3,
         phase_callback: Callable[[str, str, tuple[str, ...]], None] | None = None,
@@ -1242,6 +1277,7 @@ class GitExchange:
             return PublishResult(snapshot.tip or "", (), 0, snapshot)
         self._prepare()
         rendered_commit = self._render_local(local)
+        local_bytes = {path: op.raw for path, op in local.items()}
         if phase_callback is not None:
             phase_callback("rendered", rendered_commit, tuple(sorted(op_ids)))
         last_detail = "push rejected"
@@ -1250,25 +1286,21 @@ class GitExchange:
                 initial_snapshot if attempt == 1 and initial_snapshot is not None
                 else self.fetch_validate()
             )
-            judged = snapshot.classification
-            union = {   # what the tip lists, validated as read or as stored, and what is sent
-                op_id: operation for op_id, operation in
-                (judged.operations.items() if judged is not None else ())
-                if operation.path in snapshot.files
-            }
             added = dict(snapshot.operations)
-            for path, raw in sorted(local.items()):
+            for path, operation in sorted(local.items()):
                 listed = snapshot.files.get(path)
-                if listed is not None and listed != self._blob_id(raw, len(listed)):
+                if listed is not None and listed != self._blob_id(operation.raw, len(listed)):
                     raise ExchangeError(f"remote immutable path collision: {path}")
-                operation = validate_operation(raw, path=path)
-                union[operation.op_id] = added[operation.op_id] = operation
-            classification = self._judge(union.values())
+                added[operation.op_id] = operation
+            included = {path.rsplit("/", 1)[1][:-5] for path in snapshot.files} | op_ids
+            held = (snapshot.classification.operations
+                    if self._classify_append is None and snapshot.classification is not None else None)
+            classification = self._judge_beside_store(added, included=included, held=held)
             if classification.deferred or classification.quarantined:
                 raise ExchangeBlocked(
                     "deferred or quarantined operation prevents push and confirmation"
                 )
-            commit = self._commit_union(snapshot.tip, local, snapshot)
+            commit = self._commit_union(snapshot.tip, local_bytes, snapshot)
             if phase_callback is not None:
                 phase_callback("committed", commit, tuple(sorted(op_ids)))
             if fold_callback is not None:

@@ -3029,6 +3029,9 @@ def main():
                 if outcome.get("state")=="cancelled" and outcome.get("owner_attempt_id"):
                     # The close stopped this route's running owner; its worktree is left as it was.
                     print("stopped_owner="+outcome["owner_attempt_id"],file=sys.stderr)
+                for run in outcome.get("still_running") or ():
+                    print(f"still_running={run['run_id']}: closing kept this detached run going. "
+                          f"To end it too: {run['stop_command']}",file=sys.stderr)
                 from work_start import pin_handoff_continuation
                 outcome=pin_handoff_continuation(route, a.route, route_parent_close.jobs_path(),
                                                 {**outcome,"summary":a.summary or outcome.get("summary")})

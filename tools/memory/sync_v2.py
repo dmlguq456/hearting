@@ -14,6 +14,7 @@ itself.  Every database operation uses the caller-provided connection.
 from __future__ import annotations
 
 from collections import Counter
+from dataclasses import dataclass
 import hashlib
 import importlib
 import json
@@ -21,6 +22,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import time
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 
@@ -47,6 +49,9 @@ _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _NOW = "strftime('%Y-%m-%dT%H:%M:%fZ','now')"
 _TRUSTED_BOOTSTRAP_TOKEN = object()
 _TRUSTED_MIGRATION_TOKEN = object()
+# Bump when validation, reduction, or the checkpoint representation changes.
+FOLD_CHECKPOINT_VERSION = 1
+FOLD_AUDIT_INTERVAL = 24 * 60 * 60
 
 MIGRATION_PHASES = (
     "legacy",
@@ -212,6 +217,31 @@ _SCHEMA = (
         updated_at TEXT NOT NULL DEFAULT ({_NOW}),
         PRIMARY KEY (project_key, record_id, op_id),
         FOREIGN KEY (op_id) REFERENCES sync_objects(op_id) ON DELETE RESTRICT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS sync_fold_records (
+        record_id TEXT PRIMARY KEY,
+        heads TEXT NOT NULL,
+        project_key TEXT NOT NULL,
+        row_digest BLOB,
+        wire_last_accessed TEXT,
+        tombstone TEXT,
+        edge_target TEXT,
+        has_blocked_history INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS sync_fold_checkpoint (
+        singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+        version INTEGER NOT NULL,
+        object_count INTEGER NOT NULL,
+        dependencies_complete INTEGER NOT NULL,
+        aliases TEXT NOT NULL,
+        accepted_set_digest TEXT NOT NULL,
+        materialized_digest TEXT NOT NULL,
+        audited_at INTEGER NOT NULL,
+        repaired_at INTEGER
     )
     """,
     f"""
@@ -524,6 +554,9 @@ _SCHEMA = (
     ON sync_frontier(project_key, record_id, op_id)
     """,
     """
+    CREATE INDEX IF NOT EXISTS sync_frontier_id_idx ON sync_frontier(record_id)
+    """,
+    """
     CREATE INDEX IF NOT EXISTS sync_parents_parent_idx
     ON sync_parents(parent_op_id, op_id)
     """,
@@ -564,6 +597,12 @@ def ensure_sync_schema(connection: sqlite3.Connection) -> None:
     }
     if "capture_seq" not in object_columns:
         connection.execute("ALTER TABLE sync_objects ADD COLUMN capture_seq TEXT")
+    if "fold_blobs" not in object_columns:
+        connection.execute("ALTER TABLE sync_objects ADD COLUMN fold_blobs TEXT")
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS sync_objects_unfolded_idx "
+        "ON sync_objects(op_id) WHERE fold_blobs IS NULL"
+    )
     connection.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS sync_objects_capture_seq "
         "ON sync_objects(capture_seq) WHERE capture_seq IS NOT NULL"
@@ -1505,8 +1544,238 @@ def _nonempty_table(connection: sqlite3.Connection, table: str) -> bool:
     return connection.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone() is not None
 
 
+@dataclass(frozen=True)
+class FoldCheckpoint:
+    object_count: int
+    dependencies_complete: bool
+    aliases: str
+    accepted_set_digest: str
+    materialized_digest: str
+    audited_at: int
+    repaired_at: int | None
+
+    def audit_due(self, now: int) -> bool:
+        return now < self.audited_at or now - self.audited_at >= FOLD_AUDIT_INTERVAL
+
+
+def fold_checkpoint(connection: sqlite3.Connection) -> FoldCheckpoint | None:
+    row = connection.execute(
+        "SELECT object_count,dependencies_complete,aliases,accepted_set_digest,"
+        "materialized_digest,audited_at,repaired_at FROM sync_fold_checkpoint "
+        "WHERE singleton=1 AND version=?", (FOLD_CHECKPOINT_VERSION,)
+    ).fetchone()
+    return FoldCheckpoint(*row) if row else None
+
+
+def _unfolded_rows(connection):
+    return connection.execute(
+        "SELECT o.op_id,o.payload_bytes,a.result FROM sync_objects o "
+        "LEFT JOIN sync_applied a ON a.op_id=o.op_id WHERE o.fold_blobs IS NULL"
+    )
+
+
+def stored_envelope(op_id, payload):
+    """Read a stored envelope without discarding a damaged payload delimiter."""
+    raw = bytes(payload)
+    if not raw.endswith(b"\n"):
+        raise SyncInvariantError(f"stored operation has no final newline: {op_id}")
+    return _protocol_module().envelope_bytes(op_id, raw)
+
+
+def read_folded_operation(op_id, payload):
+    """Use the prior validation only after proving this is still its exact body."""
+    protocol = _protocol_module()
+    raw = stored_envelope(op_id, payload)
+    if hashlib.sha256(payload).hexdigest() != op_id:
+        raise SyncInvariantError(f"stored operation hash mismatch: {op_id}")
+    parsed = json.loads(payload)
+    envelope = {"op_id": op_id, "payload": parsed}
+    return protocol.ValidatedOperation(op_id, parsed, envelope, raw,
+                                       protocol.operation_path(op_id), True)
+
+
+def _has_fold_base(connection, checkpoint, unfolded_count):
+    return (checkpoint.dependencies_complete
+            and connection.execute("SELECT COUNT(*) FROM sync_objects").fetchone()[0]
+            == checkpoint.object_count + unfolded_count)
+
+
+def classify_fold_append(connection, extra, *, included=None, local_only=False):
+    """Classify additions against the indexed, causally closed store prefix.
+
+    A missing dependency or an incompatible prefix goes to the complete
+    classifier, which supplies the existing diagnostics and their ordering.
+    A publish must prove that its proposed tree contains the whole prefix.
+    """
+    checkpoint = fold_checkpoint(connection)
+    if checkpoint is None or not checkpoint.dependencies_complete:
+        return None
+    unfolded = list(_unfolded_rows(connection))
+    if not _has_fold_base(connection, checkpoint, len(unfolded)):
+        return None
+    if included is not None and any(
+        op_id not in included for (op_id,) in connection.execute(
+            "SELECT op_id FROM sync_objects WHERE fold_blobs IS NOT NULL")
+    ):
+        return None
+    protocol = _protocol_module()
+    additions = {}
+    for op_id, payload, applied in unfolded:
+        if local_only and applied is None:
+            continue
+        if local_only and applied != "local":
+            return None
+        if included is not None and op_id not in included:
+            continue
+        raw = stored_envelope(op_id, payload)
+        known = extra.get(op_id)
+        additions[op_id] = known if getattr(known, "raw", None) == raw else protocol.validate_operation(raw)
+    for op_id, operation in extra.items():
+        if op_id in additions:
+            if additions[op_id].raw != operation.raw:
+                return None
+            continue
+        if connection.execute(
+            "SELECT 1 FROM sync_objects WHERE op_id=? AND fold_blobs IS NOT NULL", (op_id,)
+        ).fetchone() is None:
+            additions[op_id] = operation
+    if any(not op.supported for op in additions.values()):
+        return None
+
+    try:
+        aliases = json.loads(checkpoint.aliases)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(aliases, dict) or any(
+        not isinstance(target, str) or target >= source for source, target in aliases.items()
+    ):
+        return None
+    protocol.extend_project_aliases(aliases, additions)
+    dots = set()
+    projects = {}
+    for op in additions.values():
+        if op.dot in dots:
+            return None
+        dots.add(op.dot)
+        if connection.execute(
+            "SELECT 1 FROM sync_objects WHERE replica_id=? AND counter=? "
+            "AND fold_blobs IS NOT NULL AND op_id<>?", (op.dot[0], str(op.dot[1]), op.op_id)
+        ).fetchone():
+            return None
+        project = protocol.logical_project(aliases, op.payload["project_key"])
+        for parent in op.parents:
+            if parent in additions:
+                parent_project = additions[parent].payload["project_key"]
+            else:
+                row = connection.execute(
+                    "SELECT project_key FROM sync_objects WHERE op_id=? AND fold_blobs IS NOT NULL "
+                    "AND classification='accepted'", (parent,)
+                ).fetchone()
+                if row is None:
+                    return None
+                parent_project = row[0]
+            if protocol.logical_project(aliases, parent_project) != project:
+                return None
+        for mutation in op.payload["mutations"]:
+            rid = mutation["record_id"]
+            row = connection.execute(
+                "SELECT project_key FROM sync_fold_records WHERE record_id=?", (rid,)
+            ).fetchone()
+            if row is not None and protocol.logical_project(aliases, row[0]) != project:
+                return None
+            if projects.setdefault(rid, project) != project:
+                return None
+    if checkpoint.object_count + len(additions) > protocol.MAX_CLASSIFY_OPERATIONS:
+        return None
+    return additions, aliases
+
+
+def append_fold(connection, operations, graph):
+    protocol = _protocol_module()
+
+    def heads_for(rid):
+        row = connection.execute(
+            "SELECT heads,has_blocked_history FROM sync_fold_records WHERE record_id=?", (rid,)
+        ).fetchone()
+        if row is None:
+            return ()
+        return None if row[1] else tuple(row[0].split())
+
+    def read_parent(op_id):
+        row = connection.execute(
+            "SELECT o.payload_bytes,a.result FROM sync_objects o "
+            "JOIN sync_applied a ON a.op_id=o.op_id WHERE o.op_id=? "
+            "AND o.fold_blobs IS NOT NULL AND o.classification='accepted'", (op_id,)
+        ).fetchone()
+        if row is None or row[1] != "folded":
+            return None
+        return read_folded_operation(op_id, bytes(row[0]))
+
+    return protocol.append_operations(operations, heads_for, read_parent, graph)
+
+
+def fold_graph(connection):
+    return dict(connection.execute(
+        "SELECT record_id,edge_target FROM sync_fold_records WHERE edge_target IS NOT NULL"
+    ))
+
+
+def record_fingerprint(state):
+    # The wire recency is retained separately for the replay digest.
+    protocol = _protocol_module()
+    return hashlib.sha256(protocol.canonical_bytes({**state, "last_accessed": None})).digest()
+
+
+def serving_records(connection, columns):
+    """Read the semantic columns with the same list normalization as the full guard."""
+    protocol = _protocol_module()
+    select_columns = ",".join(f'"{column}"' for column in columns)
+    for row in connection.execute(f"SELECT {select_columns} FROM records"):
+        state = dict(zip(columns, row))
+        for key in protocol.RECORD_LIST_FIELDS:
+            value = state[key]
+            state[key] = sorted(
+                set(json.loads(value) if isinstance(value, str) else (value or [])),
+                key=protocol.canonical_bytes,
+            )
+        yield state
+
+
+def _checkpoint_covers_records(connection, columns):
+    checkpoint = fold_checkpoint(connection)
+    if checkpoint is None:
+        return None
+    classified = classify_fold_append(connection, {}, local_only=True)
+    if classified is None:
+        return None
+    operations, _ = classified
+    appended = append_fold(connection, operations, fold_graph(connection)) if operations else ({}, {})
+    if appended is None:
+        return None
+
+    expected = dict(connection.execute(
+        "SELECT record_id,row_digest FROM sync_fold_records WHERE row_digest IS NOT NULL"
+    ))
+    protocol = _protocol_module()
+    for rid, head in appended[0].items():
+        state = protocol._state(head, rid)
+        if state is None:
+            expected.pop(rid, None)
+        else:
+            expected[rid] = record_fingerprint(state)
+    for state in serving_records(connection, columns):
+        if expected.pop(state["id"], None) != record_fingerprint(state):
+            break
+    else:
+        if not expected:
+            return True
+    # When the audit is due, replay can distinguish an edited serving row
+    # (refuse exchange) from a damaged fingerprint (let the audit repair it).
+    return None if checkpoint.audit_due(int(time.time())) else False
+
+
 def _semantic_state_covered(connection: sqlite3.Connection, names: set[str]) -> bool:
-    """Prove that every non-local record field equals the immutable full fold.
+    """Check the serving rows against the last fold plus atomic local writes.
 
     An exchange stores what it received before it folds it. When it stopped in
     between, the records still state the fold of what was applied; the next
@@ -1527,12 +1796,15 @@ def _semantic_state_covered(connection: sqlite3.Connection, names: set[str]) -> 
         if own_snapshot:
             connection.execute("BEGIN")
         try:
+            if "sync_fold_checkpoint" in names:
+                covered = _checkpoint_covers_records(connection, columns)
+                if covered is not None:
+                    return covered
             applied = connection.execute(
                 "SELECT o.op_id,o.payload_bytes FROM sync_objects o "
                 "JOIN sync_applied a ON a.op_id=o.op_id ORDER BY o.op_id"
             ).fetchall()
-            select_columns = ",".join(f'"{column}"' for column in columns)
-            records = connection.execute(f"SELECT {select_columns} FROM records").fetchall()
+            actual = {state["id"]: state for state in serving_records(connection, columns)}
         finally:
             if own_snapshot and connection.in_transaction:
                 connection.rollback()
@@ -1548,16 +1820,6 @@ def _semantic_state_covered(connection: sqlite3.Connection, names: set[str]) -> 
             for record_id, state in folded.records.items()
             if record_id not in folded.conflicts
         }
-        actual: dict[str, dict[str, Any]] = {}
-        for row in records:
-            state = dict(zip(columns, row))
-            for key in protocol.RECORD_LIST_FIELDS:
-                value = state[key]
-                state[key] = sorted(
-                    set(json.loads(value) if isinstance(value, str) else (value or [])),
-                    key=protocol.canonical_bytes,
-                )
-            actual[str(state["id"])] = state
         if set(actual) != set(expected):
             return False
         for record_id, live in actual.items():
