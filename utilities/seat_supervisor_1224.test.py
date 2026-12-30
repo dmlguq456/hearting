@@ -1315,13 +1315,15 @@ class RunEnd(Parented):
                     self.assertEqual(self.state(record), "acked")
 
     def test_one_the_starter_never_answered_is_still_its_supervisors(self):
-        if self.harness != "opencode":
-            return      # Codex's history is the receipt; a Claude notice's own words in the transcript already count as one
+        if self.harness == "claude":
+            return      # a Claude notice's own words in the transcript already count as one
         for boss in (S, jobs.X, jobs.Y):
             with self.subTest(boss=self.sessions[boss]):
                 name = "died-" + self.sessions[boss]
                 self.starter_open_under(boss)
                 self.given_to_the_starter(name, answered=False)
+                if self.harness == "codex":
+                    self.codex_reads(A, status="failed")
                 self.ended(A, *({S, jobs.X, jobs.Y} - {boss}))
                 self.lease_ends()
                 self.assertIn(name, self.next(boss))
@@ -1388,17 +1390,20 @@ class RunEnd(Parented):
                 self.assertEqual(self.state(record), "acked")
 
     def test_one_the_last_window_never_answered_goes_on_with_its_seat(self):
-        if self.harness != "opencode":
-            return      # as for a supervisor: Codex's history is the receipt, and a Claude notice's own words count as one
         for to in (S, jobs.X, jobs.Y):
-            with self.subTest(to=self.sessions[to]):
-                self.fresh_seats()
-                name = "limit-" + self.sessions[to]
-                self.given_to_the_starter(name, answered=False, lineage=self.left_going(name))
-                self.seat_goes(A, to)
-                self.gone(A)
-                self.lease_ends()
-                self.assertIn(name, self.next(to))
+            for ended in ("failed", "completed", "inProgress") if self.harness == "codex" else ("failed",):
+                with self.subTest(to=self.sessions[to], ended=ended):
+                    self.fresh_seats()
+                    name = "limit-%s-%s" % (self.sessions[to], ended)
+                    record = self.given_to_the_starter(name, answered=False, lineage=self.left_going(name))
+                    if self.harness == "codex":
+                        self.codex_reads(A, status=ended)
+                    self.seat_goes(A, to)
+                    self.gone(A)
+                    self.lease_ends()
+                    (self.assertIn if ended == "failed" else self.assertNotIn)(name, self.next(to))
+                    self.assertEqual(self.state(record), "acked")
+                    self.assertNotIn(name, self.next(to))
 
     def test_a_job_handed_on_twice_takes_its_unread_runs_end_along(self):
         """The session that had the job in between was handed the notice and did not read it: it is no supervisor."""

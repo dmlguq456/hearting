@@ -614,6 +614,9 @@ def _has_completion(root, storage, row, record, jobs, harness, sid) -> bool:
         texts = codex_queue_delivery.received_texts(socket, sid, record["delivery_id"])
         evidence = {"harness": harness, "session_id": sid, "source": SOURCE_BY_HARNESS[harness],
                     "bindings": delivered_in(texts, record, storage)}
+        if evidence["bindings"] and (failed := codex_queue_delivery.unanswered_texts(socket, sid, record["delivery_id"])):
+            evidence["bindings"] = delivered_in([text for text in texts if text not in failed], record, storage)
+            evidence["unanswered"] = delivered_in(failed, record, storage)
     else:
         evidence = conversation_evidence(harness, sid, record, storage)
     outcome = settle_native_receipt(root, storage, harness, sid, record, evidence,
