@@ -4548,7 +4548,7 @@ class QuietRoundTest(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.args = SimpleNamespace(jobs=self.jobs, interval=2.0, timeout=86400.0, _resume_execution=True,
                                     parent_lifetime=None)
-        self.now, self.looks, self.joins, self.change = 0.0, 0, [], None
+        self.now, self.looks, self.joins, self.pieces, self.change = 0.0, 0, [], [], None
 
     def write(self, status):
         self.jobs.write_text(f"2026-12-30T00:00:00Z\t{status}\t/r\t/w\tquiet\t"
@@ -4565,8 +4565,9 @@ class QuietRoundTest(unittest.TestCase):
             self.looks += 1
             if self.looks == 3 and self.change:
                 self.change()
-        def join(_args, attempts):
+        def join(args, attempts):
             self.joins.append(self.now)
+            self.pieces.append(args.timeout)
             return {"state": "timeout"}
         with mock.patch.object(self.module.time, "sleep", side_effect=sleep), \
              mock.patch.object(self.module.time, "monotonic", side_effect=lambda: self.now), \
@@ -4577,6 +4578,10 @@ class QuietRoundTest(unittest.TestCase):
         for _round in range(6):
             self.checkpoint()
         self.assertEqual(self.joins, [0.0, 60.0, 120.0, 180.0, 240.0, 300.0])
+        self.assertEqual(set(self.pieces), {0.0})                 # each a single look of the join
+        self.write("done")
+        self.checkpoint()
+        self.assertEqual(self.pieces[-1], self.module.JOIN_CHECKPOINT_SECONDS)  # settling is followed as before
 
     def test_the_rest_never_outlasts_the_watch_deadline(self):
         self.args._watch_deadline = 75.0

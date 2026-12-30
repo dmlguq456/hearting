@@ -277,7 +277,8 @@ def _join_checkpoint(args, attempts):
     bounded = copy.copy(args)
     checkpoint = (min(max(float(args.interval), 0.05), JOIN_CHECKPOINT_SECONDS)
                   if has_parent_lifetime else JOIN_CHECKPOINT_SECONDS)
-    bounded.timeout = min(checkpoint, max(float(args.timeout), 0.05))
+    # One look settles that a wholly running batch still runs; the rest above keeps looking.
+    bounded.timeout = 0.0 if evidence is not None else min(checkpoint, max(float(args.timeout), 0.05))
     bounded.interval = interval
     receipt = run_join(bounded, attempts)
     if receipt.get("state") == "timeout":
