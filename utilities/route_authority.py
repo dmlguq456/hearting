@@ -3963,6 +3963,10 @@ def bind_launch_access(args, *, runtime: str, default_roots, network_available: 
                               and (not root.is_dir() or os.access(root, os.X_OK)))
         if ambient_reads:
             parent = replace(parent, read_roots=(*parent.read_roots, *ambient_reads))
+    if inherit_parent_sandbox:
+        # Made from inside that sandbox, so it is writable there although no grant names it.
+        own = getattr(args, "worker_temp_dir", "")
+        default_roots = [root for root in default_roots if str(root) != own]
     return bind_request(
         args.execution_access_file, environ=os.environ, context=context,
         is_child=args.dispatch_depth >= 2 or codex_unit_caller is not None,

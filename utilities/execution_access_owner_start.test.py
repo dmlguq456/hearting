@@ -549,7 +549,10 @@ class OwnerGrantStartTest(OwnerGrantStartFixture):
         self.assertIn("started=1", output)
         _, child_row = self.row(CHILD)
         child_effective = json.loads(Path(child_row["execution_access_effective_file"]).read_text())
-        for root in child_effective["writable_roots"]:
+        # The child's own temp folder: it made it from inside the parent's sandbox, which no grant names.
+        own_temp = json.loads((self.state / "automatic-replacements/inputs" / f"{CHILD}.json").read_text())["worker_temp_dir"]
+        self.assertNotIn(own_temp, map(str, parent.writable_roots))
+        for root in set(child_effective["writable_roots"]) - {own_temp}:
             self.assertTrue(any(Path(root).is_relative_to(bound) for bound in parent.writable_roots), root)
         self.assertLessEqual(child_effective["network_allowed"], parent.network_allowed)
         assert_within_parent(load_request(child_request, context=self.context), parent, is_child=True)

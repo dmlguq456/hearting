@@ -1580,12 +1580,11 @@ def _respawn_supervised_owner(jobs, attempt_id, *, expected_identity, check_only
         "AGENT_OWNER_ROUTE_FILE": route_file,
         "AGENT_OWNER_ROUTE_ID": route_id,
         "AGENT_OWNER_ROUTE_HASH": route_hash,
-        # A non-Git owner's launch record keeps the temp folder its start chose;
-        # point the temp variables back at it while its grant still holds it.
-        # Git and older records keep the inherited temp; nothing is created here.
+        # The launch record keeps the temp folder its start chose; point the temp
+        # variables back at it while its grant still holds it.
         **WRAPPER_COMMON.worker_temp_environment(WRAPPER_COMMON.recorded_worker_temp_dir(
             launch, effective["writable_roots"], source_root=row_fields[3],
-            route_file=route_file)),
+            artifact_root=artifact_root)),
     })
     if metadata.get("worker_role"):
         dispatch_env["AGENT_DISPATCH_WORKER_ROLE"] = metadata["worker_role"]

@@ -1,4 +1,4 @@
-"""Retire reusable runtime caches that no run, process or recent write still uses.
+"""Retire reusable runtime caches and worker temp folders that nothing still uses.
 
 ``<dispatch-state-root>/reusable-runtimes/<cyc_32hex>/<entry>/`` holds a model
 cache, virtual environment or source cache that a research cycle prepared once
@@ -13,6 +13,12 @@ An entry is removed only when every one of these holds; any doubt keeps it:
     ``IDLE_SECONDS`` (directory mtimes are ignored: a lock file or a ``git``
     status refresh touches them without anyone using the cache), and no
     registry row naming it ended inside that window.
+
+A worker's own temp folder (`dispatch_wrapper_common.prepare_worker_temp_dir`) goes a day
+after its work ended: every registry row that shares its route or names its attempt is
+terminal (or its route closed) for ``WORKER_TEMP_SECONDS``, and no process names the
+folder. A folder no row names is judged by its last change instead. Links inside are
+removed, never followed.
 
 Carried by the two existing retention carriers (the post-exit reaper tail and
 ``reconcile --apply``). There is no command, flag, daemon or gate. ``plan`` is
@@ -37,6 +43,7 @@ import time
 IDLE_SECONDS = 7 * 86400
 DUE_SECONDS = 3600
 REMOVE_LIMIT = 4
+WORKER_TEMP_SECONDS = 86400
 MAX_PASS_SECONDS = 60
 MAX_WALK_ENTRIES = 2_000_000
 MAX_PROCESSES = 8192
@@ -248,8 +255,18 @@ def _retire(entry, expected_ino):
         return False
     detached = entry.parent / (RETIRING_PREFIX + secrets.token_hex(8))
     os.rename(entry, detached)
-    shutil.rmtree(detached, ignore_errors=True)
+    _delete(detached)
     return True
+
+
+def _delete(tree):
+    """Delete a detached tree, also below folders their maker left read-only."""
+    shutil.rmtree(tree, ignore_errors=True)
+    if os.path.lexists(tree):
+        for folder, _names, _files in os.walk(tree):
+            with contextlib.suppress(OSError):
+                os.chmod(folder, 0o700)
+        shutil.rmtree(tree, ignore_errors=True)
 
 
 def _finish_leftovers(root):
@@ -258,7 +275,69 @@ def _finish_leftovers(root):
         for leftover in parent.iterdir():
             if (leftover.name.startswith(RETIRING_PREFIX) and leftover.is_dir()
                     and not leftover.is_symlink()):
-                shutil.rmtree(leftover, ignore_errors=True)
+                _delete(leftover)
+
+
+def worker_temp_plan(jobs, *, now_ns=None):
+    """Read-only: the worker temp folders whose work ended a day ago and that nothing uses."""
+    from dispatch_lifecycle import pid_namespace_evidence
+    from dispatch_wrapper_common import worker_temp_name, worker_temp_root
+    from worker_home_retention import _ended_ns as ended_ns, _route_evidence
+    now_ns = time.time_ns() if now_ns is None else int(now_ns)
+    root = worker_temp_root()
+    if not root.is_dir() or root.is_symlink() or root.lstat().st_uid != os.geteuid():
+        return []
+    folders = {entry.name: entry for entry in os.scandir(root)
+               if re.fullmatch(r"[0-9a-f]{8}", entry.name) and entry.is_dir(follow_symlinks=False)}
+    rows = _registry(jobs) if folders else None
+    # Inside a sandbox's own process table the other workers' processes are invisible.
+    if rows is None or pid_namespace_evidence()["lifecycle_selector_source"] != "host-like":
+        return []
+    ids = {}   # attempt or route id -> the folders it keeps
+    for row in rows:
+        name = worker_temp_name(row.meta.get("attempt_id", ""))
+        if name in folders:
+            for key in ("attempt_id", "route_id", "owner_route_id"):
+                if row.meta.get(key):
+                    ids.setdefault(row.meta[key], set()).add(name)
+    ended = {}
+    for row in rows:
+        names = {name for found in re.findall(r"(?:att|rt)-[A-Za-z0-9_-]+", row.raw) for name in ids.get(found, ())}
+        if not names:
+            continue
+        when = ended_ns(row)
+        if row.status not in TERMINAL:   # a row left open in a route that closed holds nothing
+            state, closed, _cause = _route_evidence(Path(jobs), row.meta)
+            when = closed if state == "closed" and closed else None
+        for name in names:
+            ended[name] = max(ended.get(name, 0), now_ns if when is None else when)
+    due = []
+    deadline = time.monotonic() + MAX_PASS_SECONDS
+    for name, entry in folders.items():
+        if name not in ended:
+            try:
+                ended[name] = max(_newest_ns(entry.path, deadline)[0], entry.stat(follow_symlinks=False).st_mtime_ns)
+            except (OSError, _Unreadable):
+                continue
+        if now_ns - ended[name] >= WORKER_TEMP_SECONDS * 1_000_000_000:
+            due.append(Path(entry.path))
+    seen = _process_text() if due else None
+    return [path for path in due if seen and str(path) not in seen[0] and os.path.realpath(path) not in seen[0]]
+
+
+def _sweep_worker_temps(jobs, now_ns):
+    """Detach every due folder first, then delete; an interrupted pass is finished by the next."""
+    from dispatch_wrapper_common import worker_temp_root
+    due = worker_temp_plan(jobs, now_ns=now_ns)
+    for path in due:
+        with contextlib.suppress(OSError):
+            os.rename(path, path.parent / (RETIRING_PREFIX + secrets.token_hex(8)))
+    root = worker_temp_root()
+    if root.is_dir() and not root.is_symlink():
+        for leftover in root.glob(RETIRING_PREFIX + "*"):
+            if leftover.is_dir() and not leftover.is_symlink():
+                _delete(leftover)
+    return len(due)
 
 
 def sweep(jobs, *, now_ns=None, force=False):
@@ -267,8 +346,6 @@ def sweep(jobs, *, now_ns=None, force=False):
     jobs = Path(jobs).expanduser().resolve(strict=False)
     state_root = jobs.parent
     root = state_root / DIR_NAME
-    if not root.is_dir() or root.is_symlink() or root.lstat().st_uid != os.geteuid():
-        return {"skipped": "no-reusable-runtimes"}
     try:
         with _lock(state_root) as locked:
             if not locked:
@@ -280,7 +357,9 @@ def sweep(jobs, *, now_ns=None, force=False):
                 last = 0
             if not force and 0 <= now_ns - last < DUE_SECONDS * 1_000_000_000:
                 return {"skipped": "not-due"}
-            _finish_leftovers(root)
+            temps = _sweep_worker_temps(jobs, now_ns)
+            if root.is_dir() and not root.is_symlink() and root.lstat().st_uid == os.geteuid():
+                _finish_leftovers(root)
             records = plan(jobs, now_ns=now_ns)
             removed = removed_bytes = 0
             for rec in records:
@@ -296,7 +375,7 @@ def sweep(jobs, *, now_ns=None, force=False):
                     removed_bytes += rec["bytes"]
                     with contextlib.suppress(OSError):
                         entry.parent.rmdir()
-            result = {"entries": len(records), "removed": removed,
+            result = {"worker_temps_removed": temps, "entries": len(records), "removed": removed,
                       "removed_bytes": removed_bytes,
                       "eligible_left": sum(1 for r in records
                                            if r.get("verdict") == "eligible") - removed}
@@ -322,6 +401,8 @@ def main(argv):
         return 2
     for rec in plan(argv[1]):
         print(json.dumps(rec, sort_keys=True))
+    for path in worker_temp_plan(argv[1]):
+        print(json.dumps({"path": str(path), "verdict": "eligible", "reason": "worker-ended"}))
     return 0
 
 

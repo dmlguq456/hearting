@@ -1664,7 +1664,7 @@ class CodexAppServerSupervisorTest(unittest.TestCase):
             relink = None
             if temp_case is not None:
                 import dispatch_wrapper_common as wrapper_common
-                temp_name = f"hearting-{os.getuid()}"
+                temp_name = f"h{os.getuid()}/{wrapper_common.worker_temp_name(attempt)}"
                 if temp_case == "non-git-relinked":
                     # The launcher's TMPDIR is the link current-tmp -> a-worker; z-output
                     # holds a same-named folder, sorted after the temp folder.
@@ -1680,7 +1680,7 @@ class CodexAppServerSupervisorTest(unittest.TestCase):
                     output_scratch = tempfile.TemporaryDirectory(prefix="a-output-")
                     self.addCleanup(output_scratch.cleanup)
                     same_name_output = Path(output_scratch.name) / temp_name
-                    same_name_output.mkdir()
+                    same_name_output.mkdir(parents=True)
                 os.chmod(same_name_output, 0o700 if non_git else 0o755)
                 default_writable_roots += (same_name_output,)
             if non_git:
@@ -1697,7 +1697,7 @@ class CodexAppServerSupervisorTest(unittest.TestCase):
                     launcher_tmp = Path(launcher_scratch.name)
                     expected_temp = Path(os.path.realpath(launcher_tmp)) / temp_name
                 worker_temp = wrapper_common.prepare_worker_temp_dir(
-                    {"TMPDIR": str(launcher_tmp)}, source_root=str(base), route_file=str(route_path))
+                    attempt, {"TMPDIR": str(launcher_tmp)}, source_root=str(base), artifact_root=str(artifact_root))
                 self.assertEqual(worker_temp, str(expected_temp))
                 default_writable_roots += (Path(worker_temp),)
             access_grant = None
