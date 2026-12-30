@@ -157,6 +157,23 @@ def native_lifetime(harness, session_id, *, pid=None, pid_start=None, pid_namesp
         return "unknown"
 
 
+def native_gone(harness, session_id, *, observation=None):
+    """Whether a session whose end cannot be told is gone from this server: no process holds it
+    under a complete reading and its conversation is not here under any name.
+
+    A harness removes old transcripts itself, and with one goes the proof that its session
+    ended, so what waits for that session would stay open for good. The caller decides how old
+    that must be (``peer_obligations.undeliverable_due``).
+    """
+    observation = end_observation() if observation is None else observation
+    try:
+        # The complete reading first: a session somebody holds needs no second look.
+        return (observation is not None and observation.gone(harness, session_id)
+                and native_lifetime(harness, session_id, observation=observation) == "unknown")
+    except Exception:
+        return False
+
+
 def _turn_stopped(sid, turn_id):
     """Whether this Codex conversation says that somebody stopped the turn; a service that went down says nothing.
     It raises when it cannot be read: that is no word that nobody did."""

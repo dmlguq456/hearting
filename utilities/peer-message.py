@@ -5684,6 +5684,13 @@ def cancel_message_obligation(ref, *, duty_id, expected_revision, identity,
                         return "unknown"
                 except Exception:
                     return "unknown"
+            elif evidence.get("kind") == "recipient-conversation-gone":
+                if (effective.get("session_id") != evidence.get("session_id")
+                        or effective.get("harness") != evidence.get("harness")):
+                    return "changed"
+                from peer_steward_native import native_gone
+                if not native_gone(effective.get("harness"), effective.get("session_id")):
+                    return "unknown"
             elif evidence.get("kind") == "request-withdrawn":
                 # The request record, read again under the row lock, still names
                 # this revision superseded or cancelled. This cancels the delivery

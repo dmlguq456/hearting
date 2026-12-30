@@ -6831,6 +6831,8 @@ def _undelivered_notice_body(closed):
         "recipient-ended-with-successor": notice_text.text(
             "notice.peer.undelivered_successor",
             "that session ended, and the session that followed it was not sent this"),
+        "recipient-conversation-gone": notice_text.text(
+            "notice.peer.undelivered_gone", "that conversation is no longer on this server"),
     }
     lines = []
     for row, kind in closed:
@@ -7014,6 +7016,13 @@ def _pass_lifetime(harness, sid, read_context):
         read_context.end_observation(end_observation) if read_context is not None else None))
 
 
+def _pass_gone(harness, sid, read_context):
+    """``native_gone`` from the same reading."""
+    from peer_steward_native import end_observation, native_gone
+    return native_gone(harness, sid, observation=(
+        read_context.end_observation(end_observation) if read_context is not None else None))
+
+
 def _closed_message(duty):
     """What a closed duty's sender is told about: its message as it is now, else as the duty sealed it."""
     intent, observation = duty["intent"], duty["observation"]
@@ -7070,7 +7079,8 @@ def _close_undeliverable(items, store, *, read_context=None):
         with contextlib.suppress(Exception):
             # A sender on another server is asked for there, not in this server's sessions.
             _finish_undeliverable(group, store, reachable=bool(server) or
-                                  _pass_lifetime(harness, sid, read_context) != "ended")
+                                  _pass_lifetime(harness, sid, read_context) != "ended"
+                                  and not _pass_gone(harness, sid, read_context))
 
 
 def _finish_undeliverable(group, store, *, reachable):
@@ -7180,6 +7190,13 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
                 received, recipient = recovered
                 if store.acknowledge_message_receipt(duty_id, received, recipient):
                     return
+                checkpoint(state="unknown", observation={"ref": ref, "reason": "pending-row-missing"})
+                return
+        if peer_obligations.undeliverable_due(duty.get("accepted_at")):
+            # With no row there is nothing left to send, and nothing to tell its sender about.
+            checkpoint(state="cancelled", delivery="failed", cleanup="complete",
+                       observation={"ref": ref, "reason": "pending-row-missing"})
+            return
         checkpoint(state="unknown", observation={"ref": ref, "reason": "pending-row-missing"})
         return
     if peer_message.handoff_message_settled(row):
@@ -7371,6 +7388,10 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
         return
     import session_shell
     harness, sid = native_recipient["harness"], native_recipient["session_id"]
+    if expired and _pass_gone(harness, sid, read_context):
+        return duty, row, {
+            "kind": "recipient-conversation-gone", "harness": harness, "session_id": sid,
+            "recipient_binding": peer_message.pending_delivery_binding(row, include_acked=True)}
     if window_handoff and not peer_message._first_input_process_is_current(first_input, sid):
         _ensure_sender_delay_notice_if_due(row, store)
         checkpoint(state="unknown", observation={"ref": ref, "reason": "target-process-changed"})
@@ -7837,7 +7858,8 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
             if (presence == "absent" and recipient_sid != original_sid and row.status == "done"
                     and not notice_id and peer_obligations.undeliverable_due(
                         max(duty["accepted_at"], pending.made_at(record) or 0))
-                    and _pass_lifetime(recipient_harness, recipient_sid, read_context) == "ended"):
+                    and (_pass_lifetime(recipient_harness, recipient_sid, read_context) == "ended"
+                         or _pass_gone(recipient_harness, recipient_sid, read_context))):
                 from dispatch_completion_join import expire_pending_for_ended_successor
                 if expire_pending_for_ended_successor(
                         jobs, row.metadata, record, attempt_id=row.attempt_id,

@@ -6338,6 +6338,10 @@
    "en": "[notice] These peer messages you sent could not be delivered within 30 days. They are closed and will not be sent again:\n{messages}",
    "ko": "[알림] 보내신 아래 글은 30일 안에 전하지 못해 닫았습니다. 다시 보내지 않습니다:\n{messages}"
   },
+  "notice.peer.undelivered_gone": {
+   "en": "that conversation is no longer on this server",
+   "ko": "받을 대화가 이 서버에 없습니다"
+  },
   "notice.peer.undelivered_nobody": {
    "en": "no session was found at that address",
    "ko": "받을 세션을 찾지 못했습니다"

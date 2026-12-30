@@ -1077,5 +1077,135 @@ class UndeliverableMessageTest(fixture._TmpRootMixin, unittest.TestCase):
         self.assertIn("work", self.boundary({"harness": "claude", "session_id": "sid-nobody"}))
 
 
+class GoneConversationTest(UndeliverableMessageTest):
+    """A recipient no process holds and whose conversation is not on this server any more.
+
+    Its end can no longer be proved, so after thirty days that absence closes the message. The
+    inherited tests are not run again: here the lifetime is read for real."""
+
+    OLD = ("cancelled", "failed", "recipient-conversation-gone")
+
+    def setUp(self):
+        fixture._TmpRootMixin.setUp(self)
+        import claude_process_identity
+        import peer_address
+        from fleet.collectors import codex
+
+        self.peer = peer_steward.peer_message
+        self.store = peer_steward.peer_obligations.ObligationStore()
+        self.table = []
+        self.complete, self.held, self.codex_open = True, {self.SENDER["session_id"]}, set()
+        home = Path(os.environ["HOME"])
+        self.projects = home / ".claude" / "projects" / "-repo"
+        self.rollouts = home / ".codex" / "sessions" / "2026" / "11" / "01"
+        self.worker = (Path(os.environ["HOME"]) / ".local" / "state" / "hearting" / "dispatch"
+                       / "homes" / "workers" / "w1" / "projects" / "-repo")
+        for folder in (self.projects, self.rollouts, self.worker):
+            folder.mkdir(parents=True)
+        for target, name, replacement in (
+            (peer_address, "native_sessions", lambda: self.table),
+            (peer_address, "_registry_name", lambda _harness, sid: sid),
+            (peer_steward, "_current_shell_binding", lambda *_a, **_k: (None, "attachment-missing")),
+            (claude_process_identity, "claude_session_census",
+             lambda: (self.complete, set(self.held), set())),
+            (codex, "open_rollout_sessions",
+             lambda: {"complete": self.complete, "open": frozenset(self.codex_open)}),
+        ):
+            patch = mock.patch.object(target, name, side_effect=replacement)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def session(self, sid, harness="claude"):
+        return {"harness": harness, "session_id": sid, "name": None}
+
+    def test_a_message_to_a_session_gone_from_this_server_closes_after_thirty_days(self):
+        codex_sid = "0199aaaa-0000-7000-8000-000000000001"
+        for number, (harness, sid) in enumerate((("claude", "sid-gone"), ("codex", codex_sid))):
+            with self.subTest(harness=harness):
+                young = self.send("young %d" % number, self.session(sid, harness), days=29)
+                old = self.send("old %d" % number, self.session(sid, harness), days=31)
+                self.run_pass()
+                self.assert_open(young)
+                self.assertEqual(self.outcome(old), self.OLD)
+                self.assertNotEqual(self.peer._read_pending(old)["state"], "received")
+                (notice,) = [duty for duty in self.notices() if old in duty["intent"].get("closing", [])]
+                self.assertIn("no longer on this server", notice["intent"]["body"])
+        self.run_pass()
+        self.assertEqual(len([duty for duty in self.notices() if duty["intent"].get("closing")]), 2)
+
+    def test_a_sender_who_is_gone_too_is_told_nothing(self):
+        self.held.clear()
+        old = self.send("nobody left on either side", self.session("sid-gone"), days=31)
+        self.run_pass()
+        self.assertEqual(self.outcome(old), self.OLD)
+        self.assertEqual(self.store.get("message-" + old)["cleanup"], "complete")
+        self.assertEqual(self.notices(), [])
+
+    def test_what_is_still_here_stays_open(self):
+        moved, worker, held = "sid-moved", "sid-worker", "sid-held"
+        (self.projects / (moved + ".jsonl.moved-cnn-w1.t2.p3.1700000000")).touch()
+        (self.worker / (worker + ".jsonl")).touch()
+        self.held.add(held)
+        codex_held = "0199aaaa-0000-7000-8000-000000000002"
+        codex_moved = "0199aaaa-0000-7000-8000-000000000003"
+        self.codex_open.add(codex_held)
+        (self.rollouts / ("rollout-2026-11-01T00-00-00-%s.jsonl.moved-cnn-w1.t2.p3.1700000000"
+                          % codex_moved)).touch()
+        refs = [self.send("work for " + sid, self.session(sid), days=60) for sid in (moved, worker, held)]
+        refs += [self.send("work for " + sid, self.session(sid, "codex"), days=60)
+                 for sid in (codex_held, codex_moved)]
+        self.run_pass()
+        for ref in refs:
+            self.assert_open(ref)
+        self.complete = False
+        unread = self.send("the processes could not all be read", self.session("sid-gone"), days=60)
+        self.run_pass()
+        self.assert_open(unread)
+
+    def test_an_opencode_session_gone_from_its_database_closes_after_thirty_days(self):
+        import sqlite3
+        from fleet.collectors import opencode
+
+        database = self.tmp_root / "opencode.db"
+        os.environ["OPENCODE_DB"] = str(database)
+        visible = {"complete": True, "visible": set(), "earliest_start_ms": None, "boot_ms": None}
+        with mock.patch.object(opencode, "session_visibility", side_effect=lambda: visible):
+            old = self.send("old work", self.session("ses_gone0001", "opencode"), days=31)
+            self.run_pass()
+            self.assert_open(old)  # no database was read, so nothing says it is not there
+            with sqlite3.connect(database) as con:
+                con.execute("CREATE TABLE session (id TEXT PRIMARY KEY, time_updated INTEGER)")
+            self.run_pass()
+        self.assertEqual(self.outcome(old), self.OLD)
+
+    def test_a_duty_with_no_message_row_closes_after_thirty_days(self):
+        refs = [self.send("row %d" % days, self.session("sid-gone"), days=days) for days in (29, 31)]
+        for ref in refs:
+            self.peer._pending_path(ref).unlink()
+        self.run_pass()
+        young, old = refs
+        duty = self.store.get("message-" + young)
+        self.assertEqual((duty["state"], duty["observation"]["reason"]), ("unknown", "pending-row-missing"))
+        self.assertEqual(self.outcome(old), ("cancelled", "failed", "pending-row-missing"))
+        self.assertEqual(self.notices(), [])
+
+    def test_an_old_duty_whose_row_is_gone_but_was_received_closes_as_received(self):
+        recipient = self.session("sid-taker", "codex")
+        ref = self.send("taken before its row went", recipient, days=31)
+        text = self.peer._read_pending(ref)["text"]
+        self.peer._pending_path(ref).unlink()
+        with mock.patch.object(peer_steward.peer_obligations.ObligationStore,
+                               "acknowledge_message_receipt", return_value=True) as acknowledged, \
+             mock.patch.object(self.peer, "recover_missing_pending_receipt",
+                               return_value=({"ref": ref, "text": text}, recipient)):
+            self.run_pass()
+        acknowledged.assert_called_once()
+        self.assertNotEqual(self.store.get("message-" + ref)["state"], "cancelled")
+
+
+for _name in [name for name in vars(UndeliverableMessageTest) if name.startswith("test_")]:
+    setattr(GoneConversationTest, _name, None)
+
+
 if __name__ == "__main__":
     unittest.main()
