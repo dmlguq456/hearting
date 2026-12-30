@@ -3223,9 +3223,18 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
             self.jobs.write_text("")
             _home, socket_path, _state, history, rollout = _history_fixture()(self.root, thread_id=SESSION)
             members = [self._create(index) for index in range(count)]
-            thread = SimpleNamespace(members=members, waiting=[], added=[], started=[], last="completed", rollout=rollout)
+            thread = SimpleNamespace(members=members, waiting=[], added=[], started=[], last="completed", rollout=rollout,
+                                     lost=[], loses_add=False, list_fails=False)
+            refused = self.module.codex_queue_delivery.QueueDeliveryError
 
             def rpc(_path, method, params, **_kwargs):
+                if method == "thread/queue/list" and thread.list_fails:
+                    raise refused("queue-rpc-transport-failed:thread/queue/list")
+                if method == "thread/queue/add" and thread.loses_add:
+                    # Taken by the thread at once, and its answer never came back.
+                    thread.loses_add = False
+                    thread.lost.append({**params, "id": "item-%d" % len(thread.added)}), thread.added.append(params)
+                    raise refused("queue-websocket-closed", ambiguous=True)
                 if method == "thread/queue/add":
                     thread.waiting.append({**params, "id": "item-%d" % len(thread.added)}), thread.added.append(params)
                     return {"queuedSubmission": thread.waiting[-1]}
@@ -3242,11 +3251,12 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
                      mock.patch.object(self.pending.time, "time_ns", return_value=time.time_ns() + after * 10**9):
                     return self._run([members[who]], real_queue=(socket_path, rpc))[0]
 
-            def read():
-                for item in thread.waiting:
+            def read(items=None):
+                items = thread.waiting if items is None else items
+                for item in items:
                     _write_history(history, SESSION, item["clientUserMessageId"], item["input"][0]["text"],
                                    turn="turn-" + item["id"])
-                thread.waiting.clear()
+                items.clear()
 
             def markers():
                 return [line for part in thread.added for line in part["input"][0]["text"].split("\n")
@@ -3309,6 +3319,72 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
                     prepare(thread)
                     self.assertEqual(thread.look(limit, 600, who=1)["status"], "accepted")
                     self.assertEqual((len(thread.added), set(self._states().values())), (1, {"acked"}))
+
+    @staticmethod
+    def _edit_first_marker(item):
+        """A person changed the end of the first marker of a waiting item."""
+        lines = item["input"][0]["text"].split("\n")
+        at = next(index for index, line in enumerate(lines) if line.startswith("HEARTING_RECEIPT_V1 "))
+        lines[at] = lines[at][:-4] + ("0000" if not lines[at].endswith("0000") else "1111")
+        item["input"] = [{"type": "text", "text": "\n".join(lines)}]
+        return lines[at].split()[1]
+
+    def test_a_waiting_copy_never_hides_what_the_thread_has_read(self):
+        """The first add was taken and its answer lost, so the same id waits once more; that copy was edited."""
+        for limit in (self.PARTS, self.WHOLE):
+            with self.subTest(limit=limit), self._thread(40) as thread:
+                thread.loses_add = True
+                thread.look(self.WHOLE, 0)
+                self.assertEqual((len(thread.added), len(thread.lost), len(thread.waiting)), (2, 1, 1))
+                thread.read(thread.lost)
+                self._edit_first_marker(thread.waiting[0])
+                waiting = [dict(item) for item in thread.waiting]
+                thread.last = "interrupted"
+                self.assertEqual(thread.look(limit, 120)["status"], "accepted")
+                self.assertEqual(list(self._states().values()), ["acked"] * 40)
+                self.assertEqual((len(thread.added), thread.started, thread.waiting), (2, [], waiting))
+
+    def test_what_the_thread_has_read_closes_while_its_queue_cannot_be_listed(self):
+        for limit in (self.PARTS, self.WHOLE):
+            with self.subTest(limit=limit), self._thread(40) as thread:
+                thread.look(self.WHOLE, 0)
+                thread.read()
+                thread.list_fails, thread.last = True, "interrupted"
+                self.assertEqual(thread.look(limit, 120)["status"], "accepted")
+                self.assertEqual(list(self._states().values()), ["acked"] * 40)
+                self.assertEqual((len(thread.added), thread.started), (1, []))
+
+    def test_only_what_is_not_read_waits_for_a_queue_that_cannot_be_listed(self):
+        with self._thread() as thread:
+            thread.look(self.PARTS, 0)      # the first part went out, the others not yet
+            thread.read()
+            carried = len(thread.markers())
+            thread.list_fails = True
+            with self.assertRaisesRegex(self.module.codex_queue_delivery.QueueDeliveryError, "thread/queue/list"):
+                thread.look(self.WHOLE, 120, who=-1)
+            self.assertEqual((len(thread.added), list(self._states().values()).count("acked")), (1, carried))
+            thread.list_fails = False
+            for attempt in range(3):
+                thread.look(self.WHOLE, 600 * (attempt + 1), who=-1)
+                thread.read()
+            self.assertEqual(set(self._states().values()), {"acked"})
+            self.assertEqual((len(thread.added), len(thread.markers()), len(set(thread.markers()))), (2, 24, 24))
+
+    def test_a_record_whose_marker_was_edited_is_not_sent_again(self):
+        """Its message names it by the id; with another marker it is not its receipt, and not unsent either."""
+        for read, limit in itertools.product((False, True), (self.PARTS, self.WHOLE)):
+            with self.subTest(read=read, limit=limit), self._thread() as thread:
+                thread.look(self.WHOLE, 0)
+                edited = self._edit_first_marker(thread.waiting[0])
+                if read:
+                    thread.read()
+                thread.last = "interrupted"
+                with self.assertRaisesRegex(self.module.codex_queue_delivery.QueueDeliveryError, "conflict|mismatch"):
+                    thread.look(limit, 120)
+                self.assertEqual((len(thread.added), thread.started), (1, []))
+                self.assertNotEqual(self._states()[edited], "acked")
+                if read:
+                    self.assertEqual(list(self._states().values()).count("acked"), 23)
 
     def test_a_waiting_batch_a_person_edited_is_never_started_or_sent_again(self):
         """Whether the conversation can be read now or lags behind, divided anew or not, member acknowledged or not."""

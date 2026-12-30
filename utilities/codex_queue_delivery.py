@@ -507,16 +507,18 @@ def carried_markers(storage_key: str, client_id: object, content: object) -> tup
                                     for batch in (False, True)} else ()
 
 
-def completion_messages(path: Path, thread_id: str, storage_key: str, *,
-                        session: DeliverySession | None = None) -> dict[str, tuple[str, ...]]:
-    """client id -> ``carried_markers`` of each completion message this thread has read or has waiting."""
-    # The queue first: what leaves it meanwhile is in the conversation.
-    waiting = [(item.get("clientUserMessageId"), item.get("input"))
-               for item in list_queue(path, thread_id, **_session_kwargs(session))]
-    read = _observe_peer_message(path, thread_id, None, timeout=5.0, naming="HEARTING_RECEIPT_V1 ").turn or {}
-    found = {client_id: carried_markers(storage_key, client_id, content) for client_id, content in (
-        *((item.get("clientId"), item.get("content")) for item in read.get("items", ())), *waiting)}
-    return {client_id: markers for client_id, markers in found.items() if markers}
+def completion_messages(path: Path, thread_id: str, storage_key: str, *, waiting: bool = False,
+                        session: DeliverySession | None = None) -> list[tuple[str, tuple[str, ...]]]:
+    """``(client id, carried_markers)`` of each completion message this thread has read, or has ``waiting``. One id
+    can be there twice, as after an add whose answer was lost: neither copy speaks for the other."""
+    if waiting:
+        items = [(item.get("clientUserMessageId"), item.get("input"))
+                 for item in list_queue(path, thread_id, **_session_kwargs(session))]
+    else:
+        read = _observe_peer_message(path, thread_id, None, timeout=5.0, naming="HEARTING_RECEIPT_V1 ").turn or {}
+        items = [(item.get("clientId"), item.get("content")) for item in read.get("items", ())]
+    return [(client_id, markers) for client_id, content in items
+            if (markers := carried_markers(storage_key, client_id, content))]
 
 
 def native_completion_body(storage_key: str, records: list[dict], receipt: dict,

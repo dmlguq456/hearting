@@ -1647,29 +1647,44 @@ def _native_queue_delivery_once(
         own_ids = [record["delivery_id"] for record in records]
         def new_units(members):
             if set(kept) == set(own_ids) and len(members) == len(kept):
-                return {client_message_id: (members, codex_queue_delivery.native_completion_body(
-                    args.thread_id, records, receipt, completion_followup_text(receipt, jobs=str(args.jobs))))}
-            return {_batch_client_id(args.thread_id, [record["delivery_id"] for record in part]): (part, body)
-                    for part, body in _batch_units(root, args.thread_id, members)} if members else {}
+                return [(client_message_id, members, codex_queue_delivery.native_completion_body(
+                    args.thread_id, records, receipt, completion_followup_text(receipt, jobs=str(args.jobs))))]
+            return [(_batch_client_id(args.thread_id, [record["delivery_id"] for record in part]), part, body)
+                    for part, body in _batch_units(root, args.thread_id, members)] if members else []
         units = new_units(list(kept.values()))
         # What this thread already has is known by the message itself, under the id it went out with. A batch may say
         # more or less now, or have lost a member: divided anew it would get other ids and go out again.
-        left, there = dict(kept), {}
-        if any(int(member.get("attempts") or 0) > 1 for member in kept.values()):
+        left, there, named, failure = dict(kept), [], set(), None
+
+        def find(**where) -> None:
             for client_id, carried in codex_queue_delivery.completion_messages(
-                    path, target, args.thread_id, **transport).items():
-                there[client_id] = [left.pop(delivery_id) for delivery_id in list(left) if
-                                    codex_queue_delivery.receipt_markers(args.thread_id, [group[delivery_id]])[0] in carried]
-            # One out of sight (a history that cannot be read now, an edited marker) is known by its acceptance.
-            for client_id, part in _accepted_parts(args.thread_id, target, list(left.values())).items():
-                if codex_queue_delivery.holds_message(path, target, client_id, **transport):
-                    there[client_id] = [left.pop(member["delivery_id"]) for member in part]
-        there = {client_id: (part, None) for client_id, part in there.items() if part}
-        if not set(there) <= set(units):
-            units = {**there, **new_units(list(left.values()))}
+                    path, target, args.thread_id, **where, **transport):
+                part = [left.pop(one) for one in list(left) if
+                        codex_queue_delivery.receipt_markers(args.thread_id, [group[one]])[0] in carried]
+                named.update(marker.split()[1] for marker in carried)
+                if part:
+                    there.append((client_id, part, None))
+        if any(int(member.get("attempts") or 0) > 1 for member in kept.values()):
+            find()  # what it has read needs no queue, and no waiting copy speaks against it
+            try:
+                if left:
+                    find(waiting=True)
+                    find()  # what left the queue meanwhile
+                # A message names it by the id, under a marker somebody changed: not its receipt, and not unsent.
+                if named & left.keys():
+                    failure = codex_queue_delivery.QueueDeliveryError("queue-peer-history-conflict")
+                    left = {one: member for one, member in left.items() if one not in named}
+                # One out of sight (a history that cannot be read now) is known by its acceptance.
+                for client_id, part in _accepted_parts(args.thread_id, target, list(left.values())).items():
+                    if codex_queue_delivery.holds_message(path, target, client_id, **transport):
+                        there.append((client_id, [left.pop(member["delivery_id"]) for member in part], None))
+            except codex_queue_delivery.QueueDeliveryError as exc:
+                failure, left = exc, {}  # nothing goes out while the queue cannot say what waits in it
+        if failure is not None or not {one[0] for one in there} <= {one[0] for one in units}:
+            units = there + new_units(list(left.values()))
         result = None
         pending_output = dict(kept)
-        for unit_client_id, (unit_records, body) in units.items():
+        for unit_client_id, unit_records, body in units:
             outcome = deliver_unit(unit_records, body)
             for member in unit_records:
                 pending_output.pop(member["delivery_id"], None)
@@ -1677,6 +1692,8 @@ def _native_queue_delivery_once(
                 result = outcome
             if outcome.get("status") != "accepted" and body is not None:
                 break
+        if failure is not None:
+            raise failure
         return result
     except Exception as exc:
         retry_failure = str(exc) or type(exc).__name__
