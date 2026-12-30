@@ -696,6 +696,12 @@ stamp path in `core/HOOKS.md`.
   names. A person's question answers keep the places answers hold in that order but stand in
   the order they were given (`session_notice.in_answered_order`), which is also the order the
   courier picks a recipient's batch and cuts it at its count and transfer-size limits.
+  Every such text, and the native text a queue or gateway carries for one completion, gate or
+  supervision notice, opens with one line that tells the person what happened
+  (`delivery_first_line`), in the words of the short line a window with a display form shows. The
+  text under it is what the agent is told and does not change with it, so a reader that recognizes
+  a sent text looks under the line (`notice_text.under_first_line`) and still knows a text sent
+  without one; a line that cannot be made, or has no room, is left out.
   A routine notice its producer called quiet (`, quiet` subject: a normal end under
   `QUIET_RUN_SECONDS`, or a normal checkpoint or end with no metric) never has a line of its
   own, and when it is addressed to the session supervising the run's owner (`attempt-parent`)
