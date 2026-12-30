@@ -80,7 +80,6 @@ from dispatch_continuation_budget import (
 import dispatch_budget_record as budget_record
 import dispatch_stage_advance as stage_advance
 import session_supervisor_decisions as DECISIONS
-import dispatch_subsession_advance as subsession_advance
 from dispatch_supervisor_terminal import (
     SupervisorTerminal,
     classify_codex_result,
@@ -1690,14 +1689,7 @@ def main(argv: list[str] | None = None) -> int:
                 [current[attempt] for attempt in new_attempts], new_attempts,
             )
             unstarted = set(partition.unstarted)
-            # Only joinable rows may be parked; serial tails and refusal-
-            # settled rows stay out of the outbox.
             park_attempts = set(partition.joinable)
-            for frontier in partition.frontiers:
-                emit({"type": "dispatch.supervisor.chain-pending", "parent_attempt_id": args.parent_attempt_id,
-                      "chain_id": frontier.chain_id, "frontier_index": frontier.frontier_index,
-                      "frontier_attempt_id": frontier.frontier_attempt_id,
-                      "pending_count": len(frontier.pending_attempt_ids)})
             if completed_delivery and park_attempts and not unstarted:
                 delivery_timing = advance_delivery_timing(
                     delivery_timing, "next_stage_start_ns"
@@ -1748,7 +1740,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
             # A resource never makes an unstarted model leg joinable. Collect
             # actual model children first, and preserve their refusal semantics.
-            if not park_attempts and not unstarted and not partition.chain_pending:
+            if not park_attempts and not unstarted:
                 resource_prompt = RESOURCE_WAIT.wait(args, state_path, control, delivered, emit)
                 if resource_prompt is not None:
                     resource_prompt, continuations = _resource_turn(
@@ -1756,8 +1748,7 @@ def main(argv: list[str] | None = None) -> int:
                     next_prompt = resource_prompt
                     continue
             empty_wait = (not new_attempts and wait_requested) or (
-                wait_requested and not partition.joinable and not partition.chain_pending
-                and bool(partition.refusal_settled)
+                wait_requested and not partition.joinable and bool(partition.refusal_settled)
             )
             # Refusal-settled rows are already terminal and never enter the
             # join. Without a wait request they are folded into this aggregate
@@ -1845,44 +1836,13 @@ def main(argv: list[str] | None = None) -> int:
                     next_prompt, continuations = _resource_turn(
                         args, state_path, ledger, budget_state_root, ready.prompt, continuations)
                     continue
-                park_attempts, replaced_attempts = adopt_receipt(Path(args.jobs), set(park_attempts), receipt)
+                new_attempts, replaced_attempts = adopt_receipt(Path(args.jobs), set(park_attempts), receipt)
                 delivered.update(replaced_attempts)
                 joined_rows = current_children(
-                    Path(args.jobs), args.parent_attempt_id, park_attempts
+                    Path(args.jobs), args.parent_attempt_id, new_attempts
                 )
                 joined = {row.attempt_id: row for row in joined_rows}
-                # SD-119: an unfinished serial sub-session chain advances
-                # entirely in-process here -- zero model turns, zero
-                # continuation spend -- until it completes (falls through
-                # below using the LAST child's joined_rows/receipt) or this
-                # round's join carries no chain metadata (no-op, byte-identical).
-                # Claude-only realized behavior confirmed by measurement
-                # (SD-OPEN-15): this Codex binding mirrors that surface but
-                # claims no cross-harness parity.
-                try:
-                    drive = subsession_advance.drive_serial_chain(
-                        jobs=Path(args.jobs), parent_attempt_id=args.parent_attempt_id,
-                        attempts=set(park_attempts), receipt=receipt,
-                        refresh=lambda attempts: current_children(Path(args.jobs), args.parent_attempt_id, attempts),
-                        join=lambda attempts: run_join(args, attempts),
-                        reconcile=lambda rows, attempts: runtime_reconcile(args, rows, attempts),
-                        max_reparks=args.max_join_reparks,
-                        quiet_stop=lambda: DECISIONS.quiet_stop(args, state_path, control),
-                        allow_advance=lambda: not control.pending(),
-                        emit=emit,
-                    )
-                except subsession_advance.ChainDriveError as exc:
-                    # Keep Codex's terminal reason/classification identical to
-                    # the Claude supervisor for bounded repark exhaustion.
-                    raise SupervisorError(exc.reason) from exc
-                receipt, joined_rows, new_attempts = drive.receipt, list(drive.joined_rows), set(drive.attempts)
-                joined = {row.attempt_id: row for row in joined_rows}
-                joined_before_chain_advance = drive.joined_before
-                last_advanced_attempt_id = drive.last_advanced_attempt_id
-                delivered.update(drive.traversed)
-                delivered.update(drive.closed)
                 delivered.update(partition.refusal_settled)
-                chain_notice = subsession_advance.chain_delivery_notice(drive, joined_rows, Path(args.jobs))
                 if runtime_reconcile(args, joined, set(new_attempts)):
                     stop = DECISIONS.quiet_stop(args, state_path, control)
                     receipt = wait_for_batch(join=lambda selected: run_join(args, selected),
@@ -1950,9 +1910,6 @@ def main(argv: list[str] | None = None) -> int:
                     # refusal here already tried purpose="terminal-handoff"
                     # whenever the reserve boundary was reached.
                     raise SupervisorError("continuation-limit-exceeded")
-                subsession_advance.record_owner_resume_if_chain(
-                    Path(args.jobs), joined_before_chain_advance, last_advanced_attempt_id,
-                )
                 prepared = prepare_supervisor_outbox(
                     state_path,
                     args.parent_attempt_id,
@@ -1962,7 +1919,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 delivered = set(prepared.delivered_attempt_ids)
                 active_outbox = prepared.outbox
-                pending_notice = _apply_notice(chain_notice, notice) if chain_notice else notice
+                pending_notice = notice
                 next_prompt = completion_prompt(
                     active_outbox.receipt or {}, active_outbox, jobs=args.jobs,
                     notice=pending_notice,
@@ -2017,10 +1974,6 @@ def main(argv: list[str] | None = None) -> int:
                 )
             if not reconcile(args, terminal):
                 return 70
-            # F-1: flush strictly AFTER this attempt's own terminal row commits.
-            subsession_advance.flush_own_subsession_handoff(
-                Path(args.jobs), args.route_id, args.parent_attempt_id,
-            )
             if delivery_timing["join_completed_ns"] is not None:
                 delivery_timing = advance_delivery_timing(
                     delivery_timing, "owner_terminal_envelope_ns"
