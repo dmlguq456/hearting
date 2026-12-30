@@ -53,7 +53,7 @@ class Seats(unittest.TestCase):
         self.over = set()
         saved = dict(os.environ)
         with self.subTest(**subtest), TemporaryDirectory(prefix="one-owner-") as root, \
-             mock.patch.object(observation, "_session_liveness_probe", side_effect=lambda: self.liveness), \
+             mock.patch.object(observation, "_session_liveness_probe", side_effect=lambda **_seen: self.liveness), \
              mock.patch.object(peer_obligations, "ensure_normal_runner", return_value=None):
             self.root = Path(root)
             for key in tuple(os.environ):
