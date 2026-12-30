@@ -6302,7 +6302,7 @@ def _campaign_labels_read(jobs):
     for path in list(_CYCLE_RECORD_CACHE):
         if os.fspath(path).endswith(os.path.join(".runtime", "artifact-admission", "v1", "index.json")):
             _CYCLE_RECORD_CACHE.pop(path, None)
-    observed = {}
+    observed, campaign_members = {}, {}
     def read_json(path):
         if path not in observed:
             observed[path] = _stat_memo(_CYCLE_RECORD_CACHE, path, _read_cycle_record)
@@ -6331,7 +6331,8 @@ def _campaign_labels_read(jobs):
                 rec = _stat_memo(_CYCLE_RECORD_CACHE, path, _read_cycle_record)
                 if isinstance(rec, dict) and rec.get("route_id") == rid:
                     titles[(root, rid)] = cycle_title(root, rec, read_json,
-                                                    validation_cache=_TITLE_VALIDATION_CACHE)
+                                                    validation_cache=_TITLE_VALIDATION_CACHE,
+                                                    campaign_members=campaign_members)
                     remaining.discard(rid)
                 else:
                     _CYCLE_ROUTE_PATHS.pop((root, rid), None)
@@ -6352,7 +6353,8 @@ def _campaign_labels_read(jobs):
             for rid, (path, rec) in matches.items():
                 _CYCLE_ROUTE_PATHS[(root, rid)] = path
                 titles[(root, rid)] = cycle_title(root, rec, read_json,
-                                                validation_cache=_TITLE_VALIDATION_CACHE)
+                                                validation_cache=_TITLE_VALIDATION_CACHE,
+                                                    campaign_members=campaign_members)
         except (OSError, TypeError, ValueError):
             continue
     for job in jobs:
