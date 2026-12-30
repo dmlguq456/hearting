@@ -199,6 +199,33 @@ class CodexDaemonIdentityTest(unittest.TestCase):
             self.threads[ROOT] = (41301, "user")
             self.assertEqual(codex.process_for_thread(ROOT, env), (PID, "778899"))
 
+    def test_a_reopened_window_is_named_to_a_reader_that_read_before_it(self):
+        # The same thread from the window's side: whatever waits for that window to open keeps asking in one process.
+        env = {"CODEX_HOME": "/fake"}
+        with mock.patch.object(codex, "_tcp_listener_snapshot",
+                side_effect=lambda port, *args: self.listener if port == 41301 else (frozenset(), frozenset())):
+            for before in (41302, None):        # the closed window's port, or none: read before the TUI connected
+                with self.subTest(before=before):
+                    codex._DAEMON_ORIGINS.clear()
+                    self.threads[ROOT] = (before, "user")
+                    self.assertIsNone(codex._daemon_session_for_process(PID, env))
+                    self.threads[ROOT] = (41301, "user")
+                    self.assertEqual(codex._daemon_session_for_process(PID, env), ROOT)
+            # Codex still names the closed window (a turn runs): asked once more each time, never in a loop.
+            self.threads[ROOT] = (41302, "user")
+            codex._DAEMON_ORIGINS.clear()
+            for lists in (1, 2):                # a first reading is no held one
+                del self.client.calls[:]
+                self.assertIsNone(codex._daemon_session_for_process(PID, env))
+                self.assertEqual([m for m, _p in self.client.calls].count("thread/loaded/list"), lists)
+            # A window that is named is answered from the held reading, whatever another thread left behind.
+            self.threads.update({ROOT: (41301, "user"), SECOND: (41302, "user")})
+            codex._DAEMON_ORIGINS.clear()
+            codex._daemon_thread_origins(env)
+            del self.client.calls[:]
+            self.assertEqual(codex._daemon_session_for_process(PID, env), ROOT)
+            self.assertEqual([m for m, _p in self.client.calls], ["initialize", "thread/loaded/list"])
+
     def test_a_running_threads_leftover_origin_is_told_from_every_doubt(self):
         # A window reopened while its thread's turn runs: Codex 0.180 keeps naming the port of the
         # window before it, which nobody holds, and names no thread for the new one.

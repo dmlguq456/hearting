@@ -2049,13 +2049,16 @@ def threads_of_process(pid, origins):
     return {_sid(path)} if path else set()
 
 
-def _daemon_threads_for_process(pid, environ=None, observation=None, *, fresh=False, origins=None):
+def _daemon_threads_for_process(pid, environ=None, observation=None, *, fresh=False, origins=None, again=False):
     """The root threads whose codex_tui listener belongs to this live TUI PID, or None unread."""
     from . import procscan
     start = _live_tui_start(pid)
     if not start:
         return None
+    held, left = set(), False  # threads answered from an earlier reading; whether one of them names no listener now
     if origins is None:
+        if not fresh and not again:
+            held = {thread_id for cache in _DAEMON_ORIGINS.values() for thread_id in cache}
         env = environ if isinstance(environ, dict) else procscan.read_environ(pid)
         origins = _daemon_thread_origins(env, fresh=True) if fresh else _daemon_thread_origins(env)
     if origins is None:
@@ -2070,7 +2073,10 @@ def _daemon_threads_for_process(pid, environ=None, observation=None, *, fresh=Fa
     listeners = {}
     candidates = set()
     for thread_id, (port, source) in origins.items():
-        if not port or not source or source == "subagent":
+        if not source or source == "subagent":
+            continue
+        if not port:
+            left = left or thread_id in held
             continue
         observed = listeners.get(port)
         if observed is None:
@@ -2084,6 +2090,12 @@ def _daemon_threads_for_process(pid, environ=None, observation=None, *, fresh=Fa
         inodes, owners = observed
         if inodes and owners == {int(pid)}:
             candidates.add(thread_id)
+        left = left or not inodes and thread_id in held
+    if not candidates and left:
+        # As in ``process_for_thread``: a loaded thread moves to the window reopened with it without leaving the
+        # loaded list, so a long-lived reader would name no thread for that window as long as it stays loaded.
+        _invalidate_origins(origins)
+        return _daemon_threads_for_process(pid, environ, observation, again=True)
     if not candidates:
         return candidates
     if (not _daemon_endpoint_current(origins)
