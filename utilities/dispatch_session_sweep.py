@@ -1799,11 +1799,10 @@ def moved_delivery_text(root: Path, record: dict, server: str, *, lang: str | No
     else:
         head = notice_text.text("notice.header.notice", NOTICE_DELIVERY_HEADER, lang)
     if receipt.get("kind") == "supervision":
-        key, english = (("notice.moved.goes_on", "{attempt} stopped on {server} ({reason}) and goes on by itself.")
-                        if record.get(CONTINUED_KEY) else
-                        ("notice.moved.attention", "{attempt} needs a look on {server}: {reason}."))
-        line = notice_text.text(key, english, lang, attempt=receipt["owner_attempt_id"], server=server,
-                                reason=receipt["reason"])
+        of = {"attempt": receipt["owner_attempt_id"], "server": server, "reason": receipt["reason"]}
+        line = (notice_text.text("notice.moved.goes_on", "{attempt} stopped on {server} ({reason}) and goes on by itself.",
+                                 lang, **of) if record.get(CONTINUED_KEY) else
+                notice_text.text("notice.moved.attention", "{attempt} needs a look on {server}: {reason}.", lang, **of))
     else:
         line = _bounded_receipt_text({**record, "attempts": 1}, lang)
     if is_human_gate_record(record):
