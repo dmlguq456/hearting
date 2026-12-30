@@ -1240,12 +1240,24 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
 
         with self.subTest("ended while the pass was on, past its settling"):
             self.assertAlmostEqual(self.pass_gaps(2, in_pass=in_pass)[1], 12.0, delta=1.5)
+        _text, held = steward.peer_message.prepare_peer_message(
+            "behind an interrupted turn", {"harness": "claude", "session_id": "sid-sender", "name": "sender"},
+            {"harness": "codex", "session_id": "sid-codex", "name": "codex"}, defer=True)
+        steward.peer_message._save_pending(dict(
+            steward.peer_message._read_pending(held), state="queued", receipt="native-queue-held-interrupted:draft"))
+        self.running = [*self.running, {"harness": "codex", "sid": "sid-codex"}]
         for duty_id, kind, intent in (("message-first-input", "message", {"ref": "3" * 32}),
+                                      ("message-" + held, "message", {"ref": held}),
                                       ("retire-old", "retire", {"phase": "waiting"})):
             with self.subTest(duty_id), mock.patch.object(steward, "_resume_retire_obligation"):
                 self.duty(duty_id, kind, intent)
                 self.assertAlmostEqual(self.pass_gaps(2)[1], 12.0, delta=1.5)
                 self.store.update(duty_id, state="complete", delivery="not-required", cleanup="complete")
+        with self.subTest("what follows a retire's end"):
+            self.store.update("retire-old", result="normal-exit")
+            self.assertAlmostEqual(self.pass_gaps(2)[1], 12.0, delta=1.5)
+            self.store.update("retire-old", observation={"terminal_followup": "complete"})
+            self.assertGreater(self.pass_gaps(2)[1], 23.0)
 
     def test_a_long_rest_looks_by_itself_when_the_wakes_stop(self):
         self.completion("runs", "opencode")

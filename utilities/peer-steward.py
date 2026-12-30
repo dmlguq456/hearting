@@ -10861,12 +10861,14 @@ def _woken_duties(store, passed, since, read_context, retry_state=None):
 
 
 def _only_a_pass_moves(duties, retry_state, facts):
-    """Whether an open duty goes on only by the next pass: a retire's next step, the first input of a window that
-    has no session yet, or the end of a job that is not in a message on its way. (What else a session running here
-    could not take yet is due at once in ``retry_state``.)"""
+    """Whether an open duty goes on only by the next pass: a retire's next step (or what follows its end), the first
+    input of a window that has no session yet, a message a Codex window keeps behind an interrupted turn, an accepted
+    handoff not settled yet, or the end of a job that is not in a message on its way. (What else a session running
+    here could not take yet is due at once in ``retry_state``.)"""
     if facts is None:
         return True   # nobody is known to be away
     from peer_read_context import PeerReadContext
+    from peer_request import codex_queue_hold
     read_context = PeerReadContext(registry_append_only=True)
 
     def next_step(duty):
@@ -10878,7 +10880,11 @@ def _only_a_pass_moves(duties, retry_state, facts):
             return False
         recipient, state = _message_recipient(duty, facts, read_context)
         if kind == "message":
-            return duty.get("state") == "pending" and recipient is None
+            if duty.get("state") != "pending" or recipient is None:
+                return duty.get("state") == "pending"
+            _stamp, row = _message_record(_duty_transfer(duty), facts)
+            return bool(codex_queue_hold(row) or intent.get("handoff_acceptance")
+                        and (row.get("acceptance") or {}).get("read_and_accepted"))
         if state in {"pending", "queued", "unverified"}:
             return False
         row = read_context.current_attempt_row(Path(intent["identity"]["jobs"]), intent["identity"]["attempt_id"])

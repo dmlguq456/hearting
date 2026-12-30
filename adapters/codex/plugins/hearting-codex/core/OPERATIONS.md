@@ -4511,10 +4511,11 @@ worked, still at most 30 seconds. Past the pass's own length it then looks every
 not, for what only a pass starts, and starts one when it comes up: an execution, a watcher, a
 completion courier or a job's wait hook that ended, a registry row or a question written, a session
 opened or closed, a seat that went on, a new duty, or a new release. An open retire, a first input,
-or a question or job's end that its session could not take yet keeps the shorter rest, and no rest
-goes past the time something is to be tried again. A message or a job's end whose recipient does
-not run on this server is tried again when a session opens or closes, a seat goes on, a supervisor
-is named or its own records change, else within a minute. A meaningful idle/done, blocked, confirmed end, or confirmed successor result
+a message kept behind an interrupted Codex turn, or a question or job's end that its session could
+not take yet keeps the shorter rest, and no rest goes past the time something is to be tried again.
+A message or a job's end whose recipient does not run on this server is tried again when a session
+opens or closes, a seat goes on, a supervisor is named or its own records change, by the first pass
+after its hour or its thirty days, else within a minute. A meaningful idle/done, blocked, confirmed end, or confirmed successor result
 writes one receipt; working, unreadable, and unknown states write none. `join`/`status`/`ack`
 report the stored duty and observation; a fulfilled duty allows a new watch. A pane is only a
 location hint, not identity. Shared readiness remains target-bound and cannot settle a watch
