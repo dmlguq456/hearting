@@ -1396,9 +1396,11 @@ A legacy hash collision is diagnostic
      files, and the command that makes the folder again. A failed move puts
      the results back and keeps the folder. If Git stops during removal of a
      dirty checkout, the verified copy stays available. The folder stays when this host has no usable
-     `raw_data_root` for results, the place is taken, a file looks like a secret
-     (including `env` and names starting with `env.`), an unsupported file type
-     or nested repository is inside, or there are more than 100,000 files.
+     `raw_data_root` for results, the place is taken, a new or ignored file that
+     would move has a name that looks like a secret (including `env` and names
+     starting with `env.`) or lies in a nested repository, an unsupported file
+     type is inside, or there are more than 100,000 files. Links, tracked files
+     and build output that goes with the checkout are not judged as secrets.
      A `node_modules/` beside a tracked `package.json` with a tracked lock file
      there or in a folder above, or one its package manager marked as filled from
      a lock file tracked beside it, `*.tsbuildinfo` files, `*.egg-info/`, `.next/`
@@ -1443,13 +1445,14 @@ A legacy hash collision is diagnostic
      after its changes and new files have been untouched for more than 14 days.
      The raw data folder holds one archive for both the staged and unstaged
      changes, and the new files at their original relative paths, beside any
-     ignored results. The checkout stays intact while cleanup replays the
-     archive in a temporary checkout and compares Git status, index and file
-     contents. Cleanup uses a single `git worktree remove --force` for this
+     ignored results, which stay there. The checkout stays intact while cleanup
+     replays the changes and new files in a temporary checkout and compares Git
+     status, index and file contents. Cleanup uses a single `git worktree remove --force` for this
      verified case after rechecking the original checkout. Other removals use
-     the ordinary clean check. Hidden tracked files, submodules and
-     secret-looking names keep a dirty worktree. The move record and work
-     restart message give the command to restore changes after recreation.
+     the ordinary clean check. Hidden tracked files, submodules and new files
+     with secret-looking names keep a dirty worktree. The move record and work
+     restart message give the command to restore changes after recreation; the
+     message follows the latest removal of that folder.
    - `git worktree remove` deletes ignored files with the folder, so the clean
      check also reads them (`status --ignored=matching`, which counts a wholly
      ignored folder as one entry). Only a short fixed list of rebuildable caches

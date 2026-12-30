@@ -98,18 +98,10 @@ def place_for(worktree: Path, primary: Path) -> Path:
 
 
 def _walk(worktree: Path, entries: list[str]) -> dict[str, list[dict]]:
-    """Files and links grouped by the ignored entry git listed. Names are checked before reading metadata."""
+    """Files and links grouped by the entry git listed."""
     found: list[tuple[str, str]] = []
 
-    def judged(rel: str, *, folder: bool) -> None:
-        name = rel.rsplit("/", 1)[-1]
-        if name == ".git":
-            raise StaysError(f"nested-repository: {rel}")
-        if looks_secret(name, folder=folder):
-            raise StaysError(f"secret-looking-file: {rel}")
-
     def keep(entry: str, rel: str, plain: bool) -> None:
-        judged(rel, folder=False)
         if not plain:
             raise StaysError(f"special-file: {rel}")
         found.append((entry, rel))
@@ -119,13 +111,10 @@ def _walk(worktree: Path, entries: list[str]) -> dict[str, list[dict]]:
     rows = {entry: [] for entry in entries}
     try:
         for entry in entries:
-            for above in Path(entry).parts[:-1]:
-                judged(above, folder=True)
             mode = os.lstat(worktree / entry).st_mode
             if not stat.S_ISDIR(mode):
                 keep(entry, entry, stat.S_ISLNK(mode) or stat.S_ISREG(mode))
                 continue
-            judged(entry, folder=True)
             folders = [entry]
             while folders:
                 folder = folders.pop()
@@ -133,7 +122,6 @@ def _walk(worktree: Path, entries: list[str]) -> dict[str, list[dict]]:
                     for item in items:
                         rel = f"{folder}/{item.name}"
                         if item.is_dir(follow_symlinks=False):
-                            judged(rel, folder=True)
                             folders.append(rel)
                         else:
                             keep(entry, rel, item.is_symlink() or item.is_file(follow_symlinks=False))
@@ -146,6 +134,16 @@ def _walk(worktree: Path, entries: list[str]) -> dict[str, list[dict]]:
     except OSError as exc:
         raise StaysError(f"unreadable: {exc}") from exc
     return rows
+
+
+def _require_plain_names(rows) -> None:
+    """Of what is moved or saved. A link holds a path, not a value, so its name says nothing."""
+    for row in rows:
+        *folders, name = parts = row["path"].split("/")
+        if ".git" in parts:
+            raise StaysError("nested-repository: " + "/".join(parts[:parts.index(".git") + 1]))
+        if "link" not in row and (looks_secret(name) or any(looks_secret(part, folder=True) for part in folders)):
+            raise StaysError(f"secret-looking-file: {row['path']}")
 
 
 def _external_link(worktree: Path, row: dict) -> bool:
@@ -206,16 +204,18 @@ def plan(worktree: Path, primary: Path, entries: list[str], *, unused_since: flo
     cut-off pass moved (`interrupted`): only a check sees one, a removal puts it back first."""
     entries = [entry.rstrip("/") for entry in entries]
     entries, files, discarded, links = _partition(worktree, _walk(worktree, entries), is_tracked)
+    _require_plain_names(files)
     # Recent links still count as activity. Rebuildable caches go with the checkout.
     newest = max(chain(files, links), key=lambda row: row["mtime_ns"], default=None)
     if newest is not None and newest["mtime_ns"] > unused_since * 1e9:
         raise StaysError(f"written-lately: {newest['path']}")
     if draft is not None:
         # Untracked files are edits even when their names resemble ignored caches.
-        new_files = _walk(worktree, draft.untracked)
+        new_files = list(chain(*_walk(worktree, draft.untracked).values()))
+        _require_plain_names(new_files)
         entries += draft.untracked
-        files = _by_path(chain(files, *new_files.values()))
-        if any(row["mtime_ns"] >= draft.cutoff_ns for rows in new_files.values() for row in rows):
+        files = _by_path(chain(files, new_files))
+        if any(row["mtime_ns"] >= draft.cutoff_ns for row in new_files):
             raise StaysError("uncommitted-changes-written-lately")
     if not files and left is None and draft is None:
         return Plan(worktree, None, [], [], None, discarded, links)
@@ -317,22 +317,18 @@ class Draft:
     """Read-only eligibility evidence and an exact replay of an old dirty checkout."""
 
     def __init__(self, worktree, gitdir, head, tracked, untracked, cutoff, run):
-        self.worktree, self.head, self.tracked, self.untracked = worktree, head, tracked, untracked
+        self.worktree, self.head, self.untracked = worktree, head, untracked
         self.cutoff_ns = int(cutoff * 1e9)
         self.run = run
         self.index = self.git(worktree, "ls-files", "--stage", "-z").stdout
         base = self.git(worktree, "ls-tree", "-r", "-z", head).stdout
         members = [row.split("\t", 1) for row in chain(self.index.split("\0"), base.split("\0")) if row]
-        if any(meta.startswith("160000 ") for meta, _path in members):
+        # `--force` skips git's own refusal of a worktree that holds a submodule's repository.
+        if (gitdir / "modules").exists() or any(meta.startswith("160000 ") for meta, _path in members):
             raise StaysError("submodule")
         if any(meta.rsplit(" ", 1)[-1] in {"1", "2", "3"} for meta, _path in members):
             raise StaysError("unmerged-index")
-        paths = {path for _meta, path in members} | set(tracked)
-        for path in paths:
-            parts = Path(path).parts
-            if any(looks_secret(part, folder=True) for part in parts[:-1]) or looks_secret(parts[-1]):
-                raise StaysError("secret-looking-file")
-        self.paths = sorted(paths | set(untracked))
+        self.paths = sorted({path for _meta, path in members}.union(tracked, untracked))
         stamps = [item.lstat().st_mtime_ns for item in (worktree, gitdir / "HEAD", gitdir / "index")]
         for path in tracked:
             item = worktree / path
@@ -391,15 +387,11 @@ class Draft:
         with tempfile.TemporaryDirectory(prefix="cleanup-restore-") as scratch:
             folder = Path(scratch)
             for label, flags in (("staged", ["--cached", self.head]), ("unstaged", [])):
-                patch = folder / (label + ".patch")
-                if self.tracked:
-                    self.git(self.worktree, "-c", "diff.autoRefreshIndex=false", "--literal-pathspecs",
-                             "diff", "--binary", "--no-renames",
-                             "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/",
-                             f"--output={patch}", *flags, "--", *self.tracked)
-                else:
-                    patch.touch()
-            (folder / "entries").write_bytes(b"".join(os.fsencode(entry) + b"\0" for entry in made.entries))
+                self.git(self.worktree, "-c", "diff.autoRefreshIndex=false", "diff", "--binary", "--no-renames",
+                         "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/",
+                         f"--output={folder / label}.patch", *flags)
+            # Ignored results stay in the place, compared by `_copy`; only new files go back into a checkout.
+            (folder / "entries").write_bytes(b"".join(os.fsencode(entry) + b"\0" for entry in self.untracked))
             with (made.place / DRAFT).open("xb") as output:
                 with tarfile.open(fileobj=output, mode="w") as archive:
                     for name in ("staged.patch", "unstaged.patch", "entries"):
@@ -780,12 +772,12 @@ def results_of(worktree) -> Path | None:
 
 
 def removal(worktree, audit: Path) -> dict | None:
-    """Recreation, saved results and optional draft restoration for a removed worktree."""
+    """Recreation, saved results and optional draft restoration for a removed worktree, from the record beside
+    its results or from a later removal that moved nothing there."""
     place = results_of(worktree)
     results = str(place) if place else ""
     record = _load(str(place / RECORD)) if place else {}
-    if record.get("restore"):
-        return {"recreate": record["recreate"], "results": results, "restore": record["restore"]}
+    since = (record.get("removed_at") or record.get("moved_at") or "")[:19]
     try:
         lines = audit.read_text(encoding="utf-8").splitlines()
     except OSError:
@@ -794,9 +786,12 @@ def removal(worktree, audit: Path) -> dict | None:
         with contextlib.suppress(ValueError, AttributeError):
             row = json.loads(line)
             if row.get("action") == "removed" and row.get("worktree") == str(worktree):
+                if row.get("results_to") == results or row.get("at", "")[:19] < since:
+                    break  # the row of the record's own removal, or an older one
                 return {"recreate": recreate_command(row["primary_worktree"], worktree, row["branch"], row["head"]),
                         "results": results}
-    return {"recreate": record["recreate"], "results": results} if record else None
+    return {key: record[key] for key in ("recreate", "restore") if key in record} | {"results": results} \
+        if record else None
 
 
 def moved_path(path: str) -> str:
