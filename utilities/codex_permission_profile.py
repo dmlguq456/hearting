@@ -284,9 +284,15 @@ def recordish_profile_config(worktree: str, writable_roots: list[str],
         if artifact == cwd:
             return None
         artifact_ancestor = artifact in cwd.parents
+        # A home cwd also holds the runtime folder the launch prepared for this very
+        # project. That one folder is no source, although it lies inside the cwd.
+        from worker_bootstrap import runtime_dir_candidate
+        runtime = runtime_dir_candidate(artifact, repository_kind=kind, source_root=cwd)
         allowed: set[str] = set()
         for raw in writable_roots:
             root = recordish_write_root(raw, cwd, artifact)
+            if root is None and runtime and str(Path(raw).expanduser().resolve(strict=False)) == runtime:
+                root = runtime
             if root is not None:
                 allowed.add(root)
         if str(artifact) not in allowed:
