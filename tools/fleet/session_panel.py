@@ -43,7 +43,7 @@ def route_evidence(visibility, unit=False):
     summary.append(text("short_test_" + test_state))
     review = verification.get("review")
     passed, total = verification.get("review_passed"), verification.get("review_total")
-    review_state = "pass" if review == "stages" and total and total != "0" and passed == total else "recorded" if review not in {None, "none"} else "none"
+    review_state = "pass" if not unit and review == "stages" and total and total != "0" and passed == total else "recorded" if review not in {None, "none"} else "none"
     summary.append(text("short_review_" + review_state))
     if verification.get("ci") == "same-head":
         summary.append(text("short_ci_same_head"))

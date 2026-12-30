@@ -2429,7 +2429,7 @@ def evidence_currency(
         if older is not None:
             return older
     evidence_record = marker.get("evidence")
-    from codex_dispatch_terminal import artifact_declared_verdict
+    from codex_dispatch_terminal import _opens_on_negative_verdict, artifact_declared_verdict, is_unit_review_leg
     if not isinstance(evidence_record, dict):
         return GateCurrency("integrity-broken:identity-mismatch", "completion-marker-evidence-missing")
     evidence_path_str = str(evidence_record.get("path") or "")
@@ -2450,7 +2450,10 @@ def evidence_currency(
         evidence_path = historical_evidence_path(route, evidence_path)
     except (OSError, ValueError):
         return GateCurrency("completion-evidence-unreadable", "completion-evidence-unreadable")
-    if (not owner_closure_shape(marker) and artifact_declared_verdict(evidence_path) in {"BLOCKED", "FAIL"}):
+    declared = artifact_declared_verdict(evidence_path) if not owner_closure_shape(marker) else ""
+    if declared in {"BLOCKED", "FAIL"} and not (
+            declared == "FAIL" and marker.get("registered_worker") is True and is_unit_review_leg(route, node)
+            and _opens_on_negative_verdict(evidence_path)):
         return GateCurrency("integrity-broken:identity-mismatch", "completion-evidence-verdict-not-pass")
     if not os.path.lexists(evidence_path):
         # Keep the same recorded-move resolution as evidence_digest before
@@ -2484,6 +2487,8 @@ def evidence_currency(
     except (OSError, ValueError):
         return GateCurrency("completion-evidence-unreadable", "completion-evidence-unreadable")
     if digest != evidence_record.get("sha256"):
+        if declared == "FAIL":
+            return GateCurrency("integrity-broken:identity-mismatch", "completion-evidence-verdict-not-pass")
         node_id = str(node.get("id"))
         if not observe:
             # Gates off an edit is not a refusal (nor a warning line). This read

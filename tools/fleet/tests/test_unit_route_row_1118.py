@@ -310,6 +310,19 @@ class UnitRouteWords(unittest.TestCase):
         self.assertTrue(route_visibility.summary_text(code, current=False).startswith("solo·default"))
         self.assertIn("owner", [label for label, _t, _tone in route_visibility.detail_lines(code)])
 
+    def test_unit_completion_is_not_review_approval_in_the_session_panel(self):
+        record = {"route_id": "rt-u", "capability": "unit",
+                  "nodes": [{"id": "unit", "kind": "map-worker", "unit": "qa/code-review",
+                             "terminal": True, "completion_gate": "unit-complete"}]}
+        outcome = {"closed_at": "2026-12-30T01:00:00Z", "terminal_gate_proven": True,
+                   "terminal_gates": {"unit": {"passed": True}}}
+        visibility = route_visibility.bounded(route_visibility.describe(record, outcome=outcome))
+        panel = session_panel.route_evidence(visibility, unit=True)
+        text = session_panel.ui_text
+        self.assertIn(text("fleet.session_panel.short_review_recorded"), panel["summary"])
+        self.assertNotIn(text("fleet.session_panel.short_review_pass"), panel["summary"])
+        self.assertIn(text("fleet.session_panel.short_gate_proven"), panel["summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

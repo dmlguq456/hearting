@@ -62,8 +62,14 @@ class DecideTest(unittest.TestCase):
     def test_closed_fix_returns_to_author(self):
         for line in (f"최종 판정: 수정 후 병합 — head {HEAD[:7]}", f"Final verdict: changes requested — head {HEAD[:9]}."):
             with self.subTest(line=line):
-                row = C.decide(snap(), line + "\n")
+                row = C.decide(snap(), line + "\n\n## Verdict: FAIL\n")
                 self.assertEqual((row["state"], row["role"]), ("fix-requested", "author"))
+        # A standalone review can finish on these openings. They grant no PR approval.
+        for line in (f"Final verdict: changes needed — head {HEAD}",
+                     f"최종 판정: 고칠 것 있음 — head {HEAD[:7]}",
+                     f"Final verdict: changes requested — head {HEAD} (2 blockers)"):
+            with self.subTest(line=line):
+                self.assertEqual(self.state(snap(), line + "\n\n## Verdict: FAIL\n"), "awaiting-review")
 
     def test_closed_verdict_on_another_head_is_stale(self):
         for line in (f"최종 판정: 병합 가능 — head {OLD[:7]}", f"최종 판정: 수정 후 병합 — head {OLD[:7]}",
