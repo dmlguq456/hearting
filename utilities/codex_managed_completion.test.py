@@ -3099,6 +3099,29 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
         self.assertEqual(states[failure[1]], "acked")
         self.assertEqual({states[member[1]] for member in members}, {"pending"})
 
+    def test_the_queue_gets_what_happened_first_and_knows_an_earlier_releases_message(self):
+        """What the window shows first is what became of the work; one that waits from before that line is not sent again."""
+        import notice_text
+        for index, language in enumerate(("Korean", "English"), 1):
+            with self.subTest(language=language), mock.patch.dict(os.environ, {"FLEET_NOW_LANG": language}):
+                member = self._create(index, failure=True)
+                attempt, delivery_id, receipt = member
+                with self.jobs.open("a") as rows:
+                    rows.write(f"2026-12-30T00:00:0{index}Z\tdone\t/r\t/w\tbutton-color\tattempt_id={attempt},"
+                               "attempt_schema_version=2,worker_type=owner,dispatch_depth=1,note=dead-worker-fail,failure_class=fail,"
+                               f"parent_sid={SESSION},parent_harness=codex,parent_completion_delivery=codex-native-queue\n")
+                self._run([member])
+                sent = self.sent[-1]
+                line, under = sent["message"].split("\n", 1)
+                self.assertEqual(line, {"Korean": "Hearting 알림 — 작업 실패: button-color",
+                                        "English": "Hearting notice — Work failed: button-color"}[language])
+                record = self.pending.read(self.root, SESSION, delivery_id)
+                self.assertEqual(under, self.module.codex_queue_delivery.native_completion_body(
+                    SESSION, [record], receipt, self.module.completion_followup_text(receipt, jobs=str(self.jobs)), first_line=False))
+                for waiting, ours in ((sent["message"], True), (under, True), (line + " ?\n" + under, False)):
+                    self.assertIs(sent["own_text"]([{"type": "text", "text": waiting}]), ours)
+                self.assertEqual(notice_text.under_first_line(sent["message"]), under)
+
     def test_sent_blocked_notice_is_acknowledged_once_after_correct(self):
         from dispatch_contract import _route_module
         from dispatch_owner_input import OwnerInput, retained

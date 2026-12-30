@@ -385,6 +385,8 @@ def _sections(part: str):
     for hit, after in zip(rewakes, [*rewakes[1:], None]):
         follow = part[hit.end():after.start() if after else len(part)]
         yield [(hit["attempt"], "", _words(hit["state"], None, hit["reason"], hit["action"]))], follow.split(_BOUND)[0]
+    import notice_text
+    part = notice_text.under_first_line(part)
     if part.startswith(_ENVELOPE):
         try:
             receipt, end = json.JSONDecoder().raw_decode(part, len(_ENVELOPE))

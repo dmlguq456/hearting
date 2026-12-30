@@ -293,9 +293,14 @@ def _resume_native_receiving_turn(duty, store, row, record, recipient_sid, stora
             store.update(duty["id"], state="unknown", delivery="pending",
                          observation={**observation, "reason": "native-receipt-body-unavailable"})
             return True
+        import delivery_first_line
         from dispatch_completion_join import completion_followup_text
+        from dispatch_registry_cache import registry_read_scope
         encoded = json.dumps(receipt, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-        followup = completion_followup_text(receipt, jobs=str(jobs_path))
+        with registry_read_scope():     # the text and its first line read the registry once
+            followup = completion_followup_text(receipt, jobs=str(jobs_path))
+            first_line = delivery_first_line.turn_goes_on(
+                delivery_first_line.receipt_first_line(receipt, followup, jobs_path))
         request_context = observation.get("native_request_context")
         original_request = None
         request_reference = None
@@ -346,7 +351,7 @@ def _resume_native_receiving_turn(duty, store, row, record, recipient_sid, stora
             source_record = {"source": "unavailable", "status": "unavailable",
                              "reason": source_reason}
         message = _native_continuation_message(
-            thread_id=recipient_sid, turn_id=turn_id, source_turn_id=source_turn_id,
+            first_line=first_line, thread_id=recipient_sid, turn_id=turn_id, source_turn_id=source_turn_id,
             receipt_text=encoded,
             followup=followup, source_messages=source_messages,
             original_request=original_request,
@@ -445,8 +450,9 @@ def _native_user_message_sources(turn):
 def _native_continuation_message(*, thread_id, turn_id, source_turn_id,
                                  receipt_text, followup, source_messages,
                                  original_request=None, request_reference=None,
-                                 source_unavailable_reason=None):
+                                 source_unavailable_reason=None, first_line=""):
     import codex_queue_delivery
+    import notice_text
 
     prefix = ("AGENT_HARNESS_COMPLETION_V1\n" + receipt_text + "\n" + followup
               + f"\nThe exact receiving turn {turn_id} was interrupted. Continue its approved follow-through "
@@ -474,11 +480,11 @@ def _native_continuation_message(*, thread_id, turn_id, source_turn_id,
         source_body = ""
     full = prefix + source_header + source_body
     if len(full.encode("utf-8")) <= _NATIVE_QUEUE_MESSAGE_LIMIT:
-        return full
+        return notice_text.with_first_line(first_line, full, _NATIVE_QUEUE_MESSAGE_LIMIT)
     if original_request is not None and request_reference:
         bounded = prefix + request_reference
         if len(bounded.encode("utf-8")) <= _NATIVE_QUEUE_MESSAGE_LIMIT:
-            return bounded
+            return notice_text.with_first_line(first_line, bounded, _NATIVE_QUEUE_MESSAGE_LIMIT)
     references = ", ".join(item["item_id"] for item in source_messages)
     if not references:
         raise codex_queue_delivery.QueueDeliveryError(
@@ -490,7 +496,7 @@ def _native_continuation_message(*, thread_id, turn_id, source_turn_id,
     if len(bounded.encode("utf-8")) > _NATIVE_QUEUE_MESSAGE_LIMIT:
         raise codex_queue_delivery.QueueDeliveryError(
             "native-continuation-message-over-limit")
-    return bounded
+    return notice_text.with_first_line(first_line, bounded, _NATIVE_QUEUE_MESSAGE_LIMIT)
 
 
 def _settle_claude_native_dispatch_receipt(root, storage_recipient, row,

@@ -189,9 +189,16 @@ _USER_LANGUAGE_SOURCE = re.compile(r"\|user-language=([A-Za-z]+)@([0-9.]+)$")
 
 def _user_text(text):
     if (not isinstance(text, str) or _CLAUDE_COMMAND_META.match(text)
-            or text.lstrip().startswith("AGENT_HARNESS_COMPLETION_V1\n")):
+            or _delivery_text(text).startswith("AGENT_HARNESS_COMPLETION_V1\n")):
         return ""
     return text
+
+
+def _delivery_text(text):
+    """``text`` from where a Hearting delivery's fixed heading would stand: under its first line, which the person
+    may type or quote as well (``notice_text``; a text of several kinds has the runs' own line next)."""
+    from notice_text import under_first_line
+    return under_first_line(under_first_line(text.lstrip()))
 
 
 # A display-form peer or runtime text (`— [d4]` as the last line, `↳ ` first) is another
@@ -213,7 +220,7 @@ def _human_language_text(text):
     text = _user_text(text)
     if (_codex_bootstrap_user_text(text) or _worker_envelope(text)
             or "(peer-from:" in text or _display_form_text(text)
-            or text.lstrip().startswith(("[notice]",
+            or _delivery_text(text).startswith(("[notice]",
                                         "Hearting notice about work you started",
                                         "Hearting notice.",
                                         "Hearting human gate awaiting your decision",
@@ -222,7 +229,7 @@ def _human_language_text(text):
                                         # The same headings in Korean (`tools/i18n/messages.json` notice.header.*).
                                         "Hearting 알림.", "Hearting 사람 확인 대기",
                                         "Hearting 감독에 확인이 필요합니다.", "Hearting 런타임 전달",
-                                        "<hook-output>", "<hook_response>"))
+                                        "AGENT_HARNESS_HUMAN_GATE_V1\n", "<hook-output>", "<hook_response>"))
             or re.match(r"^\s*/[A-Za-z][A-Za-z0-9_-]*(?:\s|$)", text)):
         return ""
     return text

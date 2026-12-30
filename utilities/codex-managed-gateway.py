@@ -52,6 +52,8 @@ from dispatch_completion_join import (  # noqa: E402
     validate_delivery_timing,
 )
 import human_gate_receipt
+import delivery_first_line
+import notice_text
 import dispatch_notice_receipt as notice_receipt
 import dispatch_supervision  # noqa: E402
 
@@ -2552,13 +2554,17 @@ class ManagedGateway:
         receipt: dict[str, Any],
         delivery_id: str,
     ) -> dict[str, Any]:
-        context = (
-            "AGENT_HARNESS_COMPLETION_V1\n"
-            + canonical(receipt) + "\n"
-            + completion_followup_text(receipt, jobs=str(receipt["job_registry"]))
-        )
-        if len(context.encode("utf-8")) > MAX_CONTEXT_BYTES:
-            raise GatewayError("completion-context-oversized")
+        from dispatch_registry_cache import registry_read_scope
+        with registry_read_scope():     # the text and its first line read the registry once
+            context = (
+                "AGENT_HARNESS_COMPLETION_V1\n"
+                + canonical(receipt) + "\n"
+                + completion_followup_text(receipt, jobs=str(receipt["job_registry"]))
+            )
+            if len(context.encode("utf-8")) > MAX_CONTEXT_BYTES:
+                raise GatewayError("completion-context-oversized")
+            context = notice_text.with_first_line(
+                delivery_first_line.receipt_first_line(receipt, context), context, MAX_CONTEXT_BYTES)
         return {
             "threadId": thread_id,
             "input": [],

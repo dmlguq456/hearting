@@ -35,11 +35,11 @@ class HeadlineDelivery(unittest.TestCase):
             receipt["headline"] = progress._run_headline(run, event, obs, {"info": {"name": "DOA evaluation"}})
         return receipt
 
-    def render(self, receipts, lang):
+    def render(self, receipts, lang, **options):
         records = [{"delivery_id": f"delivery-{i}", "receipt": value} for i, value in enumerate(receipts)]
         with mock.patch.object(session_notice, "_run_state", return_value=None), \
              mock.patch.object(sweep, "_experiment_run_state", return_value=None):
-            return sweep.delivery_context([(Path("/fixture"), records)], lang=lang)
+            return sweep.delivery_context([(Path("/fixture"), records)], lang=lang, **options)
 
     def test_outcomes_and_checkpoint_start_the_delivery(self):
         for language in ("Korean", "English"):
@@ -55,7 +55,7 @@ class HeadlineDelivery(unittest.TestCase):
                                   receipt["headline"])
                     # What follows it is what the same notice said without it.
                     bare = {key: value for key, value in receipt.items() if key != "headline"}
-                    self.assertEqual(text.split("\n", 1)[1], self.render([bare], "ko" if language == "Korean" else "en"))
+                    self.assertEqual(text.split("\n", 1)[1], self.render([bare], "ko" if language == "Korean" else "en", first_line=False))
                 receipt = self.receipt(event="checkpoint")
                 text = self.render([receipt], "ko" if language == "Korean" else "en")
                 self.assertEqual(text.splitlines()[0], receipt["headline"])
@@ -71,7 +71,8 @@ class HeadlineDelivery(unittest.TestCase):
             old = self.receipt(headline=False)
             expected = (sweep.NOTICE_DELIVERY_HEADER + "\nNeeds attention (1), shown first:\n"
                         + "- experiment final (1/1): " + old["text"] + " (required_action=read-notice)")
-            self.assertEqual(self.render([old], "en").encode(), expected.encode())
+            self.assertEqual(self.render([old], "en", first_line=False).encode(), expected.encode())
+            self.assertEqual(self.render([old], "en"), "Hearting notice — Run ended: r1\n" + expected)
 
     def test_native_and_display_views_share_the_heading(self):
         with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "English"}):
@@ -149,7 +150,7 @@ class HeadlineDelivery(unittest.TestCase):
                                          "↳ " + end["headline"].removeprefix("Hearting notice — "))
                         # What the agent is told below it is what it was told before.
                         bare = [(Path("/fixture"), [sweep._without_headline(record) for record in batch[0][1]])]
-                        self.assertEqual(text.split("\n", 1)[1], sweep.delivery_context(bare, lang="en"))
+                        self.assertEqual(text.split("\n", 1)[1], sweep.delivery_context(bare, lang="en", first_line=False))
                         batch[0][1].append({"delivery_id": "d2", "receipt": other, "created_at_ns": 2})
                         self.assertRegex(sweep.delivery_context(batch, lang="en"), r"^Hearting notices — 2, 0 to look at: ")
                         self.assertEqual(len(sweep.delivery_display_text(batch).splitlines()), 2)
@@ -181,7 +182,8 @@ class HeadlineDelivery(unittest.TestCase):
                 bare = made(key, "", headline=False)
                 for order in ((bare, fine), (fine, bare)):
                     with self.subTest(key=key, first=order[0] is bare):
-                        self.assertEqual(shown(*order), (sweep.NOTICE_DELIVERY_HEADER, None))
+                        # One run, two things said of it: the line is the warning's, never what goes well beside it.
+                        self.assertEqual(shown(*order), ("Hearting notices — 2, 1 to look at: A run needs a look: r1", None))
             # Both parts of one warning are said once.
             self.assertEqual(shown(late, made("attention:arm-a:d:2", "", headline=False)),
                              (late["headline"], "↳ " + late["headline"].removeprefix("Hearting notice — ")))
