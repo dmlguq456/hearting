@@ -10,6 +10,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 import concurrent.futures
 import hashlib
 import importlib.util
+import itertools
 import json
 import re
 import shutil
@@ -185,8 +186,9 @@ import peer_address, peer_servers, session_move
 home, (cut, *argv) = os.environ["HOME"], sys.argv[1:]
 def world(): return json.load(open(home + "/world.json"))
 def sessions():                                    # ("born": the number its window had when the process started)
-    return [{"harness": one["agent"], "sid": one["sid"], "pid": 1, "binding": {},
-             "env": {**os.environ, "HERDR_PANE_ID": one.get("born", one["pane_id"])}} for one in world()["panes"] if one.get("sid")]
+    return [{"harness": one["agent"], "sid": sid, "pid": 1, "binding": {},
+             "env": {**os.environ, "HERDR_PANE_ID": one.get("born", one["pane_id"])}}
+            for one in world()["panes"] if one.get("sid") for sid in (one["sid"], *([""] if one["pane_id"] in world().get("forks", []) else []))]
 peer_address.native_sessions = sessions
 peer_address.presence = lambda h, sid, **_: "present" if sid in world().get("alive", []) or any(
     one.get("sid") == sid for one in world()["panes"]) else "absent"
@@ -196,7 +198,7 @@ def steward():
     module = load()
     def waits(identity, blockers=None, stays=None):   # (its own turn hides the rest, as in the real one)
         if identity["session_id"] in world().get("answers", []):
-            return "agent-working-herdr-corroboration"
+            return "agent-%s-herdr-corroboration" % world().get("turn", "working")
         return at_rest(identity["session_id"], blockers, stays)
     def readiness(pane, state, *, expected_sid, target_observation, stays, **_):
         assert state == target_observation[0] == "idle"
@@ -214,12 +216,17 @@ def steward():
         return said[0] if said else "bound-registered-work-pending" if blockers else ""
     module.window_waits_on, module._pane_readiness = waits, readiness
     module._retire_target = lambda pane: ("working", {}, 0, None)
+    module._retire_foreground = lambda pane, harness: {"pane": pane}
+    module._retire_seat = lambda seen: seen
+    module._retire_screen_reason = lambda pane, harness, seat: world().get("screen", {}).get(seat["pane"], "")
     return module
 looks = []
 session_move._load_steward = steward
 session_move.LOOK_AGAIN_SECONDS = 0.1
 session_move._STEWARD = [home + "/.local/bin/hearting", "run", "peer-steward"]
-session_move._BEHIND = [sys.executable, "-c", sys.orig_argv[2], "-", "--behind"]
+session_move._BEHIND = [sys.executable, "-c", sys.orig_argv[2], "-"]
+if world().get("no_process"):
+    session_move._BEHIND = [home + "/no-such-program"]
 session_move.ANSWER_SECONDS = world().get("patience", 60)
 session_move.CLOSE_SECONDS, session_move.OPEN_SECONDS, session_move.EXIT_SECONDS = 3, 60, 2
 peer_servers.FIND_SECONDS = 30                    # (a busy machine is not a server that is away)
@@ -487,12 +494,45 @@ class SessionMoveTest(unittest.TestCase):
         self.assertEqual(self.windows(self.here), [AWAY])
         self.assertFalse((self.here / "letters").exists())
 
+    def test_two_commands_at_the_same_moment_leave_one_process_to_do_it(self):
+        self.world(self.here, answers=[ANN])
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            done = list(pool.map(lambda _: self.move("74", **self.IN_ANN), range(3)))
+        self.assertIn(0, [one.returncode for one in done])
+        self.until(lambda: len(self.left_behind()) == 1)
+        self.world(self.here, answers=[])
+        self.until(lambda: not self.left_behind())
+        self.assert_there((ANN,))
+        self.assertFalse((self.here / "letters").exists())
+
+    def left_behind(self):
+        """The processes that were left behind and still run, by the home folder they run in."""
+        found = []
+        for one in Path("/proc").iterdir():
+            try:
+                if one.name.isdigit() and b"\0--behind\0" in (one / "cmdline").read_bytes() and os.readlink(one / "cwd") == os.path.realpath(self.here):
+                    found.append(int(one.name))
+            except OSError:
+                pass
+        return found
+
+    def test_a_process_that_cannot_be_started_is_said_for_what_it_is(self):
+        self.world(self.here, answers=[ANN], no_process=True)
+        done = self.move("74", **self.IN_ANN)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("Not moved. The windows here are as they were.\n  [Errno 2] No such file or directory", done.stdout)
+        self.assertNotIn("already waits", done.stdout)
+
     def test_what_else_keeps_the_window_that_asks_is_said_right_away(self):
         self.world(self.here, answers=[ANN], work={ANN: [["att-1", "rt-77", "open"]]})       # its own turn hides it
         self.refused("[74] Claude - work it started is still open: rt-77", **self.IN_ANN)
         self.world(self.here, work={}, answers=[ANN, BEN])
         self.refused("[b2] Claude - not at rest, or something waits in the window (agent-working", **self.IN_ANN)
-        self.world(self.here, answers=[ANN], runs={ANN: [["att-3", "", "live"]]})
+        for turn in ("working", "blocked"):               # a form or a draft in it is no part of the turn
+            for shows in ("form-open", "draft"):
+                self.world(self.here, answers=[ANN], turn=turn, screen={"w1:p3": shows})
+                self.refused("[74] Claude - not at rest, or something waits in the window (%s)" % shows, **self.IN_ANN)
+        self.world(self.here, answers=[ANN], screen={}, runs={ANN: [["att-3", "", "live"]]})
         done = self.move("--dry-run", **self.IN_ANN)
         self.assertEqual(done.returncode, 0, done.stdout)
         self.assertIn("the window is told on node-c when it ends: att-3", done.stdout)
@@ -532,6 +572,26 @@ class SessionMoveTest(unittest.TestCase):
         done = self.move("--dry-run", HERDR_PANE_ID="w1:p4")                          # a plain shell: the tab it is in
         self.assertIn("1 window(s) at rest", done.stdout)
         self.assertIn("[b2] Claude", done.stdout)
+
+    def test_one_look_that_misses_the_window_does_not_end_the_wait(self):
+        self.world(self.here, answers=[ANN])
+        self.assertEqual(self.move("74", **self.IN_ANN).returncode, 0)
+        behind = self.behind()
+        for herdr, panes in ((False, None), (True, [])):  # Herdr did not answer; its list lacked the window
+            kept = self.world(self.here)["panes"]
+            self.world(self.here, herdr=herdr, alive=[ANN], **({} if panes is None else {"panes": panes}))
+            time.sleep(3)
+            self.assertFalse((self.here / "letters").exists())
+            self.world(self.here, herdr=True, panes=kept, alive=[])
+        self.world(self.here, answers=[])
+        self.is_over(behind)
+        self.assertFalse((self.here / "letters").exists())
+        self.assert_there((ANN,))
+
+    def test_a_window_that_is_just_starting_a_command_is_still_that_window(self):
+        self.world(self.here, forks=["w1:p3"])            # a second process of its harness, not yet the command
+        self.assertEqual(self.move("w1:t2").returncode, 0)
+        self.assert_there()
 
     def test_a_window_that_was_put_into_another_tab(self):
         panes = self.world(self.here)["panes"]
@@ -849,14 +909,18 @@ class SessionMoveTest(unittest.TestCase):
                     self.assertEqual(programs(harness, window.pid, sid), said)
                 finally:
                     os.killpg(window.pid, signal.SIGKILL)
-        # The command that asks is itself run by that tool, and is not what keeps its window.
-        for harness, exe, sid in (("claude", claude, ANN), ("codex", codex, COD)):
-            with self.subTest(harness=harness, asks=True):
-                asks = "sh -c ': /home/u/.claude/shell-snapshots/snapshot-zsh-1.sh; \"$@\"; :' sh \"$0\" -c \"$1\" \"$2\" $$ \"$3\"; :"
+        # The command that asks is itself run by that tool, and is not what keeps its window, nor is what reads its
+        # output. Another one in the same shell does.
+        for (harness, exe, sid), (typed, said) in itertools.product((("claude", claude, ANN), ("codex", codex, COD)), (
+                ("$move", ""), ("$move 2>&1 | cat | cat", ""),
+                ("sleep 5 & $move; kill $!", "sleep (0 min)"), ("sleep 5 < /dev/null & $move 2> /dev/null | cat; kill $!", "sleep (0 min)"))):
+            with self.subTest(harness=harness, typed=typed):
+                move = "\"$@\""
+                asks = "exe=$0 code=$1 kind=$2 sid=$3; sh -c ': /home/u/.claude/shell-snapshots/snapshot-zsh-1.sh; %s; :' sh \"$exe\" -c \"$code\" \"$kind\" $$ \"$sid\"; :" % typed.replace("$move", move)
                 done = subprocess.run([str(exe), "-c", asks, sys.executable, code, harness, sid],
                                       env={"HOME": str(self.here), "PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1", "CODEX_THREAD_ID": COD},
                                       capture_output=True, text=True, timeout=60)
-                self.assertEqual((done.returncode, done.stdout), (0, "\n"), done.stderr)
+                self.assertEqual((done.returncode, done.stdout), (0, said + "\n"), done.stderr)
 
     def test_the_names_say_whether_a_conversation_left(self):
         def left(harness, sid):
@@ -898,7 +962,13 @@ class SessionMoveTest(unittest.TestCase):
         # A message has a duty of its own, and a notice the one of what it tells about.
         message("store.create('message-%s', 'message', {}, {'ref': '%s'})" % (first, first))
         message("store.create('run-notice-1', 'run-notice', {}, {}); store.update('run-notice-1', observation={'transfer_ref': '%s'})" % second)
+        # An index of them that needs mending is left as it is.
+        index = self.here / ".local/state/hearting/dispatch/peer-steward/obligations/active"
+        (index / ".generation").write_text("[1, 2, 3, 4]")
+        (index / ("message-" + first)).unlink()
+        before = {path.name: path.read_bytes() for path in index.iterdir()}
         self.refused("[74] Claude - 2 message(s) have not reached it yet")
+        self.assertEqual({path.name: path.read_bytes() for path in index.iterdir()}, before)
         message("[store.update(one, state='complete') for one in ('message-%s', 'run-notice-1')]" % first)
         self.assertEqual(self.move("74").returncode, 0)
         self.assert_there((ANN,))
@@ -1027,20 +1097,50 @@ class WordsTest(unittest.TestCase):
         self.assertEqual(work, [("att-1", "rt-1", "registered-route-open")])
         self.assertEqual(readiness.call_args.kwargs["purpose"], "retire")
 
-        # The window that asks is in a turn: what else there is to wait on is judged as if that turn were over.
+        # The window that asks is in a turn: what else there is to wait on is judged as if that turn were over,
+        # its screen by the reader every retire uses.
         import session_move
         window = session_move._Window("claude", ANN, "w1:p3", "w1:t2", True)
-        observed = ("working", identity, 0, None)
-        for bound, said in (((), ""), ((steward.peer_obligations.RetireWorkBlocker("att-1", "rt-1", "pending", "registered-route-open", delivery="unknown"),), "bound-registered-work-")):
-            with mock.patch.object(steward, "_retire_target", return_value=observed), \
+        box = "\u2500" * 60
+        plain = "\u273b Working\u2026 (12s)\n%s\n\u276f\u00a0\n%s\n  bypass permissions on\n" % (box, box)
+        form = "Do you want to proceed?\n \u276f 1. Yes\n   2. No\n Esc to cancel \u00b7 Tab to amend\n"
+        held = (steward.peer_obligations.RetireWorkBlocker("att-1", "rt-1", "pending", "registered-route-open", delivery="unknown"),)
+        for turn, screen, bound, said in (("working", plain, (), ""), ("blocked", plain, (), ""), ("working", plain, held, "bound-registered-work-"),
+                                          ("blocked", form, (), "form-open"), ("working", None, (), "screen-unavailable")):
+            with self.subTest(turn=turn, said=said), mock.patch.object(steward, "_retire_target", return_value=(turn, identity, 0, None)), \
+                    mock.patch.object(session_move, "LOOK_AGAIN_SECONDS", 0), \
+                    mock.patch.object(steward, "_retire_foreground", return_value={"pid": 1}), \
+                    mock.patch.object(steward, "_shell_screen_reason", return_value=""), \
+                    mock.patch.object(steward, "_read_screen", return_value=screen and steward._screen_lines(screen)), \
                     mock.patch.object(steward, "_retire_pane_info", return_value={"shell_pid": os.getpid(), "foreground_processes": []}), \
                     mock.patch.object(steward.peer_obligations, "bound_work_for_pane", return_value=(bound, "observed")):
                 window.asks = False
-                self.assertEqual(session_move._waits_on(steward, window), ("agent-working-herdr-corroboration", []))
+                self.assertEqual(session_move._waits_on(steward, window), ("agent-%s-herdr-corroboration" % turn, []))
                 window.asks = True
                 reason, work = session_move._waits_on(steward, window)
-            self.assertTrue(reason.startswith(said) if said else reason == "", reason)
-            self.assertEqual([one[0] for one in work], ["att-1"] if bound else [])
+                self.assertTrue(reason.startswith(said) if said else reason == "", reason)
+                self.assertEqual([one[0] for one in work], ["att-1"] if bound else [])
+
+    def test_the_wait_has_an_end_after_which_nothing_is_moved(self):
+        import session_move
+        for quiet_after, moves in ((9, 1), (11, 0)):      # the answer ends just before the last look, or just after it
+            now, told = [0.0], []
+
+            def pause(seconds):
+                now[0] += seconds
+
+            with self.subTest(quiet_after=quiet_after), mock.patch.object(session_move, "ANSWER_SECONDS", 10), \
+                    mock.patch.object(session_move, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=pause)), \
+                    mock.patch.object(session_move, "_waiting", return_value=[os.getpid()]), \
+                    mock.patch.object(session_move, "_load_steward"), \
+                    mock.patch.object(session_move, "_kept", side_effect=lambda *_: "" if now[0] >= quiet_after else "[74] Claude - still answers"), \
+                    mock.patch.object(session_move, "_move", side_effect=lambda *_: 0) as move, \
+                    mock.patch.object(session_move.subprocess, "run", side_effect=lambda argv, **options: told.append((argv[-3:], options["input"]))):
+                self.assertEqual(session_move._behind("node-c", "claude:" + ANN), 1 - moves)
+                self.assertEqual((move.call_count, len(told)), (moves, 1 - moves))
+                for argv, text in told:
+                    self.assertEqual(argv, ["prompt", "claude:" + ANN, "--body-stdin"])
+                    self.assertTrue(text.endswith("\n  [74] Claude - still answers"), text)
 
 
 if __name__ == "__main__":

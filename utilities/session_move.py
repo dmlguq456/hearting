@@ -53,6 +53,7 @@ _HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(_HERE), str(_HERE.parent / "tools" / "i18n")]
 import peer_address  # noqa: E402
 import peer_servers  # noqa: E402
+import process_row  # noqa: E402
 import session_identity  # noqa: E402
 import ui_text  # noqa: E402
 
@@ -271,7 +272,8 @@ def _open_windows(steward):
     for what in ("pane", "tab", "workspace"):
         rows[what] = surface._result(what, "list").get(what + "s") or []
         label.update((row[what + "_id"], row.get("label") or "") for row in rows[what])
-    sessions, endpoint = peer_address.native_sessions(), peer_address.caller_endpoint()
+    # (A command that a window is just starting is, for a moment, a second process of its harness without a session.)
+    sessions, endpoint = [row for row in peer_address.native_sessions() if row["sid"]], peer_address.caller_endpoint()
     windows, me = [], steward._current_session_identity()[::-1]
     for pane in rows["pane"]:
         if not pane.get("agent"):
@@ -397,15 +399,26 @@ def _waits_on(steward, window):
     for look in range(1, LOOKS + 1):
         work, window.stays = [], []
         reason = steward.window_waits_on(identity, blockers=work, stays=window.stays)
-        if window.asks and _TURN.match(reason):  # that of this very command: what is there besides?
-            _state, ident, *_ = steward._retire_target(window.pane)
-            ready = steward._pane_readiness(
-                window.pane, "idle", expected_harness=window.harness, expected_pane=window.pane, purpose="retire",
-                expected_sid=window.sid, target_observation=("idle", ident), stays=window.stays)
-            work, reason = [*ready.blockers], "" if ready.state == "ready" else ready.reason
+        if window.asks and _TURN.match(reason):
+            reason = _besides_its_turn(steward, window, work)
         if look == LOOKS or not _UNSEEN.search(reason):
             return reason, work
         time.sleep(LOOK_AGAIN_SECONDS)
+
+
+def _besides_its_turn(steward, window, work):
+    """What the window that asks would wait on but for the turn that runs this very command: ``window_waits_on``'s other
+    checks, its screen among them."""
+    _state, ident, *_ = steward._retire_target(window.pane)
+    ready = steward._pane_readiness(
+        window.pane, "idle", expected_harness=window.harness, expected_pane=window.pane, purpose="retire",
+        expected_sid=window.sid, target_observation=("idle", ident), stays=window.stays)
+    work.extend(ready.blockers)
+    if ready.state != "ready":
+        return ready.reason
+    seen = steward._retire_foreground(window.pane, window.harness)
+    return (steward._retire_screen_reason(window.pane, window.harness, steward._retire_seat(seen)) if seen
+            else "foreground-unverified")
 
 
 def _staying(window, server, t):
@@ -421,11 +434,26 @@ def _staying(window, server, t):
             yield t(key, server=server, work=", ".join(names[:5]) + (" … (%d)" % len(names) if names[5:] else ""))
 
 
+def _beside(line, below):
+    """What else runs in the shell of this very command (``line``: from the command up to that shell), less what only
+    reads what the command prints (``| tail``): that ends with it."""
+    def pipe(pid, end):
+        link = process_row._linux_link(pid, "fd/%d" % end) or ""
+        return {link} if link.startswith("pipe:") else set()
+
+    beside = [pid for above in line[1:] for pid in below.get(above, ()) if pid not in line]
+    printed = pipe(line[0], 1) | pipe(line[0], 2)
+    while readers := [pid for pid in beside if pipe(pid, 0) & printed]:
+        printed = printed.union(*(pipe(pid, 1) for pid in readers))
+        beside = [pid for pid in beside if pid not in readers]
+    return beside
+
+
 def _programs(window):
     """What the conversation's own command tool started and what still runs below its harness, by name and minutes.
 
-    Nobody registered it and it would end with the window. (Hearting's waiting hooks are not run by that tool.) The one
-    that runs this very command is not told of."""
+    Nobody registered it and it would end with the window. (Hearting's waiting hooks are not run by that tool.) This
+    very command is not one of them."""
     peer_address._tools_path()
     from fleet.collectors import procscan
     tree = procscan.proc_tree()
@@ -437,12 +465,12 @@ def _programs(window):
         own = [pid for pid, (parent, _age, comm) in tree.items()
                if parent in tree and tree[parent][2].startswith("codex") and not procscan._exec_is_helper(pid, comm)
                and procscan.read_environ(pid).get("CODEX_THREAD_ID") == window.sid]
-    names, above = [], [os.getpid()]
-    while above[-1] in tree:
-        above.append(tree[above[-1]][0])
+    names, line = [], [os.getpid()]
+    while line[-1] in tree and line[-1] not in own:
+        line.append(tree[line[-1]][0])
+    if line[-1] in own:
+        own = [pid for pid in own if pid != line[-1]] + _beside(line, below)
     for pid in own:
-        if pid in above:
-            continue
         age = tree[pid][1]
         while below.get(pid):
             pid = below[pid][0]
@@ -452,10 +480,23 @@ def _programs(window):
     return ", ".join(names)
 
 
-def _on_their_way(steward):
-    """The messages that somebody here still has to bring, by ref: an open duty names each. Nobody brings the others."""
-    return {said.get(key) for duty in steward.peer_obligations.ObligationStore().list()
-            for said in (duty["intent"], duty.get("observation") or {}) for key in ("ref", "transfer_ref")}
+def _on_their_way(steward, rows):
+    """How many of these messages somebody here still has to bring: an open duty names each. Nobody brings the others.
+
+    The duties are only read, record by record: ``ObligationStore.list`` mends its index on the way."""
+    duties, waiting = steward.peer_obligations.ObligationStore(), {row["ref"] for row in rows}
+    known = {name for row in rows for name in ("message-" + row["ref"], *(row.get("refs") or ()))}
+    if rows:
+        with contextlib.suppress(OSError):
+            known.update(name for name in os.listdir(duties.root / "active") if not name.startswith("."))
+    named = set()
+    for name in known:
+        with contextlib.suppress(OSError, ValueError):  # (not every ref of a message is a duty)
+            duty = duties.get(name) or {"state": "complete"}
+            if duty["state"] not in ("complete", "cancelled"):
+                named.update(said.get(key) for said in (duty["intent"], duty.get("observation") or {})
+                             for key in ("ref", "transfer_ref"))
+    return len(waiting & named)
 
 
 def _busy(steward, window, t):
@@ -469,8 +510,7 @@ def _busy(steward, window, t):
     elif waits:
         yield t("session_move.no.busy", reason=waits)
     me = {"harness": window.harness, "session_id": window.sid}
-    due = _on_their_way(steward)
-    letters = sum(row["ref"] in due for row in steward.peer_message._pending_rows(recipient=me))
+    letters = _on_their_way(steward, list(steward.peer_message._pending_rows(recipient=me)))
     if letters:
         yield t("session_move.no.letters", count=letters)
 
@@ -866,40 +906,71 @@ def move(targets, server, dry_run=False):
         return 130
 
 
+def _waiting(addresses):
+    """The processes left behind here for any of these conversations, the one that was first in front."""
+    found, home = [], os.path.realpath(Path.home())
+    for pid in process_row.pids() or ():
+        words = {word.decode("utf-8", "replace") for word in process_row.argv(pid) or ()}
+        if "--behind" in words and words & set(addresses) and process_row.cwd(pid) == home:
+            if row := process_row.row(pid):
+                found.append((int(row["start"]), pid))
+    return [pid for _start, pid in sorted(found)]
+
+
 def _leave_behind(windows, server, say, t):
     """Leave one process that moves these conversations once the window that asked has ended its answer.
 
-    It is no part of that window: neither its parent nor its environment says so. While it runs it holds a name for
-    each of them in the kernel, so there is one such process for a window, and no file says so."""
-    names = [socket.socket(socket.AF_UNIX) for _window in windows]
-    try:
-        for name, window in zip(names, windows):
-            name.bind("\0hearting-session-move-" + hashlib.sha256(
-                ("%s %s" % (Path.home(), window.sid)).encode()).hexdigest())
-    except OSError:
+    It is no part of that window: neither its parent nor its environment says so. No file says that it is there; the
+    next command, for any of the same conversations, sees the process itself."""
+    addresses = [window.address for window in sorted(windows, key=lambda window: not window.asks)]
+    if _waiting(addresses):
         say(t("session_move.waiting"))
         return 1
-    peer_servers.end_with_test(subprocess.Popen(
-        [*_BEHIND, server, *(window.address for window in sorted(windows, key=lambda window: not window.asks))],
-        env={name: value for name, value in os.environ.items() if not _WHOSE.search(name)}, cwd=Path.home(),
-        pass_fds=[name.fileno() for name in names], start_new_session=True,
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    try:
+        peer_servers.end_with_test(subprocess.Popen(
+            [*_BEHIND, "--behind", server, *addresses], cwd=Path.home(), start_new_session=True,
+            env={name: value for name, value in os.environ.items() if not _WHOSE.search(name)},
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+    except OSError as stop:
+        say("\n  ".join([t("session_move.refused"), str(stop)]))
+        return 1
     say(t("session_move.later", server=server, minutes=ANSWER_SECONDS // 60))
     return 0
 
 
+def _kept(steward, addresses, server, t):
+    """The first thing that still keeps one of these conversations here, as a line for the person; or ``""``.
+
+    A look that saw nothing of a window whose session lives, or that failed, says so: there is another one."""
+    try:
+        windows = {window.address: window for window in _open_windows(steward)[0]}
+        for address in addresses:
+            window = windows.get(address)
+            if not window and peer_address.presence(*address.split(":", 1)) != "absent":
+                return t("session_move.no.window", window=address)
+            for line in _busy(steward, window, t) if window else ():
+                _locate(steward, window, server)
+                return "%s - %s" % (window.shown, line)
+    except Exception as unseen:  # noqa: BLE001 - whatever it was, minutes of looking do not end by one of them
+        return str(unseen) or type(unseen).__name__
+    return ""
+
+
 def _behind(server, *addresses):
     """The process ``_leave_behind`` left: wait, move them, and tell the window that asked (the first) if it did not."""
-    t, said = ui_text.translator(), []
+    if _waiting(addresses)[:1] != [os.getpid()]:
+        return 0  # two commands at the same moment: the first process does it
+    t, said, code = ui_text.translator(), [], 1
     try:
-        steward = _load_steward()
-        by_address = {window.address: window for window in _open_windows(steward)[0]}
-        windows = [by_address[address] for address in addresses if address in by_address]
-        _until(lambda: not any(True for window in windows for _line in _busy(steward, window, t)), ANSWER_SECONDS)
-        code = _move(addresses, server, False, said.append, t)
+        steward, end = _load_steward(), time.monotonic() + ANSWER_SECONDS
+        while (kept := _kept(steward, addresses, server, t)) and time.monotonic() < end:
+            time.sleep(1)
+        if kept:
+            said.append("\n  ".join([t("session_move.refused"), kept]))
+        else:
+            code = _move(addresses, server, False, said.append, t)
     except Exception as stop:  # noqa: BLE001 - nobody reads this process: the window that asked is told
         said.append(str(stop) or type(stop).__name__)
-        code = 1
     if code:
         subprocess.run([*_STEWARD, "prompt", addresses[0], "--body-stdin"], text=True, capture_output=True,
                        input=t("session_move.letter", server=server, said="\n".join(said)))
@@ -964,4 +1035,4 @@ def _move(targets, server, dry_run, say, t):
 
 
 if __name__ == "__main__":
-    sys.exit(_behind(*sys.argv[1:]))
+    sys.exit(_behind(*sys.argv[2:]))  # (after "--behind", by which _waiting knows it)
