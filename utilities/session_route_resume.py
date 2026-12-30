@@ -545,6 +545,19 @@ def _register_codex(sid):
         pass
 
 
+def _cut_codex_turn_goes_on(sid, parent_pid):
+    """A Codex window whose turn a restart cut is told so once it is open, as the other two are by their own start."""
+    try:
+        if sid and parent_pid and _wait_sid("codex", parent_pid) == sid:
+            _tools()
+            from fleet.collectors import codex
+            import session_resume
+            session_resume.codex_reopened(sid, _launch_key(parent_pid), codex._control_socket(os.environ),
+                                          cwd=os.getcwd())
+    except Exception:
+        pass
+
+
 def _watches_go_on(harness, parent_pid):
     """Watches between this session and another that a closed process ended go on, once it is proven open."""
     try:
@@ -572,13 +585,17 @@ def main(argv=None):
     if args.harness == "codex" and args.sid:
         _register_codex(args.sid)
     # Beside the routes: a start takes seconds each, and a watch waits for the session to be open.
-    watches = threading.Thread(target=_watches_go_on, args=(args.harness, args.parent_pid))
-    watches.start()
+    beside = [threading.Thread(target=_watches_go_on, args=(args.harness, args.parent_pid))]
+    if args.harness == "codex":
+        beside.append(threading.Thread(target=_cut_codex_turn_goes_on, args=(args.sid, args.parent_pid)))
+    for thread in beside:
+        thread.start()
     try:
         run(args.harness, args.sid, parent_pid=args.parent_pid)
     except Exception:
         pass
-    watches.join()
+    for thread in beside:
+        thread.join()
     return 0
 
 

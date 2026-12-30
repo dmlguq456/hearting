@@ -837,6 +837,15 @@ WAITING = object()  # observe_once: nothing outstanding is ready yet; look again
 PARKED_CORRECTION = "Continue the same work using the pending user correction; preserve the active resource."
 
 
+def look_pause(waited):
+    """Seconds from one look at a run to the next, after ``waited`` seconds of waiting for it.
+
+    A look reads the route's whole record again and costs about half a second of CPU. One second apart
+    for the first minute, then a sixtieth of the wait: the end of an hour's run is told at most fifteen
+    seconds late, and a run of days no longer keeps a third of a core busy."""
+    return min(max(1.0, waited / 60), 15.0)
+
+
 def _look(control, sleep, observation):
     """An unobserved holder is looked at again on the next poll, never read as "nothing"."""
     while True:
@@ -913,7 +922,7 @@ def file_wait_receipt(args, control, sup, route, ledger, armed, row):
 def observe_once(args, path, control, delivered, resource, *, sleep=time.sleep):
     """One look at every held resource: a prompt to deliver, None when nothing is outstanding, else WAITING.
 
-    `wait` repeats this once a second; a supervisor that is parked on model children
+    `wait` repeats this (``look_pause`` apart); a supervisor that is parked on model children
     calls it between join checkpoints so a resource's attention is not held back by them.
     A pending user correction (control.pending()) is the place a later change returns it
     from at those same checkpoints.
@@ -1016,7 +1025,7 @@ def wait(args, path, control, delivered, emit, *, sleep=time.sleep, clock=time.m
          park=None):
     """Scan every exact resource and deliver one ready receipt through the existing outbox.
 
-    `park`, when given, replaces the final one-second look loop once the resources are
+    `park`, when given, replaces the final look loop once the resources are
     parked: a restarted supervisor that also has model children to join waits on both
     there (`session_supervisor_decisions.recovered_resource_wait`).
     """
@@ -1152,11 +1161,15 @@ def wait(args, path, control, delivered, emit, *, sleep=time.sleep, clock=time.m
 
     if park is not None:
         return park()
+    began = clock()
     while True:
         prompt = observe_once(args, path, control, delivered, resource, sleep=sleep)
         if prompt is not WAITING:
             return prompt
-        sleep(1)
+        rest = look_pause(clock() - began)
+        while rest > 0 and not control.pending():  # a correction is taken up within a second, however long the wait
+            sleep(min(1, rest))
+            rest -= 1
 
 
 def needs_recovery(path, parent, failed=False):
