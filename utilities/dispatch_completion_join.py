@@ -2044,7 +2044,7 @@ def ended_review_followup(row: ChildRow | None, route, *, jobs, resume, agent_ho
 
 
 # Current body first. The remaining variants are only for exact delivery matching, where a message
-# has no id of Hearting's (OpenCode) or a person may have edited it (a waiting Codex batch).
+# has no id of Hearting's (OpenCode) or a person may have edited it (a waiting Codex item).
 # ``legacy_refusal_tail`` reproduces the body main delivered before the refused-review tail
 # changed: the provider line is present, but the tail is the pre-refusal wording. The network
 # cause line and the ended review's own next step are newer still, so that older body has neither.
