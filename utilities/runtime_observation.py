@@ -219,6 +219,104 @@ def observe_once(reader=None, *, immutable=False):
     return read
 
 
+# A file written this recently may be written again within one tick of a coarse clock and keep its times.
+_SETTLED_NS = 100_000_000
+_DRAW = ContextVar("kept_reads_draw", default=None)
+
+
+def path_generation(path):
+    """``lstat`` identity of ``path`` (never followed), or None while it is absent.
+
+    A same-size rewrite moves its times, a replacement its inode. Any other failure is raised."""
+    try:
+        info = os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return (info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size, info.st_mode, info.st_uid)
+
+
+class KeptReads:
+    """What one long-lived display read, kept for its next draw while nothing it was read from changed.
+
+    One draw is ``with kept.draw():``; inside it ``kept_read`` answers from here, and every other
+    caller of the same readers reads as it always did. A draw keeps only what it asked for, so
+    what is held is what the window shows. Values are shared: callers treat them as read-only."""
+
+    def __init__(self):
+        self._held, self._asked, self._once, self.lineage = {}, {}, {}, None
+        self.failed = 0     # reads that failed (``failed_read``)
+
+    @contextmanager
+    def draw(self):
+        if _DRAW.get() is not None:
+            yield self
+            return
+        self._asked, self._once, self.lineage = {}, {}, None
+        token = _DRAW.set(self)
+        try:
+            yield self
+        finally:
+            _DRAW.reset(token)
+            self._held, self._asked, self._once, self.lineage = self._asked, {}, {}, None
+
+    def once(self, key, producer):
+        """``producer()`` once for this draw: a fact many of its reads share."""
+        if key not in self._once:
+            self._once[key] = producer()
+        return self._once[key]
+
+    def read(self, key, paths, loader, also=None, keep=None):
+        began, failed = time.time_ns(), self.failed
+        try:
+            before = tuple(map(path_generation, paths))
+        except OSError:
+            return loader()
+        held = self._asked.get(key) or self._held.get(key)
+        if held is not None and held[0] == before and held[1] == also:
+            self._asked[key] = held
+            return held[2]
+        self._asked.pop(key, None)
+        self._held.pop(key, None)
+        value = loader()
+        # A reader that answers a failed read with nothing is asked again, though its file stands unchanged.
+        if self.failed != failed or not (keep(value) if keep is not None else value is not None or not any(before)):
+            return value
+        try:
+            settled = (before == tuple(map(path_generation, paths))
+                       and all(item is None or max(item[2], item[3]) < began - _SETTLED_NS for item in before))
+        except OSError:
+            settled = False
+        if settled:
+            self._asked[key] = (before, also, value)
+        return value
+
+
+def current_draw():
+    """The ``KeptReads`` whose draw is under way here, or None."""
+    return _DRAW.get()
+
+
+def failed_read():
+    """Said by a reader that answers a read that failed as if nothing were there: no answer made from it is kept."""
+    draw = _DRAW.get()
+    if draw is not None:
+        draw.failed += 1
+
+
+def kept_read(key, paths, loader, *, also=None, keep=None):
+    """``loader()``, or its last answer in this draw's window while ``paths`` (the whole of what it
+    reads, absent ones too) and ``also`` (what else decides it) are the same. Outside a draw, a fresh read.
+    ``keep(value)``: whether that answer may stand for them (else: any but None where one of them is there)."""
+    draw = _DRAW.get()
+    return loader() if draw is None else draw.read(key, paths, loader, also, keep)
+
+
+def once_a_draw(key, producer):
+    """``producer()``, shared within the draw under way; outside one, every call is fresh."""
+    draw = _DRAW.get()
+    return producer() if draw is None else draw.once(key, producer)
+
+
 @dataclass(frozen=True)
 class FileGeneration:
     path_identity: str

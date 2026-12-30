@@ -9154,6 +9154,42 @@ class RegisteredDeliverySettlementTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual((follower["state"], follower["delivery"], follower["observation"]["reason"]),
                          ("complete", "expired", "successor-session-ended"))
 
+    def test_a_completion_closes_when_its_last_holder_is_gone_from_this_server(self):
+        import claude_process_identity
+        import dispatch_pending_delivery as pending
+        import peer_address
+
+        fixture = ClosedParentNativeHandoverTest()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        store, duty, second, _carrier, delivery_id = self._job_handed_over_twice(fixture)
+        home = Path(os.environ["HOME"])
+        self.assertTrue(home.resolve().is_relative_to(Path(tempfile.gettempdir()).resolve()), home)
+        (home / ".claude" / "projects").mkdir(parents=True, exist_ok=True)
+        path = pending.record_path(fixture.jobs_path.parent, fixture.PARENT, delivery_id)
+        with pending._record_reference_lock(path) as value:
+            made = peer_steward.datetime.datetime.now(peer_steward.datetime.timezone.utc) \
+                - peer_steward.datetime.timedelta(days=31)
+            value["timestamp_provenance"]["record_materialized_at_utc"] = made.isoformat(timespec="milliseconds")
+            pending._write_unlocked(path, value)
+
+        def resume(census):
+            with mock.patch.object(claude_process_identity, "claude_session_census", return_value=census), \
+                 mock.patch.object(peer_address, "presence", return_value="absent"), \
+                 mock.patch.object(peer_steward, "cmd_prompt", side_effect=AssertionError("sent")), \
+                 mock.patch.object(peer_steward, "_current_shell_binding",
+                                   return_value=(None, "attachment-missing")):
+                self._resume_with_agents(store.get(duty["id"]), store)
+            return store.get(duty["id"])
+
+        self._open_for(store, duty["id"], 40)
+        for census in ((False, set(), {"unread"}), (True, {second}, set())):
+            self.assertIn(resume(census)["state"], {"pending", "unknown"})
+        closed = resume((True, set(), set()))
+        self.assertEqual((closed["state"], closed["delivery"], closed["observation"]["reason"]),
+                         ("complete", "expired", "successor-session-ended"))
+        self.assertEqual(pending.read(fixture.jobs_path.parent, fixture.PARENT, delivery_id)["state"], "expired")
+
     def test_malformed_or_foreign_outcome_remains_pending(self):
         import dispatch_completion_join as join
         import artifact_lifecycle

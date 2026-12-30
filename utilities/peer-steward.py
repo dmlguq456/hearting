@@ -45,6 +45,7 @@ import functools
 import fcntl
 import hashlib
 import importlib.util
+import io
 import json
 import math
 import os
@@ -1990,6 +1991,7 @@ def _retain_start_failure(requester, requested, actual, result):
         command += ["--cwd", requested["cwd"]]
     if requested.get("permission_mode"):
         command += ["--permission-mode", requested["permission_mode"]]
+    command += _body_flag(requested.get("body_file"))
     if requested.get("project_workspace") and not pane:
         # Recreate the original project lookup using its existing cwd/pane hint,
         # without turning that hint into physical caller ownership.
@@ -2028,6 +2030,8 @@ def cmd_start(args, *, retain_failure=True):
     if native_args:
         requested["agent_args_sha256"] = hashlib.sha256(json.dumps(native_args).encode()).hexdigest()
         requested["agent_args_count"] = len(native_args)
+    if getattr(args, "body_file", None):
+        requested["body_file"] = args.body_file
     requested.update(server=_HERDR_SESSION or os.environ.get("HERDR_SESSION") or "default",
                      launch_cwd=os.getcwd())
     if not requested["cwd"]:
@@ -2049,6 +2053,127 @@ def cmd_start(args, *, retain_failure=True):
         except (OSError, ValueError, KeyError, TypeError):
             pass  # Preserve the actual start failure when no native carrier is available.
     return code
+
+
+_FIRST_INPUT_RESOLVE_SECONDS = 10  # for a new window's session or seat to show
+_FIRST_INPUT_SEAT_SECONDS = 3  # a new Codex may name no session before its first message
+_FIRST_INPUT_RECEIPT_SECONDS = 5
+
+
+def _body_flag(body_file):
+    return ["--body-file", body_file] if body_file else []
+
+
+def _argument_refusal_detail(agent_args):
+    what = ("줄바꿈이 있습니다" if any("\n" in a or "\r" in a for a in agent_args)
+            else "셸에 그대로 옮길 수 없는 글자(제어 문자 등)가 있습니다")
+    return f" detail=-- 뒤 인자에 {what}. 첫 글은 --body-file <파일> 로 실으세요"
+
+
+def cmd_start_cli(args):
+    """`start` as typed: the same start, then one stderr line saying what became of the first text."""
+    body = None
+    if args.body_file:
+        args.body_file, error = os.path.abspath(args.body_file), None
+        try:
+            with open(args.body_file, encoding="utf-8", errors="replace", newline="") as handle:
+                body = handle.read()
+        except OSError:
+            error = "body-file-unreadable"
+        if error or not body.strip():
+            print(f"started=false reason={error or 'empty-body'} agent={args.kind} name={args.name} "
+                  f"pane={args.pane or '-'} detail=첫 글 파일을 읽지 못했거나 비어 있어 창을 열지 않았습니다: {args.body_file}")
+            return 1
+    output = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(output):
+            code = cmd_start(args)
+    finally:
+        sys.stdout.write(output.getvalue())  # the start's own receipt, still its one stdout line
+    if code == 0:
+        sys.stdout.flush()
+        sys.stderr.write(_first_input_line(args, body, output.getvalue()) + "\n")
+    return code
+
+
+def _first_input_line(args, body, receipt):
+    """``first_input=delivered|waiting|none`` for a window `start` has just opened or adopted."""
+    command = ["hearting", "run", "peer-steward"]
+    if _HERDR_SESSION:
+        command += ["--herdr-session", _HERDR_SESSION]
+    # A Codex with no session id yet has no address for `prompt`; `start --pane` adopts that window.
+    command += (["start", args.name, "--kind", args.kind, "--pane", args.pane]
+                if args.kind == "codex" and re.search(r" session_id=-(?!\S)", receipt) else ["prompt", args.pane])
+    command = shlex.join(command) + " --body-file <파일>"
+    if body is None:
+        # A text on the harness's own command line (OpenCode's first positional is the project).
+        given = [] if getattr(args, "adopted", False) else args.agent_args
+        if any(a == "--prompt" or a.startswith("--prompt=") for a in given) or args.kind != "opencode" and any(
+                not a.startswith("-") and any(c.isspace() for c in a) for a in given):
+            held = re.search(r" ready=false reason=(\S+)", receipt)
+            return (f"first_input=waiting reason={held[1]} via=launch-args" if held
+                    else "first_input=delivered via=launch-args")
+        return f"first_input=none detail=첫 글이 없어 이 창은 입력을 기다립니다. 일 맡기기: {command}"
+    try:
+        sent = _send_first_input(args, body)
+    except Exception as exc:  # noqa: BLE001 - the window is open; say what did not happen
+        sent = f"prompted=false reason={type(exc).__name__}"
+    verdict, reason, ref = (re.search(pattern, sent) for pattern in
+                            (r"prompted=(\S+)", r" reason=(\S+)", r" ref=([0-9a-f]{32})"))
+    reason, ref = reason[1] if reason else "-", ref[1] if ref else None
+    accepted = bool(verdict) and verdict[1] == "true"
+
+    def look():
+        with contextlib.suppress(OSError, ValueError):
+            return peer_message._read_pending(ref) or {}
+        return {}
+
+    row = look() if ref else {}
+    deadline = time.monotonic() + _FIRST_INPUT_RECEIPT_SECONDS
+    while time.monotonic() < deadline:
+        if not ref or accepted or row.get("state") == "received":
+            break
+        time.sleep(.2)
+        row = look()
+    if accepted or row.get("state") == "received":
+        return f"first_input=delivered ref={ref}"
+    if not ref:
+        return f"first_input=none reason={reason} detail=첫 글이 들어가지 않았습니다. 다시 보내기: {command}"
+    reason = (row.get("held") or {}).get("reason") or reason
+    return (f"first_input=waiting reason={reason} ref={ref} "
+            "detail=첫 글은 보관했고 창이 받을 수 있게 되면 들어갑니다. 다시 보내지 마세요")
+
+
+def _send_first_input(args, body):
+    """The first text through `prompt`'s own path to the new window; the line `prompt` printed."""
+    import peer_address
+    import session_shell
+    found, started = None, time.monotonic()
+    deadline = started + _FIRST_INPUT_RESOLVE_SECONDS
+    while time.monotonic() < deadline:
+        identity, _reason = peer_address.resolve(args.pane, server=_herdr_session(), unselected=True)
+        if identity and identity.get("harness") == args.kind:
+            found = identity
+            break
+        if args.kind == "codex" and time.monotonic() - started >= _FIRST_INPUT_SEAT_SECONDS:
+            seat = session_shell.pane_seat(_retire_pane_info(args.pane), "codex")
+            if seat and seat.get("sid") == "-":
+                found = {"harness": "codex", "session_id": None, "pane": args.pane,
+                         "seat": [seat["native_pid"], seat["native_start"]]}
+                break
+        time.sleep(.2)
+
+    def mark(ref):  # this window was opened for the text, so it may be its first input (`session_shell`)
+        with peer_message.pending_lock(ref):
+            if row := peer_message._read_pending(ref):
+                peer_message._save_pending(dict(row, start_input=True))
+
+    prompt = build_parser().parse_args(["prompt", args.pane])
+    prompt.text = body
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        cmd_prompt(prompt, resolved_recipient=found, on_prepared=mark)
+    return output.getvalue()
 
 
 def _herdr_agent_name(name):
@@ -2200,6 +2325,7 @@ def _start_in_tmux(args, surface):
                     or (pane_cwd and os.path.realpath(str(existing.get("cwd") or "")) != pane_cwd)):
                 return refuse("pane-occupied")
             # The retained-pane reuse command after a late start: adopt, never type.
+            args.adopted = True
             return _tmux_started(args, surface, existing, "observed-pane", cwd_note)
     else:
         opened = terminal_surface.open_pane(
@@ -2246,6 +2372,7 @@ def _start_in_tmux(args, surface):
             retry += ["--cwd", pane_cwd]
         if args.permission_mode:
             retry += ["--permission-mode", args.permission_mode]
+        retry += _body_flag(getattr(args, "body_file", None))
         reason = "tmux-start-failed" if rc else "tmux-start-unobserved"
         omitted = f" agent_args=omitted({len(args.agent_args)})" if getattr(args, "agent_args", None) else ""
         return refuse(reason, " pane_cleanup=retained" + omitted + " reuse_command=" + shlex.quote(shlex.join(retry)))
@@ -2309,6 +2436,7 @@ def _start_in_pane(args):
         # Observe first so a retry never bootstraps or starts over that live agent.
         existing = _observed_start_agent(args, deadline=time.monotonic() + .5)
         if existing is not None:
+            args.adopted = True
             sid = peer_message.usable_session_id((existing.get("agent_session") or {}).get("value"))
             mode = args.permission_mode or _default_permission_mode()
             _mark_started(args, sid, mode)
@@ -2341,6 +2469,7 @@ def _start_in_pane(args):
                 retry += ["--cwd", pane_cwd]
             if args.permission_mode:
                 retry += ["--permission-mode", args.permission_mode]
+            retry += _body_flag(getattr(args, "body_file", None))
             if getattr(args, "agent_args", None):
                 note += f" agent_args=omitted({len(args.agent_args)})"
             note += " reuse_command=" + shlex.quote(shlex.join(retry))
@@ -2539,6 +2668,7 @@ def _start_in_pane(args):
         + (f" start_verify={start_verify}" if start_verify else "")
         + (f" placement=project-workspace workspace={workspace}" if workspace else "")
         + _tidy_after_start(args, started, _herdr_surface())
+        + (_argument_refusal_detail(agent_args) if failure_reason == "invalid_agent_argument" else "")
     )
     return 0 if started else 1
 
@@ -4576,7 +4706,7 @@ def session_reopened(harness, sid):
 
 
 def hand_over_role(predecessor, successor, seat):
-    """A same-seat handoff carries the predecessor's supervision: its role, and its open watches
+    """An accepted handoff carries the predecessor's supervision: its role, and its open watches
     whether or not it holds one.
 
     Each watch ends here only once the successor's own stands, so it is always on one side; a failure
@@ -6831,6 +6961,8 @@ def _undelivered_notice_body(closed):
         "recipient-ended-with-successor": notice_text.text(
             "notice.peer.undelivered_successor",
             "that session ended, and the session that followed it was not sent this"),
+        "recipient-conversation-gone": notice_text.text(
+            "notice.peer.undelivered_gone", "that conversation is no longer on this server"),
     }
     lines = []
     for row, kind in closed:
@@ -7014,6 +7146,13 @@ def _pass_lifetime(harness, sid, read_context):
         read_context.end_observation(end_observation) if read_context is not None else None))
 
 
+def _pass_gone(harness, sid, read_context):
+    """``native_gone`` from the same reading."""
+    from peer_steward_native import end_observation, native_gone
+    return native_gone(harness, sid, observation=(
+        read_context.end_observation(end_observation) if read_context is not None else None))
+
+
 def _closed_message(duty):
     """What a closed duty's sender is told about: its message as it is now, else as the duty sealed it."""
     intent, observation = duty["intent"], duty["observation"]
@@ -7070,7 +7209,8 @@ def _close_undeliverable(items, store, *, read_context=None):
         with contextlib.suppress(Exception):
             # A sender on another server is asked for there, not in this server's sessions.
             _finish_undeliverable(group, store, reachable=bool(server) or
-                                  _pass_lifetime(harness, sid, read_context) != "ended")
+                                  _pass_lifetime(harness, sid, read_context) != "ended"
+                                  and not _pass_gone(harness, sid, read_context))
 
 
 def _finish_undeliverable(group, store, *, reachable):
@@ -7180,6 +7320,13 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
                 received, recipient = recovered
                 if store.acknowledge_message_receipt(duty_id, received, recipient):
                     return
+                checkpoint(state="unknown", observation={"ref": ref, "reason": "pending-row-missing"})
+                return
+        if peer_obligations.undeliverable_due(duty.get("accepted_at")):
+            # With no row there is nothing left to send, and nothing to tell its sender about.
+            checkpoint(state="cancelled", delivery="failed", cleanup="complete",
+                       observation={"ref": ref, "reason": "pending-row-missing"})
+            return
         checkpoint(state="unknown", observation={"ref": ref, "reason": "pending-row-missing"})
         return
     if peer_message.handoff_message_settled(row):
@@ -7305,7 +7452,8 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
                 "pane_id": current["pane"]}, process_proof=first_input, unsubmitted=True)
             if bound is not None:
                 row, native_recipient = bound, peer_message.pending_delivery_recipient(bound)
-    if not native_recipient and first_input is not None and (first_input["harness"] == "opencode" or window_handoff):
+    if not native_recipient and first_input is not None and (
+            first_input["harness"] == "opencode" or window_handoff or row.get("start_input")):
         import session_shell
         result = ({"reason": window_error} if window_error else
                   session_shell.deliver_pending(ref, first_input["harness"], None) or {})
@@ -7371,6 +7519,10 @@ def _resume_message_obligation_scoped(duty, store, *, read_context=None):
         return
     import session_shell
     harness, sid = native_recipient["harness"], native_recipient["session_id"]
+    if expired and _pass_gone(harness, sid, read_context):
+        return duty, row, {
+            "kind": "recipient-conversation-gone", "harness": harness, "session_id": sid,
+            "recipient_binding": peer_message.pending_delivery_binding(row, include_acked=True)}
     if window_handoff and not peer_message._first_input_process_is_current(first_input, sid):
         _ensure_sender_delay_notice_if_due(row, store)
         checkpoint(state="unknown", observation={"ref": ref, "reason": "target-process-changed"})
@@ -7837,7 +7989,8 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
             if (presence == "absent" and recipient_sid != original_sid and row.status == "done"
                     and not notice_id and peer_obligations.undeliverable_due(
                         max(duty["accepted_at"], pending.made_at(record) or 0))
-                    and _pass_lifetime(recipient_harness, recipient_sid, read_context) == "ended"):
+                    and (_pass_lifetime(recipient_harness, recipient_sid, read_context) == "ended"
+                         or _pass_gone(recipient_harness, recipient_sid, read_context))):
                 from dispatch_completion_join import expire_pending_for_ended_successor
                 if expire_pending_for_ended_successor(
                         jobs, row.metadata, record, attempt_id=row.attempt_id,
@@ -12448,7 +12601,12 @@ def build_parser():
     p_wait.add_argument("--ref", action="append", default=[])
     p_wait.set_defaults(func=cmd_wait)
 
-    p_start = sub.add_parser("start")
+    p_start = sub.add_parser(
+        "start", formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="first input, so the new session does not sit idle (either way):\n"
+               "  --body-file <file>    any text, multi-line too; sent once the window is up\n"
+               "  -- \"<first text>\"     one line on the harness's own command line, after any other\n"
+               "                        harness argument (OpenCode: -- --prompt \"<first text>\")")
     p_start.add_argument("name")
     p_start.add_argument("--kind", required=True, choices=("claude", "codex", "opencode"))
     pane_choice = p_start.add_mutually_exclusive_group()
@@ -12456,7 +12614,9 @@ def build_parser():
     pane_choice.add_argument("--beside", help="default: the calling pane (HERDR_PANE_ID)")
     p_start.add_argument("--cwd", default=None, help="default for a new pane: the calling cwd")
     p_start.add_argument("--permission-mode", choices=("bypass", "inherit"), default=None)
-    p_start.set_defaults(func=cmd_start)
+    p_start.add_argument("--body-file", default=None,
+                         help="file with the new session's first input; multi-line is fine")
+    p_start.set_defaults(func=cmd_start_cli)
 
     p_retire = sub.add_parser("retire")
     p_retire.add_argument("target")

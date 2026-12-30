@@ -330,8 +330,20 @@ class PanelQuestionReads:
     def read(self, loader, path):
         key = (loader, path)
         if key not in self._files:
-            self._files[key] = loader(path)
+            self._files[key] = self._kept(loader, path)
         return self._files[key]
+
+    @staticmethod
+    def _kept(loader, path):
+        """The last draw's value while this file (and who may open its folder) is the same."""
+        from runtime_observation import kept_read, path_generation
+        try:
+            folder = path_generation(path.parent)
+        except OSError:
+            return loader(path)
+        # (the folder's own times move with every lock file in it: only which folder it is counts)
+        return kept_read(("question-file", loader, path), [os.fspath(path)], lambda: loader(path),
+                         also=folder and (*folder[:2], *folder[5:]))
 
 
 def _display_read(loader, path, display_reads):
@@ -3240,6 +3252,21 @@ def _valid_selected_overlay(value):
     return True
 
 
+_VALID_OVERLAY = {}      # the overlay a panel's last draw found valid (its loaded values are read-only)
+
+
+def _drawn_overlay_valid(overlay):
+    """``_valid_selected_overlay``, not gone through again for an overlay with the same contents."""
+    held = _VALID_OVERLAY.get("held")
+    if held is not None and (held is overlay or held == overlay):
+        return True
+    _VALID_OVERLAY.clear()
+    if not _valid_selected_overlay(overlay):
+        return False
+    _VALID_OVERLAY["held"] = overlay
+    return True
+
+
 def _selected_lookup(envelope, *, display_reads=None):
     """(entry or None, known). ``known`` is False when a claim record may exist
     but could not be read; only an absent or readable record confirms "none"."""
@@ -3256,7 +3283,7 @@ def _selected_lookup(envelope, *, display_reads=None):
             pass
         return None, False
     overlay = projection.get("selected_responses", {})
-    if not _valid_selected_overlay(overlay):
+    if not (_valid_selected_overlay(overlay) if display_reads is None else _drawn_overlay_valid(overlay)):
         return None, False
     entry = overlay.get(_selected_entry_key(identity))
     if not entry or entry.get("identity") != identity:
@@ -6723,7 +6750,7 @@ def cached_statusline(harness, session_id, *, display_reads=None):
         demanded_at = value["observed_at"] if value and isinstance(sessions, list) and key in sessions else 0
     if (not isinstance(demanded_at, (int, float))
             or time.time() - demanded_at >= _REQUEST_TTL):
-        _request_producer(harness, session_id)
+        _request_producer(harness, session_id, **({"display_reads": display_reads} if display_reads is not None else {}))
     if value is None:
         return None, ""
     total = int(value.get("total", 0)) if value.get("complete") else -1
@@ -6784,7 +6811,7 @@ def _route_demands(now=None):
         return {}
 
 
-def _request_producer(harness=None, session_id=None):
+def _request_producer(harness=None, session_id=None, *, display_reads=None):
     root = state_root()
     try:
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -6819,7 +6846,7 @@ def _request_producer(harness=None, session_id=None):
         finally:
             os.close(demand_lock)
         now = time.time()
-        cache = _read_cache(now=now)
+        cache = _read_cache(now=now, display_reads=display_reads)
         fresh = cache is not None and now - float(cache["observed_at"]) <= _REQUEST_TTL
         if (not fresh or changed) and not _ensure_producer() and fresh and recorded:
             _replace_older_producer(cache)

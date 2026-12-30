@@ -153,6 +153,23 @@ class UnwatchTest(f.GrantFixture):
         self.assertEqual(self.unwatch('codex:child-b')[0], 0)
         self.assertEqual(self.targets(), {'child-a', 'child-c', 'child-d', 'child-e'})
 
+    def test_a_full_record_drops_a_session_that_ended_before_one_that_may_still_run(self):
+        most, marker = f.peer_message._STEWARD_TARGETS_MAX, self.marker()
+        started = [f'short-{n:02}' for n in range(most - 2)]                      # chosen after child-a and child-b
+        marker['targets'].update({sid: {'harness': 'codex', 'session_id': sid, 'name': sid, 'kind': 'start', 'source': 'start',
+                                        'ts': f'2099-01-01T00:00:{n:02}Z'} for n, sid in enumerate(started)})
+        self.marker_path.write_text(json.dumps(marker))
+        ended = set(started) - {'short-00'}
+
+        def state(_harness, sid):    # child-b went on to another server: nothing holds it here, and nothing says it ended
+            return 'ended' if sid in ended else 'unknown' if sid == 'child-b' else 'live'
+        with mock.patch('human_gate_observation._session_liveness_probe', return_value=state):
+            self.mark('child-c')
+            self.assertEqual(self.targets(), {'child-a', 'child-b', 'child-c', *started} - {'short-01'})
+            ended.clear()                                                       # all of them may run: the oldest goes
+            self.mark('child-d')
+            self.assertEqual(self.targets(), {'child-b', 'child-c', 'child-d', *started} - {'short-01'})
+
     def test_a_successor_s_own_let_go_entry_does_not_keep_out_the_target_it_takes_over(self):
         self.session('next', self.primary)
         path = f.peer_message.steward_marker_path('claude', 'next')

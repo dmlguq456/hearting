@@ -96,6 +96,7 @@ CHECK_HEADER = 'X-Hearting-Show-Check'
 CHECK_AGENT = 'hearting-show-check/1'
 SKIPPED = frozenset(viewer.HIDDEN | {'__pycache__', 'node_modules'})
 HTML_SUFFIXES = ('.html', '.htm')
+MAX_DOCUMENTS = 10      # of a folder without a page, how many files are named and linked one by one
 MAX_FILES = 20000
 MAX_LAPTOP_BYTES = 1 << 30
 MAX_PARSE_BYTES = 20 << 20
@@ -804,6 +805,10 @@ def register(state: Path, root: Path, entry: str, name: str | None, files: dict[
         record.pop('about', None)
     with contextlib.suppress(Exception):     # an unreadable root or manifest only leaves the ID to be fixed later
         _fix_artifact(record, bundles, str(root), entry)
+    # A folder without a page is its files: each is named to the person, not only the one that opens first.
+    record.pop('documents', None)
+    if not from_page and len(files) > 1 and Path(entry).suffix.lower() not in HTML_SUFFIXES:
+        record['documents'] = [rel for rel in sorted(files) if _printable_name(rel)][:MAX_DOCUMENTS]
     record.pop('only', None)
     # What the person is asked and told (`--ask`, `--reason`, `--kind`, `--summary`): for Cairn, recorded even without it.
     if asked:
@@ -2426,9 +2431,9 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
     here = viewer.own_computer() and not on     # with Cairn set up, the lines are the same everywhere
     links = []
     if here:
-        links.append(t('show.link.own', url=report['url']))
+        links += _open_lines(bundle, 'show.link.own', report['url'], t)
     elif laptop and laptop.get('url'):
-        links.append(t('show.link.laptop', url=laptop['url']))
+        links += _open_lines(bundle, 'show.link.laptop', laptop['url'], t)
     elif not alone:     # with Cairn alone, its own line says how the page reaches the laptop
         none = 'show.link.none_new' if laptop and current and current.get('url') else 'show.link.none'
         links.append(t(none, reason=_no_link_reason(laptop, t, route)))
@@ -2473,6 +2478,16 @@ def describe(bundle: dict, port: int, rows: list[dict], t, *, check=None, index=
     lines.append('  ' + t('show.state', state=' · '.join(t('show.state.' + s) for s in report['states'])))
     report['text'], report['link'] = lines, links
     return report
+
+
+def _open_lines(bundle: dict, key: str, url: str, t) -> list[str]:
+    """The link line for `url`, the entry's address; for a folder of documents, one line for each of them."""
+    tail, names = quote(bundle['entry'], safe='/'), bundle.get('documents') or []
+    if not names or not url.endswith(tail):
+        return [t(key, url=url)]
+    more = bundle['files'] - len(names)
+    return [f'{rel} — ' + t(key, url=url[:-len(tail)] + quote(rel, safe='/')) for rel in names] \
+        + ([t('show.link.more', count=more)] if more > 0 else [])
 
 
 def _bare(report: dict) -> dict:

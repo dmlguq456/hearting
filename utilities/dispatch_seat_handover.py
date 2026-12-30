@@ -70,6 +70,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+
 ROOT = HERE.parent
 SCHEMA = 1
 ROW_EVENT = "handover"
@@ -105,6 +106,10 @@ def _lineage_generation(info):
             info.st_size, info.st_mode)
 
 
+def _ledger_names(directory: Path, opened: int):
+    return sorted(name for name in os.listdir(opened) if name.endswith(".jsonl") and name != ".jsonl")
+
+
 def _lineage_signature(directory: Path):
     """Identify file and directory incarnations, including permission changes."""
     location = str(directory.resolve(strict=False))
@@ -115,14 +120,18 @@ def _lineage_signature(directory: Path):
     if not stat.S_ISDIR(directory_info.st_mode):
         raise OSError("lineage-directory-unavailable")
     files = []
-    # glob/is_file can suppress observation failures and resemble an empty scan.
-    for path in sorted(directory.iterdir()):
-        if path.suffix != ".jsonl":
-            continue
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode):
-            raise OSError("lineage-ledger-unavailable")
-        files.append((path.name, *_lineage_generation(info)))
+    # glob/is_file can suppress observation failures and resemble an empty scan. Every window's
+    # panel takes this look at every draw, so it names the ledgers under the one open directory.
+    opened = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for name in _ledger_names(directory, opened):
+            info = os.stat(name, dir_fd=opened, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError("lineage-ledger-unavailable")
+            files.append((name, info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns,
+                          info.st_size, info.st_mode))
+    finally:
+        os.close(opened)
     generation = _lineage_generation(directory_info)
     if _lineage_generation(directory.stat()) != generation:
         raise OSError("lineage-directory-changed")
@@ -165,11 +174,11 @@ def _observation_holds(observed, current) -> bool:
 
 def _snapshot_signature():
     """Stat-only identity of every handover snapshot; whether each one reads is `_unread_snapshots`."""
-    directory = _snapshot_dir()
+    directory = str(_snapshot_dir())
     observed = []
     for key in sorted(_snapshot_seat_keys()):
         with contextlib.suppress(FileNotFoundError):    # gone since the listing: no longer a snapshot
-            observed.append((f"{key}.json", *_lineage_generation(os.lstat(directory / f"{key}.json"))))
+            observed.append((f"{key}.json", *_lineage_generation(os.lstat(f"{directory}/{key}.json"))))
     return tuple(observed)
 
 
@@ -332,6 +341,10 @@ def _build_compact_lineage_graph(directory: Path, read_context=None, *, reuse_ge
             if read_context is not None:
                 _replace_pass_graph(read_context, signature, cached[1])
             return cached[1]
+        if cached is not None and (carried := _carried_compact_graph(directory, cached, cache_key)) is not None:
+            if read_context is not None:
+                _replace_pass_graph(read_context, signature, carried)
+            return carried
     try:
         payload = inbox.read_lineage_rows(root)
         if payload is None:
@@ -383,9 +396,44 @@ def _build_compact_lineage_graph(directory: Path, read_context=None, *, reuse_ge
     if cache_key is not None and _compact_publication_generation(publication) == published:
         with contextlib.suppress(OSError):
             if _snapshot_signature() == snapshots:
-                _LINEAGE_GRAPH_CACHE["compact"] = (cache_key, graph)
+                _LINEAGE_GRAPH_CACHE["compact"] = (cache_key, graph, {
+                    name: tuple(index for index, _row in rows) for name, rows in compact_rows.items()})
     if read_context is not None:
         _replace_pass_graph(read_context, signature, graph)
+    return graph
+
+
+def _carried_compact_graph(directory, cached, cache_key):
+    """The held graph under a new observation, or ``None`` for the whole read.
+
+    A window writes its ledger at every prompt, and that moves no seat. Only the ledgers whose
+    generation changed are read again; while the relation rows and the handover snapshots stay
+    what the held graph was built from, that graph is the answer for the new observation too."""
+    (publication, _published, before, snapshots), graph, indexes = cached
+    if cache_key[0] != publication or cache_key[3] != snapshots or graph.unread_seats:
+        return None
+    signature = cache_key[2]
+    held = {item[0]: item for item in before[1]}
+    if before[0] != signature[0] or held.keys() != {item[0] for item in signature[1]}:
+        return None
+    for item in signature[1]:
+        if held[item[0]] == item:
+            continue
+        key = Path(item[0]).stem
+        try:
+            raw = _observed_ledger_bytes(directory / item[0], item[1:])
+        except OSError:
+            return None
+        rows = _st()._read_ledger_lines(_st().Seat("pane", key), raw=raw)
+        if not getattr(rows, "usable", True):
+            return None
+        kept = tuple(sorted(_compact_row_indexes(rows)))
+        if kept != indexes.get(item[0]) or [rows[index] for index in kept] != [dict(row) for row in graph.ledger_rows[key]]:
+            return None
+    if _lineage_generation(directory.stat()) != signature[2]:
+        return None
+    graph = replace(graph, generation=signature)
+    _LINEAGE_GRAPH_CACHE["compact"] = (cache_key, graph, indexes)
     return graph
 
 
@@ -817,8 +865,18 @@ def lineage_graph(*, read_context=None) -> LineageGraph:
     return _build_lineage_graph(read_context)
 
 
+def _draw_lineage():
+    """The one lineage look of the panel draw under way (``session_shell``), or None: every other reader looks itself."""
+    draw = current_draw()
+    return draw.lineage if draw is not None and trusting_unchanged_ledgers() else None
+
+
 def cross_harness_lineage_graph() -> LineageGraph | None:
     """Avoid building a full graph for a projection when no retire row is possible."""
+    context = _draw_lineage()
+    if context is not None:
+        graph = _pass_lineage_graph(context, reuse_compact=True)
+        return graph if any(row.get("source") == "retire" for rows in graph.ledger_rows.values() for row in rows) else None
     observed = _readable_lineage_signature(_st().state_root() / "sessions")
     # The writer stores the "retire" source literally. Treat escaped historical
     # JSON as a candidate too and leave validation entirely to the graph.
@@ -982,7 +1040,8 @@ def _snapshot_seat_keys() -> set:
     """The seats that have a handover snapshot. The file name is the seat key, so an unreadable one counts."""
     try:
         with os.scandir(_snapshot_dir()) as entries:
-            return {Path(entry.name).stem for entry in entries if entry.name.endswith(".json")}
+            return {entry.name.removesuffix(".json") if entry.name != ".json" else ".json"
+                    for entry in entries if entry.name.endswith(".json")}
     except FileNotFoundError:
         return set()
 
@@ -1409,49 +1468,87 @@ def resolved_steward_relations(harness: Optional[str] = None, sid: Optional[str]
         pm = _peer_message()
         roots, _source = pm.steward_marker_roots()
         markers = pm.read_steward_markers(roots)
-        if seat_key is not None:
-            rows = _transition_rows(seat_key)
-        else:
-            keys = _snapshot_seat_keys()
-            legacy_marker = False
-            for marker in markers.values():
-                key = marker.get("seat_key") if isinstance(marker, dict) else None
-                if key:
-                    keys.add(str(key))
-                else:
-                    legacy_marker = True
-            if legacy_marker:
-                directory = _st().state_root() / "sessions"
-                keys.update(path.stem for path in directory.glob("*.jsonl")
-                            if path.is_file() and not path.is_symlink())
-            ordered = sorted(keys)
-            # One ledger-directory resolution for all seats; an empty key keeps its old read.
-            rows = (_seat_keys_transition_rows(ordered) if all(ordered)
-                    else [entry for key in ordered for entry in _transition_rows(key)])
-        marker_relations = []
-        marker_reader = getattr(pm, "steward_evidence_targets", None)
-        for (marker_harness, marker_sid), marker in markers.items():
-            if marker_reader is None:
-                continue
-            evidence = marker_reader(marker)
-            if not evidence:
-                continue
-            relation = _marker_relation(marker_harness, marker_sid, marker, evidence, seat_key)
-            if not relation.get("seat_key"):
-                # Legacy markers lack a seat. Infer one only from matching
-                # original evidence, never from a generation-only last winner.
-                keys = {saved.get("seat_key") or key for key, row in rows
-                        for saved in (row.get("steward") or {}).get("roles") or ()
-                        if isinstance(saved, dict) and all(saved.get(field) == relation.get(field)
-                            for field in ("generation", "origin", "marker_digest", "targets"))}
-                if len(keys) == 1:
-                    relation["seat_key"] = keys.pop()
-            marker_relations.append(relation)
-        states, releases = _role_states(rows=rows, marker_relations=marker_relations)
+        states, releases = _steward_states(pm, markers, _relation_rows(markers) if seat_key is None
+                                           else _transition_rows(seat_key), seat_key)
     except Exception:  # noqa: BLE001 - unknown authority is never a new role
         if strict:
             raise
         return []
+    return _projected_relations(states, releases, harness, sid, seat_key=seat_key,
+                                include_released=include_released)
+
+
+def _relation_rows(markers, ledgers=None) -> list[tuple[str, dict]]:
+    """The transition rows every role of ``markers`` and of the handover snapshots is judged from.
+    ``ledgers``: the seat keys of a lineage look already taken, instead of listing them here."""
+    keys = _snapshot_seat_keys()
+    legacy_marker = False
+    for marker in markers.values():
+        key = marker.get("seat_key") if isinstance(marker, dict) else None
+        if key:
+            keys.add(str(key))
+        else:
+            legacy_marker = True
+    if legacy_marker:
+        directory = _st().state_root() / "sessions"
+        keys.update(ledgers if ledgers is not None else (
+            path.stem for path in directory.glob("*.jsonl")
+            if path.is_file() and not path.is_symlink()))
+    ordered = sorted(keys)
+    # One ledger-directory resolution for all seats; an empty key keeps its old read.
+    return (_seat_keys_transition_rows(ordered) if all(ordered)
+            else [entry for key in ordered for entry in _transition_rows(key)])
+
+
+_DRAWN_RELATIONS = {}    # a drawing panel's last ``resolved_steward_relations(include_released=True)``, with its inputs
+
+
+def drawn_steward_relations(markers) -> list[dict] | None:
+    """``resolved_steward_relations(include_released=True)`` for the panel draw under way, judged again only when a marker
+    or a transition row differs; the rows of an unchanged ledger are not read again (``_seat_transition_rows``). None
+    outside a draw. The relations are shared: read, never written."""
+    context = _draw_lineage()
+    if context is None:
+        return None
+    try:
+        graph = _pass_lineage_graph(context, reuse_compact=True)
+        held, look = _DRAWN_RELATIONS.get("held"), (graph.generation, _snapshot_seat_keys())
+        if held is not None and held[0] == look and held[1] == markers:
+            return held[3]
+        rows = _relation_rows(markers, ledgers=[item[0].removesuffix(".jsonl") for item in graph.generation[1]])
+        relations = (held[3] if held is not None and held[1] == markers and held[2] == rows else _projected_relations(
+            *_steward_states(_peer_message(), markers, rows), include_released=True))
+        _DRAWN_RELATIONS["held"] = look, markers, rows, relations
+        return relations
+    except Exception:  # noqa: BLE001 - the reader then resolves them as any other caller does
+        _DRAWN_RELATIONS.clear()
+        return None
+
+
+def _steward_states(pm, markers, rows, seat_key=None):
+    marker_relations = []
+    marker_reader = getattr(pm, "steward_evidence_targets", None)
+    for (marker_harness, marker_sid), marker in markers.items():
+        if marker_reader is None:
+            continue
+        evidence = marker_reader(marker)
+        if not evidence:
+            continue
+        relation = _marker_relation(marker_harness, marker_sid, marker, evidence, seat_key)
+        if not relation.get("seat_key"):
+            # Legacy markers lack a seat. Infer one only from matching
+            # original evidence, never from a generation-only last winner.
+            keys = {saved.get("seat_key") or key for key, row in rows
+                    for saved in (row.get("steward") or {}).get("roles") or ()
+                    if isinstance(saved, dict) and all(saved.get(field) == relation.get(field)
+                        for field in ("generation", "origin", "marker_digest", "targets"))}
+            if len(keys) == 1:
+                relation["seat_key"] = keys.pop()
+        marker_relations.append(relation)
+    return _role_states(rows=rows, marker_relations=marker_relations)
+
+
+def _projected_relations(states, releases, harness=None, sid=None, *, seat_key=None, include_released=False) -> list[dict]:
     out = []
     for identity, saved in sorted(states.items()):
         relation = dict(saved)
@@ -2230,6 +2327,15 @@ def seat_way(session, harness, *, read_context=None):
     return tuple(way)
 
 
+def current_draw():
+    """The panel draw under way (``runtime_observation.KeptReads``), or None. (A process that draws none never loads it.)"""
+    observation = sys.modules.get("runtime_observation")
+    return observation.current_draw() if observation is not None else None
+
+
+_SEATS_MOVED = {}        # what a drawing panel last read of one graph's rows (``held``: the rows, the answer)
+
+
 def seats_moved(read_context=None) -> dict:
     """``{(harness, sid): ((harness, sid) that holds its seat now, when it handed the seat on)}`` of every session whose
     seat went on by a confirmed handover, from one observation: whoever took a seat on reads as the window before it.
@@ -2242,6 +2348,9 @@ def seats_moved(read_context=None) -> dict:
         read_context = PeerReadContext(compact_lineage=True)
     try:
         graph = _pass_lineage_graph(read_context, reuse_compact=getattr(read_context, "compact_lineage", False))
+        held, basis = _SEATS_MOVED.get("held"), (graph.ledger_rows, graph.seat_edges, graph.seat_unresolved)
+        if current_draw() is not None and held is not None and all(old is new for old, new in zip(held[0], basis)):
+            return dict(held[1])
         st, when = _st(), {}
         for row in (row for rows in graph.ledger_rows.values() for row in rows if row.get("event") in (ROW_EVENT, "succession")):
             if row.get("source") == "retire" or st.tidy_lineage_edge(row) is not None:
@@ -2255,6 +2364,8 @@ def seats_moved(read_context=None) -> dict:
                 while holder in onward:
                     holder = onward[holder]
                 moved[origin] = holder, left
+        if current_draw() is not None:
+            _SEATS_MOVED["held"] = basis, dict(moved)
         return moved
     except (OSError, ValueError, TypeError, KeyError):
         return {}

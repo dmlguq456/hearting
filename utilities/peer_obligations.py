@@ -62,6 +62,7 @@ UNDELIVERABLE_REASONS = frozenset({
     "recipient-never-found",           # a message whose address never became a session
     "recipient-ended-with-successor",  # a message to an ended session that its successor did not take
     "successor-session-ended",         # a completion whose job's last confirmed holder ended too
+    "recipient-conversation-gone",     # a message to a session no process holds and no file keeps
 })
 _RETENTION_DUE_NS = 300 * 1_000_000_000
 # Stat-only re-checks a rebuild makes before it calls the record set settled.
@@ -4136,7 +4137,8 @@ class ObligationStore:
                 kind = evidence.get("kind")
                 if kind not in {"recipient-session-absent", "recipient-session-ended",
                                 "first-input-process-dead", "request-withdrawn",
-                                "recipient-never-found", "recipient-ended-with-successor"}:
+                                "recipient-never-found", "recipient-ended-with-successor",
+                                "recipient-conversation-gone"}:
                     return record
                 if kind in UNDELIVERABLE_REASONS and not undeliverable_due(record.get("accepted_at")):
                     return record
@@ -4165,6 +4167,12 @@ class ObligationStore:
                         return record
                 elif kind == "recipient-never-found":
                     if effective.get("session_id") is not None:
+                        return record
+                elif kind == "recipient-conversation-gone":
+                    from peer_steward_native import native_gone
+                    if (evidence.get("harness") != effective.get("harness")
+                            or evidence.get("session_id") != effective.get("session_id")
+                            or not native_gone(effective.get("harness"), effective.get("session_id"))):
                         return record
                 elif kind in {"recipient-session-ended", "recipient-ended-with-successor"}:
                     if (evidence.get("harness") != effective.get("harness")

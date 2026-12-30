@@ -4339,8 +4339,24 @@
    "ko": "찾기"
   },
   "fleet.session_panel.gear_follow": {
-   "en": "Automatic updates · follow",
-   "ko": "자동 갱신 · follow"
+   "en": "When a newer version comes",
+   "ko": "새 판이 나오면"
+  },
+  "fleet.session_panel.gear_follow_follow": {
+   "en": "follow",
+   "ko": "따라감"
+  },
+  "fleet.session_panel.gear_follow_held": {
+   "en": "held",
+   "ko": "보류"
+  },
+  "fleet.session_panel.gear_follow_keep": {
+   "en": "keep",
+   "ko": "그대로"
+  },
+  "fleet.session_panel.gear_follow_restore": {
+   "en": "restore",
+   "ko": "되돌림"
   },
   "fleet.session_panel.gear_harness_off": {
    "en": "{name} · disconnected — it gets no work. Open it to connect.",
@@ -4374,6 +4390,14 @@
    "en": "Model",
    "ko": "모델"
   },
+  "fleet.session_panel.gear_newest": {
+   "en": "Newest",
+   "ko": "늘 최신"
+  },
+  "fleet.session_panel.gear_newest_now": {
+   "en": "now {model}",
+   "ko": "지금 {model}"
+  },
   "fleet.session_panel.gear_none": {
    "en": "None",
    "ko": "없음"
@@ -4389,6 +4413,10 @@
   "fleet.session_panel.gear_pick_hint": {
    "en": "↑↓ Move · ←→ Read full name",
    "ko": "↑↓ 이동 · ←→ 전체 이름 보기"
+  },
+  "fleet.session_panel.gear_pinned": {
+   "en": "One version",
+   "ko": "판을 정해 두기"
   },
   "fleet.session_panel.gear_placement": {
    "en": "Layout & size",
@@ -4441,6 +4469,14 @@
   "fleet.session_panel.gear_preview_hide": {
    "en": "Hide scenes",
    "ko": "장면 접기"
+  },
+  "fleet.session_panel.gear_profile_keys": {
+   "en": "Enter Model · ←→ When a newer version comes",
+   "ko": "Enter 모델 고르기 · ←→ 새 판이 나오면"
+  },
+  "fleet.session_panel.gear_profile_keys_newest": {
+   "en": "Enter Model · this name is always the newest version",
+   "ko": "Enter 모델 고르기 · 이 이름은 늘 최신 판입니다"
   },
   "fleet.session_panel.gear_profiles": {
    "en": "Profiles",
@@ -4591,8 +4627,12 @@
    "ko": "그만둠"
   },
   "fleet.session_panel.goal_worked": {
-   "en": "WORKED BY",
-   "ko": "일한 창"
+   "en": "Also worked on it in the last day",
+   "ko": "지난 하루에 함께 일한 창"
+  },
+  "fleet.session_panel.goal_worked_short": {
+   "en": "Also worked",
+   "ko": "함께 일한 창"
   },
   "fleet.session_panel.height": {
    "en": "Bottom rows",
@@ -6338,6 +6378,10 @@
    "en": "[notice] These peer messages you sent could not be delivered within 30 days. They are closed and will not be sent again:\n{messages}",
    "ko": "[알림] 보내신 아래 글은 30일 안에 전하지 못해 닫았습니다. 다시 보내지 않습니다:\n{messages}"
   },
+  "notice.peer.undelivered_gone": {
+   "en": "that conversation is no longer on this server",
+   "ko": "받을 대화가 이 서버에 없습니다"
+  },
   "notice.peer.undelivered_nobody": {
    "en": "no session was found at that address",
    "ko": "받을 세션을 찾지 못했습니다"
@@ -7454,6 +7498,10 @@
    "en": "Created branch {branch} in a worktree that had none",
    "ko": "가지가 없던 작업 폴더에 {branch} 가지를 만들었습니다"
   },
+  "session_move.answering": {
+   "en": "This window is still answering. A move starts once it has ended its answer.",
+   "ko": "이 창은 지금 답하는 중입니다. 옮기기는 이 창이 답을 마친 뒤에 시작합니다."
+  },
   "session_move.back": {
    "en": "Not moved to {server} ({why}). The conversations are on this server and their windows are open here. Run the same command to try again.",
    "ko": "{server} 서버로 옮기지 못했습니다({why}). 대화는 이 서버에 있고 창도 이쪽에서 엽니다. 다시 하려면 같은 명령을 치세요."
@@ -7461,6 +7509,14 @@
   "session_move.done": {
    "en": "Copied in {seconds} s → closed here → {count} window(s) open on {server} ({time}).",
    "ko": "복사 {seconds}초 → 이쪽 창 닫음 → {server}에서 창 {count}개가 열렸습니다({time})."
+  },
+  "session_move.later": {
+   "en": "The move to {server} starts when this window ends its answer. End this turn now: while it goes on, nothing is moved.\n  If the windows cannot be moved within {minutes} minutes, a message in this window says why.",
+   "ko": "이 창이 답을 마치면 {server} 서버로 옮깁니다. 지금 차례를 끝내세요. 끝내지 않고 기다리면 옮겨지지 않습니다.\n  {minutes}분 안에 옮기지 못하면 까닭을 이 창에 글로 알립니다."
+  },
+  "session_move.letter": {
+   "en": "The move to {server} that was asked for in this window did not come through. Tell the person what it said:\n{said}",
+   "ko": "이 창에서 시킨 {server} 서버로 옮기기가 끝까지 되지 않았습니다. 사용자에게 까닭을 알려 주세요.\n{said}"
   },
   "session_move.looking": {
    "en": "Looking at {server}.",
@@ -7565,6 +7621,10 @@
   "session_move.unsure": {
    "en": "Nobody can say whether this work still runs. It stays here too; the window is told on {server} when it ends: {work}",
    "ko": "도는지 알 수 없는 작업도 여기 남습니다. 끝나면 {server} 서버로 옮겨 간 창에 알립니다: {work}"
+  },
+  "session_move.waiting": {
+   "en": "An earlier move of these windows still waits or runs; this one was not added. If it was asked for in this window, end this turn now: while it goes on, nothing is moved.",
+   "ko": "이 대화를 옮기는 일이 이미 기다리거나 돌고 있어 이번 것은 더하지 않았습니다. 이 창에서 시키셨다면 지금 차례를 끝내세요. 끝내지 않고 기다리면 옮겨지지 않습니다."
   },
   "session_move.watching": {
    "en": "{server} did not start watching the runs these windows wait for. There, run: hearting run resource-observers",
@@ -8398,6 +8458,10 @@
    "en": "Link (laptop file): {url}",
    "ko": "링크(노트북 파일): {url}"
   },
+  "show.link.more": {
+   "en": "{count} more files are in the same folder",
+   "ko": "그 밖의 파일 {count}개는 같은 폴더에 있음"
+  },
   "show.link.none": {
    "en": "No link to open on the laptop — {reason}",
    "ko": "노트북에서 열 링크 없음 — {reason}"
@@ -8429,6 +8493,10 @@
   "show.person.app_off": {
    "en": "the laptop downloads it once the Cairn app is on",
    "ko": "노트북에는 케언 앱을 켜면 내려받습니다"
+  },
+  "show.person.documents": {
+   "en": "{count} files: {names}",
+   "ko": "파일 {count}개: {names}"
   },
   "show.person.handed": {
    "en": "“{title}” ({label}) in Cairn artifacts, under ‘건넨 것’ (handed over)",

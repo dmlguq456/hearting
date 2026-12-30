@@ -3133,8 +3133,10 @@ The default remains off; Codex keeps native queue delivery.
 Six invariants govern the role:
 
 An already valid steward relation follows a confirmed same-seat session handover through
-the existing seat ledger; a handoff to a new session moves it into that successor's own
-marker and carries its open watches on from their armed baseline. The ledger preserves the original explicit/watch/start evidence,
+the existing seat ledger; an accepted handoff, to a new session in the same seat or to a
+window already open, moves it into that successor's own marker and carries its open watches
+on from their armed baseline, because every handoff closes its predecessor. A peer message
+or request is no handoff and moves neither. The ledger preserves the original explicit/watch/start evidence,
 its generation and exact target, and any unresolved watch identity while resolving the
 current holder and recipient from the confirmed successor chain. Registered parent,
 receipt, signature and storage identities remain anchored to their original
@@ -3895,8 +3897,15 @@ until a Hearting-record replacement lands (the watch/check step of the same
 change) an undeliverable row stays pending under its one carrier with the
 existing one-hour sender notice, for at most thirty days from its duty's
 acceptance. The runner then closes as not delivered a message whose address has been
-no session so far (`recipient-never-found`) and one whose recipient session ended
-with a confirmed successor that did not take it (`recipient-ended-with-successor`).
+no session so far (`recipient-never-found`), one whose recipient session ended
+with a confirmed successor that did not take it (`recipient-ended-with-successor`),
+and one whose recipient is gone from this server (`recipient-conversation-gone`):
+no process holds that session under a complete reading and no file of its
+conversation is left here under any name, so its end can no longer be proved
+(a harness removes old transcripts itself). A conversation that went on to another
+server keeps its `.moved-` name here and is not gone. A duty that old whose message
+has no record left (`pending-row-missing`) holds nothing to send and closes with no
+notice; a receipt still found closes it as received.
 
 Whose a message is now is asked in one place for a letter, a request, a question and a
 notice: the session it was kept for, or the one its seat went on to by a recorded
@@ -3943,8 +3952,8 @@ told gives no authority over the job. A question and a session's other notices g
 supervisor.
 
 A finished job's completion closes the same way thirty days after it was
-made, once the last confirmed holder the job was handed to has ended too
-(`successor-session-ended`: its delivery record expires; the job's result and
+made, once the last confirmed holder the job was handed to has ended too, or is
+gone from this server in the same sense (`successor-session-ended`: its delivery record expires; the job's result and
 registry row stay). A sender with no word of its message yet then gets one notice
 naming all of its messages that did close; one already told, already ended or without
 an address gets none. The message's duty stays open (`cleanup-pending`) until then, so
@@ -4241,9 +4250,14 @@ Request lines print these as `hearting run peer-steward …`; where `hearting` i
 `PATH`, run `~/.local/bin/hearting run …`.
 
 **Moving windows to another registered server.** `hearting session move <window|tab|number …> --to
-<server> [--dry-run]` (`utilities/session_move.py`; no address: the tab it is typed in) closes resting
-Claude and Codex windows here and opens the same conversations in one new tab of the server's usual
-Herdr. The whole file (and Claude's folder beside it) is copied with rsync while the window is open;
+<server> [--dry-run]` (`utilities/session_move.py`; no address: the tab of the window whose session typed
+it, or of the shell) closes resting Claude and Codex windows here and opens the same conversations in one
+new tab of the server's usual Herdr. A window can be told to move the tab it is in: everything below is
+checked at once, and when only its own running turn is left, the command says to end that turn and leaves
+one process that moves the conversations chosen then as soon as it has ended. That process waits 10
+minutes at most and writes no record; if it did not move them, a message in that window says why. Whoever
+moves a conversation keeps its file locked until the end, so a second move of it is refused meanwhile.
+The whole file (and Claude's folder beside it) is copied with rsync while the window is open;
 then the window makes its normal exit, the file's name here gets the end `.moved-<server>-<number>`,
 the rest is sent, and the other server checks every sha256 and gives its copy the real name with one
 `ln`. A harness opens a conversation only by its real name, so at most one server can, and the names
@@ -4253,7 +4267,8 @@ person ended, or one that runs outside these windows, is not taken for one it cl
 service keeps a closed window's conversation, so `codex archive` makes it let go and `codex unarchive`
 opens it. What prevents a move is said on one screen before a window is closed: the server or its
 Hearting, Herdr, login and account (compared as hashes), the folder, disk space, a conversation of
-that number already there, a window that is not at rest, an undelivered message, an OpenCode window,
+that number already there, a window that is not at rest, a message still being brought to it (an open
+duty here names it; one that nobody brings any more stays here), an OpenCode window,
 a command nobody registered that still runs in the window (by name; one that only Claude's own exit
 question shows is answered with Stay). Registered work does not keep a window. It stays on this server,
 and the screen tells what runs from what rests: what rests is started again here, and what runs, or left

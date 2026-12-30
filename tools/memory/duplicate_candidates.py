@@ -60,7 +60,8 @@ def exclusion_case(mem, con, alias="r", *, allow_superseded=False):
               else f"WHEN {alias}.status IS NOT 'active' THEN 'superseded'")
     return f"""CASE
             WHEN {alias}.tier NOT IN ('working','durable') THEN 'other-tier'
-            WHEN {alias}.type='{mem.NAMES_TYPE}' AND {alias}.source IS '{mem.NAMES_SOURCE}' THEN 'project-names'
+            WHEN {mem.problem_sql(alias)} THEN 'fixed-problem'
+            WHEN {mem.own_list_sql(alias)} THEN 'project-names'
             {status}
             WHEN {alias}.delivery_state='pending' THEN 'pending'
             WHEN COALESCE({alias}.delivery_state,'ordinary') NOT IN ('ordinary','consumed') THEN 'other-state'

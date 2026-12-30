@@ -28,7 +28,8 @@ import threading
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
-from runtime_observation import ProjectionCache, retained_size, observe_once as _observe_once
+from runtime_observation import (ProjectionCache, current_draw, kept_read, once_a_draw, retained_size,
+                                 observe_once as _observe_once)
 
 
 def _peer_message_module():
@@ -52,10 +53,32 @@ def read_markers():
         roots = _pm._state_roots()
     except Exception:
         roots = None
-    try:
+    def read():
         return mod.read_steward_markers(roots or None) or {}
+    try:
+        return read() if current_draw() is None or not roots else kept_read(
+            "steward-markers", _marker_files(roots), read, also=mod.read_steward_markers)
     except Exception:
         return {}
+
+
+def _marker_files(roots):
+    """Every folder and marker file ``read_steward_markers`` reads under ``roots``, there or not."""
+    paths = []
+    for root in roots:
+        base = os.path.join(root, 'peer-steward')
+        paths.append(base)
+        try:
+            names = sorted(os.listdir(base))
+        except FileNotFoundError:
+            continue
+        for name in names:
+            folder = os.path.join(base, name)
+            if name in {'obligations', 'runner-duties'} or not os.path.isdir(folder):
+                continue
+            paths.append(folder)
+            paths.extend(os.path.join(folder, entry) for entry in sorted(os.listdir(folder)) if entry.endswith('.json'))
+    return paths
 
 
 _RELATIONS_OBSERVATION = None
@@ -108,6 +131,10 @@ def _trusts_unchanged_ledgers():
 
 def read_relations():
     from . import dispatch
+    if current_draw() is not None:
+        drawn = once_a_draw('steward-relations', _drawn_relations)
+        if drawn is not None:
+            return drawn
     if dispatch._COLLECTION_INPUTS.get() is None and not _trusts_unchanged_ledgers():
         return _read_relations_uncached()
     global _RELATIONS_OBSERVATION
@@ -127,6 +154,17 @@ def read_relations():
     except (ImportError, OSError, TypeError, ValueError):
         pass
     return value
+
+
+def _drawn_relations():
+    """The panel's relations, resolved again only when their markers or ledger rows differ; None: read as anyone does."""
+    mod = _peer_message_module()
+    try:
+        handover = _utility('dispatch_seat_handover')
+        # (`resolved_steward_relations` asks the peer reader for its markers; they are the ones `read_markers` holds)
+        return handover.drawn_steward_relations(read_markers()) if mod is not None else None
+    except Exception:
+        return None
 
 
 def _read_relations_uncached():
@@ -544,7 +582,7 @@ def _repository_key(cwd):
     if scope is not None and key in scope:
         return scope[key]
     try:
-        value = resolve_gitdir(cwd)[1] if cwd else None
+        value = once_a_draw(('gitdir', cwd), lambda: resolve_gitdir(cwd))[1] if cwd else None
     except (OSError, ValueError, TypeError):
         value = None
     if scope is not None:
@@ -600,6 +638,38 @@ def _registry_sessions():
     return rows
 
 
+def _drawn_pane_ids(harness, sid, pane, cwd):
+    """``(pane_session_aliases, _clear_gpu_session_aliases)`` of one pane for the panel draw under way, read again only
+    when one of the pane's own ledgers, its booking or the repository of a folder it names differs; None outside a draw."""
+    if current_draw() is None:
+        return None
+    if harness not in {"claude", "codex", "opencode"} or not sid or not pane or not cwd:
+        return [], []
+    from ..gitinfo import resolve_gitdir
+
+    def repository(folder):
+        return once_a_draw(('gitdir', folder), lambda: resolve_gitdir(folder))
+    asked = {}
+
+    def resolve(folder):
+        asked[folder] = None        # (stays so where it cannot be told: it is then asked again)
+        asked[folder] = repository(folder)
+        return asked[folder]
+    try:
+        tidy = _utility('session_tidy')
+
+        def read():
+            asked.clear()
+            return (*tidy.pane_display_ids(harness, sid, pane, cwd, resolve_gitdir=resolve), dict(asked))
+        found = kept_read(('pane-ids', harness, sid, pane, cwd), tidy.pane_display_paths(pane), read,
+                          also=(tidy._read_ledger_lines, resolve_gitdir))
+        if any(repository(folder) != value for folder, value in found[2].items()):
+            found = read()
+        return list(found[0]), list(found[1])
+    except Exception:
+        return None
+
+
 def _projection_sessions():
     """Read the same native/herdr metadata as Fleet, without a process/role probe."""
     from . import herdr
@@ -614,11 +684,13 @@ def _projection_sessions():
             native = herdr.pane_session_metadata(harness, pane, cwd)
             sid = native.get("sid") if native else None
         if harness and cwd:
+            drawn = _drawn_pane_ids(harness, sid, pane, cwd)
+            aliases, earlier = drawn if drawn is not None else (
+                herdr.pane_session_aliases(harness, sid, pane, cwd),
+                herdr._clear_gpu_session_aliases(harness, sid, pane, cwd))
             rows.append(SimpleNamespace(harness=harness, session_id=sid, cwd=cwd,
                                         _herdr_name=agent.get("name"),
-                                        session_aliases=herdr.pane_session_aliases(harness, sid, pane, cwd),
-                                        _gpu_session_aliases=herdr._clear_gpu_session_aliases(
-                                            harness, sid, pane, cwd)))
+                                        session_aliases=aliases, _gpu_session_aliases=earlier))
     registry_rows = _registry_sessions()
     live_keys = {(str(getattr(row, "harness", "") or "").lower(),
                   getattr(row, "session_id", None))
@@ -1107,6 +1179,28 @@ class _EndObservation:
     def opencode(self):
         from . import opencode
         return self._once("opencode", opencode.session_visibility)
+
+    def gone(self, harness, session_id):
+        """Whether no process holds the session under a complete reading and no
+        conversation of it is left on this server."""
+        def read():
+            if harness == "claude":
+                census = self.claude()
+                if census is None or not census.unheld(session_id):
+                    return False
+            elif harness in ("codex", "opencode"):
+                seen = self.codex() if harness == "codex" else self.opencode()
+                if (not seen or not seen["complete"]
+                        or session_id in seen["open" if harness == "codex" else "visible"]):
+                    return False
+                if harness == "opencode":
+                    from . import opencode
+                    return opencode.session_absent(session_id)
+            else:
+                return False
+            import recipient_lifetime
+            return recipient_lifetime.conversation_absent(harness, session_id)
+        return self._once(("gone", harness, session_id), read) is True
 
     def registry(self, harness):
         def read():

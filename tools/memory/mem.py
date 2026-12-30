@@ -81,7 +81,7 @@ import sync_v2
 # attribute of `mem` (callers, older releases and tests use them).
 from mem_base import (  # noqa: F401
     _AddressName, _NAMES_SQL, _repository_label, former_names, with_former_names, names_body, names_of_body,
-    NAMES_TYPE, NAMES_SOURCE, NAMES_TAG,
+    NAMES_TYPE, NAMES_SOURCE, NAMES_TAG, own_list, own_list_sql, problem_sql,
     _APID_CAPACITY_REASONS, _apid_set, _APID_SLOTS, _APID_TARGET_SLOTS, _append_inject_line,
     _assistant_text, _candidate_body_enabled, _candidate_body_text, _candidate_title,
     _decision_line, _embedding_enabled,
@@ -3875,7 +3875,7 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, w
 
 
 def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
-                      per_record_bytes=1600, topics=None, turn=""):
+                      per_record_bytes=1600, topics=None, turn="", task=""):
     """Return the bounded preference text of a worker's first prompt.
 
     Runtime-only and read-only: it opens the database with ``mode=ro`` and never
@@ -3928,7 +3928,7 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
             return [(*(meta[key] for key in ("id", "tier", "type", "scope")), body, meta["headline"],
                      meta["tags"], matched) for meta, body, matched in found]
 
-        chosen, latest = map(shown, reach.worker(this, con, project, labels, bodies=limit, turn=turn))
+        chosen, latest = map(shown, reach.worker(this, con, project, labels, bodies=limit, turn=turn, task=task))
         rows += chosen
         known = _bootstrap_known(labels, project, con)  # the project is always known
         seen, uncollected = {row[0] for row in rows}, set()
@@ -4259,6 +4259,7 @@ def _embedding_neighbors_inner(query, exclude_ids, con, *, tier, scope, cwd,
     if within is not None:
         conds.append(_WITHIN_SQL); params.append(within)
     conds.append("(r.injection_flag=0 OR r.injection_flag IS NULL)")
+    conds.append(f"NOT {problem_sql('r')}")
     where = " AND ".join(conds) if conds else "1"
 
     # Table check first: the model (and any download) is only touched when
@@ -4439,8 +4440,9 @@ def _open_under(head, touch):
 
 def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
            full=False, touch=True, json_output=False, topic=None,
-           include_superseded=False, gate_id=None, head=None):
-    """``head``: find only the records under it (memory-system D-107); ``NoSuchHead`` or, with
+           include_superseded=False, gate_id=None, head=None, on_read=None):
+    """``on_read(con)`` hears the open store once the results are read.
+    ``head``: find only the records under it (memory-system D-107); ``NoSuchHead`` or, with
     ``include_superseded``, ``HeadWithSuperseded``, with nothing printed. Without a store no head is read.
     With ``head`` and search words, what the words matched comes first and the head's other records fill
     ``limit`` after it (D-108)."""
@@ -4522,6 +4524,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                 # Exclude injection-flagged records across every retrieval path.
                 conds.append("(r.injection_flag=0 OR r.injection_flag IS NULL)")
                 conds.append(_recovery_fence_sql("r"))
+                conds.append(f"NOT {problem_sql('r')}")     # shown in its own section only (memory-system D-119)
                 conds.append(settled)
                 return (" AND ".join(conds) if conds else "1"), p
 
@@ -4700,6 +4703,8 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                         exclude=[*shown_ids, *(row[0] for row in neighbor_rows)], tier=tier)
                 except Exception:  # noqa: BLE001 - the results never depend on this section
                     related_info = {"rows": [], "more": 0, "saturated": False}
+            if on_read is not None:
+                on_read(con)
         finally:
             if touch:
                 con.close()
@@ -4938,6 +4943,26 @@ def _capsule_hint(command, rtype, source):
     if command in ("add", "note") and not _takes_no_head(rtype, source):
         offers.append("--head <field, unit or part> to put it under a head (mem topics --heads)")
     return f"[capsule] no capsule fields; add {', or '.join(offers)}\n" if offers else ""
+
+
+def _known_problems(con):
+    """``fixed_problems.load``; [] on any failure."""
+    try:
+        import fixed_problems
+        return fixed_problems.load(con)
+    except Exception:  # noqa: BLE001 - the results never depend on it
+        return []
+
+
+def _fixed_before(stream, *, quoted="", asked="", problems=None, touch=True):
+    """After a command's own output, what was fixed before of a problem its text tells of (memory-system D-119): the
+    person's words quoted in ``quoted``, the whole of the search ``asked``."""
+    try:
+        import fixed_problems as fixed
+        texts = [(text, fixed.SAID) for text in fixed.quotes(quoted)]
+        stream.write(fixed.notice(_this_module(), [*texts, (asked, fixed.ASKED)], problems, touch=touch))
+    except Exception:  # noqa: BLE001 - the command's outcome never depends on it
+        pass
 
 
 def heads_to_write(asked, *, rtype, source, scope, cwd_origin=None):
@@ -6577,8 +6602,9 @@ def _delete_rows(con, rid):
         pass
 
 
-def delete_record(rid, quiet=False, force=False):
+def delete_record(rid, quiet=False, force=False, journal=True):
     """Delete one record deterministically from records, FTS, and trigram tables.
+    ``journal=False`` keeps it out of the write journal, as the write of a record no list shows was.
 
     Pending records require consume or force, and all deletions enter graveyard.
     """
@@ -6614,8 +6640,9 @@ def delete_record(rid, quiet=False, force=False):
         _graveyard_flush((graveyard_line,))
         if not quiet:
             print(f"[delete] {rid}")
-        _append_write_event("delete", rid, tier=row[2], scope=row[3], rtype=row[4],
-                            snippet=prior.get("body") or prior.get("headline"))
+        if journal:
+            _append_write_event("delete", rid, tier=row[2], scope=row[3], rtype=row[4],
+                                snippet=prior.get("body") or prior.get("headline"))
         return True
     finally:
         con.close()
@@ -7595,7 +7622,8 @@ def promote_candidates():
     try:
         pkey = project_key(Path.cwd())
         rows = list(db_iter_records(
-            con, f"status='active' AND tier='durable' AND ({_NAMES_SQL} OR scope='global') AND {clean}",
+            con, f"status='active' AND tier='durable' AND ({_NAMES_SQL} OR scope='global') AND {clean} "
+                 f"AND NOT {problem_sql('records')}",
             (_names_json(pkey, con),)))
     finally:
         con.close()
@@ -9205,6 +9233,8 @@ def doctor(json_output=False):
         policy = sync_v2.remote_policy(_sync_environment(), connection=con)
         sync_snapshot = sync_v2.sync_status(con, policy=policy)
         stale_line = _exchange_stale_line(con)
+        waiting_note = (_exchange_waiting_note(con)
+                        if sync_snapshot.get("reason") == "unconfirmed-outbox" else "")
         # ① PRAGMA integrity_check
         rows = con.execute("PRAGMA integrity_check").fetchall()
         verdict = rows[0][0] if rows else "unknown"
@@ -9365,7 +9395,7 @@ def doctor(json_output=False):
             _doctor_check(results, "dump-freshness", "OK", f"dump max(updated)={dump_max}")
 
     sync_level = int(sync_snapshot.get("exit_code", 2))
-    sync_message = f"{sync_snapshot.get('status')}: {sync_snapshot.get('reason') or 'ok'}"
+    sync_message = f"{sync_snapshot.get('status')}: {sync_snapshot.get('reason') or 'ok'}{waiting_note}"
     if stale_line:
         sync_message += f" | {stale_line}"
     _doctor_check(
@@ -9883,10 +9913,10 @@ def _ingest_and_fold_snapshot(snapshot, remote_ref, *, record_peer=True,
             sync_v2.register_writer_functions(con, protocol_major=2,
                                               cutover_authority=True)
         try:
-            envelopes = _sync_envelopes(con)
+            envelopes = _sync_envelopes(con, snapshot.operations)
         finally:
             con.close()
-        result = protocol_v2.fold_operations(envelopes)
+        result = protocol_v2.fold_once(envelopes)
         con = get_con()
         if cutover_authority:
             sync_v2.register_writer_functions(con, protocol_major=2,
@@ -10765,6 +10795,26 @@ def _exchange_read_trigger():
         pass
 
 
+def _age_seconds(raw):
+    when = datetime.datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=datetime.timezone.utc)
+    return (datetime.datetime.now(datetime.timezone.utc) - when).total_seconds()
+
+
+def _exchange_waiting_note(con):
+    """`` (3 waiting, oldest 2 min)``: how much has not gone out, and since when."""
+    try:
+        count, oldest = con.execute(
+            "SELECT COUNT(*), MIN(queued_at) FROM sync_outbox WHERE state<>'confirmed'").fetchone()
+        minutes = max(0, int(_age_seconds(oldest) // 60))
+    except (sqlite3.Error, ValueError):
+        return ""
+    age = (f"{minutes} min" if minutes < 60 else
+           f"{minutes // 60} h" if minutes < 48 * 60 else f"{minutes // 1440} days")
+    return f" ({count} waiting, oldest {age})"
+
+
 def _exchange_stale_line(con):
     """One line when a remote exchange is configured, work is waiting, and nothing
     has gone up for ``EXCHANGE_STALE_DAYS``; ``None`` when healthy or not applicable.
@@ -10783,14 +10833,8 @@ def _exchange_stale_line(con):
             "SELECT confirmed_at FROM sync_peer_state WHERE peer_id='origin'"
         ).fetchone()
 
-        def _age_days(raw):
-            when = datetime.datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-            if when.tzinfo is None:
-                when = when.replace(tzinfo=datetime.timezone.utc)
-            return (datetime.datetime.now(datetime.timezone.utc) - when).total_seconds() / 86400
-
-        waiting = _age_days(oldest)   # a write queued just now is not a stall
-        since = _age_days(peer[0]) if peer and peer[0] else waiting
+        waiting = _age_seconds(oldest) / 86400   # a write queued just now is not a stall
+        since = _age_seconds(peer[0]) / 86400 if peer and peer[0] else waiting
         if waiting < 1 or since < EXCHANGE_STALE_DAYS:
             return None
         state = _exchange_state_load()
@@ -10837,14 +10881,34 @@ def _exchange_consume_notice():
         pass
 
 
+def _exchange_unsent():
+    """The operations of this store the remote has not confirmed."""
+    con = get_con()
+    try:
+        return {row[0] for row in con.execute(
+            "SELECT op_id FROM sync_outbox WHERE state<>'confirmed'")}
+    finally:
+        con.close()
+
+
 def _exchange_run_once(apply_expiry, repair_projects=()):
-    """One routine pass. Returns ``(ok, reason)``; ok is None when merely busy."""
+    """One routine pass. Returns ``(ok, reason)``; ok is None when merely busy.
+
+    ``(True, "unconfirmed-outbox")``: everything written before the pass went out, and
+    what another process wrote while it ran still waits for the next one.
+    """
     global _LAST_SYNC_STATUS
     _LAST_SYNC_STATUS = None
     try:
         with _sync_process_lock():
+            before = _exchange_unsent()
             _sync_locked(json_output=True, routine=True, apply_expiry=apply_expiry,
                          routine_projects=repair_projects)
+            status = _LAST_SYNC_STATUS or {}
+            if (status.get("reason") == "unconfirmed-outbox"
+                    and (status.get("phases") or {}).get("remote-confirm") == "ok"
+                    and before.isdisjoint(_exchange_unsent())):
+                return True, "unconfirmed-outbox"
     except _SyncLockBusy:
         return None, "local sync busy"
     except (OSError, sync_v2.SyncError) as exc:
@@ -10943,7 +11007,8 @@ def _exchange_worker_run(window):
                         generation > repair_snapshot.get(key, 0)
                         for key, generation in pending_intents.items())
                     again = bool(ok and runs < EXCHANGE_MAX_RUNS
-                                 and (int(_exchange_num(state, "dirty_gen")) > started_gen
+                                 and (reason   # written while the pass ran
+                                      or int(_exchange_num(state, "dirty_gen")) > started_gen
                                       or new_repair_generation))
                     _exchange_state_save(state)
                     if not again:
@@ -13224,6 +13289,13 @@ def _cli_main():
     pa.add_argument("aspect", help="Stem '07_coding_convention', number '07', or alias 'coding'")
     pa.add_argument("text", help="One item to append under '## 사용자 수동 메모'")
 
+    fp = sub.add_parser("problems", help="Problems the person told of, with what was fixed before: the list, or those near a text")
+    how = fp.add_mutually_exclusive_group()
+    how.add_argument("text", nargs="?", help="Show the fixed problems near this text")
+    how.add_argument("--file", metavar="JSON", help="Add or change each problem of this list by its id: "
+                     '[{"id","name","about":[…],"says":[…],"fixes":[{"day","what","ref"}],"gap"}] (\'-\': standard input)')
+    how.add_argument("--remove", metavar="ID", help="Take one problem off the list")
+
     sub.add_parser("orphans", help="Show unresolved cwd_origin values (read-only)")
 
     lg = sub.add_parser("log", help="Show the recent write-events journal tail")
@@ -13377,21 +13449,25 @@ def _cli_main():
                 put_under_heads(rid, found, report)
         else:
             put_under_heads(rid, found, report)
+            _fixed_before(sys.stderr, quoted=args.body)
     elif args.cmd == "note":
         found, report = heads_to_write(args.head, rtype=args.type, source=None, scope="project"), {}
         rid = write_record("working", "project", args.type, args.body,
                            requires_consume=args.requires_consume, journal_action="note", maker=_current_maker(),
                            labels=found and found["labels"], report=report)
         put_under_heads(rid, found, report)
+        _fixed_before(sys.stderr, quoted=args.body)
     elif args.cmd == "recall":
         if not str(args.query or "").strip() and not args.topic and args.head is None:
             ap.error("recall needs a query, or --topic or --head without one")
+        problems = []
         try:
             recall(args.query, tier=args.tier, scope=args.scope,
                    cwd=not args.all, sessions=args.sessions, limit=args.limit,
                    full=args.full, touch=not args.no_touch,
                    json_output=args.json_output, topic=args.topic,
-                   include_superseded=args.include_superseded, head=args.head)
+                   include_superseded=args.include_superseded, head=args.head,
+                   on_read=None if args.json_output else lambda con: problems.extend(_known_problems(con)))
         except HeadWithSuperseded as exc:
             ap.error(str(exc))
         except NoSuchHead:
@@ -13402,6 +13478,8 @@ def _cli_main():
                 raise
             sys.stderr.write(f"[recall] read-only lookup failed: {exc}\n")
             sys.exit(2)
+        if problems:
+            _fixed_before(sys.stdout, asked=args.query, problems=problems, touch=not args.no_touch)
     elif args.cmd == "candidates":
         if _PROBE_PROJECT is not None:  # None: git did not answer in time, no candidates
             candidates(args.query, limit=args.limit, max_bytes=args.max_bytes,
@@ -13418,19 +13496,22 @@ def _cli_main():
         if out:
             print(out)
     elif args.cmd == "bootstrap-context":
+        task = ""
+        if args.examples_stdin:      # the task stays out of argv; one that cannot be read costs no rule
+            with contextlib.suppress(OSError, ValueError):
+                task = sys.stdin.read(1200)
         try:
-            out = bootstrap_context(args.query, cwd=args.cwd, limit=args.limit,
-                                    max_bytes=args.max_bytes, topics=args.topic, turn=args.turn)
+            out = bootstrap_context(args.query, cwd=args.cwd, limit=args.limit, max_bytes=args.max_bytes,
+                                    topics=args.topic, turn=args.turn, task=task)
         except Exception:
             out = ""
-        # The worker gets both sections in one call. Keep the task out of
-        # argv and only append complete example titles in otherwise unused space.
+        # The worker gets both sections in one call: only complete example titles, in otherwise unused space.
         room = min(args.max_bytes, BOOTSTRAP_MAX_UTF8_BYTES) - len(out.encode("utf-8")) - 2
         if args.examples_stdin and args.topic and room > len(_EXAMPLE_HEADING.encode("utf-8")):
             # A timeout during the optional read must not lose the completed rules.
             print(out, end="\0", flush=True)
             try:
-                examples = personal_examples(sys.stdin.read(1200), args.topic,
+                examples = personal_examples(task, args.topic,
                                              cwd=args.cwd, reader="worker")
             except Exception:
                 examples = ""
@@ -13459,6 +13540,9 @@ def _cli_main():
         except ValueError as exc:
             sys.stderr.write(f"[recall-gate] {exc}\n")
             sys.exit(2)
+    elif args.cmd == "problems":
+        import fixed_problems
+        sys.exit(fixed_problems.run(sys.modules[__name__], args))
     elif args.cmd == "topics" and args.heads:
         import heads
         sys.exit(heads.run(sys.modules[__name__], args))

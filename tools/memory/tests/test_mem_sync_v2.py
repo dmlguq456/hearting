@@ -1349,6 +1349,74 @@ assert calls[0] >= 2, calls
         self.assertEqual(checked.stdout.split(), ["None", "False"], checked.stderr)
         self.assertEqual(len(self._rows("a")), 2)
 
+    def _counted_exchange(self, name):
+        """One background pass: its result, the sets it folded, and how often it checked each operation."""
+        counted = subprocess.run(
+            [sys.executable, "-c",
+             f"import collections, json, sys; sys.path.insert(0, {str(MEMORY_DIR)!r}); import mem\n"
+             "import protocol_v2 as p\n"
+             "folded, checked = [], collections.Counter()\n"
+             "fold, check = p._fold_operations_unchecked, p._validate_payload\n"
+             "def counted_fold(classified):\n"
+             "    folded.append(tuple(sorted(classified.operations)))\n"
+             "    return fold(classified)\n"
+             "def counted_check(payload):\n"
+             "    checked[p.canonical_bytes(payload)] += 1\n"
+             "    return check(payload)\n"
+             "p._fold_operations_unchecked, p._validate_payload = counted_fold, counted_check\n"
+             "result = mem._exchange_run_once(True)\n"
+             "out = {'result': result, 'folds': len(folded), 'sets': len(set(folded)),\n"
+             "       'checks': max(checked.values()), 'operations': len(checked)}\n"
+             "last, p._LAST_FOLD = getattr(p, '_LAST_FOLD', None), None\n"
+             "raw = [op.raw for op in last.classification.operations.values()] if last else []\n"
+             "out['unchanged'] = bool(last) and p.fold_operations(raw).as_dict() == last.as_dict()\n"
+             "print(json.dumps(out))\n"],
+            cwd=self.project, env=self._environment(name, remote=True),
+            text=True, capture_output=True, timeout=60)
+        self.assertEqual(counted.returncode, 0, counted.stderr)
+        return json.loads(counted.stdout.splitlines()[-1])
+
+    def test_an_exchange_folds_each_history_once_and_checks_each_operation_once(self):
+        for word in ("first", "second", "third"):
+            self._written_id(self._mem("a", "add", "durable", "lesson", f"{word} lesson of server a"))
+        alone = {"result": [True, None], "folds": 1, "sets": 1, "checks": 1, "operations": 3, "unchanged": True}
+        self.assertEqual(self._counted_exchange("a"), alone)
+        # Server b sends one of its own and receives three: what it held, and the union.
+        self._written_id(self._mem("b", "add", "durable", "lesson", "lesson of server b"))
+        mixed = {**alone, "folds": 2, "sets": 2, "operations": 4}
+        self.assertEqual(self._counted_exchange("b"), mixed)
+        self.assertEqual(self._sync("a")["status"], "remote-confirmed")
+        self.assertEqual(self._digests("a"), self._digests("b"))
+
+    def test_the_kept_fold_is_compared_with_the_records_every_time(self):
+        record_id = self._written_id(self._mem("a", "add", "durable", "lesson", "captured lesson"))
+        sync, protocol = load_module("sync_v2"), load_module("protocol_v2")
+        connection = sqlite3.connect(self.stores["a"] / "memory.db")
+        self.addCleanup(connection.close)
+        self.addCleanup(setattr, protocol, "_LAST_FOLD", None)
+        self.assertTrue(sync.bootstrap_state(connection)["semantic_state_covered"])
+        kept = protocol._LAST_FOLD
+        for body, covered in (("changed by an old writer", False), ("captured lesson", True)):
+            connection.execute("UPDATE records SET body=? WHERE id=?", (body, record_id))
+            self.assertIs(sync.bootstrap_state(connection)["semantic_state_covered"], covered)
+            self.assertIs(protocol._LAST_FOLD, kept)
+        # A stored payload that lost its final newline is still refused.
+        connection.execute("UPDATE sync_objects SET payload_bytes=substr(payload_bytes,1,length(payload_bytes)-1)")
+        self.assertFalse(sync.bootstrap_state(connection)["semantic_state_covered"])
+
+    def test_doctor_says_how_much_waits_and_since_when(self):
+        for word in ("first", "second", "third"):
+            self._written_id(self._mem("a", "add", "durable", "lesson", f"{word} lesson not sent yet"))
+        connection = sqlite3.connect(self.stores["a"] / "memory.db")
+        try:
+            connection.execute("UPDATE sync_outbox SET queued_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-150 seconds') "
+                               "WHERE op_id=(SELECT MIN(op_id) FROM sync_outbox)")
+            connection.commit()
+        finally:
+            connection.close()
+        self.assertIn("  [WARN] sync-v2: queued-offline: unconfirmed-outbox (3 waiting, oldest 2 min)\n",
+                      self._mem("a", "doctor", remote=True).stdout)
+
     def test_supersede_merge_delete_and_restore_converge(self):
         source = self._mem(
             "a", "add", "durable", "lesson", "superseded source state",

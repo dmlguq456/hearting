@@ -507,6 +507,7 @@ def deliveries(bundles: dict, folders: list[dict], *, now: float) -> dict:
                      'entry': record.get('entry') if isinstance(record.get('entry'), str) else 'index.html',
                      'updated': float(_number(record.get('updated'))),
                      'files': int(_number(record.get('files'))), 'bytes': _number(record.get('bytes')),
+                     'documents': [d for d in record.get('documents') or () if isinstance(d, str)],
                      'laptop_dir': folder['dir'] if folder else None,
                      'laptop_state': laptop.get('state'),
                      # a checked earlier copy opens there while this hand-over's copy has not passed
@@ -582,7 +583,7 @@ def _row(row: dict, t, now: float, days: list[str], base=None) -> str:
     if row['gone']:
         meta.append(_esc(t('show.index.source_gone')))
     chip = f'<button class="work" data-work="{_esc(key)}">{_esc(label)}</button>' if key else ''
-    text = ' '.join(filter(None, [title, row['name'], label, row.get('campaign_title'), project, row.get('item')])).lower()
+    text = ' '.join(filter(None, [title, row['name'], label, row.get('campaign_title'), project, row.get('item'), *row['documents']])).lower()
     target = None
     shown = row.get('laptop_current_url')
     if shown and folder:
@@ -600,6 +601,9 @@ def _row(row: dict, t, now: float, days: list[str], base=None) -> str:
             target = _href(rel)                  # the name path the person was given
     if not target:
         target = _href(row['laptop_open']) if row.get('laptop_open') else _href(folder, row['entry']) if folder else None
+    tail = _href(row['entry'])      # a folder of documents: each opens by its name, while this very version is there
+    if row['documents'] and target and target.endswith(tail) and row.get('laptop_state') == 'arrived':
+        meta[1:1] = [f'<a href="{_esc(target[:-len(tail)] + _href(rel))}">{_esc(rel)}</a>' for rel in row['documents']]
     link = (f'<a class="open" href="{_esc(target)}">{_esc(t("show.index.open"))}</a>' if folder
             else '<span class="open off">—</span>')
     return (f'<div class="row{" gone" if row["gone"] else ""}" data-id="{_esc(row["id"])}" data-proj="{_esc(project)}" '

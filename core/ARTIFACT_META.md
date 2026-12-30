@@ -630,6 +630,11 @@ its local URL. The original path remains available and all entrance operations
 continue without the optional viewer. Entrance files retain relative links. HTML
 is served unchanged in a sandbox; absolute filesystem links inside existing HTML
 are not rewritten. Markdown is rendered at its original URL with a raw view.
+In rendered Markdown, an absolute link outside the root that runs through
+`<repository>/.agent_reports/` (or `.claude_reports/`) of a repository folder with
+the current one's name opens the same file below the current root when it is
+there — a moved or copied project; anything else stays blocked, and the document's
+bytes are not touched. New documents write their links relative to themselves.
 
 ### Handing a page to the person
 
@@ -700,7 +705,9 @@ that is not UTF-8 text stop the hand-over with the list to fix. Links to other
 pages, icons, manifests, preload or prefetch hints and guessed module imports
 are only reported. A folder hands over its visible regular files. Its entry
 is `index.html` or the only HTML page at the top level. In a folder with no
-HTML pages, the first relative file path in lexicographic order opens first.
+HTML pages, the first relative file path in lexicographic order opens first,
+and every file (at most ten) is named to the person: with its own link, or in
+the one line of a page Cairn has received.
 A single file carries itself and any references it reaches, including linked
 pages. Hand over the folder when a page loads files by script (`fetch()`).
 Files are served in place, so an edit shows on reload. Handing the same folder

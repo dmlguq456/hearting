@@ -221,7 +221,8 @@ def build_parser():
     # writes a runtime record (`~/.claude/sessions/*.json` etc.), only the hearting
     # side-registry `<dispatch state root>/session-names/<harness>/<session_id>.json`.
     p_session = sub.add_parser(
-        "session", help="Set the hearting-owned display name for the current session")
+        "session", help="Move windows to another registered server (move), name a session (name), "
+        "and manage the session shell, Herdr's boot start and its recovery")
     session_sub = p_session.add_subparsers(
         dest="session_command", required=True, parser_class=_UsageExitParser)
     p_shell = session_sub.add_parser("shell", help="Manage the native session shell (new installs default on)")

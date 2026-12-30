@@ -589,7 +589,10 @@ class RequestLineagePassTest(IndexTestCase):
             observed.append(args[0])
             return real_observe(*args, **kwargs)
 
-        with mock.patch.object(handover, "_build_lineage_graph", side_effect=build), \
+        # The look at moved seats, kept a few seconds for the whole process, is not one of these reads:
+        # on a slow machine it ran out between the sends above and them.
+        with mock.patch.object(peer_message, "_MOVED_MEMO_SECONDS", 3600.0), \
+             mock.patch.object(handover, "_build_lineage_graph", side_effect=build), \
              mock.patch.object(handover, "_lineage_signature", side_effect=observe), \
              mock.patch.object(peer_request, "follow", side_effect=follow):
             self.assertEqual(peer_message.pending_messages(fresh), [])

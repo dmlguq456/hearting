@@ -9,6 +9,7 @@ import io
 import http.client
 import os
 import re
+import shutil
 import socket
 import signal
 import subprocess
@@ -21,6 +22,7 @@ from pathlib import Path
 from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artifact_viewer as V
+from artifact_markdown import safe_url
 
 
 class ViewerTests(unittest.TestCase):
@@ -320,6 +322,121 @@ class ViewerTests(unittest.TestCase):
         self.assertIn(str(self.port), error.getvalue())
         self.assertIn('--port 0', error.getvalue())
         self.assertTrue(V._probe(self.root, self.port))
+
+
+class MovedProjectLinkTests(unittest.TestCase):
+    """A project copied or moved elsewhere: an old absolute link opens the file of the folder being viewed."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+
+    def project(self, parent, folder='.agent_reports', repo='proj'):
+        root = self.base / parent / repo / folder
+        (root/'campaigns'/'camp').mkdir(parents=True)
+        return root
+
+    def serve(self, root):
+        server = V.ViewerServer(root, 0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        def stop():
+            server.shutdown(); thread.join(timeout=5); server.server_close()
+        self.addCleanup(stop)
+        return server.server_address[1]
+
+    def get(self, port, path):
+        conn = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
+        conn.request('GET', path)
+        response = conn.getresponse(); body = response.read(); conn.close()
+        return response.status, body.decode('utf-8', 'replace')
+
+    def follow(self, port, document='/campaigns/camp/report.md'):
+        """The addresses the rendered document links to, as a browser would ask for them."""
+        status, page = self.get(port, document)
+        self.assertEqual(status, 200)
+        return re.findall(r'<a href="(/[^"#]*)', page)
+
+    def test_copy_opens_its_own_document_and_keeps_the_report_bytes(self):
+        original = self.project('here')
+        target = original/'campaigns'/'camp'/'대상 문서.md'
+        target.write_text('ORIGINAL BODY', encoding='utf-8')
+        encoded = str(target).replace(' ', '%20')
+        report = original/'campaigns'/'camp'/'report.md'
+        report.write_text(f'[plain](<{target}>) [encoded]({encoded}?raw=1#part) <a href="{encoded}">html</a>',
+                          encoding='utf-8')
+        digest = hashlib.sha256(report.read_bytes()).hexdigest()
+        copy = self.base/'elsewhere'/'code'/'proj'
+        shutil.copytree(original.parent, copy)
+        (copy/'.agent_reports'/'campaigns'/'camp'/'대상 문서.md').write_text('COPY BODY', encoding='utf-8')
+        port = self.serve(copy/'.agent_reports')
+        for original_present in (True, False):
+            if not original_present:
+                shutil.rmtree(original.parent)
+            links = self.follow(port)
+            self.assertEqual(len(links), 3, links)
+            for link in links:
+                status, body = self.get(port, link)
+                self.assertEqual(status, 200, link)
+                self.assertIn('COPY BODY', body)
+                self.assertNotIn('ORIGINAL BODY', body)
+        self.assertEqual(hashlib.sha256((copy/'.agent_reports'/'campaigns'/'camp'/'report.md').read_bytes()).hexdigest(), digest)
+
+    def test_old_and_new_report_folder_names_open_each_other(self):
+        for old, new in (('.claude_reports', '.agent_reports'), ('.agent_reports', '.claude_reports')):
+            with self.subTest(old=old, new=new):
+                root = self.project(f'now-{new}', folder=new)
+                (root/'campaigns'/'camp'/'target.md').write_text('CURRENT', encoding='utf-8')
+                (root/'campaigns'/'camp'/'report.md').write_text(
+                    f'[old](/gone/away/proj/{old}/campaigns/camp/target.md)', encoding='utf-8')
+                port = self.serve(root)
+                links = self.follow(port)
+                self.assertEqual(links, ['/campaigns/camp/target.md'])
+                self.assertIn('CURRENT', self.get(port, links[0])[1])
+
+    def test_what_stays_blocked(self):
+        root = self.project('now')
+        camp = root/'campaigns'/'camp'
+        (camp/'target.md').write_text('CURRENT', encoding='utf-8')
+        (self.base/'outside.md').write_text('OUTSIDE', encoding='utf-8')
+        (camp/'leak.md').symlink_to(self.base/'outside.md')
+        (camp/'inner').symlink_to(camp, target_is_directory=True)
+        for hidden in V.HIDDEN:
+            (root/hidden).mkdir(); (root/hidden/'secret.md').write_text('SECRET', encoding='utf-8')
+        nested = camp/'proj'/'.agent_reports'; nested.mkdir(parents=True)
+        (nested/'absent.md').write_text('NESTED', encoding='utf-8')
+        old = '/gone/proj/.agent_reports'
+        blocked = [
+            '/gone/other/.agent_reports/campaigns/camp/target.md',      # another project
+            '/gone/proj-copy/.agent_reports/campaigns/camp/target.md',  # a name that only starts alike
+            '/gone/proj/reports/campaigns/camp/target.md',              # not an artifact folder
+            f'{old}/campaigns/camp/absent.md',                          # not in this folder
+            f'{old}/campaigns/camp',                                    # a folder, not a file
+            f'{old}/../../../etc/passwd',
+            f'{old}/%2e%2e/%2e%2e/outside.md',
+            f'{old}/campaigns/camp/leak.md',
+            f'{old}/campaigns/camp/inner/target.md',
+            f'{old}/campaigns/camp/target.md%00',
+            f'{old}/campaigns/camp/proj/.agent_reports/absent.md',      # the last place decides
+        ] + [f'{old}/{hidden}/secret.md' for hidden in V.HIDDEN]
+        for link in blocked:
+            with self.subTest(link=link):
+                self.assertIsNone(safe_url(link, root))
+        self.assertEqual(safe_url('/x/proj/.claude_reports/y' + f'{old}/campaigns/camp/target.md', root),
+                         '/campaigns/camp/target.md')
+
+    def test_line_suffix_and_links_that_already_worked_are_unchanged(self):
+        root = self.project('now')
+        (root/'campaigns'/'camp'/'target.md').write_text('CURRENT', encoding='utf-8')
+        old = '/gone/proj/.agent_reports'
+        for tail in ('campaigns/camp/target.md', 'campaigns/camp/target.md:12', 'campaigns/camp/target.md:12?raw=1#L3'):
+            with self.subTest(tail=tail):
+                self.assertEqual(safe_url(f'{old}/{tail}', root), safe_url(f'{root}/{tail}', root))
+        self.assertIsNone(safe_url(f'{old}/campaigns/camp/absent.md:12', root))
+        # Inside the current folder nothing is looked up; relative and outside addresses are untouched.
+        self.assertEqual(safe_url(f'{root}/campaigns/absent.md', root), '/campaigns/absent.md')
+        self.assertEqual(safe_url('../absent.md', root), '../absent.md')
+        self.assertEqual(safe_url('https://example.com/proj/.agent_reports/a.md', root),
+                         'https://example.com/proj/.agent_reports/a.md')
 
 
 class ProbeTests(unittest.TestCase):

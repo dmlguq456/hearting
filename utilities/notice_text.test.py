@@ -156,21 +156,15 @@ class Delivery(unittest.TestCase):
                                  [records[0]["delivery_id"]])
         for name in ("ko", "en"):
             with language(name):
-                bodies = codex_queue_delivery.native_batch_unit_bodies(self.root, "ses-1", records)
-            self.assertEqual(bodies[0].startswith("Hearting 알림."), name == "ko")
-            self.assertEqual({body.split(" ", 2)[1] for body in bodies}, {"알림.", "notice."})
+                body = codex_queue_delivery.native_batch_unit_body(self.root, "ses-1", records)
+            self.assertEqual(body.startswith("Hearting 알림."), name == "ko")
 
     def test_a_finished_owner_line_is_matched_across_languages(self):
         with language("ko"):
             korean = join.runtime_v1_followup_prefix(True)
         english = join.RUNTIME_V1_FOLLOWUP_PREFIXES[True]
         self.assertTrue(korean.startswith("owner가 끝났습니다."))
-        with mock.patch.object(join, "completion_followup_text", return_value="other"):
-            forms = join.completion_match_followups({}, jobs="", current=korean + "\nsummary")
-        self.assertEqual(forms[0], korean + "\nsummary")
-        self.assertIn(english + "\nsummary", forms)
-        self.assertEqual(codex_queue_delivery.prior_followup_text(korean + "\nsummary"),
-                         codex_queue_delivery.prior_followup_text(english + "\nsummary"))
+        self.assertEqual(set(join.runtime_v1_followup_forms(True)), {korean, english})
 
 
 class PeerGuidance(unittest.TestCase):

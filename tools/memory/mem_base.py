@@ -249,6 +249,27 @@ class _AddressName(str):
 NAMES_TYPE = "convention"
 NAMES_SOURCE = "project-names"
 NAMES_TAG = "reach:search-only:project-names"
+# A problem the person told of, with what was fixed before, is one durable record for every project (``fixed_problems``).
+PROBLEM_TYPE = "convention"
+PROBLEM_SOURCE = "fixed-problem:"       # and the problem's id
+PROBLEM_TAG = "reach:search-only:fixed-problem"
+
+
+def problem_sql(alias):
+    """The predicate of a record that keeps a problem and its fixes; what only its own section shows leaves it out."""
+    return f"({alias}.type='{PROBLEM_TYPE}' AND substr(COALESCE({alias}.source,''),1,{len(PROBLEM_SOURCE)})='{PROBLEM_SOURCE}')"
+
+
+def own_list_sql(alias):
+    """The predicate of a record the runtime keeps for itself, never a memory to show or tidy: the names a project had
+    before, and a problem with its fixes. ``own_list`` says it of one record."""
+    return f"({problem_sql(alias)} OR {alias}.type='{NAMES_TYPE}' AND {alias}.source IS '{NAMES_SOURCE}')"
+
+
+def own_list(rtype, source):
+    return (rtype, source) == (NAMES_TYPE, NAMES_SOURCE) or rtype == PROBLEM_TYPE and str(source or "").startswith(PROBLEM_SOURCE)
+
+
 _NAMES_INTRO = ("This project had the names below before. Their records stay under them and are read here together "
                 "(`mem reattribute --folder --undo` ends that).")
 _NAME_ENDED = "ended: "
@@ -1593,15 +1614,10 @@ def _graveyard_prepare(con, rid, action="prune", canonical=None):
 
 def _v2_restore_candidate(con, rid):
     """Reconstruct an effective tombstone's exact prior state from its DAG."""
-    envelopes = [
-        {"op_id": op_id,
-         "payload": protocol_v2.canonical_loads(bytes(payload))}
-        for op_id, payload in con.execute(
-            "SELECT op_id,payload_bytes FROM sync_objects ORDER BY op_id")
-    ]
+    envelopes = _sync_envelopes(con)
     if not envelopes:
         return None
-    folded = protocol_v2.fold_operations(envelopes)
+    folded = protocol_v2.fold_once(envelopes)
     if folded.classification.hard_failures:
         raise sync_v2.SyncInvariantError(
             "cannot restore through a protocol hard failure"
@@ -2201,13 +2217,19 @@ def _inject_block(entries, max_chars):
 
 
 # ---------- sync ----------
-def _sync_envelopes(con):
-    """Every stored operation as its envelope's bytes; whoever folds them parses and checks each once."""
-    return [
-        protocol_v2.envelope_bytes(op_id, bytes(payload))
-        for op_id, payload in con.execute(
-            "SELECT op_id,payload_bytes FROM sync_objects ORDER BY op_id")
-    ]
+def _sync_envelopes(con, held=None):
+    """Every stored operation as its envelope's bytes; whoever folds them parses and checks each once.
+
+    ``held`` maps IDs to operations already checked: one with exactly the stored bytes stands for them.
+    """
+    held = held or {}
+    envelopes = []
+    for op_id, payload in con.execute(
+            "SELECT op_id,payload_bytes FROM sync_objects ORDER BY op_id"):
+        raw = protocol_v2.envelope_bytes(op_id, bytes(payload))
+        checked = held.get(op_id)
+        envelopes.append(checked if getattr(checked, "raw", None) == raw else raw)
+    return envelopes
 
 
 def _ingest_remote_objects(con, snapshot):

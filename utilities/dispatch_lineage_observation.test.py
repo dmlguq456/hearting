@@ -820,8 +820,8 @@ class ObservationTest(peer._TmpRootMixin, unittest.TestCase):
         path = tidy._ledger_path(self.edge("claude", "A", "B"))
         directory = path.parent
         before = self.snapshot(path)
-        for method, target in (("stat", directory), ("iterdir", directory), ("lstat", path)):
-            real = getattr(Path, method)
+        for owner, method, target in ((Path, "stat", directory), (handover, "_ledger_names", directory), (Path, "lstat", path)):
+            real = getattr(owner, method)
 
             def fail(candidate, *args, **kwargs):
                 if candidate == target:
@@ -829,7 +829,7 @@ class ObservationTest(peer._TmpRootMixin, unittest.TestCase):
                 return real(candidate, *args, **kwargs)
 
             context = PeerReadContext()
-            with self.subTest(method=method), mock.patch.object(Path, method, new=fail):
+            with self.subTest(method=method), mock.patch.object(owner, method, new=fail):
                 self.assertIsNone(handover.record_recipient(notice, "A", harness="claude",
                                                             read_context=context))
                 self.assertIsNone(self.counts()["no_recipient"])
@@ -1165,7 +1165,7 @@ class ObservationTest(peer._TmpRootMixin, unittest.TestCase):
             self.assertEqual({call.args[1] for call in transcripts.call_args_list}, {"history-A", "history-B"})
             return rows
         self.assertEqual(project()[0]["relation"], "confirmed")
-        real_lstat, real_iterdir = Path.lstat, Path.iterdir
+        real_lstat, real_names = Path.lstat, handover._ledger_names
         for failure in ("malformed", "read", "stat", "enumeration", "partial-local"):
             with self.subTest(failure=failure), contextlib.ExitStack() as stack:
                 handover._LINEAGE_GRAPH_CACHE.clear()
@@ -1179,10 +1179,10 @@ class ObservationTest(peer._TmpRootMixin, unittest.TestCase):
                         return real_lstat(path, *a, **kw)
                     stack.enter_context(mock.patch.object(Path, "lstat", lstat))
                 elif failure == "enumeration":
-                    def iterdir(path):
+                    def names(path, opened):
                         if path == other.parent: raise PermissionError("fixture enumerate")
-                        return real_iterdir(path)
-                    stack.enter_context(mock.patch.object(Path, "iterdir", iterdir))
+                        return real_names(path, opened)
+                    stack.enter_context(mock.patch.object(handover, "_ledger_names", names))
                 else:
                     local = tidy._ledger_path(seat)
                     before = local.read_bytes()

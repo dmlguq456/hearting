@@ -612,9 +612,9 @@ def opencode_messages_evidence(messages: Any, session_id: str,
 
 
 def codex_queue_evidence(*, endpoint: str | Path, session_id: str,
-                         delivery_id: str, expected_message: str,
+                         delivery_id: str, expected_message: str | tuple[str, ...],
                          timeout: float = 5.0, session: Any = None) -> dict[str, Any] | None:
-    """Translate Codex's exact consumed client-message observation."""
+    """Translate Codex's exact consumed client-message observation; a notice is asked for by its receipt markers."""
     try:
         import codex_queue_delivery
         turn = codex_queue_delivery._known_consumed(
@@ -641,8 +641,8 @@ def codex_consumed_evidence(*, session_id: str, client_message_id: str,
                             expected_message: str) -> dict[str, Any] | None:
     """Translate the queue sender's exact ``consumed`` result.
 
-    Callers pass the same client id and message used by the strict native
-    history check that produced ``status=consumed``. Queue acceptance alone
+    Callers pass the same client id and receipt markers (a line each) used by the strict
+    native history check that produced ``status=consumed``. Queue acceptance alone
     must never call this translator.
     """
     if (not session_id or not client_message_id

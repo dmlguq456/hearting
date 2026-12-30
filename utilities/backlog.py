@@ -482,7 +482,7 @@ def _change_block(text, closed, args, path, now):
     lines = text.splitlines(keepends=True)
     start, end, title = _find_one(lines, args.title, path, exact=getattr(args, "exact", False))
     block, moves = lines[start:end], False
-    job = _job(block)
+    said_in, job, args.fixed = block, _job(block), None
     if args.command == "close" and (args.seen or not job["said"] or not B.INSTALLED_DAYS):
         moves, said = True, f'Closed "{title}" from {path} into {path.parent / CLOSED_NAME}.'
     elif args.command == "close":
@@ -522,7 +522,46 @@ def _change_block(text, closed, args, path, now):
     if after != before - moves or _titled(result, title) != 1 - moves:
         raise SystemExit("backlog: the job would not be read where it was kept; nothing written" if not moves
                          else "backlog: the job would not leave the open file cleanly; nothing written")
+    if args.command == "close" and job["said"]:
+        day, what = (str(now.date()), args.text) if args.text else job["installed"] or ("", "")
+        args.fixed = {"title": title, "what": what, "day": day, "block": said_in} if what else None
     return result, closed, said, [title]
+
+
+def _problems():
+    """``(mem, fixed_problems)``: the memory store and its list of problems with what was fixed (memory-system D-119)."""
+    sys.path.insert(0, str(HERE.parent / "tools" / "memory"))
+    import fixed_problems
+    import mem
+    return mem, fixed_problems
+
+
+def _fixed_before(args):
+    """What was fixed before of the problem this new job tells of, by its title and the person's words quoted with it;
+    '' for none and on any failure."""
+    try:
+        mem, problems = _problems()
+        texts = [args.title, *problems.quotes(args.source, args.note)]
+        return problems.notice(mem, [(text, problems.SAID) for text in texts])
+    except (Exception, SystemExit):
+        return ""
+
+
+def _keep_fix(done):
+    """Put the fix of a job just closed (``args.fixed``) under the problem it was of, and say so; '' for none and on any
+    failure."""
+    if not done:
+        return ""
+    try:
+        mem, problems = _problems()
+        block = [re.sub(r"^\s+\w+:\s?", "", raw.rstrip("\r\n")) for raw in done["block"][1:]]
+        words = [*problems.quotes("\n".join(block)), *(said.group(1) for said in _found(_CORRECTION_LINE, done["block"]))]
+        kept = problems.fixed(mem, title=done["title"], words=words, what=done["what"], day=done["day"])
+        if kept:
+            mem._exchange_after_command()
+        return f'Added this fix to the problem "{kept["name"]}" ({kept["id"]}).\n' if kept else ""
+    except (Exception, SystemExit):
+        return ""
 
 
 def _ask(block, job, title):
@@ -580,6 +619,13 @@ def route_close_notices(route):
         if branch not in ("", "main", "master"):
             refs[branch] = t("backlog.notice.branch_ref", branch=branch)
     return close_notices(refs, root=route["artifact_root"], translator=t)
+
+
+def _say(text):
+    try:
+        sys.stdout.write(text)
+    except (OSError, ValueError):
+        pass
 
 
 def _rank(value):
@@ -669,6 +715,7 @@ def main(argv=None):
             print(_write(lambda text, closed, path, now: _change_block(text, closed, args, path, now), closing=args.command == "close"))
         except OSError as exc:
             raise SystemExit(f"backlog: {exc}; nothing written")
+        _say(_keep_fix(args.fixed))
         return 0
     for name in ("source", "note"):
         file = getattr(args, f"{name}_file")
@@ -689,6 +736,7 @@ def main(argv=None):
         print(add(args))
     except OSError as exc:
         raise SystemExit(f"backlog: {exc}; nothing written")
+    _say(_fixed_before(args))
     return 0
 
 
