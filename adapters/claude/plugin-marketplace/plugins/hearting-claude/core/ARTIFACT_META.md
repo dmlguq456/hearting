@@ -996,7 +996,8 @@ a `cli_path` setting is asked through this computer's `cairn` command, as above.
 Each page it answers for gets one line directly under its received line, with
 times on this computer's clock: arrived and when; not fetched yet, and the
 laptop's Cairn app is on (it asked within ten minutes), or when it last asked,
-or that it has never asked; or that the page is not sent down to the laptop. A
+or, where Cairn does not know that, only that the app has to be on; or that the
+page is not sent down to the laptop. A
 page waiting for an app that has not asked within ten minutes also says so at
 the end of its line for the person. `unknown` adds no line. A version Cairn
 received under another request is asked by that number too, since Cairn may

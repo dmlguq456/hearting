@@ -4679,7 +4679,7 @@ class ReachedTests(ReachedSide, CairnRegisterTests):
                 ('on', {'laptop_seen_at': fresh}, '아직 받지 않음 — 앱이 켜져 있어 곧 받습니다', False),
                 ('off', {'laptop_seen_at': old},
                  f'아직 받지 않음 — 앱이 마지막으로 물은 때는 {clock(old)}입니다. 앱을 켜면 받습니다', True),
-                ('never', {}, '아직 받지 않음 — 노트북의 케언 앱이 아직 받아 간 적이 없습니다', True),
+                ('never', {}, '아직 받지 않음 — 케언 앱을 켜면 받습니다', True),
                 ('not coming', {'status': 'not-coming', 'laptop_seen_at': old}, '노트북으로 내려가지 않는 산출물입니다', False),
                 ('unknown', {'status': 'unknown', 'laptop_seen_at': old}, None, False)):
             with self.subTest(case):

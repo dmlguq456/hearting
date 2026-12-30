@@ -7759,8 +7759,8 @@
    "ko": "노트북의 케언: 아직 받지 않음 — 앱이 켜져 있어 곧 받습니다"
   },
   "show.cairn.reached.waiting_never": {
-   "en": "Cairn on the laptop: not fetched yet — the laptop's Cairn app has never fetched anything",
-   "ko": "노트북의 케언: 아직 받지 않음 — 노트북의 케언 앱이 아직 받아 간 적이 없습니다"
+   "en": "Cairn on the laptop: not fetched yet — it fetches once the Cairn app there is on",
+   "ko": "노트북의 케언: 아직 받지 않음 — 케언 앱을 켜면 받습니다"
   },
   "show.cairn.reached.waiting_since": {
    "en": "Cairn on the laptop: not fetched yet — the app last asked at {when}; it fetches once the app is on",
