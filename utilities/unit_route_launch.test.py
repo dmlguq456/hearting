@@ -937,7 +937,6 @@ class BlockingReviewEndTest(UnitLegBase):
         view = self.terminal()
         self.assertEqual((view["verdict"], view["assessment_verdict"], view["failure_class"]), ("PASS", "FAIL", "pass"))
         self.assertEqual((view["failure_note"], view["blocker_reason"]), ("", "none"))
-        self.assertNotIn("review_verdict_conflict", view)      # the envelope said FAIL: no PASS contradicts its report
         carrier, extra = TERMINAL.carrier_terminal_note(
             self.log(), worktree=self.worktree, artifact_root_metadata=self.route["artifact_root"],
             worker_type="review", artifact_binding=self.binding())
@@ -947,10 +946,12 @@ class BlockingReviewEndTest(UnitLegBase):
         import artifact_producer
         import retained_review_completion
 
-        for harness in ("claude", "codex", "opencode"):
-            with self.subTest(harness=harness), mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"}):
+        # A handoff that said PASS over the report's own FAIL closes as that FAIL does (12-27: its row stayed open).
+        for harness, said in (("claude", {}), ("codex", {}), ("opencode", {}),
+                              ("codex", {"verdict": "PASS", "blocker": "none"})):
+            with self.subTest(harness=harness, **said), mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"}):
                 probe = {**T.registered_headless()["candidates"][0], "harness": harness}
-                route, path = self.unit_route(slug=f"unit-findings-{harness}",
+                route, path = self.unit_route(slug=f"unit-findings-{harness}-{len(said)}",
                                               registered_headless_evidence={"candidates": [probe]})
                 node = route["nodes"][0]
                 attempt = W.attempt_id(route, "unit")
@@ -959,7 +960,7 @@ class BlockingReviewEndTest(UnitLegBase):
                 report.parent.mkdir(parents=True)
                 body = self.REPORT + "\n## Verdict: FAIL\n"
                 report.write_text(body)
-                log = self.log(artifact=report, harness=harness)
+                log = self.log(artifact=report, harness=harness, **said)
                 row = self.leg_row(
                     route, path, harness=harness, artifact_root=route["artifact_root"], log_file=str(log),
                     launch_started="1", launch_outcome="reaped-before-publish",
@@ -976,10 +977,6 @@ class BlockingReviewEndTest(UnitLegBase):
                 with self.assertRaisesRegex(ValueError, "completion-evidence-verdict-not-pass"):
                     R.complete_node(route, node, "unit", other, self.jobs, attempt)
                 other.unlink()
-                self.log(verdict="PASS", blocker="none", artifact=report, harness=harness)
-                with self.assertRaisesRegex(ValueError, "completion-evidence-verdict-not-pass"):
-                    R.complete_node(route, node, "unit", report, self.jobs, attempt)
-                self.log(artifact=report, harness=harness)
 
                 joined = JOIN.settle_finished_attempt(self.jobs, JOIN.exact_attempt_row(self.jobs, attempt))
                 status, meta = W._rows(self.jobs)[attempt]
@@ -1141,11 +1138,13 @@ class BlockingReviewEndTest(UnitLegBase):
                 self.assertEqual((TERMINAL.closed_review_kind(self.report),
                                   TERMINAL._opens_on_negative_verdict(self.report)), (kind, negative))
 
-    def test_the_verdict_conflict_check_still_runs_for_an_end_that_is_not_promoted(self):
+    def test_a_pass_handed_off_over_a_fail_report_reads_as_a_fail_handed_off(self):
         self.write("# Review\n\n## verdict: FAIL\n\n- A: bad\n")
-        view = self.terminal(verdict="PASS", blocker="none")       # a PASS envelope over a FAIL report
-        self.assertEqual(view["review_verdict_conflict"], "artifact-fail-envelope-pass")
-        self.assertNotIn("assessment_verdict", view)
+        said = {"FAIL": self.terminal(), "PASS": self.terminal(verdict="PASS", blocker="none")}
+        noted = said["PASS"].pop("envelope_normalized").split(",")
+        self.assertEqual([word for word in noted if word != "artifact-fail-envelope-pass"],
+                         [word for word in (said["FAIL"].pop("envelope_normalized", "") or "").split(",") if word])
+        self.assertEqual(said["PASS"], said["FAIL"])
 
     def test_every_other_end_keeps_the_reading_it_had(self):
         cases = {

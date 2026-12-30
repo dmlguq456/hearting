@@ -643,7 +643,7 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
                                         "typed-close", detail="dead-invalid-envelope")
         if terminal.get("review_verdict_conflict"):
             return ContinuationDecision(False, "evidence", "evidence-review-verdict-conflict:" +
-                                        str(terminal["review_verdict_conflict"]), "inspect-recovery", detail="dead-invalid-envelope")
+                                        str(terminal["review_verdict_conflict"]), "typed-close", detail="dead-invalid-envelope")
         return ContinuationDecision(True, "pass")
     if action == "terminal-result":
         reason = facts.get("reason", "")
