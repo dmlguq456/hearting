@@ -452,8 +452,11 @@ def _publish_run_states(store, notice_duties):
         ended_at = row.get("ended_at")
         if isinstance(public, dict) and isinstance(public.get("ended_at"), (int, float)):
             ended_at = public["ended_at"]
+        exit_code = row.get("exit_code")
+        if exit_code is None and isinstance(public, dict) and type(public.get("exit_code")) is int:
+            exit_code = public["exit_code"]
         jobs = _run_jobs_for_row(row, run_id)
-        runs[run_id] = {"status": status, "exit_code": row.get("exit_code"),
+        runs[run_id] = {"status": status, "exit_code": exit_code,
                         "ended_at": ended_at, "artifact_root": artifact_root,
                         "parent_attempt_id": row.get("parent_attempt_id"),
                         "jobs": str(jobs) if jobs is not None else ""}

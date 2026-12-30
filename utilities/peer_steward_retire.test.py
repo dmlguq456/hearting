@@ -1931,6 +1931,35 @@ class RetireTest(_TmpRootMixin, unittest.TestCase):
                 self.assertEqual(duty["state"], "cancelled")     # nor does it close by itself later
                 self.assertRegex(duty["observation"]["reason"], "^retire-declined-background-work .*local monitor")
 
+    def test_a_window_that_goes_to_another_server_keeps_who_supervises_whom(self):
+        import session_move
+        message, root = peer_steward.peer_message, peer_steward._watch_root()
+        root.mkdir(parents=True, exist_ok=True)
+        path = message.steward_marker_path("codex", "old-sid")
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        def watch(watch_id, steward, agent):
+            path = peer_steward._watch_paths(watch_id, root).arm
+            path.write_text(json.dumps({
+                "schema_version": 1, "watch_id": watch_id, "target": agent["session_id"], "server": "default", "armed_ts": "then",
+                "agent": agent, "foreground_identity": {"pid": 4242, "start": "800"}, "watcher": {}, "refs": [], "until": ["idle"],
+                "steward": {"harness": "codex", "session_id": steward}}))
+
+        for moves, target_ended in ((True, "session-ended"), (False, "completed-retire")):
+            with self.subTest(moves=moves), mock.patch.object(session_move, "left", return_value=moves):
+                path.write_text(json.dumps({
+                    "schema_version": 2, "harness": "codex", "session_id": "old-sid", "generation": "1" * 32, "seat_key": "ab" * 8, "targets": {
+                        "child": {"harness": "codex", "session_id": "child", "source": "watch", "ts": "2026-12-30T00:00:00Z"}}}))
+                for old in root.glob("w-*"):
+                    old.unlink()
+                watch("w-of-it", "another", {"harness": "codex", "session_id": "old-sid", "name": "old", "pane": "w1:pOld"})
+                watch("w-by-it", "old-sid", {"harness": "codex", "session_id": "child", "name": "child", "pane": "w1:pChild"})
+                rc, line = self.retire(_RetireWorld())
+                self.assertIn("retired=true", line)
+                self.assertEqual(path.exists(), moves)
+                self.assertEqual([json.loads(peer_steward._watch_paths(name, root).receipt.read_text())["reason"]
+                                  for name in ("w-of-it", "w-by-it")], [target_ended, "steward-exited"])
+
     def host_retire(self, world, answer):
         """Retire with a shell seat whose host answers `retire-keys` with `answer`."""
         import session_shell

@@ -1687,6 +1687,23 @@ class RunStatesPublishTest(IsolatedCase):
         again = peer_steward._publish_run_states(self.store, self.duties())
         self.assertFalse(again["published"])
 
+    def test_the_exit_goes_out_with_the_status_it_belongs_to(self):
+        """The observer reads both from the run's own exit record; until the row is settled it holds neither, and its
+        empty exit turned a notice that said `failed`, 7 into `failed`, None (12-30)."""
+        for public_exit, row_exit, said in ((7, None, 7), (7, 3, 3), ("7", None, None), (None, None, None)):
+            with self.subTest(public=public_exit, row=row_exit):
+                artifact_root = self.root / f"artifacts-{public_exit!r}-{row_exit}"
+                public = artifact_root / "resource-runs" / "run-1.json"
+                public.parent.mkdir(parents=True)
+                public.write_text(json.dumps({"schema_version": 1, "run_id": "run-1", "status": "failed", "exit_code": public_exit}))
+                row = {"run_id": "run-1", "artifact_root": str(artifact_root), "exit_code": row_exit}
+                with mock.patch("resource_run_registry.scan", return_value=([row], [])), \
+                     mock.patch.object(peer_steward.peer_obligations, "runner_duty_due", return_value=True), \
+                     patch_split(peer_steward, "_open_run_ids", return_value={"run-1"}):
+                    peer_steward._publish_run_states(self.store, self.duties())
+                got = inbox.read_run_states(inbox.dispatch_inbox_root())["runs"]["run-1"]
+                self.assertEqual((got["status"], got["exit_code"]), ("failed", said))
+
     def test_publish_never_reads_the_route_of_a_run_without_a_notice(self):
         artifact_root = self.root / "artifacts"
         public = artifact_root / "resource-runs" / "run-1.json"

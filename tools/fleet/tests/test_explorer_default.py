@@ -40,3 +40,7 @@ class CoreDefault(unittest.TestCase):
                 self.assertEqual(code, expected["exit"])
                 self.assertEqual(stderr.getvalue(), expected["stderr"])
                 self.assertEqual(stdout.getvalue().encode(), expected["stdout"].encode())
+
+
+if __name__ == "__main__":
+    unittest.main()

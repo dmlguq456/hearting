@@ -471,6 +471,8 @@ def public_run_record(run, *, status=None, observation=None, metrics=None,
         "host": run.get("host") or run.get("compute_host"),
         "output_dir": run.get("output_dir"),
         "status": status or run.get("status"),
+        # With the status it belongs to: the registry row takes both over later, when somebody settles it.
+        "exit_code": run.get("exit_code"),
         "started_at": started_at if started_at is not None else run.get("started_at"),
         "ended_at": ended_at if ended_at is not None else run.get("ended_at"),
         "progress": {"reached": observation.get("reached", progress.get("completed")),
@@ -546,7 +548,7 @@ _ROW_KEYS = ("row_id", "started_at", "ended_at", "clock_scope", "output_dir",
              "eta", "admission", "stagnation", "observed_counters")
 _SKELETON_IDENTITY = ("schema_version", "run_id", "observer_of", "campaign_id", "cycle_id",
                       "route_id", "node", "host", "output_dir", "output_dir_state",
-                      "output_dir_reason", "status", "started_at", "ended_at")
+                      "output_dir_reason", "status", "exit_code", "started_at", "ended_at")
 _SKELETON_STRING_LIMIT = 600
 
 
@@ -1779,6 +1781,60 @@ def _value_text(value):
         return value
 
 
+def _run_headline(run, event_kind, observation, context=None):
+    """What the person in front of the window reads first: which run, and what became of it (12-30, the
+    person, of a notice that began with orders to the agent: 「이거 무슨 알림이야?」). It is not a part of the
+    notice's own text, whose length and parts stay as they were."""
+    t = _ui_translator()
+    name = ((context or {}).get("info") or {}).get("name")
+    route = run.get("route") or run.get("route_file")
+    if not name and isinstance(route, str) and route:
+        import goal_line
+        name = goal_line._asked_for(route)
+    name = " ".join(re.sub("[「」‘’]", "", str(name or run.get("run_id") or "unknown")).split())
+    name = name if len(name) <= 80 else name[:79].rstrip() + "…"
+
+    def number(value):
+        return value if type(value) in (int, float) and math.isfinite(value) else None
+
+    def duration(value):
+        if number(value) is None:
+            return t("resource.unknown_duration")
+        minutes, seconds = divmod(max(0, int(value)), 60)
+        if not minutes:
+            return t("resource.head.seconds", seconds=seconds)
+        return (t("resource.head.hours", hours=minutes // 60, minutes=minutes % 60) if minutes >= 60
+                else t("resource.head.minutes", minutes=minutes))
+
+    said = {"name": name, "duration": duration(observation.get("elapsed_seconds"))}
+    if event_kind == "final":
+        code, status = run.get("exit_code"), run.get("status")
+        if run.get("cancel_requested") is True:     # whatever code it left on its way out
+            return t("resource.head.cancelled", **said)
+        if code == 0 and status != "failed" or code is None and status == "succeeded":
+            return t("resource.head.ok", **said)
+        if type(code) is int:
+            return t("resource.head.failed", code=code, **said)
+        return t("resource.head.ended", **said)
+    summary, details = observation.get("summary") or {}, []
+    latest, best = summary.get("latest"), summary.get("best")
+    if summary.get("metric") and isinstance(latest, dict):
+        shown = {"metric": str(summary["metric"])[:36], "value": _value_text(latest.get("value"))}
+        details.append(t("resource.head.best", best=_value_text(best["value"]), **shown)
+                       if isinstance(best, dict) and number(best.get("value")) is not None
+                       else t("resource.head.metric", **shown))
+    planned, predicted = number(observation.get("planned_seconds")), number(observation.get("predicted_total_seconds"))
+    if planned and predicted and predicted - planned >= 60:
+        details.append(t("resource.head.late", duration=duration(predicted - planned)))
+    elif predicted and not planned:
+        details.append(t("resource.head.total", duration=duration(predicted)))
+    said["details"] = " — " + ", ".join(details) if details else ""
+    stagnation = observation.get("stagnation") or {}
+    if stagnation.get("state") == "stagnant" and number(stagnation.get("seconds_since_anchor")) is not None:
+        return t("resource.head.still", still=duration(stagnation["seconds_since_anchor"]), **said)
+    return t("resource.head.running", **said)
+
+
 def _decision_mark(context, samples):
     """What a notice has told about the catalog's deciding metric: its latest point plus a digest of
     every validation evaluation of that metric, so a first evaluation of an earlier epoch that arrives
@@ -2460,7 +2516,12 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
                 said, record_locator, sources or previous.get("sources", []),
                 _experiment_lines(experiment(), first=first_notice, final=event_kind == "final"),
                 _experiment_optional(experiment(), first=first_notice, final=event_kind == "final"))
+            try:
+                headline = _run_headline({**run, "status": status or run.get("status")}, event_kind, said, experiment())
+            except Exception:  # noqa: BLE001 -- a title never keeps a notice from going
+                headline = None
             outbox.append({"key": event_key, "kind": event_kind,
+                           **({"headline": headline} if headline else {}),
                            "recipients": _notice_targets(run),
                            "texts": notice_texts, "text": notice_texts[0],
                            "quiet": _quiet_event(event_kind, observation, status)})
@@ -2615,6 +2676,7 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
                                     key=f"experiment:{run_id}:{event['key']}:{part_index}:{harness}:{session_id}",
                                     subject=subject,
                                     text=part_text, route_id=run.get("route_id") or "route-free",
+                                    **({"headline": event["headline"]} if part_index == 1 and event.get("headline") else {}),
                                     required_action="read-notice", lineage=lineage,
                                     jobs=(run.get("jobs")
                                           or (run.get("owner_wait") or {}).get("jobs")
