@@ -1200,6 +1200,13 @@ def observe_run_if_due(run_id: str, run: dict, registry: Path, *, now=None,
             # unverifiable disappearance. Keep that out of the experiment view
             # until the existing exact-terminal authority confirms completion.
             candidate_run.pop("ended_at", None)
+        elif run.get("status") in {None, "running"}:
+            # Its own exit record proved this end; the row takes that record over only when
+            # somebody settles it, a few seconds or an hour later. The result is known now.
+            from dispatch_resource_wait import supervisor
+            code = supervisor().runner().read_sentinel(run.get("sentinel"))
+            if code is not None:
+                candidate_run.update(exit_code=code, status="succeeded" if code == 0 else "failed")
         public_status = view.get("liveness")
         if not final and public_status == "exited":
             # Process absence without its exact exit evidence leaves the result
@@ -1212,7 +1219,7 @@ def observe_run_if_due(run_id: str, run: dict, registry: Path, *, now=None,
                        ("completed", "total", "unit", "updated_at", "age_s")
                        if key in row_progress} if isinstance(row_progress, dict) else None),
             final=final,
-            status=((run.get("status") if run.get("status") not in {None, "running"}
+            status=((candidate_run.get("status") if candidate_run.get("status") not in {None, "running"}
                      else view.get("liveness")) if final else public_status),
             poll_interval_seconds=interval_seconds,
             # The process identity was just confirmed live: the observer is watching it.
