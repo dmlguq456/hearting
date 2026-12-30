@@ -4748,7 +4748,11 @@ def _retire_bound_work(jobs, view, rows):
             process = observed_attempt_liveness(status, metadata).process_state
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
             process = "unknown"
-        holds = partial(RetireWorkBlocker, attempt, route, process=process,
+        # Registered, and no runner ever took it up: whatever cannot be read of it, nothing of it runs.
+        unlaunched = (status == "open" and metadata.get("launch_claimed") == "0"
+                      and metadata.get("launch_started") != "1" and not metadata.get("pid"))
+        holds = partial(RetireWorkBlocker, attempt, route,
+                        process="quiescent" if unlaunched and process != "live" else process,
                         told=metadata.get("parent_completion_delivery") in carriers)
         if process == "live":
             yield holds("pending", "registered-process-live")

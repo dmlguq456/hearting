@@ -46,6 +46,9 @@ sys.modules[spec.name] = steward
 spec.loader.exec_module(steward)
 
 
+REAL_QUIESCENCE = processes._attempt_process_quiescence_impl       # before any test stands in for it
+
+
 class RetireBoundWorkTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -224,6 +227,23 @@ class RetireBoundWorkTest(unittest.TestCase):
                         self.identity["pane"], "codex", self.identity["session_id"], jobs=self.jobs, retiring=True)
                 self.assertEqual([(item.reason, item.process) for item in work], [("registered-route-open", "unverifiable")])
                 self.assertEqual([len(part) for part in obligations.without_window(work)], [0, 1] if goes else [1, 0])
+
+    def test_work_registered_and_never_launched_rests(self):
+        for carrier in ("poll-fallback", "codex-native-queue"):
+            with self.subTest(carrier=carrier), patch.object(processes, "_attempt_process_quiescence_impl", REAL_QUIESCENCE):
+                self.jobs.unlink(missing_ok=True)
+                row = self.row("registered", attempt_schema_version="2", dispatch_depth="1", transport="headless",
+                               execution_surface="registered-headless", registered_worker="1", launch_fence="registry-v1",
+                               fallback_hop="same-harness-headless", parent_completion_delivery=carrier)
+                for key in ("pid", "pid_start", "note", "failure_class"):
+                    del row[key]
+                self.assertTrue(dispatch.claim_attempt_row(
+                    self.jobs, row["attempt_id"], "\t".join(self.fields("open", row)), launch=False))
+                with processes.process_table_scan_scope(fresh=True):
+                    work, _state = obligations.bound_work_for_pane(
+                        self.identity["pane"], "codex", self.identity["session_id"], jobs=self.jobs, retiring=True)
+                self.assertEqual([(item.reason, item.process) for item in work], [("registered-route-open", "quiescent")])
+                self.assertEqual([len(part) for part in obligations.without_window(work)], [0, 1])
 
     def test_a_result_nobody_read_stays_only_when_it_is_brought_after_the_window(self):
         for carrier, follows in (("codex-native-queue", True), ("codex-managed-gateway", False)):
