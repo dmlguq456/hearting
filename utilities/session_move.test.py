@@ -249,12 +249,12 @@ if cut != "-":                                     # "_send:2:before": killed as
             os.kill(os.getpid(), signal.SIGKILL if when == "after" else signal.SIGTERM)
         return done
     setattr(session_move, step, killed)
-if world().get("at_unlink"):                       # [a file's name, "fail" or "kill"]: what becomes of removing it
+if world().get("at_unlink"):                       # [the end of a file's path, "fail" or "kill"]: what becomes of removing it
     import pathlib
     unlink = pathlib.Path.unlink
     def cut_off(path, *args, **kwargs):
         name, how = world()["at_unlink"]
-        if path.name == name:
+        if str(path).endswith(name):
             if how == "kill":
                 os.kill(os.getpid(), signal.SIGKILL)
             raise OSError("no removing now")
@@ -1311,7 +1311,7 @@ class SessionMoveTest(unittest.TestCase):
             test.assertEqual(test.move(*command).returncode, 0)
             test.assert_carried()
 
-        self.each(check, [(name, how, first) for name in (self.WATCH + ".json", ANN + ".json")
+        self.each(check, [(name, how, first) for name in ("peer-watches/%s.json" % self.WATCH, "peer-steward/claude/%s.json" % ANN)
                           for how in ("fail", "kill") for first in ("", "b2")])
 
     def test_a_release_there_that_takes_no_relation_is_named(self):
