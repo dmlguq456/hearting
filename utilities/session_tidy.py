@@ -904,7 +904,7 @@ def seat_ledger_read_scope(parse_cache=None):
 
 @contextlib.contextmanager
 def seat_ledger_parse_scope(parse_cache):
-    """Reuse the parse of ledger bytes seen before; every reader still reads the bytes it asks for."""
+    """Reuse the parse of a ledger while its file, or the bytes a reader brings, are the ones parsed before."""
     token = _LEDGER_PARSE_SCOPE.set(parse_cache)
     try:
         yield
@@ -1016,7 +1016,8 @@ class LedgerParseCache:
             after = None
         with self.lock:
             held = self.entries.get(key)
-            if (held is not None and held[0] is parser and held[1] == seen
+            # (a ledger that is there but gave no bytes is a read that failed: the next one reads it again)
+            if (held is not None and held[0] is parser and held[1] == seen and seen is not None
                     and before is not None and before == after):
                 self.generations[key] = before
             else:

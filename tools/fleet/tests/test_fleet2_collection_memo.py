@@ -156,6 +156,18 @@ class Fleet2CollectionMemoTest(unittest.TestCase):
             self.path.unlink()
             self.assertFalse(scan().usable)
 
+    def test_a_ledger_read_that_failed_once_is_read_again(self):
+        cache = session_tidy.LedgerParseCache()
+        answers = [None]
+
+        def reader(path):
+            return answers.pop() if answers else path.read_bytes()
+        look = lambda: [row['sid'] for row in cache.read(self.path, reader, session_tidy._parse_ledger_lines)]  # noqa: E731
+        self.assertEqual([look(), look(), look()], [[], ['first'], ['first']])
+        self.path.write_text(json.dumps({'sid': 'changed'}) + '\n')
+        answers.append(None)
+        self.assertEqual([look(), look()], [[], ['changed']])
+
     def test_passive_ledger_cache_reuses_bytes_and_append_but_returns_isolated_rows(self):
         cache = session_tidy.LedgerParseCache()
         with self._state_root(), mock.patch.object(session_tidy, '_parse_ledger_lines',
