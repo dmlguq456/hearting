@@ -184,8 +184,7 @@ def _prime_route_display_rows(paths, scope):
                 if (answer.harness, answer.session_id) in scope["holders"]:
                     chosen[record.order] = record
         for record in chosen.values():
-            meta = record.completion_metadata()
-            scope["routes"].update(meta[key] for key in ("route_id", "owner_route_id") if meta.get(key))
+            scope["routes"].update(_route_display_row(key, record)[1])
         scope["sources"][key] = (view, chosen)
 
 
@@ -200,14 +199,40 @@ def _route_display_rows(path, scope):
                 for record in view.route_alias_candidates(*scope["routes"]):
                     chosen[record.order] = record
             # Retain exact parent history for the existing extinction classifier.
-            parents = {record.completion_metadata().get("parent_attempt_id")
-                       for record in chosen.values()} - {None, ""}
+            parents = {_route_display_row(key, record)[2] for record in chosen.values()} - {None, ""}
             for parent in parents:
                 for record in view.completion_attempt_records(parent):
                     chosen[record.order] = record
-        scope["rows"][key] = tuple((record.order, record.fields, _registry_record_metadata(record))
-                                    for _, record in sorted(chosen.items()))
+        kept = {order: _route_display_row(key, record) for order, record in sorted(chosen.items())}
+        rows = tuple(held[3] for held in kept.values())
+        with _PARSED_REGISTRY_CACHE_LOCK:
+            sources, _old, last = _ROUTE_DISPLAY_KEPT.pop(key, (None, None, None))
+            if (sources == _registry_parse_sources() and len(last) == len(rows)
+                    and all(old is new for old, new in zip(last, rows))):
+                rows = last  # the same rows are the same object, which is how their readers know it
+            _ROUTE_DISPLAY_KEPT[key] = (_registry_parse_sources(), kept, rows)
+            while len(_ROUTE_DISPLAY_KEPT) > _PARSED_REGISTRY_ROWS_LIMIT:
+                _ROUTE_DISPLAY_KEPT.pop(next(iter(_ROUTE_DISPLAY_KEPT)))
+        scope["rows"][key] = rows
     return scope["rows"][key]
+
+
+# {registry path: (parsers, {order: row}, rows)}: what the last display pass selected there. A row
+# is a function of its text and its place, so only a row that is new or changed is parsed.
+_ROUTE_DISPLAY_KEPT = {}
+
+
+def _route_display_row(key, record):
+    """``(fields, route ids, parent attempt, parsed row)`` of one selected registry record."""
+    sources, kept, _rows = _ROUTE_DISPLAY_KEPT.get(key, (None, {}, ()))
+    held = kept.get(record.order)
+    if held is not None and held[0] == record.fields and sources == _registry_parse_sources():
+        return held
+    meta = record.completion_metadata()
+    routes = tuple(meta[name] for name in ("route_id", "owner_route_id") if meta.get(name))
+    parent = meta.get("parent_attempt_id")
+    row = (record.order, record.fields, _registry_record_metadata(record))
+    return record.fields, routes, parent, row
 
 
 def _pinned_registry_lines(path):

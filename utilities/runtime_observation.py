@@ -118,6 +118,9 @@ class ProjectionCache(OrderedDict):
         self.bytes = 0
 
 
+# The socket-owner looks one display reading shares (``collectors.codex.display_ownership_scope``).
+DISPLAY_OWNERSHIP = ContextVar("display_ownership", default=None)
+
 _PASS_READS = ContextVar("pass_observations", default=None)
 _PASS_READ_BYTES = 768 * 1024
 

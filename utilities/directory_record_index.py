@@ -50,7 +50,7 @@ def _listing(directory, ignored):
         with os.scandir(directory) as entries:
             return {entry.name: entry.inode() for entry in entries
                     if entry.name.endswith(".json") and entry.name not in _CACHE_NAMES
-                    and not entry.name.endswith(ignored)}
+                    and not (ignored and entry.name.endswith(ignored))}
     except FileNotFoundError:
         return {}
 
@@ -59,7 +59,35 @@ def _path(directory, kind):
     return Path(directory) / f".{kind}-index.json"
 
 
+# {index path: (file generation, body)}: one verified body per index file. The file is only ever
+# replaced whole, so its generation names its content; a body is read, never changed.
+_LOADED = {}
+_LOADED_LIMIT = 16
+
+
+def _generation(path):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def _load(path):
+    before, key = _generation(path), os.fspath(path)
+    held = _LOADED.get(key)
+    if held is not None and before is not None and held[0] == before:
+        return held[1]
+    body = _load_file(path)
+    _LOADED.pop(key, None)
+    if body is not None and before is not None and _generation(path) == before:
+        _LOADED[key] = (before, body)
+        while len(_LOADED) > _LOADED_LIMIT:
+            _LOADED.pop(next(iter(_LOADED)), None)
+    return body
+
+
+def _load_file(path):
     try:
         if path.is_symlink():
             return None
@@ -115,13 +143,16 @@ def _read(directory, keys, listing, held, classify, read_json):
     An entry ``held`` lists under the same name and inode keeps its
     classification unread unless ``keys`` select it.
     """
-    unchanged = set() if held is None else {
-        name for name, inode in listing.items() if held["listing"].get(name) == inode}
-    groups = {}
-    for key, members in (held["groups"].items() if unchanged else ()):
-        kept = [name for name in members if name in unchanged]
-        if kept:
-            groups[key] = kept
+    if held is not None and held["listing"] == listing:
+        unchanged, groups = listing.keys(), dict(held["groups"])
+    else:
+        unchanged = set() if held is None else {
+            name for name, inode in listing.items() if held["listing"].get(name) == inode}
+        groups = {}
+        for key, members in (held["groups"].items() if unchanged else ()):
+            kept = [name for name in members if name in unchanged]
+            if kept:
+                groups[key] = kept
     selected = {name for key in keys for name in groups.get(key, [])}
     rows, complete = [], True
     for name in sorted((set(listing) - unchanged) | selected):

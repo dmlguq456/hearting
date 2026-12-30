@@ -103,16 +103,18 @@ _SYNTHETIC_NATIVE_TITLE_RE = re.compile(
 class DaemonIdentityObservation:
     """Short-lived socket-owner snapshots shared by one multi-PID observation."""
 
-    __slots__ = ("initial_scan", "recheck_scan")
+    __slots__ = ("initial_scan", "recheck_scan", "fresh")
 
-    def __init__(self):
-        self.initial_scan = {}
-        self.recheck_scan = {}
+    def __init__(self, *, fresh=False):
+        self.fresh = {"fresh": True} if fresh else {}
+        self.initial_scan = dict(self.fresh)
+        self.recheck_scan = dict(self.fresh)
 
     def invalidate(self):
         """Discard both snapshots after any identity evidence changes."""
-        self.initial_scan.clear()
-        self.recheck_scan.clear()
+        for scan in (self.initial_scan, self.recheck_scan):
+            scan.clear()
+            scan.update(self.fresh)
 
 
 _DAEMON_IDENTITY_SCOPE = contextvars.ContextVar("codex_daemon_identity_scope", default=None)
@@ -128,6 +130,28 @@ def daemon_identity_read_scope():
         yield _DAEMON_IDENTITY_SCOPE.get()
     finally:
         _DAEMON_IDENTITY_SCOPE.reset(token)
+
+
+@contextlib.contextmanager
+def display_ownership_scope():
+    """Let the fresh checks of one display reading share one first look and one later look.
+
+    A display's reading of which thread each pane shows asks for fresh ownership several times per
+    pane. Set only around that reading: a check that permits input always walks for itself. The
+    variable lives beside the shared readers because this module is loaded under two package names
+    (``fleet`` and ``tools.fleet``), and the pane reader asks the other one.
+    """
+    from runtime_observation import DISPLAY_OWNERSHIP
+    token = DISPLAY_OWNERSHIP.set(DaemonIdentityObservation(fresh=True))
+    try:
+        yield
+    finally:
+        DISPLAY_OWNERSHIP.reset(token)
+
+
+def _display_ownership():
+    from runtime_observation import DISPLAY_OWNERSHIP
+    return DISPLAY_OWNERSHIP.get()
 
 
 @dataclass
@@ -2034,8 +2058,10 @@ def _daemon_threads_for_process(pid, environ=None, observation=None, *, fresh=Fa
         origins = _daemon_thread_origins(env, fresh=True) if fresh else _daemon_thread_origins(env)
     if origins is None:
         return None
-    if not fresh and isinstance(observation, DaemonIdentityObservation):
-        scan, recheck = observation.initial_scan, observation.recheck_scan
+    shared = (_display_ownership() if fresh else
+              observation if isinstance(observation, DaemonIdentityObservation) else None)
+    if shared is not None:
+        scan, recheck = shared.initial_scan, shared.recheck_scan
     else:
         scan, recheck = {"fresh": fresh}, {"fresh": fresh}
     listeners = {}
@@ -2048,8 +2074,8 @@ def _daemon_threads_for_process(pid, environ=None, observation=None, *, fresh=Fa
             observed = _tcp_listener_snapshot(port, scan)
             if observed is None:
                 _invalidate_origins(origins)
-                if isinstance(observation, DaemonIdentityObservation):
-                    observation.invalidate()
+                if shared is not None:
+                    shared.invalidate()
                 return None
             listeners[port] = observed
         inodes, owners = observed
@@ -2062,8 +2088,8 @@ def _daemon_threads_for_process(pid, environ=None, observation=None, *, fresh=Fa
                    for port, observed in listeners.items())
             or procscan.read_proc_start(pid) != start):
         _invalidate_origins(origins)
-        if isinstance(observation, DaemonIdentityObservation):
-            observation.invalidate()
+        if shared is not None:
+            shared.invalidate()
         return None
     return candidates
 
@@ -2083,10 +2109,13 @@ def process_for_thread(thread_id, environ=None, *, expected_service=None, fresh=
     port, source = row
     if not source or source == "subagent":
         return None
-    scan = {"fresh": True} if fresh else None
+    shared = _display_ownership() if fresh else None
+    scan = shared.initial_scan if shared is not None else {"fresh": True} if fresh else None
     observed = _tcp_listener_snapshot(port, scan) if port else (frozenset(), frozenset())
     if observed is None:
         _invalidate_origins(origins)
+        if shared is not None:
+            shared.invalidate()
         return None
     inodes, owners = observed
     if not inodes and not fresh:
@@ -2102,11 +2131,13 @@ def process_for_thread(thread_id, environ=None, *, expected_service=None, fresh=
     start = _live_tui_start(pid)
     if not start:
         return None
-    recheck = {"fresh": True} if fresh else None
+    recheck = shared.recheck_scan if shared is not None else {"fresh": True} if fresh else None
     if (not _daemon_endpoint_current(origins)
             or not _listener_unchanged(port, observed, recheck)
             or procscan.read_proc_start(pid) != start):
         _invalidate_origins(origins)
+        if shared is not None:
+            shared.invalidate()
         return None
     return pid, start
 
@@ -2387,8 +2418,9 @@ def prepare_tick(sessions, *, wait_timeout=0.0):
     pane_ids = {}
     if direct_tuis:
         from . import herdr, procscan
-        pane_ids = herdr.codex_pane_sessions(
-            direct_tuis, force_current=True, wait_timeout=wait_timeout)
+        with display_ownership_scope():
+            pane_ids = herdr.codex_pane_sessions(
+                direct_tuis, force_current=True, wait_timeout=wait_timeout)
         current_ids = dict(pane_ids)
         unresolved = [s for s in direct_tuis if s.pid not in current_ids and s.pid not in paths]
         if unresolved:
