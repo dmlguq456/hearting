@@ -4665,10 +4665,12 @@ def supervision_of(steward, others):
         if (agent.get("harness"), agent.get("session_id")) in others and paths.arm.exists():
             settle_steward_exited_watch(reference["watch_id"])
             deadline = time.monotonic() + _RETIRE_SECONDS
-            while not paths.receipt.exists():  # a live observer writes it
-                if time.monotonic() >= deadline:
-                    raise OSError("watch-not-settled")
-                time.sleep(0.1)
+            while time.monotonic() < deadline:
+                if paths.receipt.exists():
+                    break
+                time.sleep(0.1)  # a live observer writes it
+            else:
+                raise OSError("watch-not-settled")
     here = {"watcher": {}, "steward_seat": None, "server": "default", "steward_server": "default"}  # each is this server's own
     watches = [[{**arm, **here, "steward": {**arm["steward"], "session_id": steward[1]}}, receipt]
                for target, holder, _watch_id, arm, receipt in _cut_watches(*steward)

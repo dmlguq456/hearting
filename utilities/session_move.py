@@ -663,6 +663,17 @@ def _carry_roles(steward, host, there):
     return why
 
 
+def _announce(host, windows, own, server, t):
+    """The next thing each of them is told there says, once, that it came: the last its conversation knows is that it
+    was to go. It opens no turn, and nobody waits for it: an older release there leaves it out."""
+    came = []
+    for window in windows:
+        when = window.gone.rsplit(".", 1)[1]
+        came.append([*window.who, when, t("session_move.came", own=own, server=server,
+                                          time=time.strftime("%m-%d %H:%M", time.localtime(int(when))))])
+    peer_servers.ask(host, {"schema": 1, "op": "came", "address": own, "came": came}, CARRY_SECONDS)
+
+
 # --- the steps -------------------------------------------------------------
 
 def _hold(host, windows, own, now):
@@ -1157,6 +1168,8 @@ def _move(targets, server, dry_run, say, t):
     started = [window.sid for window in windows if answered and there["open " + window.sid]]
     arrived = {window.who for window in windows if window.there and not window.onward}
     uncarried = _carry_roles(steward, host, arrived | beside) if arrived else ""
+    if arrived:
+        _announce(host, [window for window in windows if window.who in arrived], own, server, t)
     return _tell_and_open(steward, host, windows, todo, arrived | beside, started, uncarried, copied, why, own, server, say, t)
 
 

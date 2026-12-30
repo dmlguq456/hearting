@@ -135,7 +135,7 @@ if argv[2] == "__arrive":
     if world.get("old"):
         sys.exit("peer-steward: error: argument cmd: invalid choice: '__arrive'")
     asked = json.load(sys.stdin)
-    if asked["op"] == "supervise":                 # the real command takes it over, in the state of this home
+    if asked["op"] in ("supervise", "came"):       # the real command takes it over, in the state of this home
         if world.get("before_supervision"):        # (a release that does not know the word)
             print("hearting-peer-answer: " + json.dumps({"prompted": "false", "reason": "arrival-refused:ValueError"})); sys.exit()
         import subprocess
@@ -1288,6 +1288,26 @@ class SessionMoveTest(unittest.TestCase):
         self.world(self.there, before_supervision=False)
         self.assertEqual(self.move("74", "b2").returncode, 0)
         self.assert_carried()
+
+    def test_the_next_thing_a_moved_window_is_told_says_once_that_it_came(self):
+        tell = ("import sys; sys.path.insert(0, %r)\nimport session_tidy\nsaid = []\n"
+                "session_tidy.run_hook(sys.argv[1], 'prompt', sys.argv[2], cwd=sys.argv[3], prompt_text='next', emit=said.append)\n"
+                "print('\\n'.join(said))" % str(HERE))
+
+        def next_words(harness, sid):
+            return subprocess.run([sys.executable, "-c", tell, harness, sid, str(self.work)], capture_output=True, text=True, timeout=60,
+                                  env={"HOME": str(self.there), "PATH": "/usr/bin:/bin", "HEARTING_TEST_ISOLATED": "1", "LANG": "C.UTF-8"}).stdout
+
+        self.assertEqual(self.move("74", "a1", lang="ko").returncode, 0)
+        self.assertEqual(self.move("74", "a1", lang="ko").returncode, 0)       # typed once more
+        for harness, sid in (("claude", ANN), ("codex", COD)):
+            with self.subTest(harness):
+                self.assertRegex(next_words(harness, sid), r"^이 창은 \d\d-\d\d \d\d:\d\d에 node-b 서버에서 node-c 서버로 옮겨 왔고, "
+                                 r"옮기기는 끝났습니다\. 앞 서버의 임시 파일과 뒤에서 돌던 프로세스는 여기 없습니다\.\n$")
+                self.assertEqual(next_words(harness, sid), "\n")
+        self.assertEqual(self.move("74", "a1").returncode, 0)                  # and later, after it was said
+        self.assertEqual(next_words("claude", ANN), "\n")
+        self.assertFalse((self.there / "letters").exists())                    # no turn was opened for it
 
     def test_a_steward_closes_before_the_windows_it_watches(self):
         self.supervise(steward=BEN, targets=(ANN, COD), watched=None)

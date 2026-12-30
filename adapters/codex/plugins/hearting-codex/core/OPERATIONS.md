@@ -4282,6 +4282,8 @@ windows open, and none of it stays here. The other server needs a release that t
 them they stay here, the last lines say so, and the same command brings them. Supervision whose other window
 stays (an OpenCode window too) is kept here and named, in the preview and at the end: requests and reports go
 between the servers, a watch does not, and it goes on once both windows are on one server again.
+The next thing a moved window is told carries one line, once, that it came, from where and when: its
+conversation ends with the move still to come. No turn is opened for it.
 The new server watches the runs its windows are told about (`resource-observers`).
 Folder trust and logins stay the person's; no login or key is copied. The renamed file here is kept.
 

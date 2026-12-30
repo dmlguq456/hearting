@@ -7466,6 +7466,10 @@
    "en": "Not moved to {server} ({why}). The conversations are on this server and their windows are open here. Run the same command to try again.",
    "ko": "{server} 서버로 옮기지 못했습니다({why}). 대화는 이 서버에 있고 창도 이쪽에서 엽니다. 다시 하려면 같은 명령을 치세요."
   },
+  "session_move.came": {
+   "en": "This window came from {own} to {server} at {time}; that move is over. The other server's temporary files and the processes that ran behind the window there are not here.",
+   "ko": "이 창은 {time}에 {own} 서버에서 {server} 서버로 옮겨 왔고, 옮기기는 끝났습니다. 앞 서버의 임시 파일과 뒤에서 돌던 프로세스는 여기 없습니다."
+  },
   "session_move.done": {
    "en": "Copied in {seconds} s → closed here → {count} window(s) open on {server} ({time}).",
    "ko": "복사 {seconds}초 → 이쪽 창 닫음 → {server}에서 창 {count}개가 열렸습니다({time})."
