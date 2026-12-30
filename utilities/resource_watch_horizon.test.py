@@ -70,6 +70,49 @@ class ResourceWatchHorizonTest(FIX.WorkflowFixture):
         self.assertEqual((code, calls, out["timeout"]), (0, 5, False))
         self.assertGreater(elapsed, 3 * 86400)
 
+    def test_a_watch_looks_less_often_the_longer_it_lasts(self):
+        _route, path = self.two_stage_route()
+        now, looks, ends = [0.0], [], 7200
+
+        def poll(*_):
+            looks.append(now[0])
+            return [{"node": "run", "action": "settled"} if now[0] >= ends else
+                    {"node": "run", "action": "wait", "evidence": {"liveness": "working"}}]
+
+        args = SimpleNamespace(route=path, jobs=None, max=86400, interval=1, ready_fd=None)
+        with mock.patch.object(SUP, "poll_once", side_effect=poll), \
+                mock.patch.object(SUP, "read_armed", return_value={"run": {"predecessor_kind": "resource"}}), \
+                mock.patch.object(SUP, "resume_recovered_resource_owner", return_value=[]), \
+                mock.patch.object(SUP.time, "monotonic", side_effect=lambda: now[0]), \
+                mock.patch.object(SUP.time, "sleep", side_effect=lambda s: now.__setitem__(0, now[0] + s)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(SUP.cmd_watch(args), 0)
+        self.assertEqual([at for at in looks if at < 60], list(range(60)))  # a short run is told as soon as ever
+        self.assertLess(len(looks), 700)
+        self.assertLessEqual(looks[-1], ends + 15)
+
+    def test_a_parked_owner_looks_less_often_and_takes_a_correction_within_a_second(self):
+        import dispatch_resource_wait as WAIT
+        route, _, _, _, _, ledger, armed, row = self.living(ordinary=True)
+        now, looks, asked = [0.0], [], 5000.0
+        control = SimpleNamespace(thread_id="native", pending=lambda: now[0] >= asked)
+
+        def observe(*_args, **_kwargs):
+            looks.append(now[0])
+            return WAIT.PARKED_CORRECTION if control.pending() else WAIT.WAITING
+
+        with mock.patch.object(WAIT, "context", return_value=(SUP, route, ledger, [(armed, row)])), \
+                mock.patch.object(WAIT, "pending_prompt", return_value=None), \
+                mock.patch.object(WAIT.JOIN, "read_supervisor_phase_state", return_value=None), \
+                mock.patch.object(WAIT, "_write"), mock.patch.object(WAIT, "observe_once", side_effect=observe), \
+                mock.patch.object(SUP, "reattach_resource_watch"):
+            said = WAIT.wait(SimpleNamespace(parent_attempt_id="att-parent"), self.base / "phase.json", control, [],
+                             emit=lambda _: None, clock=lambda: now[0],
+                             sleep=lambda s: now.__setitem__(0, now[0] + s))
+        self.assertEqual(said, WAIT.PARKED_CORRECTION)
+        self.assertLess(len(looks), 600)
+        self.assertLessEqual(looks[-1], asked + 1)
+
     def test_dead_reused_unknown_and_unreaped_resources_keep_bounded_observation(self):
         for live in ("exited", "stale", "unknown", "reaping"):
             with self.subTest(liveness=live):
