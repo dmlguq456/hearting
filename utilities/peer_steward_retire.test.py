@@ -9566,17 +9566,24 @@ class SessionNoticePriorityTest(_TmpRootMixin, unittest.TestCase):
 
     def test_wakes_do_not_retry_a_notice_nobody_here_can_take(self):
         away = self._notice_for("gone-Z", "nobody")
-        with self.transport("terminal-A"), self._notice_loop() as (wake, rounds):
-            deadline = time.monotonic() + 20
-            while not rounds and time.monotonic() < deadline:
-                time.sleep(0.01)
-            until = rounds[0][0] + 0.9   # before the next round for everything is due
-            while time.monotonic() < until:
-                wake()
-                time.sleep(0.05)
-            told = [round_ for round_ in rounds if round_[0] < until]
-        self.assertEqual([tried for _at, _why, tried in told], [{away}, set()],
-                         "one look for somebody here, and none again until its rest is over")
+        for rest, looks in ((10 ** 6, 1), (0, None)):   # its rest is not over yet, or already is
+            with self.subTest(rest=rest), self.transport("terminal-A"), \
+                 mock.patch.object(peer_steward, "RUNNER_NOTICE_REST", rest), \
+                 self._notice_loop() as (wake, rounds):
+                deadline = time.monotonic() + 20
+                while not rounds and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                until = rounds[0][0] + 0.9   # before the next round for everything is due
+                while time.monotonic() < until:
+                    wake()
+                    time.sleep(0.05)
+                first, *others = [tried for at, _why, tried in rounds if at < until]
+                self.assertEqual(first, {away})
+                self.assertEqual({frozenset(tried) for tried in others}, {frozenset()})
+                if looks:
+                    self.assertEqual(len(others), looks)
+                else:
+                    self.assertGreater(len(others), 1)
 
     def test_a_notice_goes_soon_after_its_seat_went_on_to_a_session_that_runs_here(self):
         import dispatch_recipient_inbox as inbox
@@ -9594,12 +9601,98 @@ class SessionNoticePriorityTest(_TmpRootMixin, unittest.TestCase):
             self.assertEqual(native.call_count, 1)
             self.assertLess(time.monotonic() - moved, 2.0)
 
+    def _month_old(self, duty_id, **changes):
+        duty = self.store.get(duty_id)
+        duty.update(accepted_at=duty["accepted_at"] - 31 * 86400, **changes)
+        self.store._write_record(self.store._record_path(duty_id), duty)
+
+    def test_a_month_old_notice_goes_to_a_session_that_is_open_again(self):
+        import peer_steward_native
+        duty_id = self._notice_for("terminal-A", "opened-again")
+        self._month_old(duty_id)
+        # The record of its earlier end is still there, with the same session id.
+        with self.transport("terminal-A") as native, \
+             mock.patch.object(peer_steward_native, "native_lifetime", return_value="ended"):
+            peer_steward._notice_round(self.store, {"runner_incarnation": "fixture"})
+        self.assertEqual(native.call_count, 1)
+        self.assertNotEqual(self.store.get(duty_id)["state"], "complete")
+
+    def test_new_notices_do_not_put_off_the_look_at_everything(self):
+        self._notice_for("gone-Z", "waiting")
+        with self.transport("terminal-A"), self._notice_loop() as (_wake, rounds):
+            until = time.monotonic() + 3.5
+            while time.monotonic() < until:
+                self._notice_for("gone-%.3f" % time.monotonic(), "one-of-many")
+                time.sleep(0.4)
+            everything = [at for at, why, _tried in rounds if why == "every"]
+        self.assertGreaterEqual(len(everything), 3, rounds)
+
+    def test_a_wake_takes_a_notice_whose_recipient_could_not_be_read_before(self):
+        import dispatch_seat_handover as handover
+        duty_id = self._notice_for("terminal-A", "unread-lineage")
+        selection = {"state_root": str(self.tmp_root.resolve()), "runner_incarnation": "fixture",
+                     "last_group": None}
+        with self.transport("terminal-A") as native:
+            with mock.patch.object(handover, "record_recipient_binding", return_value=None):
+                tried, _open = peer_steward._notice_round(self.store, selection)
+            native.assert_not_called()
+            peer_steward._notice_round(self.store, selection, tried)
+            self.assertEqual((tried, native.call_count), ({duty_id}, 1))
+
+    def test_one_transfer_of_several_notices_is_offered_once_a_round(self):
+        duties = [self.notice("run-notice", "together-%d" % number)[1] for number in range(4)]
+        with self.transport("terminal-A") as native:
+            native.host.status = {**native.host.status, "state": "working"}
+            peer_steward._resume_session_notice_obligations(duties, self.store)
+            self.assertEqual(len({self.store.get(duty["id"])["observation"]["transfer_ref"]
+                                  for duty in duties}), 1)
+            with mock.patch.object(peer_steward, "_offer_to_window",
+                                   return_value=("not-idle-empty", "busy")) as offer:
+                peer_steward._notice_round(self.store, {"runner_incarnation": "fixture"})
+        self.assertEqual(offer.call_count, 1)
+
+    def test_no_other_transfer_begins_once_the_runner_ends_during_one(self):
+        for how in ("killed", "replaced"):
+            with self.subTest(runner=how), self.transport("terminal-A") as native:
+                native.host.status = {**native.host.status, "state": "working"}
+                for number in range(3):   # each one prepared by itself: three transfers to one window
+                    _record, duty = self.notice("run-notice", "%s-%d" % (how, number))
+                    peer_steward._resume_session_notice_obligations([duty], self.store)
+                (self.store.root / peer_steward.peer_obligations.RUNNER_LOCK_NAME).touch()
+                offering, let_go, offers = threading.Event(), threading.Event(), []
+
+                def offer(ref, *_args):
+                    offers.append(ref)
+                    offering.set()
+                    let_go.wait(20)
+                    return "not-idle-empty", "busy"
+
+                helpers = peer_steward._RunnerHelpers(SimpleNamespace(state_root=self.tmp_root, lock_fd=-1))
+                with mock.patch.object(peer_steward, "_offer_to_window", side_effect=offer):
+                    helpers.start("")
+                    self.assertTrue(offering.wait(20))
+                    process, wake_fd = helpers._notices
+                    if how == "killed":
+                        os.close(wake_fd)   # all that is left of a runner that died
+                        helpers._notices = None
+                        let_go.set()
+                        process.wait()
+                    else:
+                        stopping = threading.Thread(target=helpers.stop)
+                        stopping.start()
+                        time.sleep(0.2)
+                        self.assertTrue(stopping.is_alive(), "the one being offered is finished first")
+                        let_go.set()
+                        stopping.join(20)
+                self.assertEqual(len(offers), 1)
+                self.assertFalse(self.alive())
+
     def test_a_round_goes_no_further_once_the_runner_is_gone(self):
         self._notice_for("gone-Y", "first")
         self._notice_for("gone-Z", "second")
-        gone = iter((False, True))
+        gone = iter((False, False, False, True))   # two notices read, one group tried
         selection = {"state_root": str(self.tmp_root.resolve()), "runner_incarnation": "fixture",
-                     "last_group": None, "ended": lambda: next(gone)}
+                     "last_group": None, "runner_gone": lambda: next(gone)}
         with self.transport("terminal-A"), \
              mock.patch.object(peer_steward, "_send_notice_group", return_value=False) as send:
             peer_steward._notice_round(self.store, selection)
@@ -9612,10 +9705,7 @@ class SessionNoticePriorityTest(_TmpRootMixin, unittest.TestCase):
                            ("received", ("unknown", "received-notice-history-unbound"))):   # the receipt's own path
             with self.subTest(transfer=state):
                 duty_id = self._notice_for("gone-" + state, "month-old-" + state)
-                duty = self.store.get(duty_id)
-                duty.update(accepted_at=duty["accepted_at"] - 31 * 86400,
-                            observation={"transfer_ref": "a" * 32, "phase": "waiting"})
-                self.store._write_record(self.store._record_path(duty_id), duty)
+                self._month_old(duty_id, observation={"transfer_ref": "a" * 32, "phase": "waiting"})
                 with self.transport("terminal-A"), \
                      mock.patch.object(peer_steward.peer_message, "_read_pending", return_value={"state": state}), \
                      mock.patch.object(peer_steward_native, "native_lifetime", return_value="ended"):
@@ -9638,9 +9728,7 @@ class SessionNoticePriorityTest(_TmpRootMixin, unittest.TestCase):
     def test_a_session_not_proven_ended_is_not_asked_about_again_every_round(self):
         import peer_steward_native
         duty_id = self._notice_for("gone-Z", "month-old")
-        duty = self.store.get(duty_id)
-        duty["accepted_at"] -= 31 * 86400
-        self.store._write_record(self.store._record_path(duty_id), duty)
+        self._month_old(duty_id)
         selection = {"state_root": str(self.tmp_root.resolve()), "runner_incarnation": "fixture",
                      "last_group": None}
         with self.transport("terminal-A"), \

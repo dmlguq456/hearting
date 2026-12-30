@@ -8801,6 +8801,7 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
     looks = {}   # duty id -> what a look for an answer already typed into its window found (`again`, `waiting`)
     read_context = read_context or PeerReadContext(registry_append_only=True)
     not_ended = {} if selection is None else selection.setdefault("not_ended", {})
+    runner_gone = (selection or {}).get("runner_gone", bool)
 
     @functools.lru_cache(None)
     def left_behind(harness, sid):
@@ -8813,6 +8814,8 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
 
     with read_context.pinned_lineage():
         for duty in duties:
+            if runner_gone():
+                return   # what is owed from here on is the next runner's
             intent = duty.get("intent") or {}
             identity = intent.get("identity") or {}
             source = peer_obligations._notice_duty_source(duty, root)
@@ -9016,26 +9019,32 @@ def _resume_session_notice_pass(duties, store, *, read_context=None,
     if selection is not None:
         selection["parked_turn"] = bool(parked_keys) and not parked_turn
     for group_key, cursor_name in order[:NOTICE_SWEEP_LIMIT]:
+        if runner_gone():
+            return
         if selection is not None:
-            if selection.get("ended", bool)():
-                return   # the runner is gone; what this group is owed is the next runner's
             selection[cursor_name] = group_key
             selection["last_group"] = group_key
         # Held until it sends, so a try that fails outright also yields its place.
         held[group_key] = _members(group_key)
-        if _send_notice_group(store, root, jobs, group_key, groups[group_key], read_context, looks):
+        if _send_notice_group(store, root, jobs, group_key, groups[group_key], read_context, looks,
+                              runner_gone=runner_gone):
             held.pop(group_key, None)
             return
 
 
 def _left_behind(harness, sid, read_context):
-    """Whether this session is proven ended with no successor to take its notices on."""
+    """Whether this session is proven ended with no successor to take its notices on.
+
+    The record of an end can outlive it: a session opened again keeps its id. Whether a window
+    or a process holds the session now is therefore read last, right before the notice closes."""
     from dispatch_seat_handover import seat_way
+    from peer_address import presence
     from peer_steward_native import native_lifetime
     try:
         return (_pass_lifetime(harness, sid, read_context) == "ended"
                 and len(seat_way(sid, harness) or ()) == 1
-                and native_lifetime(harness, sid) == "ended")
+                and native_lifetime(harness, sid) == "ended"
+                and presence(harness, sid) == "absent")
     except Exception:  # noqa: BLE001 - what cannot be read proves no end
         return False
 
@@ -9055,8 +9064,10 @@ def _close_left_behind(store, duty, record, sid):
     return True
 
 
-def _send_notice_group(store, root, jobs, group_key, group, read_context, looks):
-    """Try one recipient's group; True once a transfer was prepared or handed to its courier."""
+def _send_notice_group(store, root, jobs, group_key, group, read_context, looks, *, runner_gone=bool):
+    """Try one recipient's group; True once a transfer was prepared or handed to its courier.
+
+    ``runner_gone`` is asked before each transfer: none is begun once the runner has ended."""
     import dispatch_pending_delivery as pending
     from dispatch_notice_state import keep_claim
     from dispatch_seat_handover import record_recipient_binding
@@ -9150,7 +9161,7 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context, looks)
     attachment, attachment_reason = _current_shell_binding(harness, recipient_sid)
     away = (attachment is None and attachment_reason != "target-identity-changed" and peer_address.presence(
         harness, recipient_sid, sessions=_pass_native_sessions(read_context)) != "present")
-    pending_transfers = []
+    pending_transfers = {}   # one transfer may carry several notices of this batch
     retargeted = {}
     unread = set()
     folded = []
@@ -9187,7 +9198,7 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context, looks)
                 target = message.get("to") or {}
                 if ((target.get("harness"), target.get("session_id")) == (harness, recipient_sid)
                         and peer_obligations._current_session_notice_bindings(message)):
-                    pending_transfers.append(message)
+                    pending_transfers[ref] = message
                 else:
                     # An exact unsent transfer for an earlier holder stays
                     # immutable. Its original identity can recover at today's
@@ -9230,13 +9241,17 @@ def _send_notice_group(store, root, jobs, group_key, group, read_context, looks)
         if pending_transfers:
             # Its message duty stays the runner's. This process offers its own transfer again
             # as well, or one a busy window turned away would wait for the runner.
-            for message in pending_transfers:
+            for message in pending_transfers.values():
+                if runner_gone():
+                    return
                 _schedule_message_obligation(message, target)
                 if harness == "codex":
                     _offer_to_codex(message["ref"], recipient_sid, attachment, message.get("original_target"),
                                     sessions=_pass_native_sessions(read_context))
                 else:
                     _offer_to_window(message["ref"], message, harness, recipient_sid, attachment)
+            return
+        if runner_gone():
             return
         producer_records = []
         refs = []
@@ -9915,8 +9930,9 @@ def _notice_round(store, selection, tried=None):
     """Try the open notices once; the ids it tried, and the notices still open after it.
 
     ``tried`` names the ones tried before, for a round that a wake or a new notice asks for: of
-    those it takes only the ones whose recipient runs on this server now, as the others cannot
-    go. With no readable table of the live sessions it takes them all."""
+    those it leaves out the ones whose recipient does not run on this server now, as they cannot
+    go. One whose recipient could not be read yet is taken again, and with no readable table of
+    the live sessions all are. ``selection`` learns when nobody here is owed any of them."""
     from peer_read_context import PeerReadContext
 
     read_context = PeerReadContext(registry_append_only=True)
@@ -9926,14 +9942,19 @@ def _notice_round(store, selection, tried=None):
         if sessions is not None and not getattr(sessions, "unread", ()):
             running = {(row.get("harness"), row.get("sid")) for row in sessions}
             recipients = selection.get("recipients") or {}
-            duties = [duty for duty in duties
-                      if duty["id"] not in tried or recipients.get(duty["id"]) in running]
+            here = {duty["id"] for duty in duties
+                    if duty["id"] not in tried or recipients.get(duty["id"]) in running}
+            selection["nobody_here"] = not here
+            duties = [duty for duty in duties if duty["id"] in here or duty["id"] not in recipients]
     trying = {duty["id"] for duty in duties}
     if duties:
         _reconcile_obligations(
             store, duties, read_context=read_context,
             notice_selection=selection, runner_incarnation=selection["runner_incarnation"])
         still_open = store.list(kinds=_NOTICE_KINDS, fast_active_only=True)
+    if recipients := selection.get("recipients"):
+        selection["recipients"] = {duty["id"]: recipients[duty["id"]] for duty in still_open
+                                   if duty["id"] in recipients}
     return trying, still_open
 
 
@@ -9955,17 +9976,17 @@ def _runner_notice_loop(state_root, wake_fd):
     pipe = select.poll()
     pipe.register(wake_fd, select.POLLIN)
 
-    def ended():
+    def runner_gone():
         return any(event & ~select.POLLIN for _fd, event in pipe.poll(0))
 
     selection = {"state_root": str(root), "runner_incarnation": "notices", "last_group": None,
-                 "ended": ended}
+                 "runner_gone": runner_gone}
     generation, seats, tried, signature = None, None, set(), None
     delay, due, woken, rest = 1.0, 0.0, False, 0.0
     # Opened, not locked: it only tells whether the runner's lock file is still the state root's.
     lock_fd = os.open(store.root / peer_obligations.RUNNER_LOCK_NAME, os.O_RDONLY | os.O_CLOEXEC)
     try:
-        while not ended() and _runner_lock_current(store, lock_fd):
+        while not runner_gone() and _runner_lock_current(store, lock_fd):
             # Read before the listing: a notice accepted after it is new.
             looked, held = _active_index_generation(store), inbox.read_edge_generation(root)
             changed, generation = looked != generation, looked
@@ -9975,17 +9996,21 @@ def _runner_notice_loop(state_root, wake_fd):
                 if every or woken and time.monotonic() >= rest or (changed and any(
                         duty["id"] not in tried
                         for duty in store.list(kinds=_NOTICE_KINDS, fast_active_only=True))):
-                    woken = False
+                    woken, began = False, time.process_time()
                     if every:
                         due = time.monotonic() + delay
                     trying, duties = _notice_round(store, selection, None if every else tried)
                     tried = trying if every else tried | trying
-                    if not trying:
-                        rest = time.monotonic() + RUNNER_NOTICE_REST_S
-                    now = _runner_duty_signature(duties)
-                    if every or now != signature:
-                        delay = min(15.0, delay * 1.7) if now == signature else 1.0
-                        signature, due = now, time.monotonic() + delay
+                    if selection.pop("nobody_here", False):
+                        rest = time.monotonic() + RUNNER_NOTICE_REST * (time.process_time() - began)
+                    now, at = _runner_duty_signature(duties), time.monotonic()
+                    if now != signature:
+                        # Sooner, never later: a stream of new notices does not hold back the rest.
+                        signature, delay = now, 1.0
+                        due = at + delay if every else min(due, at + delay)
+                    elif every:
+                        delay = min(15.0, delay * 1.7)
+                        due = at + delay
             except Exception:  # noqa: BLE001 - the next look reads everything again
                 pass
             if pipe.poll(RUNNER_NOTICE_LOOK_S * 1000):
@@ -10037,9 +10062,10 @@ RUNNER_REST_LIMIT_S = 30.0
 RUNNER_WATCH_REST_LIMIT_S = 5.0
 # How often the notice process looks for a new notice: one stat of a local folder.
 RUNNER_NOTICE_LOOK_S = 0.25
-# How long it leaves the next wake after one that found nobody here to take what is open: each
-# reads the live sessions (30 ms), and wakes come every second or two (12-30).
-RUNNER_NOTICE_REST_S = 2.0
+# After a wake that found nobody here to take what is open, the next one waits this many times the
+# CPU that look took. Wakes come every second or two (12-30), and each look reads the live
+# sessions (30 ms): this way they never take more than 2% of a core.
+RUNNER_NOTICE_REST = 50
 
 
 def _completion_since(duty, since, read_context):
