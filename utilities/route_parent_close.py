@@ -11,6 +11,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import subprocess
 import sys
@@ -2179,6 +2180,25 @@ def latest_attempt(route, *, jobs=None):
         return None
 
 
+def _with_running_left(value, outcome):
+    """``still_running``: each detached run this close kept that still goes, with the command that ends it."""
+    from parent_next_directive import entrypoint
+    if value.get("summary") == "owner-pin-handoff":
+        return outcome  # its successor goes on with them
+    going = {(r["kind"], r["run_id"]) for r in outcome.get("resources") or ()
+             if r.get("preserved") and r.get("state") in {"working", "running"}}
+    left = []
+    for resource in value.get("resources") or ():
+        kind, run_id = resource["kind"], resource["run_id"]
+        if (kind, run_id) not in going:
+            continue
+        name, argv = (("compute-hosts.py", ["stop", run_id]) if kind == "compute" else
+                      ("resource-runner.py", ["--registry", str(resource["registry"]), "stop", "--run-id", run_id]))
+        left.append({"run_id": run_id, "stop_command": shlex.join(
+            [sys.executable, entrypoint(Path(__file__).parents[1], "utilities/" + name), *argv])})
+    return {**outcome, "still_running": left} if left else outcome
+
+
 def close(route, path, *, jobs=None, stop_resources=False, summary=None, commit=None):
     value = request(route, path, jobs=jobs, stop_resources=stop_resources, summary=summary, commit=commit)
-    return continue_close(value, jobs=jobs) if value else None
+    return _with_running_left(value, continue_close(value, jobs=jobs)) if value else None
