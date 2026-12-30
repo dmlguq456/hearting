@@ -621,12 +621,10 @@ def hermetic(fixture_root, scratch, clock: FixtureClock, cache_home=None):
             patch(dispatch, "_registry_home", return_value=str(root / "registry"))
             patch(codex, "_proc_rollout", side_effect=proc_rollout)
             patch(codex, "_home", return_value=str(fx.codex))
-            patch(codex, "_config_model_effort", return_value=("gpt-fixture", "medium"))
             patch(codex, "account_usage", return_value=None)
             patch(usage_api, "account_usage", return_value=None)
             patch(liveness, "_alive", side_effect=lambda *a, **k: census().get("alive", True))
             patch(titles, "fresh_title", return_value=None)
-            patch(titles, "fresh_summary", return_value=None)
         yield fx
 
 

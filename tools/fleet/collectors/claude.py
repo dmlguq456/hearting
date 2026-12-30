@@ -50,9 +50,8 @@ def _mtime(path):
 
 
 def _newest_transcript_path(home, cwd, sid):
-    """Transcript path for liveness/title extraction: `<sid>.jsonl` when the session id
-    is known; absent identity never borrows a neighbor in the project dir. Shared by
-    mtime and ai-title lookups so both use the same exact path.
+    """Transcript path for liveness: `<sid>.jsonl` when the session id
+    is known; absent identity never borrows a neighbor in the project dir.
 
     A known sid whose transcript is MISSING returns None instead of falling back:
     borrowing the newest neighbor .jsonl stamps another same-cwd session's fresh
@@ -73,40 +72,6 @@ def _newest_transcript_path(home, cwd, sid):
             paths = glob.glob(os.path.join(home, "projects", "*", glob.escape(sid) + ".jsonl"))
             return paths[0] if len(paths) == 1 else None
     return None
-
-
-def ai_title_for_session(sid, home=None):
-    """The transcript's own `ai-title` for one session id, or ``None``.
-
-    The board's title ladder is: fresh sidecar → this → registry name → slug
-    (`enrich` steps 3a/3b). The herdr pane header used to stop at the sidecar, so a
-    session whose title worker had failed showed a full title on the board and NOTHING in
-    its pane — two ladders for one value (measured 2026-09-10: `[6b]`/`[15]` had
-    `summary_failures: 3` and an empty sidecar title while the board read their titles
-    straight out of the transcript). `_tail_ai_title` stays the one definition of what an
-    ai-title is; this only locates the file for a caller that has an id and no cwd.
-
-    Located by globbing `<sid>.jsonl` rather than deriving the project directory from a
-    cwd: the filename IS the session id, so there is nothing to guess and no neighbor
-    transcript to borrow by accident.
-    """
-    if not sid or not isinstance(sid, str):
-        return None
-    import glob as _glob
-    base = home or _home()
-    for path in _glob.glob(os.path.join(base, "projects", "*", sid + ".jsonl")):
-        title = _tail_ai_title(path)
-        if title:
-            return title
-    return None
-
-
-def _newest_transcript_mtime(home, cwd, sid):
-    path = _newest_transcript_path(home, cwd, sid)
-    return _mtime(path) if path else None
-
-
-_TITLE_JUNK_RE = re.compile(r"^(new session\b|\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2})", re.IGNORECASE)
 
 
 def _file_identity(st):
@@ -148,66 +113,8 @@ class _TailCursor:
             yield line
 
 
-_TITLE_CACHE = {}   # path -> (_TailCursor, title) — an unchanged transcript is not read again
-
-
-def _tail_ai_title(path, chunk=8192):
-    """Last `ai-title` line's aiTitle value. The first read scans backward from EOF in growing
-    windows (chunk, ×8 each step) until an ai-title line is seen or the whole file
-    is covered. Long sessions keep appending messages after the title lines, so a
-    fixed tail window misses them (observed titles can sit 31–100KB before EOF) —
-    the growing scan keeps short-session cost at one small read while still
-    reaching early titles. Later reads take only the appended lines. A transcript can
-    carry several ai-title lines appended over the session's life (renamed/refined) —
-    the last one wins. tolerant: malformed json lines are skipped, a
-    missing/empty/placeholder ("New session …", bare ISO timestamp) title → None so
-    the caller falls back to slug."""
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    prior, title = _TITLE_CACHE.get(path) or (None, None)
-    if prior and prior.identity == _file_identity(st):
-        return title
-    try:
-        with open(path, "rb") as f:
-            cursor = _TailCursor.resume(f, prior)
-            size, window, found_line = cursor.identity[2], chunk, False
-            resumed = cursor.offset > 0
-            if not resumed:
-                title = None
-            while True:
-                if not resumed:
-                    cursor = _TailCursor(cursor.identity)
-                    if window < size:
-                        f.seek(size - window)
-                        f.readline()                # drop the partial first line
-                        cursor.offset = f.tell()
-                for ln in cursor.lines(f):
-                    if b'"ai-title"' not in ln:
-                        continue
-                    try:
-                        d = json.loads(ln.decode("utf-8", "replace"))
-                    except Exception:
-                        continue
-                    if not isinstance(d, dict) or "aiTitle" not in d:
-                        continue
-                    found_line = True
-                    t = d.get("aiTitle")
-                    title = t.strip() if isinstance(t, str) and t.strip() else None
-                if resumed or found_line or window >= size:
-                    break
-                window *= 8
-    except OSError:
-        return None
-    if title and _TITLE_JUNK_RE.match(title):
-        title = None
-    _TITLE_CACHE[path] = (cursor, title)
-    return title
-
-
-# path -> (identity, [SubAgent,...], _TailCursor, _SubagentPairs) — separate from _TITLE_CACHE;
-# independent invalidation. A rewrite that restores size and mtime still moves ctime, so the
+# path -> (identity, [SubAgent,...], _TailCursor, _SubagentPairs).
+# A rewrite that restores size and mtime still moves ctime, so the
 # exact identity never answers for it. A bounded scan is another question about the same file:
 # it is kept under (path, max_scan) -> (identity, [SubAgent,...]).
 _SUBAGENT_CACHE = {}
@@ -590,11 +497,6 @@ def _tap_sids_by_pid(home, pid, proc_start):
     from ..pass_scope import cached
     index = cached(("claude:tap-claims", os.fspath(home)), lambda: tap_claim_index(home))
     return tap_sids_by_pid(home, pid, proc_start, index=index)
-
-
-def _tap_sid_by_pid(home, pid, proc_start):
-    ids = _tap_sids_by_pid(home, pid, proc_start)
-    return next(iter(ids)) if len(ids) == 1 else None
 
 
 _CONTINUATION_CACHE = {}

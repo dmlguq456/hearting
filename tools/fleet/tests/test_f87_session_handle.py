@@ -5,28 +5,13 @@ import unittest
 from types import SimpleNamespace
 
 from tools.fleet import render
-from tools.fleet.session_handle import clip_cells, sanitize_title, session_display_name, session_handle
+from tools.fleet.session_handle import clip_cells, sanitize_title
 
 
 class SessionHandleTest(unittest.TestCase):
-    def test_allowlist_and_opaque_sid8(self):
-        self.assertEqual(session_handle("claude", "abcdefgh-123"), "CL/abcdefgh")
-        self.assertEqual(session_handle("codex", "abcdefgh-123"), "CX/abcdefgh")
-        self.assertEqual(session_handle("opencode", "abcdefgh-123"), "OC/abcdefgh")
-        self.assertEqual(session_handle("other", "abcdefgh"), "")
-        self.assertEqual(session_handle("codex", ""), "")
-
     def test_sanitize_and_cell_clipping(self):
         self.assertEqual(sanitize_title("  hello\nworld\x00 "), "hello world")
         self.assertEqual(clip_cells("가나다", 4), "가…")
-        self.assertEqual(session_display_name("codex", "abcdefgh-123", "a very long title", 12), "CX/abcdefgh")
-        self.assertEqual(session_display_name("codex", None, None, fallback="legacy"), "legacy")
-
-    def test_title_budget_drops_optional_segment_at_exact_boundary(self):
-        self.assertEqual(session_display_name("codex", "abcdefgh-123", "title", 17), "CX/abcdefgh · t…")
-        self.assertEqual(session_display_name("codex", "abcdefgh-123", "title", 16), "CX/abcdefgh")
-        self.assertEqual(session_display_name("codex", "abcdefgh-123", "title", 11), "CX/abcdefgh")
-        self.assertEqual(session_display_name("codex", "abcdefgh-123", "title", 10), "CX/abcdef…")
 
     def test_exact_gpu_lookup_keeps_same_sid8_sessions_separate(self):
         sessions = [

@@ -728,7 +728,6 @@ class TitleConsistencyTest(_ConfigHomeMixin, unittest.TestCase):
              mock.patch.object(codex.session_registry, "read", return_value=None), \
              mock.patch.dict(codex._PROC_PATHS, {99999999: str(path)}), \
              mock.patch("fleet.session_handle.resolve_display_inputs", return_value={"runtime_name": None}):
-            self.assertEqual(codex._thread_runtime_names(str(home))[sid], "이어서해")
             sess = Session(harness="codex", pid=99999999, cwd="/fixture", session_id=sid)
             codex.enrich(sess)
             self.assertEqual(render._session_name(sess), "")

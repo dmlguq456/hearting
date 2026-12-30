@@ -73,7 +73,7 @@ class TailFixture(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.path = os.path.join(tmp.name, "sess.jsonl")
-        for cache in (claude._SUBAGENT_CACHE, claude._SUBAGENT_BUDGET_CACHE, claude._TITLE_CACHE):
+        for cache in (claude._SUBAGENT_CACHE, claude._SUBAGENT_BUDGET_CACHE):
             cache.clear()
             self.addCleanup(cache.clear)
 
@@ -103,14 +103,13 @@ class TailFixture(unittest.TestCase):
 
     def answers(self):
         subs = claude._tail_subagents(self.path)
-        return [dataclasses.asdict(sub) for sub in subs], claude._tail_ai_title(self.path)
+        return [dataclasses.asdict(sub) for sub in subs]
 
     def check(self):
         """The kept reader's answer, proven equal to a reader that starts from nothing."""
         kept = self.answers()
         with mock.patch.object(claude, "_SUBAGENT_CACHE", {}), \
-                mock.patch.object(claude, "_SUBAGENT_BUDGET_CACHE", {}), \
-                mock.patch.object(claude, "_TITLE_CACHE", {}):
+                mock.patch.object(claude, "_SUBAGENT_BUDGET_CACHE", {}):
             fresh = self.answers()
         self.assertEqual(kept, fresh)
         return kept
@@ -134,33 +133,33 @@ class IncrementalAnswerTest(TailFixture):
     def test_appended_lines_give_the_full_read_answer_in_every_field(self):
         self.put(title("first"), call("a", 1), text(), call("b", 2, "light"), ack("b", "ag-b", 3))
         self.sub_agent("a", "model-a", "high")
-        rows, name = self.check()
+        rows = self.check()
         self.assertEqual([(row["agent_type"], row["active"]) for row in rows], [("light", True), ("deep", True)])
-        self.assertEqual((name, rows[1]["model"], rows[1]["effort"]), ("first", "model-a", "high"))
+        self.assertEqual((rows[1]["model"], rows[1]["effort"]), ("model-a", "high"))
         # The answers to calls of an earlier read, a call that started before both, a new title.
         for lines in ([result("a", 4)], [text(20000)], [call("c", 0), call("d", 2)],
                       [stopped("ag-b", 5), title("second")], [result("c", 6), result("d", 7)]):
             self.add(*lines)
             self.sub_agent("a", "model-a2", "low")       # its own transcript moves on too
-            rows, name = self.check()
+            rows = self.check()
         self.assertEqual([row["active"] for row in rows], [False] * 4)
         self.assertTrue(all(row["ended_at"] for row in rows))
         self.assertEqual([row["started_at"] for row in rows],
                          sorted((row["started_at"] for row in rows), reverse=True))
-        self.assertEqual((name, rows[2]["model"], rows[2]["effort"]), ("second", "model-a2", "low"))
+        self.assertEqual((rows[2]["model"], rows[2]["effort"]), ("model-a2", "low"))
 
     def test_a_caller_that_relabels_its_rows_does_not_change_the_next_answer(self):
         self.put(call("a", 1))
         claude._tail_subagents(self.path)[0].source = "relabelled"
         self.add(text())
-        self.assertEqual(self.check()[0][0]["source"], "claude-sidechain")
+        self.assertEqual(self.check()[0]["source"], "claude-sidechain")
 
     def test_a_replaced_file_is_read_from_the_start(self):
         self.put(title("old"), call("a", 1), text())
         self.check()
         os.rename(self.path, self.path + ".old")
         self.put(title("old"), call("b", 1, "light"), text(), text(), text())
-        rows, _name = self.check()
+        rows = self.check()
         self.assertEqual([row["agent_type"] for row in rows], ["light"])
 
     def test_a_replaced_file_with_the_same_end_is_told_by_its_inode(self):
@@ -168,22 +167,22 @@ class IncrementalAnswerTest(TailFixture):
         self.check()
         os.rename(self.path, self.path + ".old")
         self.put(title("name-2"), call("a", 1, "wide"), text(20000), text())
-        rows, name = self.check()
-        self.assertEqual((rows[0]["agent_type"], name), ("wide", "name-2"))
+        rows = self.check()
+        self.assertEqual(rows[0]["agent_type"], "wide")
 
     def test_a_shrunk_file_is_read_from_the_start(self):
         self.put(title("old"), call("a", 1), text(), call("b", 2), title("new"))
         self.check()
         self.put(title("old"), call("a", 1))             # truncated in place
-        rows, name = self.check()
-        self.assertEqual((len(rows), name), (1, "old"))
+        rows = self.check()
+        self.assertEqual(len(rows), 1)
 
     def test_a_shrunk_file_that_grew_past_the_old_offset_is_read_from_the_start(self):
         self.put(title("old"), call("a", 1), text())
         self.check()
         self.put(call("b", 2, "light"), *[text() for _ in range(5)])
-        rows, name = self.check()
-        self.assertEqual(([row["agent_type"] for row in rows], name), (["light"], None))
+        rows = self.check()
+        self.assertEqual([row["agent_type"] for row in rows], ["light"])
 
     def test_a_same_size_overwrite_is_read_from_the_start(self):
         self.put(title("name-1"), call("a", 1), text(20000))    # changed far before the offset
@@ -192,8 +191,8 @@ class IncrementalAnswerTest(TailFixture):
         self.overwrite(b'"deep"', b'"wide"')
         self.overwrite(b'"name-1"', b'"name-2"')
         os.utime(self.path, ns=(before.st_atime_ns, before.st_mtime_ns))
-        rows, name = self.check()
-        self.assertEqual((rows[0]["agent_type"], name), ("wide", "name-2"))
+        rows = self.check()
+        self.assertEqual(rows[0]["agent_type"], "wide")
 
     def test_other_bytes_just_before_the_offset_are_read_from_the_start(self):
         self.put(text(), title("name-1"), call("a", 1))
@@ -201,8 +200,8 @@ class IncrementalAnswerTest(TailFixture):
         self.overwrite(b'"deep"', b'"wide"')
         self.overwrite(b'"name-1"', b'"name-2"')
         self.add(text())                                 # grew, so only those bytes tell
-        rows, name = self.check()
-        self.assertEqual((rows[0]["agent_type"], name), ("wide", "name-2"))
+        rows = self.check()
+        self.assertEqual(rows[0]["agent_type"], "wide")
 
     def test_an_unfinished_last_line_waits_for_its_end(self):
         line, name_line = call("b", 2, "이어짐"), title("끝난 제목")
@@ -210,20 +209,20 @@ class IncrementalAnswerTest(TailFixture):
         for data in (line, name_line):
             half = len(data) // 2
             self.add(data[:half])
-            rows, _name = self.check()
+            rows = self.check()
             count = len(rows)
             self.add(data[half:-1])                      # whole JSON, still no newline
-            self.assertEqual(len(self.check()[0]), count)
+            self.assertEqual(len(self.check()), count)
             self.add(data[-1:])
-            rows, name = self.check()
-        self.assertEqual(([row["agent_type"] for row in rows], name), (["이어짐", "deep"], "끝난 제목"))
+            rows = self.check()
+        self.assertEqual([row["agent_type"] for row in rows], ["이어짐", "deep"])
 
     def test_a_file_that_starts_with_an_unfinished_line(self):
         line = call("a", 1)
         self.put(line[:20])
-        self.assertEqual(self.check(), ([], None))
+        self.assertEqual(self.check(), [])
         self.add(line[20:])
-        self.assertEqual(len(self.check()[0]), 1)
+        self.assertEqual(len(self.check()), 1)
 
     def test_the_read_after_a_failed_one_misses_nothing(self):
         self.put(call("a", 1), call("b", 2))
@@ -239,7 +238,7 @@ class IncrementalAnswerTest(TailFixture):
         with mock.patch.object(claude._SubagentPairs, "feed", failing):
             self.assertIsNone(claude._tail_subagents(self.path))
         self.assertEqual(len(fed), 1)
-        self.assertEqual([row["active"] for row in self.check()[0]], [False, False])
+        self.assertEqual([row["active"] for row in self.check()], [False, False])
 
 
 class BoundedScanTest(TailFixture):
@@ -251,7 +250,7 @@ class BoundedScanTest(TailFixture):
             self.assertEqual([sub.agent_type for sub in bounded], ["light"])
             self.assertEqual(len(claude._tail_subagents(self.path)), 2)
             self.add(text(100))
-        self.assertEqual(len(self.check()[0]), 2)
+        self.assertEqual(len(self.check()), 2)
 
     def test_rows_without_a_time_keep_the_bounded_order(self):
         """An attempt stream has no timestamps: the newest window's calls stay first."""
@@ -265,17 +264,15 @@ class BoundedScanTest(TailFixture):
 
 class ReadAmountTest(TailFixture):
     def test_one_appended_line_reads_only_what_was_appended(self):
-        # No title: the title reader has to cover the whole file once as well.
         self.put(call("a", 1), *[text() for _ in range(700)])
         size = os.path.getsize(self.path)
         self.assertGreater(size, 2_000_000)
-        for reader in (claude._tail_subagents, claude._tail_ai_title):
-            with self.subTest(reader=reader.__name__):
-                self.assertGreaterEqual(self.read_bytes(reader), size)
-                self.assertEqual(self.read_bytes(reader), 0, "unchanged: not opened")
-                line = text(500)
-                self.add(line)
-                self.assertLessEqual(self.read_bytes(reader), len(line) + claude._TAIL_BOUNDARY_BYTES)
+        reader = claude._tail_subagents
+        self.assertGreaterEqual(self.read_bytes(reader), size)
+        self.assertEqual(self.read_bytes(reader), 0, "unchanged: not opened")
+        line = text(500)
+        self.add(line)
+        self.assertLessEqual(self.read_bytes(reader), len(line) + claude._TAIL_BOUNDARY_BYTES)
 
     def test_peak_memory_does_not_follow_the_file_size(self):
         with open(self.path, "wb") as handle:
@@ -285,7 +282,7 @@ class ReadAmountTest(TailFixture):
         self.assertGreater(os.path.getsize(self.path), 20_000_000)
         tracemalloc.start()
         self.addCleanup(tracemalloc.stop)
-        self.assertEqual(self.answers()[1], None)
+        self.answers()
         self.assertLess(tracemalloc.get_traced_memory()[1], 2_000_000)
 
 

@@ -137,7 +137,6 @@ tools/fleet/tests/test_explorer_order.py	0.85
 tools/fleet/tests/test_explorer_output.py	1.42
 tools/fleet/tests/test_explorer_overview_composition.py	6.16
 tools/fleet/tests/test_explorer_overview_reopen.py	1.69
-tools/fleet/tests/test_explorer_panes.py	0.77
 tools/fleet/tests/test_explorer_peers.py	4.19
 tools/fleet/tests/test_explorer_peers_steward.py	1.34
 tools/fleet/tests/test_explorer_pending_activity.py	1.51
@@ -233,7 +232,6 @@ tools/fleet/tests/test_fleet2_collection_memo.py	3.47
 tools/fleet/tests/test_fleet2_detail_continuation.py	2.39
 tools/fleet/tests/test_fleet2_detail_readiness.py	2.37
 tools/fleet/tests/test_fleet2_persisted_replay.py	1.22
-tools/fleet/tests/test_fleet2_replay_actions.py	0.98
 tools/fleet/tests/test_fleet_hot_path.py	3.55
 tools/fleet/tests/test_fleet_intervene.py	3.89
 tools/fleet/tests/test_fleet_now_view.py	3.52

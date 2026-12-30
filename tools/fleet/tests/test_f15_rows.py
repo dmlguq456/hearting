@@ -16,7 +16,7 @@ _TOOLS_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__f
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
-from fleet import render               # noqa: E402
+from fleet import projection, render   # noqa: E402
 from fleet.collectors import dispatch  # noqa: E402
 from fleet.model import DispatchJob, Session  # noqa: E402
 from fleet.tests.snapshot_fixture import build_observed_lines
@@ -108,10 +108,9 @@ class QueuedLivenessTest(unittest.TestCase):
 class WorkingRegistryStageInductionTest(unittest.TestCase):
 
     def test_working_registry_row_stage_is_live_derived_not_raw_status(self):
-        # v16: dispatch.collect() no longer calls live_stage() as an independent stage
-        # authority (plan Step 2.2.1) — a working registry-only row's stage is cleared to
-        # None here rather than showing the raw jobs.log status word ("open"), and its real
-        # derivation happens later, once, in projection.py's WorkProjection resolver.
+        # v16: a working registry-only row's stage is cleared to None here rather than
+        # showing the raw jobs.log status word ("open"); its real derivation happens later,
+        # once, in projection.py's WorkProjection resolver (plan Step 2.2.1).
         with tempfile.TemporaryDirectory() as tmp:
             jobs_log = os.path.join(tmp, "jobs.log")
             wt = os.path.join(tmp, "wt")
@@ -124,20 +123,16 @@ class WorkingRegistryStageInductionTest(unittest.TestCase):
                 ]) + "\n")
             with mock.patch.object(dispatch, "_scan_processes", return_value=[]), \
                  mock.patch.object(dispatch, "_live_claude_cwds", return_value={}), \
-                 mock.patch.object(dispatch, "_job_liveness", return_value="working"), \
-                 mock.patch.object(dispatch, "live_stage", return_value="analyze") as m_live:
+                 mock.patch.object(dispatch, "_job_liveness", return_value="working"):
                 jobs = dispatch.collect(jobs_path=jobs_log)
             self.assertEqual(len(jobs), 1)
             self.assertEqual(jobs[0].liveness, "working")
             self.assertIsNone(jobs[0].stage)
             self.assertNotEqual(jobs[0].stage, "open")
-            m_live.assert_not_called()
 
-    def test_non_code_plans_path_never_derives_stage(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            plan = os.path.join(tmp, ".agent_reports", "plans", "nearby_docs")
-            os.makedirs(os.path.join(plan, "test_logs"))
-            self.assertEqual(dispatch.live_stage(tmp, "nearby-docs", "default", "autopilot-draft"), "default")
+    def stage(self, job):
+        projection.attach_projections([], [job])
+        return job.work_projection.source, job.work_projection.stage_label
 
     def test_code_worker_derives_stage_from_artifacts(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -145,12 +140,13 @@ class WorkingRegistryStageInductionTest(unittest.TestCase):
             os.makedirs(os.path.join(plan, "test_logs"))
             with open(os.path.join(plan, "test_logs", "focused.log"), "w") as f:
                 f.write("ok\n")
-            self.assertEqual(dispatch.live_stage(tmp, "code-run", "code-test", "autopilot-code", "code-test"), "test")
+            job = DispatchJob(key="code-test", slug="code-run", cwd=tmp)
+            self.assertEqual(self.stage(job), ("artifact-inferred", "test"))
 
     def test_source_only_worktree_stage_derives_via_artifact_root(self):
         # user 2026-07-20 "fleet이 여전히 pre에만 깜빡이는거야?" — a source-only worktree
         # (OPERATIONS §5.10) has no reports dir of its own; the registry's artifact_root
-        # meta must win over the cwd heuristic or an inline conductor never leaves `pre`.
+        # meta must lead to the plans or an inline conductor never leaves `pre`.
         with tempfile.TemporaryDirectory() as tmp:
             wt = os.path.join(tmp, "wt")            # source-only: NO .agent_reports here
             os.makedirs(wt)
@@ -159,15 +155,10 @@ class WorkingRegistryStageInductionTest(unittest.TestCase):
             os.makedirs(plan)
             with open(os.path.join(plan, "plan.md"), "w") as f:
                 f.write("p\n")
-            self.assertEqual(
-                dispatch.live_stage(wt, "v95-reading-face-r8-resume", "code",
-                                    "autopilot-code", artifact_root=root),
-                "plan")
-            # without the meta the old heuristic still falls back to the argv key
-            self.assertEqual(
-                dispatch.live_stage(wt, "v95-reading-face-r8-resume", "code",
-                                    "autopilot-code"),
-                "code")
+            job = DispatchJob(key="code", slug="reading-face-r8", cwd=wt, artifact_root=root)
+            self.assertEqual(self.stage(job), ("artifact-inferred", "plan"))
+            # without the meta there is nothing to read
+            self.assertEqual(self.stage(DispatchJob(key="code", slug="reading-face-r8", cwd=wt)), ("none", None))
 
 
 class WideRowNoParentheticalTagTest(unittest.TestCase):

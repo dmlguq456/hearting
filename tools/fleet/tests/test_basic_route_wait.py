@@ -307,7 +307,7 @@ class TriedRouteDetails(RouteDetailsFixture):
         model, _lines = self.draw(self.basic, details=False)
         card = self.routes(model)[CARD]
         self.assertIsNone(card["current"])
-        self.assertEqual(tables.route_counts([card]), (0, 0, 0))
+        self.assertEqual(tables.route_tally([card])[:3], (0, 0, 0))
         self.assertEqual(live.route_state_counts([card]), {"running": 0, "waiting": 0, "stopped": 0})
         self.assertFalse(tables.route_is_history(card))
         grid = CellGrid(133, 60)

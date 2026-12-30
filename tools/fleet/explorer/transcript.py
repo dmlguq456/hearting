@@ -549,7 +549,3 @@ def dialogue_rows(lines, width, harness="claude"):
         else:
             para([("  ", None)], event["text"], _ST_DIM)
     return rows
-
-
-def _strip_token(text):
-    return text if text.strip() not in ("<persisted-output>", "</persisted-output>") else ""

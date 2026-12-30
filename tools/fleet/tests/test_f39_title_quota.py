@@ -105,14 +105,13 @@ class QuotaTest(unittest.TestCase):
     def test_debounce_and_child_debounce_are_the_approved_values(self):
         self.assertEqual(rt.DEBOUNCE_SEC, 600)
         self.assertEqual(rt.WORKING_DEBOUNCE_SEC, 300)
-        self.assertEqual(rt.CHILD_DEBOUNCE_SEC, 600)
         self.assertEqual(rt.SUMMARY_RETRY_DELAYS, (30, 60, 120))
         # A dispatched child's periodic title refresh and an ordinary owner's
         # periodic summary refresh (dispatch_summary.py) now share the same
         # 10-minute cadence -- two literals that must never drift apart.
         sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "..", "utilities"))
         import dispatch_summary
-        self.assertEqual(rt.CHILD_DEBOUNCE_SEC, dispatch_summary.DEFAULT_PERIODIC_DEBOUNCE)
+        self.assertEqual(dispatch_summary.DEFAULT_PERIODIC_DEBOUNCE, 600)
 
     def test_priority_recovery_adds_only_two_starts_after_regular_budget_is_full(self):
         now = 2000.0

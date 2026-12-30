@@ -15,13 +15,6 @@ from typing import Optional
 _PREFIXES = {"claude": "CL", "codex": "CX", "opencode": "OC"}
 
 
-def session_handle(harness: object, session_id: object) -> str:
-    prefix = _PREFIXES.get(str(harness or "").lower())
-    if not prefix or not isinstance(session_id, str) or not session_id:
-        return ""
-    return f"{prefix}/{session_id[:8]}"
-
-
 def sanitize_title(title: object) -> str:
     if not isinstance(title, str):
         return ""
@@ -73,28 +66,6 @@ def clip_cells(text: object, budget: object) -> str:
     return "".join(out) + "…"
 
 
-def session_display_name(harness: object, session_id: object, title: object,
-                         budget: object = None, fallback: object = "") -> str:
-    handle = session_handle(harness, session_id)
-    if not handle:
-        return sanitize_title(fallback)
-    name = handle
-    clean_title = sanitize_title(title)
-    if clean_title:
-        candidate = f"{handle} · {clean_title}"
-        if budget is None or _cell_width(candidate) <= int(budget):
-            return candidate
-        separator = " · "
-        remaining = int(budget) - _cell_width(handle) - _cell_width(separator)
-        # A lone ellipsis is not a meaningful title; drop the whole optional
-        # segment rather than leaving a separator-only display behind.
-        if remaining > 1:
-            name = f"{handle}{separator}{clip_cells(clean_title, remaining)}"
-    if budget is None:
-        return name
-    return clip_cells(name, max(0, int(budget)))
-
-
 def display_name(harness: object, session_id: object, *, runtime_name: object = None,
                   registry_name: object = None, title: object = None,
                   slug: object = None, cwd: object = None) -> str:
@@ -104,8 +75,7 @@ def display_name(harness: object, session_id: object, *, runtime_name: object = 
     already folded with the hearting session-name registry by
     ``resolve_display_inputs`` before this is called) → ② the existing F-95 chain
     (``title`` → ``registry_name`` → ``slug`` → ``basename(cwd)``). Never returns a
-    ``CL/``/``CX/``/``OC/`` sid8 handle — ``session_handle()``/``session_display_name()``
-    stay only for back-compat callers.
+    ``CL/``/``CX/``/``OC/`` sid8 handle.
     """
     for candidate in (runtime_name, title, registry_name, slug):
         cleaned = sanitize_title(candidate) if isinstance(candidate, str) else ""
