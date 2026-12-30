@@ -6,18 +6,16 @@ outside producer artifacts. The journal is not an artifact protection scheme.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-import errno
 import fcntl
 import importlib.util
 import json
 import os
 from pathlib import Path
-import re
 import signal
 import subprocess
 import sys
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 
 import dispatch_contract as DC
 import process_row
@@ -411,10 +409,13 @@ def _plan(jobs, rows, aid):
             continue  # its own committed result stands
         resources = _known_resources(meta, jobs, attempts)
         try:
-            # An open row is work whichever processes it has, so no run record is read before the
-            # caller's authority is checked; only a stopped one asks which of them are a run's.
+            # Work needs the caller's authority, and a refused caller looks at no run record. An open
+            # row, or a process that carries no run id, is work already; only a stopped row with
+            # nothing else left asks whose the processes with a run id are.
             processes, observed = ([], False) if resources is None else _agent_processes(
-                meta, resources, registered=None if fields[1] in OPEN else _compute_run_registered)
+                meta, resources, registered=lambda _run_id: True)
+            if observed and not processes and fields[1] not in OPEN:
+                processes, observed = _agent_processes(meta, resources)
         except OSError:
             processes, observed = [], False
         if not observed:
@@ -631,11 +632,10 @@ def request(route, path, *, jobs=None, stop_resources=False, summary=None, commi
         # Authority first, then every file read, both before the registry lock: other work
         # registers and settles under it. Inside, the same judgment is made again on the
         # locked rows; a run started in between is found by `continue_close`, like a later one.
-        chosen = _close_attempts(route, path, jobs, _rows(jobs), stop_resources)
-        if chosen is None:
+        if _close_attempts(route, path, jobs, _rows(jobs), stop_resources) is None:
             return None
         registered = _registry_rows(route, jobs)
-        runs = _route_runs(route, path, jobs, chosen[1])
+        runs = _route_runs(route, path)
         jobs.parent.mkdir(parents=True, exist_ok=True)
         with Path(str(jobs) + ".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -684,8 +684,10 @@ _READERS = 32      # small files on a shared mount: waiting, not work
 
 
 def _registry_rows(route, jobs):
-    """Every run of the resource registries this machine indexes or this route's watches name,
-    as ``(registry, run_id, row, held)``; ``held`` is a run a watch in this route's ledger names."""
+    """Every run of the resource registries this machine indexes or this route's watches name, as
+    ``(registry, run_id, row, held)``. ``held`` is a run this route holds whoever started it: a
+    watch in its ledger names it, or an owner-pin handoff passed it on."""
+    import dispatch_resource_wait as OWNER_RESOURCE
     import resource_run_registry as RR
     registries, _ = RR.indexed_paths()
     ledger = WS.WorkflowLedger(route["route_id"], route["route_hash"], jobs=jobs)
@@ -711,10 +713,11 @@ def _registry_rows(route, jobs):
 
     with ThreadPoolExecutor(_READERS) as pool:
         found = list(pool.map(read, sorted(set(registries))))
-    rows = []
+    rows, took_over = [], _took_over(route)
     for registry, data in found:
         if isinstance(data, dict) and isinstance(data.get("runs"), dict):
-            rows += [(str(registry), rid, run, (str(registry), rid) in named)
+            rows += [(str(registry), rid, run, (str(registry), rid) in named
+                      or took_over and _holds(route, OWNER_RESOURCE.resource_holder(run)))
                      for rid, run in data["runs"].items() if isinstance(run, dict)]
     return rows
 
@@ -731,7 +734,7 @@ def known_resources(route, path, jobs, attempts):
     """What a stop must recognise as someone's run: every registered resource row.
 
     Compute runs are not listed. A stop meets one only as a process that carries its id, and
-    `_agent_processes` then asks that one record (`_compute_run_registered`), so the answer
+    `_agent_processes` then looks for that one record (`_compute_run_registered`), so the answer
     covers every recorded run and does not cost more as records pile up."""
     return _known(_registry_rows(route, jobs))
 
@@ -757,29 +760,11 @@ def _handed_over_runs(route, path):
         return None
 
 
-_RUN_STAMP = re.compile(r"-(\d{8}-\d{6})(?=-|$)")      # `compute-hosts._run_id`
-# What pathlib's own listing passes over: no such record, or one this user may not read.
-_NO_RECORD = {errno.ENOENT, errno.ENOTDIR, errno.EISDIR, errno.ELOOP, errno.EACCES, errno.EPERM}
-
-
-def _first_stamp(jobs, attempts):
-    """The earliest folder time a run of these attempts can carry; "" when that is not known.
-
-    A run starts after its attempt is registered. Its folder is named in the launching server's
-    local time, so two days cover any time zone and an ordinary clock error."""
-    try:
-        rows = _rows(Path(jobs), attempts)
-        first = min(datetime.fromisoformat(rows[aid][0][0].replace("Z", "+00:00")) for aid in attempts)
-        return (first.astimezone() - timedelta(days=2)).strftime("%Y%m%d-%H%M%S")
-    except (OSError, ValueError, TypeError, KeyError, OverflowError):
-        return ""
-
-
-def _route_runs(route, path, jobs, attempts):
+def _route_runs(route, path):
     """Compute runs recorded for this route, as ``(attempt_id, resource)``; None for a run it took over.
 
-    Folder names alone rule out what started before ``attempts`` did. The rest are read side by
-    side. A name with no single time in it is always read."""
+    Every record is read, side by side: a folder name's time comes from the clock of the server
+    that started the run, so it rules nothing out. A record that cannot be read is passed over."""
     compute = _compute()
     try:
         config = compute.load_config()
@@ -788,32 +773,22 @@ def _route_runs(route, path, jobs, attempts):
     if compute._namespace_self(config):
         return []
     root = Path(config["run_root"])
-    try:
-        names = os.listdir(root)
-    except (FileNotFoundError, NotADirectoryError, PermissionError):
+    if not root.is_dir():
         return []
+    names = os.listdir(root)
     handed_over = _handed_over_runs(route, path) if _took_over(route) else set()
-    first, own, route_file = _first_stamp(jobs, attempts), str(route["route_id"]).encode(), str(path.resolve())
-
-    def worth_reading(name):
-        stamps = _RUN_STAMP.findall(name)
-        return handed_over is None or name in handed_over or len(stamps) != 1 or stamps[0] >= first
+    own, route_file = str(route["route_id"]).encode(), str(path.resolve())
 
     def read(name):
+        asked = handed_over is None or name in handed_over
         try:
             data = (root / name / "meta.json").read_bytes()
-        except OSError as error:
-            if error.errno in _NO_RECORD:
-                return None
-            raise
-        asked = handed_over is None or name in handed_over
-        if not asked and own not in data:
+            meta = json.loads(data) if asked or own in data else None
+        except (OSError, ValueError):
             return None
-        try:
-            meta = json.loads(data)
-        except ValueError:
+        if not isinstance(meta, dict):
             return None
-        provenance = (meta.get("provenance") if isinstance(meta, dict) else None) or {}
+        provenance = meta.get("provenance") or {}
         binding = provenance.get("route") or {}
         exact = binding.get("route_id") == route["route_id"] and binding.get("route_file") == route_file
         return (name, provenance, exact) if exact or asked else None
@@ -828,7 +803,7 @@ def _route_runs(route, path, jobs, attempts):
     import dispatch_resource_wait as OWNER_RESOURCE
     with ThreadPoolExecutor(_READERS) as pool:
         runs = []
-        for name, provenance, exact in filter(None, pool.map(read, filter(worth_reading, names))):
+        for name, provenance, exact in filter(None, pool.map(read, names)):
             if (handed_over is None or name in handed_over) and _holds(
                     route, OWNER_RESOURCE.compute_holder(provenance, run_id=name)):
                 runs.append((name, None))
@@ -838,8 +813,8 @@ def _route_runs(route, path, jobs, attempts):
 
 
 def _linked(route, path, jobs, attempts, registered, runs):
-    import dispatch_resource_wait as OWNER_RESOURCE
-    result, took_over = [], _took_over(route)
+    """The runs of ``attempts`` among what was read; opens no file, so it may run under the registry lock."""
+    result = []
     route_file, nodes = str(path.resolve()), {n["id"] for n in route.get("nodes", [])}
     for registry, rid, run, held in registered:
         owner = run.get("owner_wait") or {}
@@ -848,7 +823,7 @@ def _linked(route, path, jobs, attempts, registered, runs):
                 or run.get("jobs") not in {None, "", str(jobs)}
                 or owner.get("route_hash", route["route_hash"]) != route["route_hash"]
                 or run.get("node") not in nodes)
-        if exact or held or took_over and _holds(route, OWNER_RESOURCE.resource_holder(run)):
+        if exact or held:
             result.append(_resource(registry, rid, run))
     # compute-hosts already records route + starting attempt in each run's meta.
     return result + [found for attempt, found in runs if attempt is None or attempt in attempts]
@@ -858,28 +833,32 @@ def linked_resources(route, path, jobs, attempts, registered=None):
     """Discover existing run records, never GPU census or a project-name match."""
     return _linked(route, path, jobs, attempts,
                    _registry_rows(route, jobs) if registered is None else registered,
-                   _route_runs(route, path, jobs, attempts))
+                   _route_runs(route, path))
 
 
 def _compute_run_registered(run_id):
-    """Whether compute-hosts recorded this run. OSError when its record cannot be read now."""
+    """Whether compute-hosts has a record of this run. OSError when that cannot be told now.
+
+    Only the record's existence is asked, not its content: a record that is there but does not
+    open is still somebody's run, and only a readable run folder without it proves there is none."""
     if not run_id or run_id != os.path.basename(run_id) or run_id in {".", ".."}:
         return False
     compute = _compute()
     try:
         config = compute.load_config()
-    except compute.ConfigError:
-        return False
+    except compute.ConfigError as error:
+        if getattr(error, "status", "missing") in {"missing", "template"}:
+            return False  # no compute hosts here, so no record
+        raise OSError(str(error)) from error
     if compute._namespace_self(config):
         return False
+    root = Path(config["run_root"])
     try:
-        return isinstance(json.loads((Path(config["run_root"]) / run_id / "meta.json").read_bytes()), dict)
-    except ValueError:
+        (root / run_id / "meta.json").stat()
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        root.stat()  # the run folder itself answers, or this proves nothing
         return False
-    except OSError as error:
-        if error.errno in _NO_RECORD:
-            return False
-        raise
 
 
 def _compute():
