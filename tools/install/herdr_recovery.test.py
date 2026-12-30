@@ -2593,22 +2593,25 @@ print(__import__("json").dumps({"calls": calls}))
         self.assertEqual((status["reason"], status["phases"]["remote-recovery"]), ("local-phase-failed", "ok"))
         self.assertEqual(self.received("c")["host-a/other"], newer)
 
-    def test_list_fetch_speaks_for_this_place_and_warns_of_the_operations(self):
+    def test_list_fetch_exchanges_this_place_alone_and_speaks_for_it(self):
         self.without_opencode()
         self.tick(0, remote=True)
         self.sync("a", "b")
         ref = self.git(self.remote, "for-each-ref", "--format=%(refname)", self.REF).strip()
         good = self.git(self.remote, "rev-parse", ref).strip()
-        # Only this place fails: the other server's file is not one.
+        # It fails: the other server's file is not one.
         filing = self.git(self.remote, "for-each-ref", "--format=%(objectname)", "refs/heads/memory-v2-filing/").split()
         self.git(self.remote, "update-ref", ref, filing[0])
         found = rec.discover(self.reader(), fetch=True)
-        self.assertEqual((found["fetch"]["status"], found["fetch"]["reason"], found["fetch"]["fallback"]),
-                         ("fetch-failed", "recovery-exchange-failed", "local-state"))
-        self.assertNotIn("warning", found["fetch"])
+        self.assertEqual(found["fetch"], {"status": "fetch-failed", "reason": "recovery-exchange-failed",
+                                          "fallback": "local-state"})
         self.assertEqual([s["source"] for s in found["sources"]], ["host-a/default"])
-        # Only the operations are blocked: this place was received.
         self.git(self.remote, "update-ref", ref, good)
+        # A newer record and an ordinary memory are on the remote, and this store's own operations are blocked.
+        self.edit(lambda st: st["workspaces"][0]["tabs"][0]["layout"]["Split"].update(ratio=0.6))
+        self.assertEqual(self.tick(60, remote=True)["record"]["status"], "published")
+        self.mem("a", "add", "durable", "lesson", "an ordinary memory of the other server", "--headline", "ordinary")
+        self.sync("a")
         self.mem("b", "add", "durable", "lesson", "captured operation state", "--headline", "captured")
         con = sqlite3.connect(self.root / "store-b" / "memory.db")
         try:
@@ -2616,11 +2619,22 @@ print(__import__("json").dumps({"calls": calls}))
             con.commit()
         finally:
             con.close()
+        ops = self.ops("b")
         found = rec.discover(self.reader(), fetch=True)
-        self.assertEqual((found["fetch"]["status"], found["fetch"]["warning"], found["fetch"].get("fallback")),
-                         ("fetched", "semantic-state-without-v2-objects", None))
-        lines = rec.render_lines("list", {**found, "status": "ok"})
-        self.assertIn("  fetch: fetched (memory sync: semantic-state-without-v2-objects)", lines)
+        self.assertEqual(found["fetch"], {"status": "fetched"})
+        self.assertEqual(found["sources"][0]["captured_at"], rec._iso(self.t0 + dt.timedelta(seconds=60)))
+        self.assertEqual(self.ops("b"), ops)                       # the ordinary memory was not asked for
+        # Another exchange of this store holds it.
+        real = rec._mem
+        with mock.patch.object(rec, "_mem", side_effect=lambda command, *rest, **how: (
+                mock.Mock(stdout='{"status": "busy"}\n', returncode=1) if "--fetch" in command
+                else real(command, *rest, **how))):
+            busy = rec.discover(self.reader(), fetch=True)
+        self.assertEqual((busy["fetch"]["reason"], busy["fetch"]["fallback"], len(busy["sources"])),
+                         ("another-memory-exchange-is-running", "local-state", 1))
+        self.assertEqual(self.inline("b", "def held(): raise mem._SyncLockBusy('held')\nmem._sync_process_lock = held\n"
+                                          "mem._exchange_read_trigger = lambda: None\nmem.fetch_recovery_records()"),
+                         {"status": "busy"})
 
     def test_another_devices_record_dated_ahead_does_not_win(self):
         doc, digest = self.generation()

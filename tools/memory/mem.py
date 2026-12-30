@@ -8775,6 +8775,15 @@ def put_recovery_record(body, boot):
     return 0
 
 
+def fetch_recovery_records():
+    """``mem recovery-records --fetch``: exchange the recovery files (D-120) now, and nothing else. The records an
+    earlier release still writes as memory arrive with the operations, whose exchange is only started."""
+    outcome = _exchange_run_recovery()
+    _exchange_read_trigger()
+    print(json.dumps({"status": outcome}))
+    return 0 if outcome in ("ok", "not-configured") else 1
+
+
 def recovery_records():
     """Print the reserved Herdr recovery records as JSON (``mem recovery-records``).
 
@@ -11049,9 +11058,9 @@ def _exchange_run_once(apply_expiry, repair_projects=()):
 
 
 def _exchange_run_recovery():
-    """A pass for this device's recovery place alone: no operation is fetched or folded.
+    """A pass for the recovery place alone: no operation is fetched or folded.
 
-    True when it went through; None when merely busy."""
+    ``ok`` | ``failed`` | ``busy`` (another exchange of this store is running) | ``not-configured`` (no remote)."""
     try:
         with _sync_process_lock():
             con = get_con()
@@ -11059,11 +11068,11 @@ def _exchange_run_recovery():
                 replica = _exchange_replica(con)
             finally:
                 con.close()
-            return _sync_recovery(replica) == "ok"
+            return _sync_recovery(replica) or "not-configured"
     except _SyncLockBusy:
-        return None
+        return "busy"
     except Exception:
-        return False
+        return "failed"
 
 
 def _exchange_ack_repair_intents(snapshot, outcomes):
@@ -11130,7 +11139,7 @@ def _exchange_worker_run(window):
                     _exchange_state_save(state)
             if alone:
                 ok, reason = None, None
-                slot_sent = bool(_exchange_run_recovery())
+                slot_sent = _exchange_run_recovery() == "ok"
             else:
                 runs += 1          # the follow-up limit is for passes that fold
                 ok, reason = _exchange_run_once(write_triggered, tuple(repair_snapshot))
@@ -13274,6 +13283,8 @@ def _cli_main():
     rr = sub.add_parser("recovery-records", help="Print the reserved Herdr recovery records as JSON")
     rr.add_argument("--put", metavar="BODY", help="Write this device's record (used by `session recovery snapshot`)")
     rr.add_argument("--boot", default="", help="With --put: the boot the record was taken in")
+    rr.add_argument("--fetch", action="store_true",
+                    help="Exchange the recovery files with the remote now (used by `session recovery list`)")
 
     cf = sub.add_parser("conflicts", help="List unresolved protocol-v2 variants")
     cf.add_argument("--json", dest="json_output", action="store_true")
@@ -13732,6 +13743,8 @@ def _cli_main():
     elif args.cmd == "recovery-records":
         if args.put is not None:
             sys.exit(put_recovery_record(args.put, args.boot))
+        if args.fetch:
+            sys.exit(fetch_recovery_records())
         recovery_records()
     elif args.cmd == "conflicts":
         conflicts(json_output=args.json_output)
