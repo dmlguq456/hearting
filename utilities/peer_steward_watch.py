@@ -225,7 +225,9 @@ def _prepare_watch_notice(watch_id, arm, receipt, more=False):
     body = "\n".join([watch_head_line(arm, receipt), *lines,
                       f"[peer-steward] watch_id={watch_id} state={(receipt or {}).get('state', 'unknown')} "
                       f"target={target}"])
-    sender = {"harness": harness, "session_id": sid}
+    # The text ends with its sender's number, here the reader's own window: the name says what it is.
+    sender = {"harness": harness, "session_id": sid,
+              "name": notice_text.text("peer.watch_notice.sender", "watch notice")}
     if steward.get("project"):
         sender["project"] = steward["project"]
     recipient = {"harness": harness, "session_id": sid}

@@ -6774,6 +6774,10 @@
    "en": "Window {who} moved on to a new conversation.",
    "ko": "{who} 창이 새 대화로 넘어갔습니다."
   },
+  "peer.watch_notice.sender": {
+   "en": "watch notice",
+   "ko": "지켜보기 알림"
+  },
   "peer.watch_notice.superseded": {
    "en": "A newer watch on window {who} took over this one.",
    "ko": "{who} 창 지켜보기를 새 지켜보기가 이어받았습니다."
