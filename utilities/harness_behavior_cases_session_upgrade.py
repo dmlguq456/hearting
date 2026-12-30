@@ -139,14 +139,15 @@ def native_part(row: str, column: int | None = None) -> str:
     return _split(row, column)[0]
 
 
-# The panel's gauges: how busy the machine is right now, whoever draws the panel.
-GAUGE = re.compile(r"\d+%|\d+(?:\.\d+)?/\d+(?:\.\d+)?[MGT]\b")
+# The panel's gauges, and its section of the machine's own (its title and its cards), which stands only once the
+# machine was read, some seconds after the window: neither says anything of the session or of who draws the panel.
+GAUGE = re.compile(r"\d+%")
+MACHINE = re.compile(r"\bRESOURCES\b|\d+(?:\.\d+)?/\d+(?:\.\d+)?[MGT]\b")
 
 
-def panel_digest(text: str) -> dict:
-    """What the host's own panel says and where it starts, without its clock rows and gauges.
-
-    The panel is what a new host draws anew, so its words are compared beside the native part."""
+def panel_rows(text: str) -> list[str]:
+    """What the host's own panel says, row by row: its words, without its clock rows, the machine's section, and the
+    empty rows and rules that make room for it."""
     lines = [ANSI_RE.sub("", line) for line in (text or "").splitlines()]
     column = panel_column(lines)
     rows = []
@@ -154,9 +155,14 @@ def panel_digest(text: str) -> dict:
         for rule, cell in zip(ANIMATION, ANIMATION_CELL):
             row = rule.sub(cell, row)
         rows.append(re.sub(r" {2,}", " ", GAUGE.sub("#", row)).rstrip())
-    kept = kept_rows(rows)
+    return [row for row in kept_rows(rows) if re.search(r"\w", row) and not MACHINE.search(row)]
+
+
+def panel_digest(text: str) -> dict:
+    """The panel's words and where it starts.  A new host draws them anew, so they are compared beside the native part."""
+    kept = panel_rows(text)
     return {"sha": hashlib.sha256("\n".join(kept).encode("utf-8")).hexdigest()[:16], "rows": len(kept),
-            "column": column}
+            "column": panel_column([ANSI_RE.sub("", line) for line in (text or "").splitlines()])}
 
 
 def screen_rows(text: str, blank=(), native=False) -> list[str]:
@@ -408,7 +414,7 @@ def snapshot(run, quiet: float = 3, timeout: float = 20) -> dict:
     found = bindings(run.home.env, run.harness)
     bound = found[0] if found else {}
     return {"native_pid": bound.get("native_pid"), "host_pid": bound.get("host_pid"),
-            "digest": screen_digest(screen, native=True), "panel": panel_digest(screen), "cursor": cursor,
+            "digest": screen_digest(screen, native=True), "panel": panel_digest(screen), "cursor": cursor, "screen": screen,
             "history": [screen_digest(history, native=True), panel_digest(history)], "history_size": size}
 
 
@@ -689,8 +695,8 @@ class SessionUpgradeScenario(Scenario):
                     verdict = "fail"
                     run.note("a draft byte was lost while the switch was held")
             if not same or ev["held_screen_same"] == "no":
-                ev["held_before"] = before
-                ev["held_after"] = held
+                ev["held_before"], ev["held_after"] = ({k: v for k, v in shot.items() if k != "screen"}
+                                                       for shot in (before, held))
                 ev["held_row_diff"] = row_diff(kept_rows(screen_rows(before_text, HOST_WORDS, True)),
                                                kept_rows(screen_rows(shown, HOST_WORDS, True)))
                 if not same:
@@ -752,6 +758,8 @@ class SessionUpgradeScenario(Scenario):
         if not self.hold:
             ev["screen_same"] = after["digest"] == before["digest"] and after["panel"] == before["panel"]
             ev["panels"] = [before["panel"], after["panel"]]
+            if after["panel"] != before["panel"]:
+                ev["panel_row_diff"] = row_diff(panel_rows(before["screen"]), panel_rows(after["screen"]))
             ev["cursor_same"] = after["cursor"] == before["cursor"]
         if self.scrollback:
             ev["l1_after"] = history_ops(run)

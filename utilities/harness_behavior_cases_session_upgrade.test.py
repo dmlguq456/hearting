@@ -134,7 +134,9 @@ class DigestTest(unittest.TestCase):
             return "\n".join(f"{'native':<40}{row}" for row in ("┌ ● claude ─────────────┐", *side, "└───────────────────────┘"))
         shown = screen("│  MODEL  fixture ─ 12% │", "│  SAID   05:39 go      │", "│ box  0 92% 24/48G     │")
         later = screen("│  MODEL  fixture ─ 12% │", "│  SAID   05:41 go      │", "│ box  0 100% 9/48G     │")
+        unread = screen("│  MODEL  fixture ─ 12% │", "│  SAID   05:39 go      │", "│                       │")
         self.assertEqual(su.panel_digest(shown), su.panel_digest(later))
+        self.assertEqual(su.panel_digest(shown), su.panel_digest(unread))      # the machine was not read yet
         for broken in (screen("│ Error: panel failed   │", "│  SAID   05:39 go      │", "│ box  0 92% 24/48G     │"),
                        screen("│                       │", "│  SAID   05:39 go      │", "│                       │"),
                        "\n".join(["native"] * 5)):
@@ -424,7 +426,7 @@ class VerdictTest(unittest.TestCase):
         run.text = "native screen" + ("\nDRAFT-KEPT-HERE" if draft_on_screen else "") + "\nNew release waiting"
         run.held_text = held_text
         snap = {"host_pid": 10, "native_pid": 20, "digest": "d", "cursor": (1, 1), "history": "h", "history_size": 0,
-                "panel": "p"}
+                "panel": "p", "screen": ""}
         after = dict(snap, host_pid=11 if any(changes) else 10, panel=panel_after)
         shots = iter([snap, dict(snap, host_pid=held_host_pid), after] if scenario.hold else [snap, after])
         patches = {
