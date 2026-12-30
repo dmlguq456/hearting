@@ -18,6 +18,8 @@ def main():
         payload = json.load(sys.stdin)
         if not isinstance(payload, dict) or payload.get("hook_event_name", "PostToolUse") != "PostToolUse":
             return
+        if payload.get("agent_id"):
+            return  # a subagent's call: "end this turn" is for its window, which reads it at its own next call
         sid = payload.get("session_id") or payload.get("thread_id") or payload.get("sessionID") or payload.get("threadID")
         if not isinstance(sid, str) or not sid:
             return
