@@ -554,8 +554,9 @@ class NoticeWatcher:
                         client_message_id=claimed["delivery_id"], message=body, markers=markers,
                         timeout=5.0, allow_add=allow_add, retry_ambiguous=False,
                         require_message_match=True, before_add=before_add,
-                        own_bodies=lambda: [self._native_notice_text(claimed, storage_key, lang)[0]
-                                            for lang in notice_text.languages()],
+                        own_text=lambda waiting: any(codex_queue_delivery._peer_text_input(
+                            waiting, self._native_notice_text(claimed, storage_key, lang)[0])
+                            for lang in notice_text.languages()),
                     )
                 except codex_queue_delivery.QueueDeliveryError as exc:
                     if (prepared_attempt is not None and not exc.ambiguous
@@ -1221,17 +1222,18 @@ def _batch_units(root: Path, thread_id: str, members: list[dict]) -> list[tuple[
 
 
 def _accepted_parts(thread_id: str, target: str, members: list[dict]) -> dict[str, list[dict]]:
-    """The batches this thread's queue accepted these members in (``record_send``), by client id. What a batch would
-    say now may be longer or shorter than what was sent; split or joined to fit, it would go out again."""
+    """The messages this thread's queue accepted these members in (``record_send``), by client id."""
     by_event: dict[Any, list[dict]] = {}
     for member in members:
         timeline = member.get(pending_delivery.TIMESTAMP_PROVENANCE_FIELD) or {}
         by_event.setdefault(timeline.get("last_send_event_id"), []).append(member)
     parts = {}
     for event, part in by_event.items():
-        client_id = _batch_client_id(thread_id, [member["delivery_id"] for member in part])
-        if event in {client_id, codex_queue_delivery.completion_queue_acceptance_id(target, client_id)}:
-            parts[client_id] = part
+        for batch in (True, False):
+            client_id = codex_queue_delivery.native_client_message_id(
+                thread_id, [member["delivery_id"] for member in part], batch=batch)
+            if event in {client_id, codex_queue_delivery.completion_queue_acceptance_id(target, client_id)}:
+                parts[client_id] = part
     return parts
 
 
@@ -1462,7 +1464,7 @@ def _native_queue_delivery_once(
                 return False
         return codex_queue_delivery.native_history_unknown(path, target, unit_client_id, timeout=5.0)
 
-    def deliver_unit(unit_records: list[dict], body: str, own_receipt=None) -> dict[str, Any]:
+    def deliver_unit(unit_records: list[dict], body: str | None) -> dict[str, Any]:
         nonlocal retry_failure
         unit_ids = [record["delivery_id"] for record in unit_records]
         unit_acked_by = f"codex-native-queue:{unit_client_id}"
@@ -1470,8 +1472,14 @@ def _native_queue_delivery_once(
         # From the stored records: the text a claim shows may be projected, their identity is not.
         markers = codex_queue_delivery.receipt_markers(args.thread_id, [group[one] for one in unit_ids])
         acceptance_observed = False
+        sent_here = vars(args).setdefault("_queued_texts", {})  # what this process queued, by client id
+
+        def own_text(waiting) -> bool:
+            return any(text and codex_queue_delivery._peer_text_input(waiting, text)
+                       for text in (body, sent_here.get(unit_client_id))) or codex_queue_delivery.wholly_ours(
+                           root, args.thread_id, unit_client_id, waiting, receipt)
         # What an earlier holder's thread read, or still had unread, `keep_claim` settled or took back.
-        if allow_enqueue and not accepted_out_of_sight(unit_records, acceptance_id):
+        if body is not None and allow_enqueue and not accepted_out_of_sight(unit_records, acceptance_id):
             send_timelines = {
                 delivery_id: (pending_delivery.read(root, args.thread_id, delivery_id) or {}).get(
                     pending_delivery.TIMESTAMP_PROVENANCE_FIELD) or {}
@@ -1480,11 +1488,11 @@ def _native_queue_delivery_once(
             result = codex_queue_delivery.send_at_least_once(
                 path, thread_id=target, client_message_id=unit_client_id,
                 message=body, markers=markers, timeout=5.0, require_message_match=True,
-                before_add=before_add, allow_add=unit_client_id not in held,
-                own_bodies=lambda: codex_queue_delivery.producer_bodies(
-                    root, args.thread_id, unit_records, own_receipt), **transport)
+                before_add=before_add, own_text=own_text, **transport)
             # The add succeeded, or this queue already holds the item under these markers.
             acceptance_observed = result.get("status") == "queued"
+            if acceptance_observed and not result.get("already_pending"):
+                sent_here[unit_client_id] = body
         else:
             consumed = codex_queue_delivery._known_consumed(
                 path, target, unit_client_id, timeout=5.0, strict_history=True,
@@ -1497,7 +1505,7 @@ def _native_queue_delivery_once(
                 # an unconsumed item is never moved or restarted in the old thread.
                 result = codex_queue_delivery.poll_owned_item(
                     path, thread_id=target, client_message_id=unit_client_id, timeout=5.0,
-                    **transport)
+                    own_text=own_text, **transport)
                 result["status"] = "queued"
 
         if result["status"] in {"queued", "consumed"}:
@@ -1573,10 +1581,7 @@ def _native_queue_delivery_once(
         retry_failure = str(result.get("reason") or "native-queue-consumption-pending")
         return {"schema_version": 1, "status": "sent-ambiguous",
                 "reason": "native-queue-consumption-pending",
-                # An item that says something else (reworded since, or edited by a person) is looked at the same way
-                # next time: only there is its text read before an interrupted thread is started on it.
-                "submitted": (acceptance_observed or bool(result.get("pending"))) and not result.get("other_text"),
-                "waiting": bool(result.get("other_text")), "thread_id": args.thread_id,
+                "submitted": acceptance_observed or bool(result.get("pending")), "thread_id": args.thread_id,
                 "client_user_message_id": unit_client_id,
                 "queued_submission_id": result.get("queued_submission_id")}
 
@@ -1640,34 +1645,38 @@ def _native_queue_delivery_once(
                                "native-queue-completion-deferred"),
                     "thread_id": args.thread_id}
         own_ids = [record["delivery_id"] for record in records]
-        def batches(members):
+        def new_units(members):
+            if set(kept) == set(own_ids) and len(members) == len(kept):
+                return {client_message_id: (members, codex_queue_delivery.native_completion_body(
+                    args.thread_id, records, receipt, completion_followup_text(receipt, jobs=str(args.jobs))))}
             return {_batch_client_id(args.thread_id, [record["delivery_id"] for record in part]): (part, body)
-                    for part, body in _batch_units(root, args.thread_id, members)}
-        if set(kept) == set(own_ids):
-            units = {client_message_id: ([kept[i] for i in own_ids], codex_queue_delivery.native_completion_body(
-                args.thread_id, records, receipt, completion_followup_text(receipt, jobs=str(args.jobs))), receipt)}
-        else:
-            units = batches(list(kept.values()))
-        # What this thread already has under the id it went out with is not sent again in other parts.
-        held = {client_id: part for client_id, part in _accepted_parts(
-                    args.thread_id, target, list(kept.values())).items()
-                if client_id not in units and codex_queue_delivery.holds_message(path, target, client_id, **transport)}
-        if held:
-            there = {member["delivery_id"] for part in held.values() for member in part}
-            rest = [member for delivery_id, member in kept.items() if delivery_id not in there]
-            units = {client_id: (part, codex_queue_delivery.native_batch_unit_body(root, args.thread_id, part))
-                     for client_id, part in held.items()} | (batches(rest) if rest else {})
-        result = {"schema_version": 1, "status": "accepted", "thread_id": args.thread_id}
+                    for part, body in _batch_units(root, args.thread_id, members)} if members else {}
+        units = new_units(list(kept.values()))
+        # What this thread already has is known by the message itself, under the id it went out with. A batch may say
+        # more or less now, or have lost a member: divided anew it would get other ids and go out again.
+        left, there = dict(kept), {}
+        if any(int(member.get("attempts") or 0) > 1 for member in kept.values()):
+            for client_id, carried in codex_queue_delivery.completion_messages(
+                    path, target, args.thread_id, **transport).items():
+                there[client_id] = [left.pop(delivery_id) for delivery_id in list(left) if
+                                    codex_queue_delivery.receipt_markers(args.thread_id, [group[delivery_id]])[0] in carried]
+            # One out of sight (a history that cannot be read now, an edited marker) is known by its acceptance.
+            for client_id, part in _accepted_parts(args.thread_id, target, list(left.values())).items():
+                if codex_queue_delivery.holds_message(path, target, client_id, **transport):
+                    there[client_id] = [left.pop(member["delivery_id"]) for member in part]
+        there = {client_id: (part, None) for client_id, part in there.items() if part}
+        if not set(there) <= set(units):
+            units = {**there, **new_units(list(left.values()))}
+        result = None
         pending_output = dict(kept)
-        for unit_client_id, unit in units.items():
-            outcome = deliver_unit(*unit)
-            for member in unit[0]:
+        for unit_client_id, (unit_records, body) in units.items():
+            outcome = deliver_unit(unit_records, body)
+            for member in unit_records:
                 pending_output.pop(member["delivery_id"], None)
-            if outcome.get("status") != "accepted":
-                result = {**outcome, "submitted": bool(outcome.get("submitted") and result.get("submitted", True)),
-                          "waiting": bool(outcome.get("waiting") or result.get("waiting"))}
-                if unit_client_id not in held:
-                    break
+            if result is None or result.get("status") == "accepted":
+                result = outcome
+            if outcome.get("status") != "accepted" and body is not None:
+                break
         return result
     except Exception as exc:
         retry_failure = str(exc) or type(exc).__name__
@@ -1806,7 +1815,7 @@ def deliver_to_native_queue(args, receipt, attempts, *, stop_check=None):
             else:
                 # Once the thread holds the item, a pass sends nothing and only looks for the
                 # receipt. One can stay unread for days, so an unchanged answer is asked less often.
-                held = submitted or result.get("waiting") or result.get("reason") in _HISTORY_MISMATCH
+                held = submitted or result.get("reason") in _HISTORY_MISMATCH
                 delay = min(_RECEIPT_WAIT_SECONDS if held else _UNSENT_WAIT_SECONDS, delay * 1.7)
             last_observation = observation
             time.sleep(min(delay, remaining))

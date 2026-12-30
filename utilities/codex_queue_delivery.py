@@ -493,6 +493,32 @@ def receipt_markers(storage_key: str, records: list[dict]) -> tuple[str, ...]:
     return tuple(receipt_marker(record, storage_key) for record in records)
 
 
+def carried_markers(storage_key: str, client_id: object, content: object) -> tuple[str, ...]:
+    """The markers of the records a completion message of Hearting's carries, ``()`` for any other input. Its client
+    id is made of exactly those records, so a paste or a quotation of a marker is never one."""
+    from dispatch_recipient_receipt import MARKER_LINE_RE
+
+    text = content[0].get("text") if isinstance(content, list) and content and isinstance(content[0], dict) else None
+    if not isinstance(text, str) or not _peer_text_input(content, text):
+        return ()
+    markers = tuple(line for line in text.split("\n") if MARKER_LINE_RE.fullmatch(line))
+    ids = [marker.split()[1] for marker in markers]
+    return markers if client_id in {native_client_message_id(storage_key, ids, batch=batch)
+                                    for batch in (False, True)} else ()
+
+
+def completion_messages(path: Path, thread_id: str, storage_key: str, *,
+                        session: DeliverySession | None = None) -> dict[str, tuple[str, ...]]:
+    """client id -> ``carried_markers`` of each completion message this thread has read or has waiting."""
+    # The queue first: what leaves it meanwhile is in the conversation.
+    waiting = [(item.get("clientUserMessageId"), item.get("input"))
+               for item in list_queue(path, thread_id, **_session_kwargs(session))]
+    read = _observe_peer_message(path, thread_id, None, timeout=5.0, naming="HEARTING_RECEIPT_V1 ").turn or {}
+    found = {client_id: carried_markers(storage_key, client_id, content) for client_id, content in (
+        *((item.get("clientId"), item.get("content")) for item in read.get("items", ())), *waiting)}
+    return {client_id: markers for client_id, markers in found.items() if markers}
+
+
 def native_completion_body(storage_key: str, records: list[dict], receipt: dict,
                            followup: str) -> str:
     """Build producer bytes from the canonical receipt and immutable markers."""
@@ -513,22 +539,33 @@ def native_batch_unit_body(root: Path, storage_key: str, records: list[dict], *,
         legacy_refusal_tail=legacy_refusal_tail, lang=lang)
 
 
-def producer_bodies(root: Path, storage_key: str, records: list[dict],
-                    receipt: dict | None = None) -> tuple[str, ...]:
-    """Every body Hearting may have written for these records, the current one first: a batch, or with ``receipt``
-    that observer's own message. A waiting item that is none of them may hold a person's words."""
+def wholly_ours(root: Path, storage_key: str, client_id: object, content: object,
+                receipt: dict | None = None) -> bool:
+    """Whether a waiting completion message is, to the letter, one Hearting wrote for the records it carries, in any
+    language or earlier wording. A person can edit an item that waits, so any other text may hold their words.
+    ``receipt``: what an observer of several records put in its own message."""
+    import dispatch_pending_delivery as pending
     from dispatch_completion_join import COMPLETION_MATCH_VARIANTS, completion_followup_text, with_sent_wordings
     import notice_text
 
-    def body(**options):
-        if receipt is None:
-            return native_batch_unit_body(root, storage_key, records, **options)
-        jobs = str(receipt.get("job_registry") or Path(root) / "jobs.log")
-        return native_completion_body(storage_key, records, receipt,
-                                      completion_followup_text(receipt, jobs=jobs, **options))
+    markers = carried_markers(storage_key, client_id, content)
+    members = [pending.read(root, storage_key, marker.split()[1]) for marker in markers]
+    if not members or None in members or receipt_markers(storage_key, members) != markers:
+        return False
+    if client_id == native_client_message_id(storage_key, [member["delivery_id"] for member in members], batch=True):
+        receipts = [None]
+    else:
+        receipts = [one for one in (receipt, members[0]["receipt"] if len(members) == 1 else None) if one]
 
-    return with_sent_wordings(body(lang=lang, **options)
-                              for lang in notice_text.languages() for options in COMPLETION_MATCH_VARIANTS)
+    def body(one, **options):
+        if one is None:
+            return native_batch_unit_body(root, storage_key, members, **options)
+        jobs = str(one.get("job_registry") or Path(root) / "jobs.log")
+        return native_completion_body(storage_key, members, one, completion_followup_text(one, jobs=jobs, **options))
+
+    return content[0]["text"] in with_sent_wordings(
+        body(one, lang=lang, **options)
+        for one in receipts for lang in notice_text.languages() for options in COMPLETION_MATCH_VARIANTS)
 
 
 def retire_acked_completion(root: Path, path: Path, thread_id: str, seed: dict | list[dict],
@@ -544,7 +581,7 @@ def retire_acked_completion(root: Path, path: Path, thread_id: str, seed: dict |
     bounds connection initialization and every paginated list RPC.
     """
     import dispatch_pending_delivery as pending
-    from dispatch_recipient_receipt import IDENTITY_KEY, MARKER_LINE_RE
+    from dispatch_recipient_receipt import IDENTITY_KEY
 
     seeds = seed if isinstance(seed, list) else [seed]
     if (not seeds or any(not isinstance(row, dict)
@@ -573,34 +610,17 @@ def retire_acked_completion(root: Path, path: Path, thread_id: str, seed: dict |
         for item in queue:
             if deleted >= MAX_QUEUE_RETIREMENTS:
                 break
-            content = item.get("input")
-            text = content[0].get("text") if isinstance(content, list) and content and isinstance(content[0], dict) else None
-            if not isinstance(text, str) or not _peer_text_input(content, text):
-                continue
-            markers = tuple(line for line in text.split("\n") if MARKER_LINE_RE.fullmatch(line))
-            ids = [marker.split()[1] for marker in markers]
             client_id, item_id = item.get("clientUserMessageId"), item.get("id")
-            batch = client_id == native_client_message_id(storage_key, ids, batch=True)
+            markers = carried_markers(storage_key, client_id, item.get("input"))
+            ids = [marker.split()[1] for marker in markers]
             if (not seed_ids.intersection(ids) or not isinstance(item_id, str) or not item_id
-                    or not batch and client_id != native_client_message_id(storage_key, ids)
                     or sum(other.get("clientUserMessageId") == client_id or other.get("id") == item_id
                            for other in queue) != 1):
                 continue
             members = [pending.read(root, storage_key, delivery_id) for delivery_id in ids]
             if (any(not isinstance(member, dict) or member.get("state") != "acked"
                     or member.get("recipient_kind") != "codex-native-queue" for member in members)
-                    or receipt_markers(storage_key, members) != markers):
-                continue
-            if batch:
-                own = None
-            elif receipt and seed_ids == set(ids):
-                own = receipt
-            elif len(members) == 1:
-                own = members[0]["receipt"]
-            else:
-                continue  # another observer's message: the receipt it carried is not known here
-            # The markers name it; a person can still have edited an item that waits, and their words stay.
-            if text not in producer_bodies(root, storage_key, members, own):
+                    or not wholly_ours(root, storage_key, client_id, item["input"], receipt)):
                 continue
             if delete_queue_item(path, thread_id, item_id, timeout=_rpc_timeout(timeout, end),
                                  session=session, deadline=end):
@@ -915,7 +935,8 @@ def _start_interrupted_owned_item(
 ) -> bool:
     # Never start a thread merely because the queue contains user input. This
     # code reaches queue/start only for the exact Hearting clientUserMessageId,
-    # and with ``own_text`` only while its input is still Hearting's own.
+    # and for a notice only while ``own_text`` knows its input: a person can edit
+    # an item that waits, and has not submitted what they wrote.
     queued = list_queue(path, thread_id, timeout=timeout, **_session_kwargs(session))
     pending, current_id = _pending_item(queued, client_message_id)
     if not pending or current_id != item_id:
@@ -1131,17 +1152,15 @@ def send_at_least_once(
     observe_turn: bool = False, steer_turn_id: str | None = None,
     before_steer=None, before_first_add=None,
     queue_on_steer_refusal_read_failure: bool = False,
-    markers: tuple[str, ...] = (), own_bodies=None,
+    markers: tuple[str, ...] = (), own_text=None,
 ) -> dict[str, Any]:
     """Inspect exact history and pending input before every at-least-once send.
 
     With ``require_message_match`` the client id must hold ``message`` itself, or, for a notice, any wording that
-    carries its ``markers``. That it waits is all the markers say: an interrupted thread is started on it only when
-    its whole text is ``message`` or one of ``own_bodies()``, since a person can edit it there."""
+    carries its ``markers``. An interrupted thread is then started on it only if ``own_text(input)``."""
     if not thread_id or not client_message_id.startswith("delivery-"):
         raise QueueDeliveryError("queue-delivery-identity-invalid")
-    if (not isinstance(message, str) or not message.strip()
-            or allow_add and len(message.encode("utf-8")) > 16 * 1024):
+    if not isinstance(message, str) or not message.strip() or len(message.encode("utf-8")) > 16 * 1024:
         raise QueueDeliveryError("queue-message-invalid")
     if steer and not require_message_match:
         raise QueueDeliveryError("queue-steer-requires-exact-message")
@@ -1175,18 +1194,11 @@ def send_at_least_once(
                 if len(matches) != 1 or not _peer_text_input(matches[0].get("input"), expected):
                     raise QueueDeliveryError("queue-peer-pending-mismatch", ambiguous=True)
             if not peer_turn:
-                def own_text(waiting):
-                    return _peer_text_input(waiting, message) or any(
-                        _peer_text_input(waiting, body) for body in (own_bodies() if own_bodies else ()))
                 started = allow_restart and bool(item_id) and _start_interrupted_owned_item(
                     path, thread_id=thread_id, client_message_id=client_message_id,
-                    item_id=item_id, timeout=timeout, **({"own_text": own_text} if markers else {}),
-                    **_session_kwargs(session))
-                result = {"status": "queued", "queued_submission_id": item_id,
-                          "already_pending": True, "started_after_interrupt": started}
-                if markers and not _peer_text_input(matches[0].get("input"), message):
-                    result["other_text"] = True
-                return result
+                    item_id=item_id, timeout=timeout, own_text=own_text, **_session_kwargs(session))
+                return {"status": "queued", "queued_submission_id": item_id,
+                        "already_pending": True, "started_after_interrupt": started}
             latest_status, latest_id = _turn_fields(
                 _peer_latest_turn(path, thread_id, timeout=timeout, session=session))
             base = {"latest_turn_status": latest_status, "latest_turn_id": latest_id}
@@ -1339,7 +1351,7 @@ def send_at_least_once(
         elif interrupted and item_id:
             started = _start_interrupted_owned_item(
                 path, thread_id=thread_id, client_message_id=client_message_id,
-                item_id=item_id, timeout=timeout, **_session_kwargs(session))
+                item_id=item_id, timeout=timeout, own_text=own_text, **_session_kwargs(session))
         return done(dict(extra, status="queued", queued_submission_id=item_id,
                          already_pending=False, started_after_interrupt=started))
     raise QueueDeliveryError("queue-add-unconfirmed", ambiguous=True)
@@ -1374,7 +1386,7 @@ def take_back(path: Path, thread_id: str, marker: str, *, keeps, before_delete=N
 
 def poll_owned_item(
     path: Path, *, thread_id: str, client_message_id: str, timeout: float = 5.0,
-    session: DeliverySession | None = None,
+    session: DeliverySession | None = None, own_text=None,
 ) -> dict[str, Any]:
     """Restart exactly one Hearting item; human-only/ambiguous queues stay put."""
     pending, item_id = _pending_item(
@@ -1383,5 +1395,5 @@ def poll_owned_item(
         return {"pending": False, "started": False}
     started = bool(item_id) and _start_interrupted_owned_item(
         path, thread_id=thread_id, client_message_id=client_message_id,
-        item_id=item_id, timeout=timeout, **_session_kwargs(session))
+        item_id=item_id, timeout=timeout, own_text=own_text, **_session_kwargs(session))
     return {"pending": True, "started": started, "queued_submission_id": item_id}

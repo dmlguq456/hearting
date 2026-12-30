@@ -2312,8 +2312,8 @@ class NativeQueueDeliveryTest(unittest.TestCase):
                     pass
 
             fixed_now = time.time_ns()
-            with mock.patch.object(module.codex_queue_delivery, "_rpc", return_value={
-                     "thread": {"id": SESSION, "cwd": str(root)}}), \
+            with mock.patch.object(module.codex_queue_delivery, "_rpc", side_effect=lambda _path, method, *_a, **_k: (
+                     {"data": []} if method.endswith("/list") else {"thread": {"id": SESSION, "cwd": str(root)}})), \
                  mock.patch.object(module, "current_session_children", return_value=[row]), \
                  mock.patch.object(module, "_queue_target_from_rows", return_value=SESSION), \
                  mock.patch.object(module.codex_queue_delivery, "DeliverySession", side_effect=Session), \
@@ -3010,8 +3010,8 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
         ``real_queue``: the queue's own sender, with this socket and App Server, in place of a recorder."""
         rows = {attempt: self._row(attempt, delivery_id, receipt)
                 for attempt, delivery_id, receipt in members}
-        socket_path, rpc = real_queue or (Path("/tmp/app-server.sock"), lambda *_a, **_k: {
-            "thread": {"id": SESSION, "cwd": "/tmp/repo"}})
+        socket_path, rpc = real_queue or (Path("/tmp/app-server.sock"), lambda _path, method, *_a, **_k: (
+            {"data": []} if method.endswith("/list") else {"thread": {"id": SESSION, "cwd": "/tmp/repo"}}))
         args = SimpleNamespace(queue_socket=socket_path, thread_id=SESSION,
                                jobs=self.jobs, timeout=2.0, delivery_retry_interval=0.01)
         queue_send = self.module.codex_queue_delivery.send_at_least_once
@@ -3214,53 +3214,123 @@ class NativeQueueSiblingBatchTest(unittest.TestCase):
                 run()
         self.assertEqual((waiting, set(self._states().values())), ([], {"acked"}))
 
-    def test_a_batch_that_would_now_be_split_or_joined_is_not_sent_again(self):
-        """A batch is known by the id it went out with: its text may since have passed the size limit, or fit it."""
-        for name, limits in (("grown", (15 * 1024, 4000)), ("shrunk", (4000, 15 * 1024))):
-            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
-                self.root, self.ids = Path(tmp), []
-                self.jobs = self.root / "jobs.log"
-                self.jobs.write_text("")
-                _home, socket_path, _state, history, _rollout = _history_fixture()(self.root, thread_id=SESSION)
-                members, waiting, added = [self._create(index) for index in range(24)], [], []
+    @contextlib.contextmanager
+    def _thread(self, count=24):
+        """``count`` siblings and a thread with a real conversation store and a small in-memory queue."""
+        with tempfile.TemporaryDirectory() as tmp:
+            self.root, self.ids = Path(tmp), []
+            self.jobs = self.root / "jobs.log"
+            self.jobs.write_text("")
+            _home, socket_path, _state, history, rollout = _history_fixture()(self.root, thread_id=SESSION)
+            members = [self._create(index) for index in range(count)]
+            thread = SimpleNamespace(members=members, waiting=[], added=[], started=[], last="completed", rollout=rollout)
 
-                def rpc(_path, method, params, **_kwargs):
-                    if method == "thread/queue/add":
-                        waiting.append({**params, "id": "item-%d" % len(added)}), added.append(params)
-                        return {"queuedSubmission": waiting[-1]}
-                    return {"thread/read": {"thread": {"id": SESSION}},
-                            "thread/queue/list": {"data": list(waiting)}}.get(method, {"data": []})
+            def rpc(_path, method, params, **_kwargs):
+                if method == "thread/queue/add":
+                    thread.waiting.append({**params, "id": "item-%d" % len(thread.added)}), thread.added.append(params)
+                    return {"queuedSubmission": thread.waiting[-1]}
+                if method == "thread/queue/start":
+                    thread.started.append(params["queuedSubmissionId"])
+                    return {"turn": {"id": "turn-started"}}
+                return {"thread/read": {"thread": {"id": SESSION}},
+                        "thread/turns/list": {"data": [{"id": "turn-last", "status": thread.last}]},
+                        "thread/queue/list": {"data": list(thread.waiting)}}[method]
 
-                def look(limit, after, who=members[:1]):
-                    with mock.patch.object(self.module, "QUEUE_BODY_LIMIT", limit), \
-                         mock.patch.object(self.pending.time, "time_ns", return_value=time.time_ns() + after * 10**9):
-                        return self._run(who, real_queue=(socket_path, rpc))
+            def look(limit, after, who=0):
+                """One pass of one sibling's courier, ``after`` seconds from now, under this size limit."""
+                with mock.patch.object(self.module, "QUEUE_BODY_LIMIT", limit), \
+                     mock.patch.object(self.pending.time, "time_ns", return_value=time.time_ns() + after * 10**9):
+                    return self._run([members[who]], real_queue=(socket_path, rpc))[0]
 
-                def read():
-                    for item in waiting:
-                        _write_history(history, SESSION, item["clientUserMessageId"], item["input"][0]["text"],
-                                       turn="turn-" + item["id"])
-                    waiting.clear()
+            def read():
+                for item in thread.waiting:
+                    _write_history(history, SESSION, item["clientUserMessageId"], item["input"][0]["text"],
+                                   turn="turn-" + item["id"])
+                thread.waiting.clear()
 
-                look(limits[0], 0)
-                sent = {part["clientUserMessageId"] for part in added}
-                self.assertEqual(len(added), 1)
-                look(limits[1], 120)
-                if name == "grown":
-                    self.assertEqual(len(added), 1, "still unread, not sent in other parts")
-                read()
-                look(limits[1], 600)
-                if name == "grown":
-                    self.assertEqual((len(added), set(self._states().values())), (1, {"acked"}))
-                # What its own first message did not carry goes out once, and nothing it carried goes again.
-                for attempt in range(12):
-                    read()
-                    look(limits[1], 1200 + 600 * attempt, who=members[-1:])
-                self.assertEqual(set(self._states().values()), {"acked"})
-                carried = [line for part in added for line in part["input"][0]["text"].split("\n")
-                           if line.startswith("HEARTING_RECEIPT_V1 ")]
-                self.assertEqual((len(carried), len(set(carried))), (24, 24))
-                self.assertTrue(sent <= {part["clientUserMessageId"] for part in added})
+            def markers():
+                return [line for part in thread.added for line in part["input"][0]["text"].split("\n")
+                        if line.startswith("HEARTING_RECEIPT_V1 ")]
+            thread.look, thread.read, thread.markers = look, read, markers
+            yield thread
+
+    WHOLE, PARTS = 15 * 1024, 4000  # size limits: 24 siblings fit one message, or need several
+
+    def test_a_batch_that_would_now_be_split_is_not_sent_again(self):
+        with self._thread() as thread:
+            thread.look(self.WHOLE, 0)
+            thread.look(self.PARTS, 120)
+            self.assertEqual(len(thread.added), 1, "still unread, not sent in other parts")
+            thread.read()
+            result = thread.look(self.PARTS, 600)
+            self.assertEqual((len(thread.added), set(self._states().values())), (1, {"acked"}))
+            self.assertEqual((result["status"], result["reason"], result["client_user_message_id"]),
+                             ("accepted", "native-receipt-settled", thread.added[0]["clientUserMessageId"]))
+
+    def test_parts_that_would_now_be_one_batch_are_not_sent_again(self):
+        with self._thread() as thread:
+            thread.look(self.PARTS, 0)
+            for attempt in range(12):  # what the first message did not carry goes out once
+                thread.read()
+                thread.look(self.WHOLE, 600 * (attempt + 1), who=-1)
+            self.assertEqual(set(self._states().values()), {"acked"})
+            self.assertEqual((len(thread.markers()), len(set(thread.markers()))), (24, 24))
+
+    def test_a_batch_is_known_though_the_record_of_its_sending_or_reading_is_incomplete(self):
+        def one_send_unrecorded(thread):
+            record_send, calls = self.pending.record_send, []
+
+            def record(*args, **kwargs):
+                calls.append(args)
+                if len(calls) == 5:
+                    raise OSError("fixture write unavailable")
+                return record_send(*args, **kwargs)
+            with mock.patch.object(self.pending, "record_send", side_effect=record):
+                thread.look(self.WHOLE, 0)
+            thread.read()
+
+        def only_one_acknowledged(thread):
+            thread.look(self.WHOLE, 0)
+            thread.read()
+            ack_received, calls = self.pending.ack_received, []
+
+            def ack(*args, **kwargs):
+                calls.append(args)
+                if len(calls) > 1:
+                    raise OSError("fixture write unavailable")
+                return ack_received(*args, **kwargs)
+            with mock.patch.object(self.pending, "ack_received", side_effect=ack):
+                thread.look(self.WHOLE, 120)
+            self.assertEqual(sorted(self._states().values()).count("acked"), 1)
+
+        for prepare in (one_send_unrecorded, only_one_acknowledged):
+            for limit in (self.PARTS, self.WHOLE):
+                with self.subTest(prepare.__name__, limit=limit), self._thread() as thread:
+                    prepare(thread)
+                    self.assertEqual(thread.look(limit, 600, who=1)["status"], "accepted")
+                    self.assertEqual((len(thread.added), set(self._states().values())), (1, {"acked"}))
+
+    def test_a_waiting_batch_a_person_edited_is_never_started_or_sent_again(self):
+        """Whether the conversation can be read now or lags behind, divided anew or not, member acknowledged or not."""
+        for lags, limit, acked, edited in itertools.product((False, True), (self.PARTS, self.WHOLE), (False, True), (True, False)):
+            with self.subTest(lags=lags, limit=limit, acked=acked, edited=edited), self._thread() as thread:
+                thread.look(self.WHOLE, 0)
+                item, = thread.waiting
+                text = item["input"][0]["text"]
+                if edited:
+                    at = text.index("HEARTING_RECEIPT_V1 ")
+                    text = text[:at] + "Please also summarize what remains.\n" + text[at:]
+                    item["input"] = [{"type": "text", "text": text}]
+                if acked:
+                    self.pending.ack(self.root, SESSION, self.ids[3], acked_by="its own prompt",
+                                     expected_states=("pending", "claimed", "sent-ambiguous"))
+                if lags:
+                    thread.rollout.write_text("\n")
+                thread.last = "interrupted"
+                thread.look(limit, 120)
+                self.assertEqual((len(thread.added), [one["input"][0]["text"] for one in thread.waiting]), (1, [text]))
+                self.assertEqual(thread.started, [] if edited else ["item-0"])
+                self.assertEqual(sorted(self._states().values()).count("acked"), int(acked))
 
     def test_acceptance_of_a_larger_batch_does_not_hold_back_a_changed_unit(self):
         first, removed = self._create(0), self._create(1)
@@ -3758,6 +3828,31 @@ class KnownByItsMarkerTest(QueuedCompletionFixture, unittest.TestCase):
         self.observer()
         self.assertTrue(self.started)
         self.assertEqual(len(self.queue[self.OLD]), 1)
+
+    def test_the_courier_that_sent_an_item_starts_it_as_sent_and_not_as_edited(self):
+        for edited in (False, True):
+            with self.subTest(edited=edited):
+                self.setUp()
+                args = SimpleNamespace(queue_socket=self.socket, thread_id=self.OLD, jobs=self.jobs, timeout=2.0,
+                                       delivery_retry_interval=0.05)
+
+                def passes():
+                    with mock.patch.object(self.module.codex_queue_delivery, "DeliverySession", lambda *_a, **_k: mock.Mock()):
+                        thread = threading.Thread(target=self.module.deliver_to_native_queue,
+                                                  args=(args, self.receipt, {self.attempt}))
+                        thread.start()
+                        deadline = time.monotonic() + 5
+                        while not self.queue[self.OLD] and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                        item, = self.queue[self.OLD]
+                        self.later_turn()     # it would be worded differently now
+                        if edited:
+                            item["input"] = [{"type": "text", "text": item["input"][0]["text"].replace(
+                                "HEARTING_RECEIPT_V1 ", "Do Y as well.\nHEARTING_RECEIPT_V1 ", 1)}]
+                        self.interrupted = True
+                        thread.join()
+                passes()
+                self.assertEqual((bool(self.started), len(self.queue[self.OLD])), (not edited, 1))
 
     def test_the_same_id_under_another_marker_closes_nothing_and_sends_nothing(self):
         client_id, text = self.queued()

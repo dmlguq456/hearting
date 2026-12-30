@@ -1133,7 +1133,10 @@ class SweepTest(IsolatedRootMixin, unittest.TestCase):
                 ("edited-body", "words-first", "words-within", "words-last", "wrong-digest", "duplicate-client-id"),
                 (True, False)):
             record = self._native_batch_records(count=1)[0]
-            body = delivery.producer_bodies(self.root, "sess-owner", [record], None if batch else record["receipt"])[0]
+            from dispatch_completion_join import completion_followup_text
+            body = (delivery.native_batch_unit_body(self.root, "sess-owner", [record]) if batch else
+                    delivery.native_completion_body("sess-owner", [record], record["receipt"], completion_followup_text(
+                        record["receipt"], jobs=record["receipt"]["job_registry"])))
             client_id = delivery.native_client_message_id(
                 "sess-owner", [record["delivery_id"]], batch=batch)
             if mutation == "edited-body":

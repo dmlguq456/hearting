@@ -284,10 +284,14 @@ class CrossLanguage(unittest.TestCase):
                 with language(sent):
                     single = codex_queue_delivery.native_completion_body(
                         SESSION, records, receipt, join.completion_followup_text(receipt, jobs=jobs))
-                    batch = codex_queue_delivery.producer_bodies(root, SESSION, records)[0]
+                    batch = codex_queue_delivery.native_batch_unit_body(root, SESSION, records)
                 with language(read):
-                    self.assertIn(single, codex_queue_delivery.producer_bodies(root, SESSION, records, receipt))
-                    self.assertIn(batch, codex_queue_delivery.producer_bodies(root, SESSION, records))
+                    for text, form in ((single, False), (batch, True)):
+                        client_id = codex_queue_delivery.native_client_message_id(
+                            SESSION, [record["delivery_id"] for record in records], batch=form)
+                        for shown, ours in ((text, True), (text + "\nDo Y instead.", False)):
+                            self.assertIs(codex_queue_delivery.wholly_ours(
+                                root, SESSION, client_id, [{"type": "text", "text": shown}], receipt), ours)
 
     def test_a_batch_at_the_size_limit_splits_the_same_way_in_every_language(self):
         root, records = self.completion("codex-native-queue", count=2)

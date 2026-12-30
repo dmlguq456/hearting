@@ -1203,13 +1203,15 @@ class NativePeerObservationTest(unittest.TestCase):
                         "thread/queue/start": {"turn": {"id": "turn-2"}}}[method]
 
             with self.subTest(text=text.split("\n")[:2], last=last), mock.patch.object(QUEUE, "_rpc", side_effect=rpc):
+                ours = lambda waiting: waiting[0]["text"] in (now, earlier)
                 result = QUEUE.send_at_least_once(
                     endpoint, thread_id=THREAD, client_message_id=CLIENT_ID, message=now, markers=(marker,),
-                    own_bodies=lambda: (now, earlier), timeout=3, retry_ambiguous=False, require_message_match=True)
+                    own_text=ours, timeout=3, retry_ambiguous=False, require_message_match=True)
                 self.assertEqual((result["status"], result["already_pending"], result["started_after_interrupt"]),
                                  ("queued", True, starts))
-                self.assertEqual(result.get("other_text", False), text != now)
-                self.assertEqual("thread/queue/start" in calls, starts)
+                polled = QUEUE.poll_owned_item(endpoint, thread_id=THREAD, client_message_id=CLIENT_ID, own_text=ours)
+                self.assertEqual((polled["pending"], polled["started"]), (True, starts))
+                self.assertEqual(calls.count("thread/queue/start"), 2 * starts)
                 self.assertNotIn("thread/queue/add", calls)
 
     def test_sqlite_json5_candidate_that_python_cannot_decode_is_unknown(self):
