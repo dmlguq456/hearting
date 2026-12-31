@@ -1735,7 +1735,7 @@ class CodexAppServerSupervisorTest(unittest.TestCase):
                 fallback_hop="same-harness-headless", model_role="owner", model_profile="balanced",
                 model="gpt-fixture", reasoning="high", resolved_model_settings=model_settings,
                 runtime_dir=str(runtime_dir), resolved_completion_delivery="app-server-supervised",
-                parent_completion_delivery="codex-managed-gateway", approval="never",
+                parent_completion_delivery="codex-native-queue", approval="never",
                 launch_lifecycle="detached", nested_headless_network=False, profile=None,
                 owner_route_binding=binding, route_id=route["route_id"], route_node="",
                 route_file=str(route_path), route_hash=route["route_hash"], artifact_root=str(artifact_root),
@@ -3048,7 +3048,7 @@ class CodexAppServerSupervisorTest(unittest.TestCase):
         self._assert_unverifiable_child_is_retained("done")
 
     def _assert_unverifiable_child_is_retained(self, child_status):
-        parent = owner_row(self.lease).rstrip("\n") + ",parent_sid=parent-test,parent_completion_delivery=codex-managed-gateway\n"
+        parent = owner_row(self.lease).rstrip("\n") + ",parent_sid=parent-test,parent_completion_delivery=codex-native-queue\n"
         self.jobs.write_text(parent + child_row(status=child_status), encoding="utf-8")
         output = self.base / "controller.jsonl"
         env = {**os.environ, "FAKE_TRACE": str(self.trace), "AGENT_ARTIFACT_ROOT": str(self.artifact_root)}

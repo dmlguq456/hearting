@@ -538,7 +538,7 @@ class L3EnvSidRecoveryTest(unittest.TestCase):
         sess = Session(harness="claude", pid=424242, cwd="/work/worker", session_id=None,
                        proc_start=None)
         with mock.patch.object(claude, "read_registry", return_value=None), \
-             mock.patch.object(claude, "_tap_sid_by_pid", return_value=None), \
+             mock.patch.object(claude, "_tap_sids_by_pid", return_value=set()), \
              mock.patch.object(claude.procscan, "read_environ",
                                return_value={"CLAUDE_CODE_SESSION_ID": "sid-from-env"}):
             claude.enrich(sess)
@@ -564,7 +564,7 @@ class L3EnvSidRecoveryTest(unittest.TestCase):
         sess = Session(harness="claude", pid=424244, cwd="/work/worker", session_id=None,
                        proc_start=None)
         with mock.patch.object(claude, "read_registry", return_value=None), \
-             mock.patch.object(claude, "_tap_sid_by_pid", return_value=None), \
+             mock.patch.object(claude, "_tap_sids_by_pid", return_value=set()), \
              mock.patch.object(claude.procscan, "read_environ", return_value={}):
             claude.enrich(sess)   # must not raise
         self.assertIsNone(sess.session_id)

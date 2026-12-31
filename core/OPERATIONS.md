@@ -1304,7 +1304,7 @@ A legacy hash collision is diagnostic
    - **Ship deployment by the parent (2026-10-11):** an approved ship route can hand only its deploy command to its actual interactive parent through `hearting run ship-parent-deploy prepare|run`. The common utility checks parent identity and host context, existing reviews/arbitration/stop fences and exact command inputs, records one execution in the existing `deploy-record.json`, and prints the ordinary correction command for the owner to continue post-deploy verification. It preserves the route, user approval, access grants and attempt ceilings on all three harnesses. This is an explicit parent host action, not an owner grant or OS sandbox guarantee; service activation happens only if the parent invokes a reviewed command that does it. Retained running/failure/interruption results prevent automatic replay. The [common ship procedure](../capabilities/autopilot-ship.md#deployment-by-the-interactive-parent) owns request preparation and handback; the existing BLOCKED/correction lifecycle supplies the wait without another gate or supervisor.
    - **GPU compute execution sandbox:** Catalog parts declaring `execution_needs: compute-hosts` select the existing Codex `danger-full-access` mode for their registered owner and compute node launches, including eval, resume, borrowed parts, extra stages and parallel legs. Explicit typed GPU resources (`resource_class=gpu`, or the existing `gpu` promotion signal on a resource runner) keep the same selection. One fresh selection feeds prospective readiness, the route's sealed `codex_execution_sandbox`, exec/App Server execution and GPU lease admission; an existing sandbox seal remains authoritative. Pin readiness for an existing route keeps that sealed or historical owner selection, including a continuation that omits completed compute nodes. The launch uses a supported checked tuple for its actual owner sandbox; historical tuples for another sandbox remain recorded without substituting for that match. A pre-seal route keeps its ordinary owner sandbox behavior: checked parent tuples alone neither replace that choice nor add GPU targets or leases. Caller sandbox choices and forced settings keep their existing precedence. Frames and non-compute children retain their defaults. A catalog part declaring `execution_needs: host-process` (`autopilot-lab:host-run`, GPU-free detached supervised resource) is not a compute node: the owner and model children keep their selection and only that node's controller-built payload command leaves the owner profile (`-P :danger-full-access`), with no GPU scope or lease and no smoke attestation; caller and forced sandbox settings keep precedence, a strict `os-sandbox` request is refused, and the payload carries no OS file or network enforcement. Full access removes Codex filesystem and network enforcement; approved `enforcement_required=any` roots remain a logical parent/child request boundary, recorded with grade `none` and unmet enforcement. Strict OS enforcement requests retain refusal. Compose and launch receipts show the selection and device limitation; outer or managed runtime constraints still apply. GPU availability is measured by a read-only device query, rather than inferred from the selected mode. User configuration and existing routes remain untouched.
    - **Codex owner write advisory (SD-162):** mutating routes show a read-only sandbox/Git/external-path advisory in compose, explain and start/resume receipts; the Codex wrapper reports its applied sandbox and existing grants before registration. Primary protected `.git` and the linked-worktree owner's narrow Git grant remain distinct from the declared sub-session no-commit contract; this notice neither grants access nor changes approval, launch decisions, or user settings.
-   - **Registered headless permission posture:** a registered Claude worker or owner is a `claude -p` turn. Without a start flag `claude -p` inherits `permissions.defaultMode` from the settings scopes (managed, project-local, project, user), and only when nothing is configured does it start in `default` (Manual) — the plan's built-in `auto` default applies to interactive sessions, not to `-p`. The harness's own settings template writes `permissions.defaultMode: "auto"` into `~/.claude/settings.json`, so a Hearting-launched `claude -p` inherited auto mode with the permission classifier. A non-interactive run has no prompt to fall back to when the classifier blocks repeatedly, so a headless owner whose harness commands are blocked in sequence dies as a cascade of denials with no typed cause. Hearting-launched sessions are unattended by design, so the Claude wrapper pins the start mode itself. The shipped default `headless.claude_permission_mode: bypass` in `profiles/dispatch-defaults.yaml` (user copy `~/.config/hearting/dispatch-defaults.yaml`; per-launch override `--permission-mode` / `CLAUDE_DISPATCH_PERMISSION_MODE`) adds `--permission-mode bypassPermissions` to every registered `claude -p` and to the session-resume supervisor's first and resumed turns. `allowlist` is the opt-out and the automatic fallback where bypass cannot apply — root/sudo, or `permissions.disableBypassPermissionsMode: "disable"` read from **any** settings scope the runtime honours (managed, `<worktree>/.claude/settings.local.json`, `<worktree>/.claude/settings.json`, user) — and it pins `--permission-mode acceptEdits` (file edits and common filesystem commands inside the working directory and the added artifact root are approved without the classifier) plus `--allowedTools` naming what a registered worker contractually needs and nothing broader: the harness utilities (`capability-route`, `dispatch-node`, `dispatch-batch`, `dispatch-owner`, `dispatch-harvest`, `stage-dispatch-fallback`, `artifact_producer`, `spec-transaction`) under the sealed `AGENT_HOME`, read-only git, `git add`/`git commit` for a commit-expected owner or single-session stage, the harness test runners, and `Edit(//<worktree>/**)` / `Edit(//<artifact-root>/**)` (Edit rules also govern Write). The same allow rules ride along under `bypass` too — they have no effect while bypass holds and take over if the runtime demotes the session. The applied posture is evidence, not intent: the wrapper records `permission_mode=`, `permission_mode_reason=`, and `permission_inherited_mode=` (the settings `defaultMode` the turn would otherwise have started in) in the attempt row and its receipt. Deny rules apply in every mode, so the proven-fatal async deny (`--disallowedTools`, SD-71/78) is unchanged. Codex parity already holds — `codex exec` runs with `approval_policy=never` (it never prompts) while the sandbox stays the security boundary, and `--dangerously-bypass-approvals-and-sandbox` is never used on this registered-dispatch surface. That prohibition is scoped to registered dispatch: a **managed interactive** Codex session the harness launches (bare `codex`, `resume`, `fork`, through `utilities/codex-launcher.py`) does start in bypass by default, the interactive-surface counterpart of `steward.child_permission_mode` rather than of this key, with `AGENT_CODEX_INTERACTIVE_PERMISSION_MODE=inherit` and any caller-stated posture as its opt-outs (`adapters/codex/ADAPTATION.md`). OpenCode parity is the wrapper's `permission` config (`external_directory` deny plus scoped allow): the headless auto-reject that truncates a session is avoided by `deny`, not by a bypass.
+   - **Registered headless permission posture:** a registered Claude worker or owner is a `claude -p` turn. Without a start flag `claude -p` inherits `permissions.defaultMode` from the settings scopes (managed, project-local, project, user), and only when nothing is configured does it start in `default` (Manual) — the plan's built-in `auto` default applies to interactive sessions, not to `-p`. The harness's own settings template writes `permissions.defaultMode: "auto"` into `~/.claude/settings.json`, so a Hearting-launched `claude -p` inherited auto mode with the permission classifier. A non-interactive run has no prompt to fall back to when the classifier blocks repeatedly, so a headless owner whose harness commands are blocked in sequence dies as a cascade of denials with no typed cause. Hearting-launched sessions are unattended by design, so the Claude wrapper pins the start mode itself. The shipped default `headless.claude_permission_mode: bypass` in `profiles/dispatch-defaults.yaml` (user copy `~/.config/hearting/dispatch-defaults.yaml`; per-launch override `--permission-mode` / `CLAUDE_DISPATCH_PERMISSION_MODE`) adds `--permission-mode bypassPermissions` to every registered `claude -p` and to the session-resume supervisor's first and resumed turns. `allowlist` is the opt-out and the automatic fallback where bypass cannot apply — root/sudo, or `permissions.disableBypassPermissionsMode: "disable"` read from **any** settings scope the runtime honours (managed, `<worktree>/.claude/settings.local.json`, `<worktree>/.claude/settings.json`, user) — and it pins `--permission-mode acceptEdits` (file edits and common filesystem commands inside the working directory and the added artifact root are approved without the classifier) plus `--allowedTools` naming what a registered worker contractually needs and nothing broader: the harness utilities (`capability-route`, `dispatch-node`, `dispatch-batch`, `dispatch-owner`, `dispatch-harvest`, `stage-dispatch-fallback`, `artifact_producer`, `spec-transaction`) under the sealed `AGENT_HOME`, read-only git, `git add`/`git commit` for a commit-expected owner or single-session stage, the harness test runners, and `Edit(//<worktree>/**)` / `Edit(//<artifact-root>/**)` (Edit rules also govern Write). The same allow rules ride along under `bypass` too — they have no effect while bypass holds and take over if the runtime demotes the session. The applied posture is evidence, not intent: the wrapper records `permission_mode=`, `permission_mode_reason=`, and `permission_inherited_mode=` (the settings `defaultMode` the turn would otherwise have started in) in the attempt row and its receipt. Deny rules apply in every mode, so the proven-fatal async deny (`--disallowedTools`, SD-71/78) is unchanged. Codex parity already holds — `codex exec` runs with `approval_policy=never` (it never prompts) while the sandbox stays the security boundary, and `--dangerously-bypass-approvals-and-sandbox` is never used on this registered-dispatch surface. That prohibition is scoped to registered dispatch: an interactive Codex session keeps its own native permission settings (`adapters/codex/ADAPTATION.md`). OpenCode parity is the wrapper's `permission` config (`external_directory` deny plus scoped allow): the headless auto-reject that truncates a session is avoided by `deny`, not by a bypass.
    - **Checked evidence probe — whose parent and worktree are being probed:** create the final isolated source worktree first, then run every team eligibility probe from and against that exact canonical path. Automatic compose and proposal assembly inspect the enabled prospective-owner pool; exact-target pin and sandbox rechecks remain targeted. Every emitted tuple records the owner actually checked and seals `checked_worktree`. `utilities/nested-dispatch-eligibility.py` emits one tuple per child harness, and `capability-route.py compile` rejects a tuple whose path differs from the route `cwd`. Evidence from the primary checkout, a staging directory, or a worktree that will later be replaced is never reusable for the final route. Every `--parent-*` value describes **the process that will launch the dispatch-depth-2 node — the dispatch-depth-1 registered-headless capability owner — not the session running the probe.** A dispatch-depth-0 caller sealing its own runtime is the recurring failure mode, so all three fields resolve or fail closed rather than defaulting to the caller: `--parent-transport` defaults to `auto` and is always `headless` for a dispatch-depth-2 tuple (an explicit `interactive` is canonical vocabulary for the caller and a contradiction here); `--parent-sandbox` defaults to `auto` and resolves the parent harness wrapper's canonical `AGENT_DISPATCH_CURRENT_SANDBOX` export; `--parent-harness` stays required because the owner's adapter is a later `dispatch-owner` decision, and its `auto` resolves only inside a wrapper that already exports its identity. A probe running inside an active Codex owner still requires its checked `AGENT_NESTED_HEADLESS_NETWORK=1` marker. A dispatch-depth-0 caller checking a Codex owner that has not started uses the explicit `--prospective-standard-owner --jobs <canonical-jobs.log>` mode instead; that mode proves the exact registry and lock are writable, evaluates the same team dispatch-depth-1 owner predicate used by the Codex launcher, labels the evidence as prospective, and never fabricates the runtime marker. A missing marker without that mode means only that the active-owner runtime is unconfirmed, not that an explicit Codex dispatch-depth-1 selection is unsupported. `utilities/dispatch-readiness.py` is the required depth-0 pre-owner surface: it applies that prospective mode automatically with the exact registry and atomically emits the complete checked evidence object, so callers never assemble tuples manually. Calling the raw active-owner surface without an active marker is typed `prospective-owner-check-required`, not a runtime-global network failure. The same parent fields, exact worktree, canonical registry, and final owner sandbox projection are cross-checked before launch, so a wrong subject or unwritable registry fails before an owner is paid for. Because the owner's adapter and the sealed `parent_harness` must agree, pass the compiled route to `dispatch-owner --route-evidence <route.json>`; that selector-only option constrains the adapter cascade to the harnesses the checked tuples actually probed and never crosses the wrapper boundary. Sealing dispatch-depth-0 values instead blocks hop 1 and 2 for every node and every adapter with `dispatch-evidence-parent-runtime-mismatch` or `parent-attempt-not-found`; it never authorizes inline execution.
    - **Failure scope is a fallback axis:** a checked tuple carries `failure_scope`, `codex_command`, and `retry_on_isolated_worktree`. `failure_scope=runtime-global` may remove that runtime from the normal checked fallback chain. `failure_scope=exact-worktree` with `retry_on_isolated_worktree=1` instead means the runtime command exists but the probed filesystem shape is unusable; route compilation stops with a re-isolation/re-probe requirement and must not select another harness, native helper, inline execution, or `danger-full-access` as if the runtime were globally unavailable. The canonical Codex example is a user-owned `.codex` non-directory in one checkout: preserve it, create the final clean isolated worktree, and re-run the probe there.
    - **Namespace-safe launch lifecycle under SD-72:** `stage-dispatch-fallback` selects the child lifecycle from the actual launcher scope, and a wrapper may promote `detached` to `foreground-scoped` when its own scope is transient — that is normal selection and costs no attempt or retry budget. Native subagents do not substitute for either lifecycle. Timeout or signal termination closes only the exact attempt row with its typed cause; a zero process exit is only an observation and succeeds solely when an exact completion marker or typed terminal handoff proves it.
@@ -1352,18 +1352,79 @@ A legacy hash collision is diagnostic
 3. **Merge belongs to main or the orchestrator, cleanup to the runtime:** merge only after an explicit user signal or while harvesting a background job that main dispatched. Do not self-merge the current turn's substantive branch; finish with the branch and a concise report while preserving main unless the user has already authorized integration. Review `git diff main...<branch>`, skip regressions or duplicated work, resolve conflicts by interpreting both intents rather than choosing a side automatically, stop when ambiguity would revert an established result, and verify the integrated build. “Merge everything” means merge all valid work selectively, not blindly accept every diff.
    - **Worktrees are removed without anyone remembering to.** Once a day the
      peer obligation runner's maintenance pass removes, one at a time and in
-     its own low-priority process, the worktrees Hearting made that nothing has
-     changed for three days and that pass the checks below. Hearting made it
-     when a job in this host's dispatch registry, live or archived, names the
-     folder and it is `<repo>-wt/<name>`; each host looks only at its own.
-     A folder that a running experiment uses, on any server, stays. Branches,
-     PRs and reports stay.
+     its own low-priority process, the worktrees nothing has changed for three
+     days that pass the checks below, merged or not. It looks at every
+     repository a job in this host's dispatch registry, live or archived, ran in,
+     and there at each worktree git lists in `<repo>-wt/<name>`: that is where
+     Hearting puts them, so one a session made there with a git command counts
+     too. A worktree anywhere else is not looked at. Branches, commits, PRs and
+     reports stay in the repository, and nothing is pushed: a commit that only
+     this repository has does not hold the folder, one that no branch holds (a
+     detached HEAD) does.
+   - **What still uses a folder keeps it, on any server.** Besides this host's
+     processes and registry: a process of the same user on another server, which
+     that server's own pass notes in the worktree's git directory and which counts
+     for three days and is checked again under the cleanup claim (`in-use-on`);
+     a run on the `compute-hosts` run root that is
+     unfinished or ended less than three days ago (`active-run`); a GPU process on
+     a configured server that runs in the folder or names it, asked once a pass,
+     where a server that does not answer says nothing (`active-gpu-process`); a
+     route of the project that names the folder and has no end record
+     (`open-project-route`, `retained-work`); a project run record that names it and has not ended
+     (`unfinished-run-record`); and an ignored file written in the last three days
+     (`written-lately`). A record that cannot be read keeps the folder.
+   - **A route lets go of the folder 14 days after its last attempt ends.** An
+     unfinished registered attempt or an open question for the user still keeps
+     it. `BLOCKED` results, undelivered inputs and stalled deliveries hold it for
+     at most those 14 days, whether the route closed or stayed open. A route of
+     reviews alone can let go earlier once its attempts and waits are settled. A
+     route this registry does not know is over when its record has not changed
+     for 14 days.
+   - **One pass at a time has a worktree.** Every server runs its own pass over the
+     same folders. A pass first creates a claim in the worktree's own git
+     directory, and checks, moves and removes under it; another pass leaves the
+     folder. git deletes the claim with the worktree, and a pass that gives up
+     deletes it after the results are back. A claim whose pass was cut off (its
+     process is gone, or it is another server's and three days old) makes the next
+     pass put the results back first. Nothing else does, so a worktree made again
+     under the same name and the earlier results stay as they are.
+   - **Ignored results move before the worktree goes.** Results go to
+     `<raw_data_root>/<project>/worktrees/<name>/` at
+     the path it had: renamed on one file system, otherwise copied and compared
+     by size and SHA-256 before the original goes with the folder.
+     `moved-worktree.json` there names the worktree, branch, commit, time and
+     files, and the command that makes the folder again. A failure puts
+     everything back and keeps the folder. The folder stays when this host has no usable
+     `raw_data_root` for results, the place is taken, a file looks like a secret
+     (including `env` and names starting with `env.`), an unsupported file type
+     or nested repository is inside, or there are more than 100,000 files.
+     A `node_modules/` beside a tracked `package.json` with a tracked lock file
+     there or in a folder above, or one its package manager marked as filled from
+     a lock file tracked beside it, `*.tsbuildinfo` files, `*.egg-info/`, `.next/`
+     beside a tracked `package.json` (both with every link in them), and
+     `.agent_runtime/` containing only a plain `.gitignore` can go with the
+     checkout. So can links to paths outside the worktree
+     (including dangling links), directories containing only those links, and
+     empty directories. The removal row in `worktree-cleanup.jsonl` lists the paths
+     and original targets of discarded links. An internal link counts as a
+     result, and a directory that holds results moves intact. If nothing moves,
+     no raw data directory or move record is created. Run records still hold
+     their original paths. Reading one resolves a moved path to its new place
+     (`utilities/worktree_results.py`).
+   - `utilities/worktree-cleanup.py --check --daily` lists what the next pass
+     would do, one line per folder in every repository, with the files that
+     would move and where. A check writes nothing in the repository.
    - The same checks serve one folder on request
      (`utilities/worktree-cleanup.py --check|--apply --worktree <path>`). They
-     block the primary worktree, dirty/untracked state, ignored files other than
-     rebuildable caches, Git operations, locks, HEADs absent from a freshly
-     fetched remote default branch, local integration commits not present in
-     that remote tip (a local branch merely behind it is fine), a worktree whose
+     block the primary worktree, dirty/untracked state, Git operations, locks,
+     and, for a folder outside `<repo>-wt/` or that changed in the last three
+     days, ignored files other than rebuildable caches and HEADs absent from a
+     freshly fetched remote default branch. Outside the unused standard
+     worktrees, or with an explicit integration ref, local integration commits
+     absent from the remote tip also block removal. For an unused standard
+     worktree without an explicit integration ref, the remote tip reports
+     whether HEAD is merged. Divergence of the local integration branch or a
+     change to its tracking ref does not keep the folder. The checks block a worktree whose
      owner cannot be established, active exact job PIDs or process cwd, and a
      folder named by the `meta.json` of a run on the `compute-hosts` run root
      that is unfinished or ended less than three days ago (an unreadable run
@@ -1373,7 +1434,8 @@ A legacy hash collision is diagnostic
      freshly fetched remote branch directly. A repository with no remote may
      pass `--repository-mode local-only`, which checks the selected local
      integration ref only, records `integration_upstream=local-only`, weakens no
-     other gate, and is not inferred, so the daily pass leaves such folders.
+     other gate, and is not inferred; the daily pass takes the folders of a
+     repository without an `origin` as unmerged.
    - `git worktree remove` deletes ignored files with the folder, so the clean
      check also reads them (`status --ignored=matching`, which counts a wholly
      ignored folder as one entry). Only a short fixed list of rebuildable caches
@@ -1385,8 +1447,9 @@ A legacy hash collision is diagnostic
      git list the folder's contents, so an entry under such a folder counts too);
      names that can hold results (`build/`, `dist/`, `node_modules/`, `.venv/`,
      checkpoints) are never on it, and nothing selects or extends the list. Any
-     other ignored file blocks with `ignored-files`, `artifact_harvest_required=1`,
-     and the count, total size and largest paths (control characters in a name
+     other ignored file that does not move blocks with `ignored-files`,
+     `artifact_harvest_required=1`, the reason it stays (`stays`), and the
+     count, total size and largest paths (control characters in a name
      are escaped); move or delete them, then run `--check` again. The final
      recheck before removal reads them again. A tracked file marked
      `skip-worktree` or `assume-unchanged` is hidden from `status` yet deleted
@@ -1399,7 +1462,7 @@ A legacy hash collision is diagnostic
      cannot tell users apart (the checkout is then protected by candidate
      selection, not by this check). The process scan looks only at this host's
      `/proc`: use of the same worktree from another host sharing the storage is
-     not seen. In the process scan, a same-user process whose cwd the kernel
+     seen only through the records and the GPU look above. In the process scan, a same-user process whose cwd the kernel
      refuses to show although its uid and gid (real, effective and saved) all
      equal the running user's (a non-dumpable login-session process or the user
      service manager) is counted as `unreadable_pids=N` instead of making the
@@ -1419,8 +1482,8 @@ A legacy hash collision is diagnostic
      not an empty regular file still hold it.
    - Cleanup does not copy or harvest agent artifacts: workers wrote them to
      the canonical root from the start. A stale matching open registry row is
-     reconciled to `done,note=cleanup-merged` only after every other safety
-     gate passes. `--all-eligible` considers only worktrees referenced by the
+     reconciled to `done,note=cleanup-merged` (`cleanup-unmerged` for a folder
+     that was not merged) only after every other safety gate passes. `--all-eligible` considers only worktrees referenced by the
      selected jobs registry; `git worktree lock` is an explicit keep veto.
      One cleanup pass may reuse stable repository and inventory observations;
      apply rechecks mutable Git, process and registry safety before removal.
@@ -1439,7 +1502,7 @@ only enough payload to clear one exact interaction marker. It reads no registry,
 starts no subprocess or SessionEnd work, and emits no continuation.
 
 SD-92 completion binds to the calling `CODEX_THREAD_ID`.
-The interactive launcher and gateway are retired. Native queue
+Native queue
 submission is at-least-once; pending/history checks suppress known duplicates.
 Interrupted-parent restart requires one exact pending Hearting item. Peer
 restart additionally requires a sender-verified empty composer with no form and
@@ -2427,7 +2490,7 @@ a join returns no result, the watch records one `watch-deadline` supervision
 notice, gives its notice courier a bounded window to claim and acknowledge
 it, and exits `retryable` without ever calling `deliver` — a human or the
 next launch resumes the watch. The same sidecar also gives up sooner, before
-its deadline, once its own delivery gateway is provably unreachable (a hard
+its deadline, once its own delivery queue is provably unreachable (a hard
 connection failure, not merely "not yet ready") and every monitored attempt
 is already terminal, recording a `receiver-unavailable` notice instead.
 Neither path deletes a completion-lock file, kills a live process, or
@@ -2696,9 +2759,7 @@ signalling.
 
 ### Managed dispatch registry and wait receipts
 
-A managed interactive parent selects its canonical `AGENT_DISPATCH_JOBS` at
-entry, so a dispatch-depth-1 owner cannot replace it; an explicit path may only
-be a realpath-equivalent alias. Never reconstruct this path, or any other
+Never reconstruct the canonical `AGENT_DISPATCH_JOBS` path, or any other
 dispatch state path (completion markers, logs, heartbeats, watchdog,
 supervisor-state, homes, broker, degradations, workflow, index/journal state),
 as `$AGENT_HOME/.dispatch/...` inside an activated session: packaged
@@ -4494,7 +4555,7 @@ types nothing; delivery waits for the session's own callback. Neither a helper
 return nor a status flip is a receive receipt. Continue retains its existing native
 carrier and booking checks. The memory handoff channel is pull-only (next prompt's
 `UserPromptSubmit` candidate or `mem recall`), so it is not a wake path either.
-Gateway `steer`/`watch-idle` ops are **not implemented**. The primary
+The primary
 completion-report path is the
 detached watch receipt plus the adapter wake (the watching side reads screen/disk
 directly); `SendMessage` is secondary.
@@ -4552,9 +4613,9 @@ its own user's approval before its Claude sees it. A running session cannot be r
 shift+tab cycle has no bypass step), so the launch-time flag is the only deterministic point —
 `peer-steward.py start` applies it.
 
-Probes P-1 through P-5 (Codex `queue` reachability, managed-gateway reachability, gateway
-`steer` single-ingress, idle republish, OpenCode message queue) are closed by decision:
-those capabilities are not implemented. The two probes that remain — P-6 (does herdr detect an
+Probes P-1 through P-5 (Codex `queue` reachability, idle republish, the OpenCode message queue and
+two on a carrier since removed) are closed by decision: those capabilities are not implemented.
+The two probes that remain — P-6 (does herdr detect an
 OpenCode agent and does `herdr agent wait` return for it) and P-7 (does a Codex steward
 actually recover a detached-watch receipt on its next turn, with no wake carrier) — land their
 receipts at `spec/stage-dispatch/_internal/research/peer-session-probe/P-<n>.md`; no

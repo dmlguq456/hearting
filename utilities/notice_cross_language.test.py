@@ -146,7 +146,7 @@ class CrossLanguage(unittest.TestCase):
     def watcher(self, root, socket):
         return courier.NoticeWatcher(
             SimpleNamespace(queue_socket=socket, jobs=root / "jobs.log", parent_session_id=SESSION,
-                            sealed_batch_id="batch-exact", interval=0.1), {"att-owner"}, capability=None)
+                            sealed_batch_id="batch-exact", interval=0.1), {"att-owner"})
 
     def accepted_send(self, kind, sent):
         """A notice the courier already handed to the queue, worded in ``sent``."""

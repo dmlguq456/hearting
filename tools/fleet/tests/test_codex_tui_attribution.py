@@ -1,16 +1,6 @@
 #!/usr/bin/env python3
-"""Hermetic test — managed (client-server) Codex must attribute its rollout to the TUI row.
+"""Hermetic test — a Codex TUI row gets its own rollout and never another row's.
 
-`codex-managed-entry.py` splits one session across two `codex` processes sharing a
-`~/.codex/.harness/managed-sessions/<name>/` state dir:
-  · `codex app-server --listen unix://<dir>/app-server.sock` — holds the rollout fd, and
-    procscan marks it an app_server companion (hidden from the render).
-  · `codex --remote unix://<dir>/managed-tui.sock` — the row the user actually sees, with
-    NO transcript fd at all.
-Before this transfer the visible row lost session_id/title/context entirely (사용자
-2026-07-29 "codex가 아예 안 잡혀"). The state dir is the deterministic join key; a dir
-without exactly one owning app-server and one TUI client stays unattributed (F-26), and a
-donated rollout is never claimed twice (F-24).
 /proc fd reads are monkeypatched; the rollout file is real so `_rollout_meta`/`_sid` run.
 """
 import os, sys  # noqa: E401
@@ -46,22 +36,9 @@ def _make_rollout(home, cwd, sid=_SID):
     return path
 
 
-def _session(pid, cwd, managed_dir, app_server=False):
-    return Session(harness="codex", pid=pid, cwd=cwd, app_server=app_server,
-                   managed_dir=managed_dir, elapsed_min=5,
+def _session(pid, cwd):
+    return Session(harness="codex", pid=pid, cwd=cwd, elapsed_min=5,
                    slug=os.path.basename(cwd.rstrip("/")))
-
-
-class ManagedDirTest(unittest.TestCase):
-    def test_only_an_argument_with_the_folder_is_searched(self):
-        for args, found in (("codex --listen unix:///s/managed-sessions/a1/app-server.sock", "/s/managed-sessions/a1"),
-                            ("codex --remote unix:///s/managed-sessions/a1/t.sock --cd /w", "/s/managed-sessions/a1"),
-                            ("/s/managed-sessions/a1/t.sock", "/s/managed-sessions/a1"),
-                            ("codex /s/managed-sessions/a1", None), ("codex exec /a/b/c", None), ("", None), (None, None)):
-            self.assertEqual(procscan._managed_dir(args), found, args)
-        with mock.patch.object(procscan, "_MANAGED_DIR_RE") as pattern:
-            self.assertIsNone(procscan._managed_dir("codex exec " + "/a/long/prompt " * 2000))
-        pattern.search.assert_not_called()
 
 
 class _FdStub:
@@ -92,7 +69,7 @@ class _FdStub:
         return self.fds[pid][int(fd)]
 
 
-class ManagedCodexAttributionTest(unittest.TestCase):
+class CodexTuiAttributionTest(unittest.TestCase):
     def _prepare(self, sessions, fds, home):
         stub = _FdStub(fds)
         with mock.patch.dict(os.environ, {"CODEX_HOME": home}), \
@@ -100,57 +77,12 @@ class ManagedCodexAttributionTest(unittest.TestCase):
              mock.patch.object(codex.os, "readlink", side_effect=stub.readlink):
             return codex.prepare_tick(sessions)
 
-    def test_tui_row_inherits_the_app_server_rollout(self):
+    def test_a_row_keeps_the_rollout_it_owns(self):
         with tempfile.TemporaryDirectory() as tmp:
             home, cwd = os.path.join(tmp, "dot-codex"), os.path.join(tmp, "agent_setting")
             os.makedirs(cwd, exist_ok=True)
             rollout = _make_rollout(home, cwd)
-            managed = os.path.join(home, ".harness", "managed-sessions", "session-r5rh60f9")
-            server = _session(100, cwd, managed, app_server=True)
-            tui = _session(200, cwd, managed)
-            tick = self._prepare([server, tui], {100: [rollout], 200: []}, home)
-
-            self.assertEqual(tick.proc_paths, {200: rollout})
-
-            with mock.patch.dict(os.environ, {"CODEX_HOME": home}):
-                for sess in (server, tui):
-                    codex.enrich(sess, tick=tick)
-            self.assertEqual(tui.session_id, _SID)
-            self.assertIsNotNone(tui.mtime)
-            # One directly owned rollout stays on the visible managed TUI row.
-            self.assertIsNone(server.session_id)
-            sids = [s.session_id for s in (server, tui) if s.session_id]
-            self.assertEqual(len(sids), len(set(sids)))
-
-    def test_different_managed_dirs_do_not_transfer(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            home, cwd = os.path.join(tmp, "dot-codex"), os.path.join(tmp, "agent_setting")
-            os.makedirs(cwd, exist_ok=True)
-            rollout = _make_rollout(home, cwd)
-            base = os.path.join(home, ".harness", "managed-sessions")
-            server = _session(100, cwd, os.path.join(base, "session-aaa"), app_server=True)
-            tui = _session(200, cwd, os.path.join(base, "session-bbb"))
-            tick = self._prepare([server, tui], {100: [rollout], 200: []}, home)
-            self.assertEqual(tick.proc_paths, {100: rollout})
-
-    def test_two_clients_in_one_managed_dir_stay_unattributed(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            home, cwd = os.path.join(tmp, "dot-codex"), os.path.join(tmp, "agent_setting")
-            os.makedirs(cwd, exist_ok=True)
-            rollout = _make_rollout(home, cwd)
-            managed = os.path.join(home, ".harness", "managed-sessions", "session-r5rh60f9")
-            server = _session(100, cwd, managed, app_server=True)
-            tick = self._prepare(
-                [server, _session(200, cwd, managed), _session(201, cwd, managed)],
-                {100: [rollout], 200: [], 201: []}, home)
-            self.assertEqual(tick.proc_paths, {100: rollout})
-
-    def test_plain_codex_row_has_no_managed_dir(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            home, cwd = os.path.join(tmp, "dot-codex"), os.path.join(tmp, "agent_setting")
-            os.makedirs(cwd, exist_ok=True)
-            rollout = _make_rollout(home, cwd)
-            tick = self._prepare([_session(100, cwd, None)], {100: [rollout]}, home)
+            tick = self._prepare([_session(100, cwd)], {100: [rollout]}, home)
             self.assertEqual(tick.proc_paths, {100: rollout})
 
     def test_shared_daemon_with_two_same_cwd_rollouts_has_no_owner(self):
@@ -169,7 +101,7 @@ class ManagedCodexAttributionTest(unittest.TestCase):
             home, cwd = os.path.join(tmp, "dot-codex"), os.path.join(tmp, "project")
             os.makedirs(cwd)
             rollout = _make_rollout(home, cwd)
-            tui = _session(200, cwd, None)
+            tui = _session(200, cwd)
             with mock.patch.object(herdr, "codex_pane_sessions", return_value={200: _SID}), \
                  mock.patch.object(procscan, "read_environ", return_value={}):
                 tick = self._prepare([tui], {200: []}, home)
@@ -196,7 +128,7 @@ class ManagedCodexAttributionTest(unittest.TestCase):
                     handle.write(json.dumps({"payload": {"type": "token_count", "info": {
                         "last_token_usage": {"total_tokens": active},
                         "model_context_window": window}}}) + "\n")
-            tui = _session(200, cwd, None)
+            tui = _session(200, cwd)
             with mock.patch.object(herdr, "codex_pane_sessions", return_value={200: new_sid}), \
                     mock.patch.object(procscan, "read_environ", return_value={}):
                 tick = self._prepare([tui], {200: [old]}, home)
@@ -221,7 +153,7 @@ class ManagedCodexAttributionTest(unittest.TestCase):
                 handle.write(json.dumps({"type": "session_meta", "payload": {
                     "cwd": cwd, "id": sub_sid, "source": {"subagent": {"thread_spawn": {
                         "parent_thread_id": main_sid}}}}}) + "\n")
-            tui = _session(200, cwd, None)
+            tui = _session(200, cwd)
             with mock.patch.object(herdr, "codex_pane_sessions", return_value={200: sub_sid}), \
                     mock.patch.object(procscan, "read_environ", return_value={}):
                 tick = self._prepare([tui], {200: [main]}, home)
@@ -239,7 +171,7 @@ class ManagedCodexAttributionTest(unittest.TestCase):
                 handle.write(json.dumps({"payload": {"type": "token_count", "info": {
                     "last_token_usage": {"total_tokens": 80},
                     "model_context_window": 100}}}) + "\n")
-            tui = _session(200, cwd, None)
+            tui = _session(200, cwd)
             with mock.patch.object(herdr, "codex_pane_sessions", return_value={200: new_sid}), \
                     mock.patch.object(procscan, "read_environ", return_value={}):
                 tick = self._prepare([tui], {200: [old]}, home)
@@ -256,7 +188,7 @@ class ManagedCodexAttributionTest(unittest.TestCase):
             home, cwd = os.path.join(tmp, "dot-codex"), os.path.join(tmp, "project")
             os.makedirs(cwd)
             _make_rollout(home, cwd)
-            tui = _session(200, cwd, None)
+            tui = _session(200, cwd)
             other_sid = "01000005-0000-7000-8000-000000000009"
             with mock.patch.object(herdr, "codex_pane_sessions", return_value={200: other_sid}), \
                  mock.patch.object(procscan, "read_environ", return_value={}):
@@ -271,7 +203,7 @@ class ManagedCodexAttributionTest(unittest.TestCase):
             home, cwd = os.path.join(tmp, "dot-codex"), os.path.join(tmp, "project")
             os.makedirs(cwd)
             rollout = _make_rollout(home, cwd)
-            first, second = _session(200, cwd, None), _session(201, cwd, None)
+            first, second = _session(200, cwd), _session(201, cwd)
             with mock.patch.object(herdr, "codex_pane_sessions",
                                    return_value={200: _SID, 201: _SID}), \
                  mock.patch.object(procscan, "read_environ", return_value={}):
@@ -284,38 +216,23 @@ class ManagedCodexAttributionTest(unittest.TestCase):
             self.assertIsNone(second.session_id)
 
 
-class ManagedDirParseTest(unittest.TestCase):
-    def test_listen_and_remote_argv_yield_the_same_dir(self):
-        managed = "/home/u/.codex/.harness/managed-sessions/session-r5rh60f9"
-        self.assertEqual(
-            procscan._managed_dir("codex app-server --listen unix://%s/app-server.sock" % managed),
-            managed)
-        self.assertEqual(
-            procscan._managed_dir("codex --remote unix://%s/managed-tui.sock --yolo" % managed),
-            managed)
-
-    def test_unrelated_argv_yields_none(self):
-        self.assertIsNone(procscan._managed_dir("codex --yolo"))
-        self.assertIsNone(procscan._managed_dir("codex exec --cd /repo 'do a thing'"))
-        self.assertIsNone(procscan._managed_dir(""))
-        self.assertIsNone(procscan._managed_dir(None))
-
-    def test_shared_service_argv_is_distinct_from_per_session_server(self):
+class SharedDaemonTest(unittest.TestCase):
+    def test_shared_service_argv_is_distinct_from_another_app_server(self):
         self.assertTrue(procscan._shared_codex_daemon(
             "codex app-server --listen unix:// --managed-daemon"))
         self.assertTrue(procscan._shared_codex_daemon(
             "codex app-server daemon pid-update-loop"))
         self.assertFalse(procscan._shared_codex_daemon(
-            "codex app-server --listen unix:///tmp/managed-sessions/x/app-server.sock"))
+            "codex app-server --listen unix:///tmp/x/app-server.sock"))
         self.assertFalse(procscan._shared_codex_daemon(
             "codex exec app-server --managed-daemon"))
 
-    def test_scan_keeps_tui_and_legacy_server_but_excludes_shared_service(self):
+    def test_scan_keeps_the_tui_and_excludes_app_server_services(self):
         lines = [
             "137 codex 01:00 codex app-server daemon pid-update-loop",
             "149 codex 01:00 codex app-server --listen unix:// --managed-daemon",
             "243 codex 01:00 codex --dangerously-bypass-approvals-and-sandbox",
-            "100 codex 01:00 codex app-server --listen unix:///tmp/managed-sessions/x/app-server.sock",
+            "100 codex 01:00 codex app-server --listen unix:///tmp/x/app-server.sock",
         ]
         with mock.patch.object(procscan, "_ps_lines", return_value=lines), \
              mock.patch.object(procscan, "_pid_ttys", return_value={137: "?", 149: "?", 243: "pts/1", 100: "?"}), \
@@ -333,8 +250,7 @@ class ManagedDirParseTest(unittest.TestCase):
             rows = procscan.scan(harness_filter={"codex"})
             from fleet.process_identity import finalize_process_roles
             finalize_process_roles(rows, [])
-        self.assertEqual({s.pid for s in rows}, {243, 100})
-        self.assertEqual({s.pid for s in rows if s.app_server}, {100})
+        self.assertEqual({s.pid for s in rows}, {243})
         self.assertEqual({call.args[0] for call in child.call_args_list}, {137, 149, 243, 100})
 
 

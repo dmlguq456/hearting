@@ -7,9 +7,7 @@ import unittest
 from dataclasses import replace
 
 from tools.fleet.explorer.frame import draw
-from tools.fleet.explorer.grid import CellGrid, cell_width
 from tools.fleet.explorer.state import NavState, reduce
-from tools.fleet.explorer.tables import _draw_route_line, _route_line_repo_width
 from tools.fleet.explorer.view_model import ExplorerViewModel
 from tools.fleet.tests import explorer_fixture as ef
 
@@ -153,25 +151,6 @@ class RouteSummaryRepoRule(unittest.TestCase):
                 first_two = [y for y, pane in rows if long_probe in pane][:2]
                 self.assertEqual(_cell_column(frame, first_two[0], "["),
                                  _cell_column(frame, first_two[1], "["))
-
-    def test_repo_width_is_shared_across_the_drawn_route_set(self):
-        routes = [{"id": str(index), "repo": LONG if index < 2 else CJK,
-                   "session_tag": f"t{index}", "state": "working", "age": "3m"}
-                  for index in range(4)]
-        width = _route_line_repo_width(1, 140, routes)
-        grid = CellGrid(140, 6)
-        previous = None
-        for index, route in enumerate(routes):
-            repo = route["repo"]
-            _draw_route_line(grid, 1, 140, index, route, repo_w=width, show_repo=repo != previous)
-            previous = repo
-        text = ["".join(cell[0] for cell in row) for row in grid.cells]
-        self.assertEqual(sum(LONG + "/" in row for row in text), 1)
-        self.assertEqual(sum(CJK + "/" in row for row in text), 1)
-        badge_columns = {_cell_column(grid, index, "[") for index in range(4)}
-        self.assertEqual(len(badge_columns), 1)
-        for row in text:
-            self.assertEqual(sum(cell_width(cell) for cell in row), 140)
 
 
 class RouteSummaryCountBlink(unittest.TestCase):

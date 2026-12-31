@@ -433,7 +433,7 @@ const withoutDiscussions=(requests,discussions)=>{const boxed=new Set(discussion
   return (Array.isArray(requests)?requests:[]).filter(q=>!(q&&typeof q==='object'&&typeof q.discussion==='string'&&(q.topic===true||boxed.has(q.discussion)
     &&!(ended.has(q.discussion)&&(q.state==='open'||q.state==='partial')))));};
 // 12-16 (the person: "사용자와 직접 토론하는 라우팅도 있잖아? 그건 작업에 떠야할거고"): the direction checks of this session's framed routes
-// the backend words (`directions`, `direction_rows`), one DISCUSSION box each at the top of the work tab. A route whose box is drawn is left
+// the backend words (`directions`), one DISCUSSION box each at the top of the work tab. A route whose box is drawn is left
 // out of the route rows (its `frame → ??` line would say the same thing twice); the route counts follow. A box short of rows does not stand,
 // and its route keeps its line and its press as before (`directionBoxes`, below). Elsewhere (the bottom layout, the folded strip, the route
 // popup) it stays the route it was.

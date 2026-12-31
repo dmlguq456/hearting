@@ -34,15 +34,12 @@ HARNESS_ONLY = "harness-only"
 _UNPROVEN_SOURCES = {"opencode-argv": STARTED_ON}
 
 
-def process_role(*, tty=None, registered=False, session_backend=False, native_session=False,
-                 invocation="unknown"):
+def process_role(*, tty=None, registered=False, native_session=False, invocation="unknown"):
     """One role from native invocation and observed ownership, without name exceptions.
 
     Native command mode is an adapter translation, not an inherited environment hint.
     Unknown reads and not-yet-published headless conversations remain unknown.
     """
-    if session_backend:
-        return "session-backend"
     if invocation == "command" and not native_session:
         return "service"
     if registered:
@@ -206,8 +203,7 @@ def finalize_process_roles(sessions, jobs):
                     registered = True
                     break
         s.process_role = process_role(
-            tty=getattr(s, "_tty", None), registered=registered,
-            session_backend=bool(s.app_server and s.managed_dir), native_session=proven,
+            tty=getattr(s, "_tty", None), registered=registered, native_session=proven,
             invocation=getattr(s, "_invocation_mode", "unknown"))
     sessions[:] = [s for s in sessions if s.process_role != "service"]
 
@@ -368,15 +364,6 @@ def _resume_selector(argv, harness, session_id):
     if len(result) > 64 or sum(len(arg.encode("utf-8", "surrogatepass")) for arg in result) > 8192:
         return None
     return result
-
-
-def is_native_resume_argv(argv, harness, session_id=None):
-    """Validate native launcher structure, or a usable wire command when SID is given."""
-    if not _valid_native_launcher_argv(argv, harness):
-        return False
-    return session_id is None or (isinstance(session_id, str) and bool(session_id)
-                                  and "\0" not in session_id
-                                  and native_resume_wire_argv(argv, harness, session_id) is not None)
 
 
 def native_resume_wire_argv(argv, harness, session_id=None):

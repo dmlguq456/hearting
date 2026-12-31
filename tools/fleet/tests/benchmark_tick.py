@@ -580,9 +580,7 @@ def _hermetic_result(raw_fixture, fixture_hash, fixture_root, iterations):
     counters = _Counters(fixture_root)
 
     codex._SUBAGENT_INDEX.clear()
-    codex._TITLE_INDEX.update(stamp=None, map={})
     codex._PROC_PATHS.clear()
-    codex._INDEX.update(ts=0.0, map=None)
     lifecycle_cache = getattr(codex, "_LIFECYCLE_CACHE", None)
     if lifecycle_cache is not None:
         lifecycle_cache.clear()
@@ -631,9 +629,6 @@ def _hermetic_result(raw_fixture, fixture_hash, fixture_root, iterations):
         stack.enter_context(mock.patch.object(codex, "_proc_rollout", side_effect=fake_proc_rollout))
         stack.enter_context(mock.patch.object(codex, "_home", return_value=default_home))
         stack.enter_context(mock.patch.object(
-            codex, "_config_model_effort", return_value=("gpt-fixture", "medium")
-        ))
-        stack.enter_context(mock.patch.object(
             codex, "account_usage", return_value=fixture["usage"]["codex"]
         ))
         stack.enter_context(mock.patch.object(
@@ -645,7 +640,6 @@ def _hermetic_result(raw_fixture, fixture_hash, fixture_root, iterations):
         ))
         stack.enter_context(mock.patch.object(liveness, "_alive", return_value=True))
         stack.enter_context(mock.patch.object(titles, "fresh_title", return_value=None))
-        stack.enter_context(mock.patch.object(titles, "fresh_summary", return_value=None))
         stack.enter_context(mock.patch("time.time", return_value=fixture["fixed_now"]))
 
         cold, cold_payload = _run_tick(jobs_path, fixture_root, counters, phase="cold")

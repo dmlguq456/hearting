@@ -490,7 +490,7 @@ if "$CODEX" headless >"$TMP/codex_headless.out" 2>"$TMP/codex_headless.err" \
   && grep -q '^worker_startup_signal_contract=dispatch-wrapper-validates-before-materializing-prompt; worker rechecks only for safety$' "$TMP/codex_headless.out" \
   && grep -q '^broker_lifecycle=retired$' "$TMP/codex_headless.out" \
   && grep -q '^launch_authority=conductor$' "$TMP/codex_headless.out" \
-  && grep -q '^constraints=main-or-owner-dispatched,max-dispatch-depth-2-for-standard-plus-owner,register-open-job,headless-owner-supervisor-or-managed-gateway-or-interactive-poll-fallback,explicit-capability-mode-qa-intensity-dispatch_depth-parent-parent_sid,transcript-liveness-required$' "$TMP/codex_headless.out"; then
+  && grep -q '^constraints=main-or-owner-dispatched,max-dispatch-depth-2-for-standard-plus-owner,register-open-job,headless-owner-supervisor-or-interactive-poll-fallback,explicit-capability-mode-qa-intensity-dispatch_depth-parent-parent_sid,transcript-liveness-required$' "$TMP/codex_headless.out"; then
   ok "codex headless wrapper reports dispatch contract"
 else
   bad "codex headless wrapper should report dispatch contract"

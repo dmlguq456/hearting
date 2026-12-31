@@ -1717,7 +1717,7 @@ def materialize(jobs: Path, attempts: set[str], *, reason: str,
         receipt["pending_delivery_id"] = delivery
         record = pending_delivery.create(jobs.parent, delivery_id=delivery,
             recipient_kind=kind, recipient_key=recipient,
-            # The work obligation outlives gateway connections. The courier
+            # The work obligation outlives queue connections. The courier
             # proves the current recipient generation when claiming it.
             session_generation="", session_generation_supported="0",
             attempt_ids=[owner], parent_attempt_id=owner,
@@ -1851,7 +1851,7 @@ def validate_pending_record(record: dict, **kwargs) -> dict:
     return dict(record)
 
 
-def gateway_delivery_id(receipt: dict) -> str:
+def notice_delivery_id(receipt: dict) -> str:
     return "sn-dlv-" + receipt_digest(validate(receipt)).removeprefix("sha256:")
 
 
@@ -2525,7 +2525,7 @@ def render_text(receipt: dict, *, continued: dict | None = None, notice_context=
                    f"--attempt {shlex.quote(receipt['owner_attempt_id'])}")
         detail = ("The completion watch reached its own deadline (about a day) without the batch settling"
                   if receipt["reason"] == "watch-deadline" else
-                  "The completion watch could not reach its delivery gateway, and every monitored attempt "
+                  "The completion watch could not reach its delivery queue, and every monitored attempt "
                   "is already terminal")
         return (f"{detail}, so it recorded this notice and stopped instead of running forever. The owner "
                 "result and workflow/route closure state are unchanged -- nothing was retried or discarded. "

@@ -100,6 +100,6 @@ the common criteria and the docs fundamentals instead. A route whose field is un
 body as written (both sections, no fundamentals).
 
 Pilot note (2026-11-25): this PR changed the 참고 layer of `qa/code-review`, one of the four pilot
-units; 지킬 것 is byte-identical. `tools/measure-unit-pilot.py` render bytes now follow the unit's
+units; 지킬 것 is byte-identical. Rendered bytes now follow the unit's
 `field:` (code), so bytes before and after this date differ by the field reference, not by 지킬 것. 지킬 것, the stance pointer, Style and Memory
 are unchanged.

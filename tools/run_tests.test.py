@@ -678,7 +678,8 @@ class ExclusiveSuiteSchedulingFixture(unittest.TestCase):
                     active_regular -= 1
                 return rel
 
-            with mock.patch.object(mod, "run_suite", side_effect=fake_run_suite):
+            with mock.patch.object(mod, "run_suite", side_effect=fake_run_suite), \
+                    mock.patch.object(mod, "server_busy", return_value=False):
                 results = mod.run_profile(
                     [serial, regular_a, regular_b], root, "isolated", 2, 5, None
                 )
@@ -731,12 +732,52 @@ class ExclusiveSuiteSchedulingFixture(unittest.TestCase):
                 return removed
 
             with mock.patch.object(mod, "run_suite", side_effect=fake_run), \
+                    mock.patch.object(mod, "server_busy", return_value=False), \
                     mock.patch.object(mod, "reap_suite_tmp_processes", return_value=[]), \
                     mock.patch.object(mod, "_remove_exact_suite_tmp_root", side_effect=note_remove):
                 results = mod.run_profile([fast, slow], root, "isolated", 2, 5, None)
 
         self.assertEqual([result.returncode for result in results], [0, 0])
         self.assertEqual(slow_saw_fast_removed, [True])
+
+    def test_a_busy_server_gets_one_suite_at_a_time_until_its_load_falls(self):
+        mod = load_runner_module()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            suites = [root / f"s{n}.test.py" for n in range(7)]
+            for suite in suites:
+                suite.touch()
+            lock, together = threading.Lock(), threading.Barrier(3)
+            active, seen, ended = 0, [], 0
+
+            def fake_run(suite, suite_root, _env, profile, _timeout):
+                nonlocal active, ended
+                with lock:
+                    active += 1
+                    seen.append(active)
+                if len(seen) > 4:  # the load has fallen: the last three run side by side
+                    together.wait(timeout=5)
+                with lock:
+                    active -= 1
+                    ended += 1
+                return mod.SuiteResult(
+                    suite.relative_to(suite_root).as_posix(), 0, False, "", "", .01, profile
+                )
+
+            with mock.patch.object(mod, "run_suite", side_effect=fake_run), \
+                    mock.patch.object(mod.os, "getloadavg",
+                                      side_effect=lambda: (1e6 if ended < 4 else 0.0, 0.0, 0.0)), \
+                    mock.patch.dict(os.environ):
+                os.environ.pop("CI", None)
+                results = mod.run_profile(suites, root, "isolated", 3, 5, None)
+                self.assertFalse(mod.server_busy())
+                ended = 0
+                self.assertTrue(mod.server_busy())
+                os.environ["CI"] = "true"
+                self.assertFalse(mod.server_busy())  # a CI runner is one run's alone
+
+        self.assertEqual([result.returncode for result in results], [0] * 7)
+        self.assertEqual(seen[:4], [1, 1, 1, 1])
 
 
 class FingerprintScopedSiblingRows(unittest.TestCase):

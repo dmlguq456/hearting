@@ -16,28 +16,20 @@ Contract:
   gate_mark(record, node_id)                     -> True | None — completion-marker verdict
                                                      (prd.md:308). NEVER False: marker absence
                                                      is "no claim", not "not passed".
-  resolve_gate_marks(records)                    -> {route_id: {node_id: True}} — the second
-                                                     impure entry point (sibling of
-                                                     resolve_records); build_views stays PURE.
+  resolve_gate_marks(records)                    -> {route_id: {node_id: True}} — the impure
+                                                     entry point; build_views stays PURE.
   route_hash(record)                             -> "sha256:..." (utilities/capability-route.py
                                                      :21-26 reproduced verbatim, P1).
   continuation_lineage(record, records, node_evidence=None, jobs=())
                                                  -> typed, all-or-nothing in-memory lineage.
   round_history(record, scope)                   -> semantic and route-local retry evidence.
   node_order(record)                             -> [[node_id, ...], ...] Kahn levels.
-  resolve_records(jobs, node_evidence=None)      -> {route_id: record} — the ONE impure entry
-                                                     point (calls load() per distinct route_file
-                                                     seen on a live job OR in terminal-row
-                                                     evidence — a route with no live job left
-                                                     still resolves via node_evidence).
   build_views(jobs, node_evidence, records, now, gate_marks=None)
                                                  -> [view, ...] — PURE (no I/O, no clock read);
                                                      `now` is always an argument, never sampled
                                                      internally, so it is hermetically testable.
                                                      `gate_marks` is optional so every existing
                                                      4-positional caller is unaffected.
-  collect_views(jobs, node_evidence, now=None)   -> [view, ...] — convenience wrapper:
-                                                     resolve_records() + build_views().
   summary(views)                                 -> --json-shaped list (drops internal refs).
   clear_cache()                                  -> test hermeticity (model.reset_state_tracker
                                                      precedent).
@@ -49,7 +41,6 @@ import hashlib
 import json
 import os
 import sys
-import time
 import copy
 from datetime import datetime
 from dataclasses import dataclass, field
@@ -914,36 +905,6 @@ def _load_marker(abspath):
     return marker
 
 
-def _latest_marker_path(directory, node_id):
-    """The one authoritative marker file for a node, or None.
-
-    `capability-route.py:241 write_completion_marker` writes an append-only history
-    (`<node_id>.<seq>.json`) and then atomically replaces the canonical `<node_id>.json` with
-    the newest of them — so canonical, when present, IS the latest and no glob is needed
-    (prd.md:308 "이력 파일 중 최신만 authoritative"). The history scan is the fallback for the
-    torn window between those two writes (history landed, canonical replace not yet done),
-    where the highest sequence is the latest."""
-    canonical = os.path.join(directory, node_id + ".json")
-    if os.path.isfile(canonical):
-        return canonical
-    best = None
-    try:
-        entries = os.listdir(directory)
-    except OSError:
-        return None
-    prefix = node_id + "."
-    for name in entries:
-        if not name.startswith(prefix) or not name.endswith(".json"):
-            continue
-        middle = name[len(prefix):-len(".json")]
-        if not middle.isdigit():
-            continue
-        seq = int(middle)
-        if best is None or seq > best[0]:
-            best = (seq, os.path.join(directory, name))
-    return best[1] if best else None
-
-
 def gate_mark(record, node_id, home=None, state_roots=None):
     """`True` if this node's completion gate is PROVEN passed, else `None` — never `False`.
 
@@ -1112,7 +1073,7 @@ def _route_state_roots(route_id, jobs, home=None, node_evidence=None):
     """Return route-owned state roots, with observer state only as a last fallback.
 
     A standalone Fleet process may carry a different ``AGENT_DISPATCH_JOBS`` or
-    ``AGENT_HOME`` than the managed parent.  Once a live row or terminal evidence
+    ``AGENT_HOME`` than the parent.  Once a live row or terminal evidence
     names the registry that owns this route, mixing observer state back into the
     lookup would make the gate verdict depend on who launched Fleet.
     """
@@ -1145,7 +1106,7 @@ def _route_state_roots(route_id, jobs, home=None, node_evidence=None):
 
 
 def resolve_gate_marks(records, home=None, jobs=(), node_evidence=None):
-    """{route_id: {node_id: True}} — the second impure entry point (sibling of resolve_records).
+    """{route_id: {node_id: True}} — the impure entry point.
     Only PASSED nodes appear; a missing key is the no-claim default, so callers never have to
     distinguish "absent" from "False" (there is no False)."""
     marks = {}
@@ -1555,74 +1516,6 @@ def build_views(jobs, node_evidence, records, now, gate_marks=None, degradations
             views.append(_record_view(record, rid, route_jobs, node_evidence.get(rid) or {}, now,
                                       gate_marks.get(rid), (degradations or {}).get(rid), scope))
     return views
-
-
-def resolve_records(jobs, node_evidence=None):
-    """The one impure entry point: calls load() once per distinct (route_file, route_id,
-    route_hash) tuple seen across `jobs` ∪ `node_evidence` (code-test verification.md §10 — a
-    route whose every carrying job has already finished has NO live job left to carry
-    route_file; `node_evidence` — `_scan_route_nodes`'s terminal-row pass — is the only
-    remaining place that path survives). Best-effort — a job with route_id but no route_file
-    (proc jobs never export AGENT_ROUTE_HASH — §3.2.2) still gets a load() attempt with
-    expect_hash=None; a failed load simply omits that route_id from the result (build_views
-    then produces a heuristic view instead of raising)."""
-    records = {}
-    seen = set()
-    for j in jobs:
-        rid = getattr(j, "route_id", None)
-        rf = getattr(j, "route_file", None)
-        if not rid or not rf or rid in records:
-            continue
-        rh = getattr(j, "route_hash", None)
-        cache_key = (rf, rid, rh)
-        if cache_key in seen:
-            continue
-        seen.add(cache_key)
-        rec = load(rf, expect_hash=rh, expect_id=rid)
-        if rec is not None:
-            records[rid] = rec
-    # ★ code-test verification.md §10 fix — jobs alone under-covers a route whose surviving
-    # trace is entirely terminal (registry) evidence: every node's row is `done`/`killed`/
-    # `cancelled`, so `_scan_jobs_log` dropped all of them before this function ever sees a
-    # job for that route_id (the same "terminal rows vanish before classification" gap
-    # `_scan_route_nodes` exists to patch for NODE STATE — this patches it for RECORD LOOKUP).
-    # Any one node's evidence carrying `route_file` is enough; they all point at the same file.
-    for rid, nodes in (node_evidence or {}).items():
-        if rid in records:
-            continue
-        for node_ev in (nodes or {}).values():
-            rf = (node_ev or {}).get("route_file")
-            if not rf:
-                continue
-            rh = (node_ev or {}).get("route_hash")
-            cache_key = (rf, rid, rh)
-            if cache_key in seen:
-                continue
-            seen.add(cache_key)
-            rec = load(rf, expect_hash=rh, expect_id=rid)
-            if rec is not None:
-                records[rid] = rec
-                break
-    return records
-
-
-def collect_views(jobs, node_evidence=None, now=None, degradations=None):
-    """Convenience wrapper used by fleet.py/render.py: resolve_records() (impure) + build_views
-    (pure). `now` defaults to time.time() here — the ONLY place in this module that reads the
-    clock — so build_views itself never needs to."""
-    now = time.time() if now is None else now
-    node_evidence = node_evidence or {}
-    records = resolve_records(jobs, node_evidence)
-    views = build_views(
-        jobs,
-        node_evidence,
-        records,
-        now,
-        resolve_gate_marks(records, jobs=jobs, node_evidence=node_evidence),
-        degradations,
-    )
-    return [with_review_dialogue(with_frame_corrections(view, records.get(view["route_id"]) or {}),
-                                 records.get(view["route_id"]) or {}, now) for view in views]
 
 
 def with_review_dialogue(view, record, now, scope=None):

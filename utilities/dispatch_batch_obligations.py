@@ -196,6 +196,8 @@ def _plain_arguments(args) -> dict:
         if key in {"resume_obligation", "ensure_obligations", "obligation_lock_fd", "service_current"}:
             continue
         output[key] = str(value) if isinstance(value, Path) else value
+    # An earlier release reads this key when it resumes a duty after a rollback.
+    output.setdefault("control_socket", None)
     return output
 
 

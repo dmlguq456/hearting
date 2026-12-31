@@ -1,1 +1,0 @@
-../../../../tools/e2e_latency/shim_pass.py

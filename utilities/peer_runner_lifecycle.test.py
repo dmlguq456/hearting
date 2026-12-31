@@ -950,7 +950,7 @@ console.log(JSON.stringify(calls[0]));
             jobs=self.jobs, sealed_batch_id="sealed-pid-only",
             parent_attempt_id="att-parent", parent_session_id="sid-parent",
             attempt_id=["att-child"], delivery_parent_id="att-parent",
-            control_socket=None, queue_socket=None, thread_id=None,
+            queue_socket=None, thread_id=None,
             interval=1.0, timeout=2.0,
         )
         duty_id, _created = batch.create(duty_args)
@@ -1361,7 +1361,7 @@ console.log(JSON.stringify(calls[0]));
                 jobs=self.jobs, sealed_batch_id=f"sealed-legacy-{index}",
                 parent_attempt_id="att-parent", parent_session_id=None,
                 attempt_id=[f"att-legacy-{index}"], delivery_parent_id="att-parent",
-                control_socket=None, queue_socket=None, thread_id=None,
+                queue_socket=None, thread_id=None,
                 interval=1.0, timeout=2.0,
             )
             duty_id, _record = batch.create(args)
@@ -1959,8 +1959,7 @@ console.log(JSON.stringify(calls[0]));
             "registered_worker=1,launch_claimed=1\n", encoding="utf-8")
         args = SimpleNamespace(jobs=self.jobs, sealed_batch_id="sealed-fixture",
                                parent_attempt_id="att-parent", parent_session_id=None,
-                               attempt_id=["att-child"], control_socket=None,
-                               queue_socket=None, thread_id=None, interval=1.0, timeout=2.0)
+                               attempt_id=["att-child"], queue_socket=None, thread_id=None, interval=1.0, timeout=2.0)
         duty_id, _created = batch.create(args)
         batch.update(self.jobs, duty_id, state="delivery-pending", reason="observing",
                      outcome={"state": "ready", "children": [{"attempt_id": "att-child"}]})
@@ -2090,7 +2089,7 @@ console.log(JSON.stringify(calls[0]));
         args = SimpleNamespace(
             jobs=self.jobs, sealed_batch_id="sealed-old-caller-fixture",
             parent_attempt_id="att-parent", parent_session_id=None,
-            attempt_id=["att-child"], control_socket=None, queue_socket=None,
+            attempt_id=["att-child"], queue_socket=None,
             thread_id=None, interval=1.0, timeout=2.0,
         )
         duty_id, _ = batch.create(args)
@@ -2129,6 +2128,9 @@ console.log(JSON.stringify(calls[0]));
             "batch_module = importlib.util.module_from_spec(batch_spec)\n"
             "sys.modules['dispatch_batch_obligations'] = batch_module\n"
             "batch_spec.loader.exec_module(batch_module)\n"
+            # The old source runs beside today's modules here; it imports a carrier name they dropped.
+            "import dispatch_completion_join as join\n"
+            "join.MANAGED_SESSION_PARENT_DELIVERY = 'retired-carrier'\n"
             "spec = importlib.util.spec_from_file_location('legacy_completion', sys.argv[1])\n"
             "module = importlib.util.module_from_spec(spec)\n"
             "spec.loader.exec_module(module)\n"

@@ -79,10 +79,6 @@ def _credential():
         return _Credential(reason="credential-store-read-failed")
 
 
-def _token():
-    return _credential().token
-
-
 def _epoch(value):
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value) if math.isfinite(value) else None

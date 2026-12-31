@@ -9,7 +9,7 @@ records tab's BOARD popup is the summary lines (``summary_rows``, from the recor
 over the board it was read from; ``changed_lines`` are what the stewards are told. No process but a read-only ``git log``.
 
 12-09 (part 2, the writing path; the person: "기억에 의존하면 또 이렇게 하겠지 뭐"): whoever writes meets the rule where they write. A
-new board starts with the rule in one comment line (``template``); ``add_line``/``drop_line``/``change_line`` are the line edits the
+new board starts with the rule in one comment line (``template``); ``add_line``/``drop_line``/``_change_line`` are the line edits the
 ``hearting run board`` command (``utilities/board.py``) and the popup's line keys write through: each reads the board by ``parse``,
 changes that one line (an item is pointed at by its key, its order among the same lines in its part, and its line as written,
 checked again on the board read right before the write) and keeps every other byte; an item gone or changed meanwhile is not
@@ -1152,7 +1152,7 @@ def _drop_line(root, point, remember):
 
 
 def _change(root, cwd, text, point, words, link=None, written=None, patched=None):
-    """``(new text, answer)``: the item ``point`` names written anew in ``text`` (``change_line``), or with ``written`` its line set to
+    """``(new text, answer)``: the item ``point`` names written anew in ``text`` (a change), or with ``written`` its line set to
     that line as written (a change undone); ``(None, refusal)`` else: ``changed``, ``bytes`` where the line holds bytes that are not
     UTF-8 (12-10, the review of #2242 🟡4: none is written anew), ``_body``'s, ``not-read``. ``patched`` (an undo's) is the board to
     write instead, checked the same way."""
@@ -1185,16 +1185,6 @@ def _change(root, cwd, text, point, words, link=None, written=None, patched=None
     now = _at(later, at)[1]
     return new, {"part": _part_of(parts, item)["name"], "headed": headed and patched is None, "text": now["text"], **_where(later, at),
                  "_undo": {"op": "change", "before": text, "sign": _sign(new), "item": _point(later, now), "line": item["line"]}}
-
-
-def change_line(root, key, raw, more, words, link=None, cwd=None):
-    """Write the item ``key`` names, where its line still reads ``raw`` and its detail lines ``more``, anew: ``words`` in place of its
-    words, its indent, list mark (none for a line of plain words), detail lines and line break kept. With ``link`` None the line's
-    end stays as written (a link, a web address or a picture, not checked again, and the blanks before it and after it; 12-10: the
-    popup's `c` fills its input line with the words as written, ``_fill``); ``""`` takes it off, a path puts that link there (checked
-    as an add's). ``changed`` where the item is gone or written otherwise now: nothing is written (another line changed meanwhile is no
-    conflict). ``{ok, path, part, headed, changed, text, key, group, index}``, else ``_body``'s reasons, ``bytes`` and ``not-read``."""
-    return _change_line(root, {"key": key, "raw": raw, "more": more}, words, link, cwd, False)
 
 
 def _change_line(root, point, words, link, cwd, remember):

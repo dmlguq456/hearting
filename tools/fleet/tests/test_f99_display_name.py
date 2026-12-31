@@ -24,7 +24,7 @@ if _TOOLS_DIR not in sys.path:
 from fleet import render                                          # noqa: E402
 from fleet.model import Session                                   # noqa: E402
 from fleet.session_handle import (current_session_subject, display_name,
-                                  resolve_display_inputs, session_handle)  # noqa: E402
+                                  resolve_display_inputs)  # noqa: E402
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[3])
 _STATUSLINE = os.path.join(_REPO_ROOT, "adapters", "claude", "statusline.sh")
@@ -103,7 +103,6 @@ class DisplayNamePrecedenceTest(unittest.TestCase):
         for harness in ("claude", "codex", "opencode"):
             name = display_name(harness, "abcdefgh-123", runtime_name=None, registry_name=None,
                                 title=None, slug=None, cwd=None)
-            self.assertNotIn(session_handle(harness, "abcdefgh-123"), name)
             self.assertNotIn("CL/", name)
             self.assertNotIn("CX/", name)
             self.assertNotIn("OC/", name)

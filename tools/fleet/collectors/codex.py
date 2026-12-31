@@ -1,15 +1,11 @@
 """Codex CLI enrichment — passive, read-only (01_tap_mechanics.md §2).
 
-Codex telemetry is recovered from the rollout jsonl, while the native task title is
-read from the read-only ``threads.title`` state DB with ``session_index.jsonl``
-(``id`` -> ``thread_name``) as a compatibility fallback:
+Codex telemetry is recovered from the rollout jsonl:
   ~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<sid>.jsonl
   · line 1  = session_meta  → payload.cwd (pid↔session match key)
   · last "token_count" event → payload.info.{last_token_usage, model_context_window}
       + payload.rate_limits.{primary,secondary}.used_percent and optional limit_window_seconds
-Model/effort come from the matched rollout's latest ``turn_context``. The active
-runtime home's top-level ``config.toml`` values are only a compatibility fallback
-for rollouts that predate that record.
+Model/effort come from the matched rollout's latest ``turn_context``.
 
 context% mirrors Codex's own formula: tokens_in_context_window() is the last
 request's total_tokens, and
@@ -54,7 +50,6 @@ from . import shell_jobs
 # rollout filename tail: rollout-<ISO-ts>-<uuid>.jsonl
 _SID_RE = re.compile(r"-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$")
 
-_INDEX = {"ts": 0.0, "map": None, "home": None}   # cwd → rollout paths (newest first)
 _INDEX_TTL = 1.5
 _DAEMON_ORIGINS = {}  # live control-socket identity -> complete loaded thread observations
 _DAEMON_RPC_SECONDS = 6.0
@@ -63,16 +58,11 @@ _DAEMON_MAX_PAGES = 16
 _DAEMON_PAGE_SIZE = 100
 _DAEMON_MAX_THREADS = 512
 _PROC_PATHS = {}                                  # pid -> rollout reserved at collect tick start
-_CFG = {"ts": 0.0, "model": None, "effort": None}
-_TITLE_INDEX = {"stamp": None, "map": {}, "runtime_map": {}}   # native state stamps -> sid: title
-                                                                # (runtime_map = JSONL thread_name only, F-99a ①)
 _SUBAGENT_INDEX = {}                  # runtime home -> (read time, stamp, map, available, scope)
 _LIFECYCLE_CACHE_MAX = 512
 _LIFECYCLE_CACHE = OrderedDict()
 _LIFECYCLE_CACHE_EVICTIONS = 0
 _EXACT_LIFECYCLE_CACHE = OrderedDict()   # path -> (full stat stamp, exact-scan lifecycle)
-_ROLLOUT_CWD_CACHE_MAX = 8192
-_ROLLOUT_CWD_CACHE = {}                  # path -> (stat stamp, session_meta cwd)
 _LIFECYCLE_BOUNDARY_BYTES = 256
 _LIFECYCLE_HEAD_BYTES = 4096
 # A cursor is written to the disk cache after a full read and then at most once
@@ -195,61 +185,6 @@ def _file_stamp(path):
         return None
 
 
-def _thread_titles(home):
-    """Tolerant Codex native-title index; state DB wins over the JSONL fallback."""
-    index_path = os.path.join(home, "session_index.jsonl")
-    db_path = _state_db(home)
-    stamp = (
-        _file_stamp(index_path),
-        db_path,
-        _file_stamp(db_path),
-        _file_stamp(db_path + "-wal") if db_path else None,
-    )
-    if _TITLE_INDEX["stamp"] == stamp:
-        return _TITLE_INDEX["map"]
-    mapped = {}
-    runtime_mapped = {}
-    try:
-        with open(index_path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                try:
-                    row = json.loads(line)
-                except Exception:
-                    continue
-                sid = row.get("id") if isinstance(row, dict) else None
-                name = row.get("thread_name") if isinstance(row, dict) else None
-                if isinstance(sid, str) and isinstance(name, str) and name.strip():
-                    mapped[sid] = name.strip()
-                    # F-99a ① — the JSONL thread_name, kept separate from the DB `title`
-                    # overwrite below so a runtime-set name is never collapsed into it.
-                    runtime_mapped[sid] = name.strip()
-    except OSError:
-        pass
-    if db_path:
-        connection = None
-        try:
-            connection = sqlite3.connect("file:" + db_path + "?mode=ro", uri=True)
-            for sid, title in connection.execute(
-                "SELECT id, title FROM threads WHERE title IS NOT NULL AND title != ''"
-            ):
-                if isinstance(sid, str) and isinstance(title, str) and title.strip():
-                    mapped[sid] = title.strip()
-        except (OSError, sqlite3.Error):
-            pass
-        finally:
-            if connection is not None:
-                connection.close()
-    _TITLE_INDEX.update(stamp=stamp, map=mapped, runtime_map=runtime_mapped)
-    return mapped
-
-
-def _thread_runtime_names(home):
-    """F-99a ① — the JSONL ``thread_name`` map, kept distinct from ``_thread_titles``'s
-    DB-title-wins merge. Piggybacks on ``_thread_titles``'s own stamp/cache."""
-    _thread_titles(home)
-    return _TITLE_INDEX["runtime_map"]
-
-
 def _displayable_title(value):
     """Drop the known title Codex derives from the synthetic AGENTS envelope."""
     if not isinstance(value, str):
@@ -288,15 +223,6 @@ class _LifecycleCursor:
     lifecycle: object
     boundary: bytes
     pending_calls: object = None
-
-
-def _advance_task_lifecycle(lifecycle, raw_line):
-    """Advance one complete JSONL record; unrelated or malformed JSON is silent."""
-    try:
-        row = json.loads(raw_line)
-    except Exception:
-        return lifecycle
-    return _advance_task_lifecycle_row(lifecycle, row)
 
 
 def _advance_task_lifecycle_row(lifecycle, row):
@@ -1054,37 +980,6 @@ def _subagents_for_session(tick, home, session_id):
     return _tick_subagents(tick, home)
 
 
-def _config_model_effort(home):
-    """Global ~/.codex/config.toml model/effort.
-
-    B-6/3: `enrich()` no longer calls this to pre-seed a session's model/effort — a
-    row whose rollout attribution fails must show None ("—"), not the global default
-    dressed up as its own value (F-26b "no guessing"). Definition kept for callers
-    that explicitly want the config fallback (currently none in this collector)."""
-    now = time.time()
-    if now - _CFG["ts"] < 10.0 and (_CFG["model"] or _CFG["effort"]):
-        return _CFG["model"], _CFG["effort"]
-    model = effort = None
-    try:
-        with open(os.path.join(home, "config.toml"), encoding="utf-8", errors="replace") as f:
-            for ln in f:
-                s = ln.strip()
-                if s.startswith("["):              # stop at first [section] — top-level keys only
-                    break
-                if not s or s.startswith("#") or "=" not in s:
-                    continue
-                key, _, val = s.partition("=")
-                key, val = key.strip(), val.strip().strip('"').strip("'")
-                if key == "model":
-                    model = val
-                elif key == "model_reasoning_effort":
-                    effort = val
-    except Exception:
-        pass
-    _CFG.update(ts=now, model=model, effort=effort)
-    return model, effort
-
-
 def _turn_context_values(raw):
     """Return model, effort and the record's own time from a valid ``turn_context``."""
     if b"turn_context" not in raw:
@@ -1230,35 +1125,6 @@ def _rollout_model_effort(path, chunk=65536, *, raise_unread=False):
     return model, effort
 
 
-def _rollout_cwd(path):
-    """cwd from session_meta (line 1), reread only when the file's stat changes."""
-    try:
-        st = os.stat(path)
-    except OSError:
-        _ROLLOUT_CWD_CACHE.pop(path, None)
-        return None
-    stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-    cached = _ROLLOUT_CWD_CACHE.get(path)
-    if cached is not None and cached[0] == stamp:
-        return cached[1]
-    cwd = _read_rollout_cwd(path)
-    _ROLLOUT_CWD_CACHE[path] = (stamp, cwd)
-    if len(_ROLLOUT_CWD_CACHE) > _ROLLOUT_CWD_CACHE_MAX:
-        _ROLLOUT_CWD_CACHE.pop(next(iter(_ROLLOUT_CWD_CACHE)))
-    return cwd
-
-
-def _read_rollout_cwd(path):
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            m = json.loads(f.readline())
-        if m.get("type") == "session_meta":
-            return (m.get("payload") or {}).get("cwd")
-    except Exception:
-        pass
-    return None
-
-
 def _rollout_meta(path):
     """Minimal session_meta payload for a rollout, or {} when it is unreadable."""
     try:
@@ -1269,31 +1135,6 @@ def _rollout_meta(path):
     except Exception:
         pass
     return {}
-
-
-def _index(home):
-    now = time.time()
-    if (_INDEX["map"] is not None and now - _INDEX["ts"] < _INDEX_TTL
-            and _INDEX.get("home") == home):
-        return _INDEX["map"]
-    base = os.path.join(home, "sessions")
-    files = []
-    for root, _dirs, names in os.walk(base):
-        for n in names:
-            if n.startswith("rollout-") and n.endswith(".jsonl"):
-                p = os.path.join(root, n)
-                try:
-                    files.append((os.path.getmtime(p), p))
-                except OSError:
-                    pass
-    files.sort(reverse=True)
-    m = {}
-    for _mt, p in files:
-        cwd = _rollout_cwd(p)
-        if cwd:
-            m.setdefault(cwd, []).append(p)
-    _INDEX.update(ts=now, map=m, home=home)
-    return m
 
 
 def _sid(path):
@@ -2292,137 +2133,16 @@ def process_rollouts(sessions, home):
 
 
 
-def _transfer_managed_rollouts(sessions, paths):
-    """Hand each managed app-server's rollout to the TUI client of the SAME state dir.
+def mark_untagged_app_servers(sessions):
+    """Mark a Codex app-server row that ends without a tag, so its badge can say so.
 
-    Managed (client-server) Codex splits one session across two `codex` processes: the
-    `app-server` holds the rollout fd but is marked a companion and hidden, while the
-    visible row is the `--remote` TUI client, which holds no transcript fd at all. Without
-    this transfer the visible row loses session_id/title/context entirely.
-
-    The join key is the managed-sessions state dir carried in both argv lines — exact path
-    equality, never a heuristic. Fail closed (F-26): a dir without exactly one owning
-    app-server and exactly one TUI client is left alone and degrades to the honest gap.
-    Returns the set of pids that gave their rollout away (F-24: they must not re-claim it).
+    Without the mark the badge stays blank (render `_session_tag_slot`). The mark is
+    ephemeral, never in --json.
     """
-    servers, clients = {}, {}
     for sess in sessions:
-        managed_dir = getattr(sess, "managed_dir", None)
-        if getattr(sess, "harness", None) != "codex" or not managed_dir:
-            continue
-        bucket = servers if getattr(sess, "app_server", False) else clients
-        bucket.setdefault(managed_dir, []).append(sess)
-    donated = set()
-    for managed_dir, owners in servers.items():
-        owning = [s for s in owners if paths.get(s.pid)]
-        peers = clients.get(managed_dir, [])
-        if len(owning) != 1 or len(peers) != 1:
-            continue
-        server, client = owning[0], peers[0]
-        if paths.get(client.pid):
-            continue                       # client already owns a rollout — nothing to fix
-        paths[client.pid] = paths.pop(server.pid)
-        # F-47: a managed session's exec children hang off the app-server, which is a hidden
-        # companion row — move the evidence onto the visible TUI client through the SAME
-        # exact managed-dir join, so the work shows up where the user can see it.
-        if getattr(server, "exec_child", None) and not getattr(client, "exec_child", None):
-            client.exec_child = server.exec_child
-        donated.add(server.pid)
-    return donated
-
-
-def share_managed_tags(sessions):
-    """Give each managed app-server row the `[xx]` tag of its own TUI client.
-
-    A managed Codex session is two `codex` processes on one `--state-dir`: the
-    `--remote .../managed-tui.sock` client owns the rollout after
-    `_transfer_managed_rollouts` (so the thread id and its assigned tag), while the
-    `app-server --listen` sibling holds no rollout of its own and leaves `enrich`
-    before the shared tag reader runs (2026-09-08 audit: 8 Codex rows with a blank badge).
-    The pairing key is the exact managed state dir carried in both argv lines --
-    never the thread id, never a session-id reverse lookup. Exactly one server
-    and exactly one tagged client per dir; anything else stays as it is. A row
-    that already has a tag is never changed. A Codex app-server row that ends
-    without a tag is marked unpaired so the badge can say so instead of staying
-    blank (render `_session_tag_chip`); the mark is ephemeral, never in --json.
-    """
-    servers, clients = {}, {}
-    for sess in sessions:
-        if getattr(sess, "harness", None) != "codex":
-            continue
-        managed_dir = getattr(sess, "managed_dir", None)
-        if not managed_dir:
-            continue
-        key = os.path.normpath(managed_dir)
-        bucket = servers if getattr(sess, "app_server", False) else clients
-        bucket.setdefault(key, []).append(sess)
-    for key, owners in servers.items():
-        tagged = [
-            c for c in clients.get(key, [])
-            if isinstance(getattr(c, "session_tag", None), str) and c.session_tag
-        ]
-        if len(owners) != 1 or len(tagged) != 1:
-            continue
-        server = owners[0]
-        if getattr(server, "session_tag", None):
-            continue
-        server.session_tag = tagged[0].session_tag
-    for sess in sessions:
-        if not (getattr(sess, "harness", None) == "codex" and getattr(sess, "app_server", False)):
-            continue
-        if not getattr(sess, "session_tag", None):
+        if (getattr(sess, "harness", None) == "codex" and getattr(sess, "app_server", False)
+                and not getattr(sess, "session_tag", None)):
             sess._session_tag_unpaired = True
-        # B-6/4: mark whether this app-server row has a live TUI client in the same
-        # managed dir. `model.session_parent_visible` reads this to un-hide an
-        # app-server row that IS the real session (its client died first) instead of
-        # hiding every app-server row unconditionally. Ephemeral — never in --json.
-        managed_dir = getattr(sess, "managed_dir", None)
-        sess._managed_client_present = bool(
-            clients.get(os.path.normpath(managed_dir))
-        ) if managed_dir else False
-
-
-def share_managed_registry_state(sessions):
-    """Copy tier-1 session_registry state from a managed app-server to its TUI client.
-
-    B-2c: the gateway (B-2b) is the only observer of thread lifecycle, and it can only
-    write the app-server's registry record (it never learns the client's pid). The
-    client is the visible row, so its `session_id`/`status` must come from here. This
-    mirrors `share_managed_tags`' exact managed_dir pairing and guards — same bucket
-    build, same "exactly one server, exactly one client" gate, same "never overwrite
-    a row that already has a value" rule — but the copy direction is the OPPOSITE of
-    tags (server → client, not client → server), which is why it is a separate
-    function rather than folded into `share_managed_tags`.
-    """
-    servers, clients = {}, {}
-    for sess in sessions:
-        if getattr(sess, "harness", None) != "codex":
-            continue
-        managed_dir = getattr(sess, "managed_dir", None)
-        if not managed_dir:
-            continue
-        key = os.path.normpath(managed_dir)
-        bucket = servers if getattr(sess, "app_server", False) else clients
-        bucket.setdefault(key, []).append(sess)
-    for key, owners in servers.items():
-        peers = clients.get(key, [])
-        if len(owners) != 1 or len(peers) != 1:
-            continue
-        server, client = owners[0], peers[0]
-        session_id = getattr(server, "session_id", None)
-        if session_id and not getattr(client, "session_id", None):
-            client.session_id = session_id
-        status = getattr(server, "status", None)
-        if status and not getattr(client, "status", None):
-            client.status = status
-            server_updated = getattr(server, "updated_at", None)
-            if server_updated is not None:
-                client.updated_at = server_updated
-        if (getattr(server, "session_id", None) == getattr(client, "session_id", None)
-                and getattr(server, "attempt_id", None) == getattr(client, "attempt_id", None)
-                and not getattr(client, "shell_jobs", None) and getattr(server, "shell_jobs", None)):
-            client.shell_jobs = list(server.shell_jobs)
-            client.shell_job_observation = getattr(server, "shell_job_observation", None)
 
 
 def prepare_tick(sessions, *, wait_timeout=0.0):
@@ -2438,8 +2158,6 @@ def prepare_tick(sessions, *, wait_timeout=0.0):
         for sess in sessions
     )
     paths, claimed = process_rollouts(sessions, home)
-    # Managed Codex: move each app-server's rollout onto its exact TUI client row.
-    _transfer_managed_rollouts(sessions, paths)
     # Herdr's current pane session can move while the process keeps an older
     # rollout open (for example, after /new or resume). Re-read direct TUI pane
     # identities even when process_rollouts already selected a path, then replace
@@ -2447,7 +2165,6 @@ def prepare_tick(sessions, *, wait_timeout=0.0):
     direct_tuis = [s for s in sessions
                    if getattr(s, "harness", None) == "codex"
                    and not getattr(s, "app_server", False)
-                   and not getattr(s, "managed_dir", None)
                    and not getattr(s, "is_child", False)
                    and getattr(s, "cwd", None)]
     pane_ids = {}
@@ -2512,7 +2229,7 @@ def prepare_tick(sessions, *, wait_timeout=0.0):
                 paths[sess.pid] = path
     _PROC_PATHS.clear()
     _PROC_PATHS.update(paths)
-    # Exact parents evidenced this tick (pre-existing, registry, proc-owned
+    # Exact parents evidenced this tick (pre-existing, proc-owned
     # rollout, herdr pane): the subagent index build reads lifecycle details
     # only for their edges. Heuristic fallback attributions are not exact, so
     # they stay out of the upfront scope; enrich widens to the full build on
@@ -2524,14 +2241,6 @@ def prepare_tick(sessions, *, wait_timeout=0.0):
         sid = getattr(sess, "session_id", None)
         if isinstance(sid, str) and sid:
             exact_parent_ids.add(sid)
-        try:
-            record = session_registry.read("codex", sess.pid)
-        except Exception:
-            record = None
-        if record and record.get("kind") != "codex-tui":
-            sid = record.get("sessionId")
-            if isinstance(sid, str) and sid:
-                exact_parent_ids.add(sid)
     for path in paths.values():
         sid = _sid(path)
         if sid:
@@ -2710,7 +2419,7 @@ def _event_timestamp(value, fallback):
 
 
 def _tail_pending_request_user_input(path, chunk=65536):
-    """Full-history, append-cached pending input independent of the gateway.
+    """Full-history, append-cached pending input read from the rollout alone.
 
     The lifecycle cursor pairs blocking calls/outputs and exact async question
     replies. Async acceptance and normal turn completion keep the wait open; a later
@@ -3032,18 +2741,6 @@ def account_usage():
 
 def enrich(sess, tick=None):
     home = tick.default_home if tick is not None else _home()
-    # Keep exact managed/headless registry evidence. A direct shared-daemon TUI
-    # can only get its thread from the current loader resolver, never a stale
-    # launcher record left by an earlier selection.
-    try:
-        rec = session_registry.read("codex", sess.pid)
-        direct_tui = (not getattr(sess, "app_server", False)
-                      and not getattr(sess, "managed_dir", None)
-                      and getattr(sess, "_invocation_mode", "unknown") in {"session", "unknown"})
-        if rec and rec.get("kind") != "codex-tui" and not direct_tui:
-            session_registry.apply_to_session(sess, rec, "codex")
-    except Exception:
-        pass
     if getattr(sess, "_herdr_session_id", None):
         sess.session_id = sess._herdr_session_id
     if not sess.cwd:
@@ -3075,7 +2772,7 @@ def enrich(sess, tick=None):
     # project cwd, so cwd-matched
     # A UUID comes only from an owned fd or a one-candidate fallback; one newest
     # cwd rollout must never be stamped on every live TUI sharing the repository.
-    # B-3: a tier-1 session_registry sessionId (set above) outranks the rollout's —
+    # An id already proven for the row (set above) outranks the rollout's —
     # preserve it instead of unconditionally overwriting with the rollout-derived id.
     sess.session_id = sess.session_id or _sid(path)
     if sess.session_id == _sid(path):

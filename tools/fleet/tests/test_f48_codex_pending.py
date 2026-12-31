@@ -305,13 +305,11 @@ class CodexPendingTest(unittest.TestCase):
         self.assertIsNone(codex._tail_pending_request_user_input(self.path))
         self.assertIsNone(codex._tail_pending_request_user_input(self.path))
 
-    def test_enrichment_blocks_without_gateway_and_unblocks_after_answer(self):
+    def test_enrichment_blocks_and_unblocks_after_answer(self):
         sid = "01234567-89ab-cdef-0123-456789abcdef"
         self.path = os.path.join(self.tmp.name, "rollout-test-%s.jsonl" % sid)
         self.write(self.event("task_started"), self.call())
         with mock.patch.dict(os.environ, {"FLEET_INTERACTION_STATE_DIR": self.tmp.name}), \
-             mock.patch.object(codex, "_config_model_effort", return_value=(None, None)), \
-             mock.patch.object(codex, "_thread_titles", return_value={}), \
              mock.patch.object(codex, "_thread_subagents", return_value={}), \
              mock.patch.object(codex, "_tail_token_count", return_value=None), \
              mock.patch.object(liveness, "_alive", return_value=True):

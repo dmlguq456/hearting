@@ -15,8 +15,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tools.fleet.explorer.output import (TAIL_RECORDS, OutputLine, OutputReader, SourcePlan, attempt_view,
-                                         fit_row, line_row, read_generation, render_output)
+from tools.fleet.config import ui_text
+from tools.fleet.explorer.output import (TAIL_RECORDS, OutputReader, SourcePlan, attempt_view,
+                                         line_row, read_generation)
 from tools.fleet.explorer.types import FocusKey, Health
 from tools.fleet.tests import explorer_fixture as ef
 
@@ -69,30 +70,11 @@ class TempCase(unittest.TestCase):
         return ef.output_reader(**options)
 
     def rows(self, view):
-        return [fit_row(row.text, row.omitted_lines, 400) for row in view.rows]
+        return [row.text + (ui_text("fleet.output.more_lines", count=row.omitted_lines) if row.omitted_lines else "")
+                for row in view.rows]
 
 
 class RowFormat(unittest.TestCase):
-    def test_a_row_is_one_physical_line_with_the_omitted_count(self):
-        self.assertEqual(fit_row("abc", 0, 20), "abc")
-        self.assertEqual(fit_row("abc", 3, 20), "abc (+3줄)")
-        self.assertEqual(fit_row("한" * 40, 0, 20), "한" * 9 + "…")
-
-    def test_a_clipped_first_line_keeps_the_marker_and_ends_with_the_ellipsis(self):
-        row = fit_row("x" * 100, 7, 30)
-        self.assertEqual(row, "x" * 21 + " (+7줄)…")
-        wide = fit_row("가" * 50, 2, 30)
-        self.assertTrue(wide.endswith(" (+2줄)…"))
-        from tools.fleet.explorer.output import cell_width
-        self.assertLessEqual(cell_width(wide), 30)
-
-    def test_render_output_scrolls_from_the_top_or_follows_the_newest(self):
-        records = [OutputLine(f"row{i}") for i in range(10)]
-        self.assertEqual(render_output(records, 20, 3, scroll=0), ("row0", "row1", "row2"))
-        self.assertEqual(render_output(records, 20, 3, scroll=None), ("row7", "row8", "row9"))
-        self.assertEqual(render_output(records, 20, 3, scroll=99), ("row7", "row8", "row9"))
-        self.assertEqual(render_output(records, 20, 0), ())
-
     def test_each_kind_of_line_has_its_glyph(self):
         cases = [
             (Line("tool", "command: ls -la"), "[test] CX $ ls -la"),
@@ -332,7 +314,7 @@ class Budget(TempCase):
         older = reader.read("k", "t", [plan(path)], earlier=True)
         first, huge = self.rows(older)
         self.assertEqual(first, "[test] CX » first")
-        self.assertTrue(huge.startswith("[test] CX » zzzz") and huge.endswith(" (+1줄)…"))
+        self.assertTrue(huge.startswith("[test] CX » zzzz") and huge.endswith(" (+1줄)"))
 
     def test_older_records_are_read_only_when_asked(self):
         path = self.dir / "a.codex.jsonl"
@@ -437,8 +419,6 @@ class EnglishWords(TempCase):
     """With no Korean declaration the same rows and notes read in English."""
 
     def test_rows_and_notes(self):
-        self.assertEqual(fit_row("abc", 3, 20), "abc (+3 more)")
-        self.assertEqual(fit_row("x" * 100, 7, 30), "x" * 18 + " (+7 more)…")
         log = self.dir / "owner.att-x.claude.jsonl"
         write_jsonl(log, ef.supervisor_rows("att-x", "sid-1", str(self.dir)))
         reader = self.reader()

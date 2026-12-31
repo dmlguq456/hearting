@@ -36,7 +36,6 @@ class NativeDisplayIdentityTest(unittest.TestCase):
         for target, name, value in (
             (codex, "_home", str(self.home)),
             (codex, "process_rollouts", ({}, set())),
-            (codex, "_transfer_managed_rollouts", None),
             (codex, "_tick_subagents", None),
             (codex.session_registry, "read", None),
             (herdr, "codex_pane_sessions", {}),

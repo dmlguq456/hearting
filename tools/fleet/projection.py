@@ -146,19 +146,6 @@ def _route_record(entity, route_records=None):
     )
 
 
-def _active_node(node, state, job=None):
-    progress = None
-    raw_progress = node.get("progress")
-    if isinstance(raw_progress, dict):
-        progress = {"done": raw_progress.get("done", 0), "total": raw_progress.get("total", 0)}
-    return ActiveNodeProjection(
-        id=node.get("id"), depends_on=tuple(node.get("depends_on") or ()), level=node.get("level"),
-        unit=node.get("unit"), unit_choices=tuple(node.get("unit_choices") or ()),
-        gate=node.get("completion_gate", node.get("gate")),
-        write_scope=node.get("write_scope"), state=state, progress=progress,
-    )
-
-
 def _record_view(record, route_id, jobs, node_evidence=None, now=None, degradations=None):
     """Use route.py's pure state resolver so projection and legacy route views agree.
 
@@ -256,30 +243,6 @@ def _attach_resource_wait(job):
     if nodes:
         job.resource_wait = {"state": "resource-parked", "nodes": nodes,
                              "run_ids": [r.run_id for node in nodes for r in resources[node]]}
-
-
-def _record_nodes(record, route_id, jobs, node_evidence=None, now=None, degradations=None):
-    if not isinstance(record, dict):
-        return (), None
-    view = _record_view(record, route_id, jobs, node_evidence=node_evidence, now=now,
-                        degradations=degradations)
-    all_nodes = []
-    for node in view.get("nodes", []):
-        all_nodes.append(dict(node))
-    projections = []
-    for node in all_nodes:
-        projections.append(ActiveNodeProjection(
-            id=node.get("id"), depends_on=tuple(node.get("depends_on") or ()),
-            level=node.get("level"), unit=node.get("unit"),
-            unit_choices=tuple(node.get("unit_choices") or ()), gate=node.get("gate"),
-            write_scope=node.get("write_scope"), state=node.get("state"),
-            progress=node.get("progress"),
-            parallel_group=node.get("parallel_group") or node.get("replica_group"),
-            replica_group=node.get("replica_group"),
-            model_profile=node.get("model_profile"), perspective=node.get("perspective"),
-            degradation=node.get("degradation"),
-        ))
-    return tuple(projections), view.get("progress")
 
 
 def _active_stage_label(active_nodes):
@@ -1680,7 +1643,7 @@ def resolve_work_projection(entity, jobs=(), route_records=None, node_evidence=N
         historical = _projection_from_record(
             entity, record, rid, [j for j in jobs if _field(j, "route_id") == rid],
             node_evidence=evidence, now=now, owner=True, degradations=degradations)
-        # Terminal rows remain available to route.collect_views/process view.  They
+        # Terminal rows remain available to the process view.  They
         # must not reattach a finished child pipeline to a long-lived main session
         # as if it were the session's current unit of work.
         if not _terminal_route_projection(historical):
@@ -1745,11 +1708,6 @@ def resolve_work_projection(entity, jobs=(), route_records=None, node_evidence=N
     # stage to project.  The renderer may show its honest pre-boot track, but
     # must not echo a manually supplied legacy stage token as current truth.
     return WorkProjection(source="none")
-
-
-def resolve_projection(*args, **kwargs):
-    """Compatibility alias for callers using the shorter v16 name."""
-    return resolve_work_projection(*args, **kwargs)
 
 
 def attach_projections(sessions: Iterable[Session], jobs: Iterable[DispatchJob],

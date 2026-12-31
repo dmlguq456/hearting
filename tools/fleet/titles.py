@@ -174,22 +174,10 @@ def last_title(sid, harness="claude"):
     return title if isinstance(title, str) and title.strip() else None
 
 
-def fresh_summary(sid, harness="claude", now=None, max_age=_FRESH_SUMMARY_SEC,
-                  after_offset=None):
-    """Return a non-empty summary only while the sidecar timestamp is fresh.
-
-    Same shape as ``fresh_title``. Since F-63 the default window matches the
-    title's — an aged summary renders with its elapsed time instead of being
-    hidden. ``after_offset`` additionally requires the sidecar cursor to cover
-    a newer source boundary.
-    """
-    return fresh_summary_with_ts(sid, harness=harness, now=now, max_age=max_age,
-                                 after_offset=after_offset)[0]
-
-
 def fresh_summary_with_ts(sid, harness="claude", now=None,
                           max_age=_FRESH_SUMMARY_SEC, after_offset=None):
-    """``(summary, ts)`` under the same gates as ``fresh_summary``, else
+    """``(summary, ts)`` of a non-empty summary while the sidecar timestamp is fresh (the title's window;
+    ``after_offset`` also requires the sidecar cursor to cover a newer source boundary), else
     ``(None, None)``. The ts travels with the text so render can show its age
     (F-63) instead of the collector deciding staleness for the display layer."""
     data = read(sid, harness=harness)

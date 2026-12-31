@@ -53,7 +53,7 @@ class ParentDeliveryContract(unittest.TestCase):
             os.environ.pop(key, None)
         self.addCleanup(lambda: (os.environ.clear(), os.environ.update(original)))
 
-    def test_identity_failure_names_native_parent_without_gateway_recovery(self):
+    def test_identity_failure_names_the_native_parent(self):
         request = args(parent_completion_delivery="poll-fallback")
         with self.assertRaises(P.DispatchContractError) as raised:
             P.validate_interactive_parent_launch(request)
@@ -140,42 +140,23 @@ class ParentDeliveryContract(unittest.TestCase):
                 for worker in ("owner", "review", "frame", "stage", "support"):
                     with self.subTest(child=child, parent=parent, worker=worker):
                         request = args(parent, worker_type=worker)
-                        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "thread-parent"}, clear=True), \
-                             mock.patch.object(wrapper, "probe_managed_codex_parent",
-                                               return_value=SimpleNamespace(thread_advanced=False)) as probe:
+                        with mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "thread-parent"}, clear=True):
                             self.assertEqual(wrapper.resolve_parent_completion_delivery(request), delivery)
-                            self.assertEqual(probe.call_count, 0)
-
-    def test_witnessed_thread_successor_never_replaces_native_parent_identity(self):
-        for child, wrapper in ADAPTERS.items():
-            with self.subTest(child=child), \
-                 mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "thread-parent"}, clear=True), \
-                 mock.patch.object(wrapper, "probe_managed_codex_parent",
-                    return_value=SimpleNamespace(thread_advanced=True, thread_id="thread-successor")) as probe:
-                request = args()
-                self.assertEqual(wrapper.resolve_parent_completion_delivery(request), "codex-native-queue")
-                self.assertEqual(request.parent_session_id, "thread-parent")
-                self.assertEqual(request.parent_completion_reason, "native-thread-queue")
-                probe.assert_not_called()
 
     def test_registered_parent_retains_responsibility_only_with_a_live_controller(self):
         for child, wrapper in ADAPTERS.items():
             with self.subTest(child=child), \
-                 mock.patch.dict(os.environ, {"AGENT_DISPATCH_CHILD": "1"}, clear=True), \
-                 mock.patch.object(wrapper, "probe_managed_codex_parent") as probe:
+                 mock.patch.dict(os.environ, {"AGENT_DISPATCH_CHILD": "1"}, clear=True):
                 self.assertEqual(wrapper.resolve_parent_completion_delivery(args(dispatch_depth=2)),
                                  "poll-fallback")
                 with mock.patch.object(P, "parent_supervisor_is_live", return_value=True):
                     self.assertEqual(wrapper.resolve_parent_completion_delivery(args(dispatch_depth=2)),
                                      "parent-runtime-supervised")
-                probe.assert_not_called()
 
     def test_unproved_codex_parent_cannot_silently_launch_without_a_carrier(self):
         for child, wrapper in ADAPTERS.items():
             with self.subTest(child=child), \
-                 mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "different-thread"}, clear=True), \
-                 mock.patch.object(wrapper, "probe_managed_codex_parent",
-                                   side_effect=P.ManagedDispatchError("managed-control-unavailable")):
+                 mock.patch.dict(os.environ, {"CODEX_THREAD_ID": "different-thread"}, clear=True):
                 request = args(parent_session_id="thread-parent")
                 request.parent_completion_delivery = wrapper.resolve_parent_completion_delivery(request)
                 with self.assertRaises(P.DispatchContractError) as caught:
@@ -204,7 +185,7 @@ class ParentDeliveryContract(unittest.TestCase):
         for child, wrapper in ADAPTERS.items():
             with self.subTest(child=child), \
                  mock.patch.object(wrapper, "launch_codex_queue_completion_sidecar",
-                                   side_effect=P.ManagedDispatchError("managed-control-unavailable")), \
+                                   side_effect=P.ManagedDispatchError("native-queue-sidecar-launch-failed")), \
                  mock.patch.object(wrapper, "annotate_attempt_row", return_value=True):
                 request = args(parent_completion_delivery="codex-native-queue")
                 wrapper.launch_parent_completion_sidecar(request, Path("/tmp/jobs"))
@@ -257,8 +238,6 @@ class ParentDeliveryContract(unittest.TestCase):
                 cancel = stack.enter_context(mock.patch.object(wrapper, "cancel_governor_reservation"))
                 spawn = stack.enter_context(mock.patch.object(wrapper, "spawn_claimed_attempt",
                     side_effect=RuntimeError("worker spawn must not precede its completion carrier")))
-                stack.enter_context(mock.patch.object(wrapper, "probe_managed_codex_parent",
-                    return_value=SimpleNamespace(thread_advanced=False)))
 
                 def launch(**values):
                     self.assertEqual(values["attempt_ids"], {attempt})

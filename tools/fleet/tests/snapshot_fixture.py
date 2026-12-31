@@ -327,7 +327,7 @@ def observed_fixture(sessions, jobs, resources=None, node_evidence=None):
     snapshot = LiveSnapshot(sessions=list(sessions), jobs=list(jobs),
                             resources=list(resources or []), node_evidence=evidence or {})
     resolve_parent_edges(snapshot.sessions, [job for job in snapshot.jobs
-                         if (job.parent_managed_dir or getattr(job, "_registry_metadata", None))
+                         if getattr(job, "_registry_metadata", None)
                          and not hasattr(job, "_parent_edge_promoted_orphan")])
     if jobs and all(row.work_projection is None for row in snapshot.sessions + snapshot.jobs):
         projection.attach_projections(snapshot.sessions, snapshot.jobs,

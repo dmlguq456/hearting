@@ -1,13 +1,11 @@
-"""Cross-harness session registry — reader + writer (F-26b, plan.md §7.1).
+"""Cross-harness session registry — reader (F-26b, plan.md §7.1).
 
 Claude Code has always had a tier-1 identity file (``~/.claude/sessions/<pid>.json``,
 written by the runtime itself) that gives a session its name, status, and PID-reuse
 guard. Codex and OpenCode had no equivalent, so their rows fell back to weaker
 tier-2/tier-3 evidence. This module is the harness-neutral contract both sides
-share: Claude stays runtime-native and read-only here; a hearting-managed Codex
-launch (``utilities/codex-managed-entry.py`` + ``codex-managed-gateway.py``) is the
-first writer; OpenCode has no writer yet (``writer_support("opencode") ==
-"not-implemented"``).
+share: Claude's runtime writes its own records; Codex and OpenCode have no writer
+(``WRITER_SUPPORT["codex"] == "not-implemented"``).
 
 Hearting-owned records live under ``FLEET_SESSION_REGISTRY_DIR`` when set, else
 ``${XDG_STATE_HOME:-~/.local/state}/agent-fleet/sessions/<harness>/<pid>.json`` — the
@@ -33,7 +31,6 @@ import os
 import re
 import stat
 import sys
-import tempfile
 import threading
 from collections import OrderedDict
 
@@ -43,14 +40,13 @@ FIELDS = ("pid", "sessionId", "cwd", "startedAt", "procStart", "version", "kind"
           "statusUpdatedAt", "harness", "parkedJobId")
 STATUSES = ("idle", "busy", "shell", "exited")
 WRITER_SUPPORT = {"claude": "runtime-native",
-                  "codex": "hearting-managed",
+                  "codex": "not-implemented",
                   "opencode": "not-implemented"}
 # Where a resumed session's PRIOR ids can be read from, per harness. Claude Code keeps
 # both on the live process: `--session-id <new>` beside `--resume <…>/<old>.jsonl`, so the
 # pair is derivable with no state of our own. Codex interactive threads live behind one
-# shared `codex app-server` (no per-session process) and `codex-managed-entry.py` writes
-# its registry record before any thread id exists, so today there is nothing to read;
-# OpenCode has no writer at all. Both are declared gaps, not silent failures.
+# shared `codex app-server` (no per-session process), and neither Codex nor OpenCode has
+# a writer, so there is nothing to read. Both are declared gaps, not silent failures.
 ALIAS_SUPPORT = {"claude": "proc-argv",
                  "codex": "not-implemented",
                  "opencode": "not-implemented"}
@@ -101,23 +97,9 @@ def _read_generation(info):
             info.st_mtime_ns, info.st_ctime_ns, json.load)
 
 
-class RegistryWriteUnsupported(RuntimeError):
-    """Raised by write()/remove() for a harness with no hearting-managed writer."""
-
-
 def _check_harness(harness):
     if harness not in HARNESSES:
         raise ValueError("unknown harness: %r" % (harness,))
-
-
-def writer_support(harness):
-    _check_harness(harness)
-    return WRITER_SUPPORT[harness]
-
-
-def alias_support(harness):
-    _check_harness(harness)
-    return ALIAS_SUPPORT[harness]
 
 
 _MAX_ALIASES = 8
@@ -329,7 +311,7 @@ def _a_record_holds_a_job(home):
 
 
 def parked_links(harness="claude", *, home=None):
-    """Every link :func:`parked_successor` and :func:`parked_origin` would find, from ONE read of
+    """Every parked link, from either side (:func:`parked_successor`'s and its reverse), from ONE read of
     the live process records: ``{"successor": {viewer_sid: link}, "origin": {held_sid: link}}``.
 
     A caller that asks about many sessions in one pass (a scan of the pending rows) reads the
@@ -432,26 +414,6 @@ def steady_parked_links(harness="claude", *, home=None):
         return table
 
 
-def parked_origin(harness, sid, *, home=None):
-    """The same link read from the background side: the viewer a background session ``sid`` is
-    held by, as :func:`parked_successor` of that viewer (its ``viewer_sid`` is the original id)."""
-    try:
-        sid = _usable_sid(sid)
-        if harness != "claude" or sid is None:
-            return None
-        records = _live_claude_records(home)
-        mine = [item for item in records if item.get("kind") == "bg" and _usable_sid(item.get("sessionId")) == sid]
-        if len(mine) != 1:
-            return None
-        origins = session_aliases("claude", mine[0]["pid"])
-        if len(origins) != 1:
-            return None
-        found = _parked_from_viewer(records, origins[0], None, None)
-        return found if found and found["session_id"] == sid else None
-    except Exception:
-        return None
-
-
 def session_join_keys(sess):
     """Every ``(harness, session_id)`` a rendered row answers to — its own id first, then
     its resume aliases. The one definition: the peer ledger join, the steward marker join,
@@ -529,72 +491,6 @@ def read(harness, pid, *, home=None, validation_cache=None, raise_unread=False, 
         except OSError:
             pass
     return record
-
-
-def _prepare_directory(directory):
-    os.makedirs(directory, mode=0o700, exist_ok=True)
-    metadata = os.lstat(directory)
-    if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid():
-        raise OSError("session registry directory must be an owner directory")
-    try:
-        os.chmod(directory, 0o700)
-    except OSError:
-        pass
-
-
-def write(harness, pid, fields, *, home=None):
-    """Merge-update the record for (harness, pid); tmp → os.replace, 0600."""
-    _check_harness(harness)
-    if WRITER_SUPPORT[harness] != "hearting-managed":
-        raise RegistryWriteUnsupported(harness)
-    for key in fields:
-        if key not in FIELDS:
-            raise ValueError("unknown session registry field: %r" % (key,))
-    path = registry_path(harness, pid, home=home)
-    directory = os.path.dirname(path)
-    _prepare_directory(directory)
-    existing = read(harness, pid, home=home) or {}
-    merged = dict(existing)
-    merged.update(fields)
-    merged["pid"] = int(pid)
-    merged["harness"] = harness
-    descriptor, tmp_path = tempfile.mkstemp(dir=directory, prefix=".session-", suffix=".tmp")
-    try:
-        os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(merged, handle, ensure_ascii=False, separators=(",", ":"))
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-    except Exception:
-        try:
-            os.close(descriptor)
-        except OSError:
-            pass
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
-    return True
-
-
-def remove(harness, pid, *, home=None):
-    _check_harness(harness)
-    if WRITER_SUPPORT[harness] != "hearting-managed":
-        raise RegistryWriteUnsupported(harness)
-    path = registry_path(harness, pid, home=home)
-    try:
-        os.unlink(path)
-        return True
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
 
 
 def _ms_to_sec(value):

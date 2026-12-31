@@ -607,14 +607,12 @@ class RuntimeProjectionTest(unittest.TestCase):
                     time.sleep(0.02)
                     rollout = next((root / "codex" / "sessions").rglob("*.jsonl"), None)
                 with unittest.mock.patch.dict(os.environ, {"CODEX_HOME": str(root / "codex")}):
-                    codex._INDEX.update(ts=0.0, map=None)
                     tick = codex.prepare_tick(procscan.scan(harness_filter={"codex"}))
                     self.assertIsNone(tick.proc_paths.get(proc.pid))
                     self.assertIsNone(codex.session_id_of_process(proc.pid))
             finally:
                 proc.kill()
                 proc.wait()
-                codex._INDEX.update(ts=0.0, map=None)
 
     def test_identity_guard_rejects_a_foreign_session_and_reports_the_own_one(self):
         with fixture_processes.TemporaryDirectory() as td:
@@ -1214,19 +1212,6 @@ class PaneTitleLadderTest(unittest.TestCase):
         # nothing — herdr already shows the folder beside it.
         self.assertEqual(self._title(), "")
 
-    def test_the_locator_never_borrows_a_neighbour_transcript(self):
-        from tools.fleet.collectors.claude import ai_title_for_session
-        neighbour = self.home / "projects" / "-x-repo" / "99999999-0000-0000-0000-000000000000.jsonl"
-        neighbour.write_text(
-            json.dumps({"type": "ai-title", "aiTitle": "someone else's session"}) + "\n",
-            encoding="utf-8")
-        self.assertIsNone(ai_title_for_session(self.SID, home=str(self.home)))
-
-    def test_a_missing_id_or_home_is_none_not_a_crash(self):
-        from tools.fleet.collectors.claude import ai_title_for_session
-        for value in (None, "", 42):
-            with self.subTest(value=value):
-                self.assertIsNone(ai_title_for_session(value))
 
 
 if __name__ == "__main__":

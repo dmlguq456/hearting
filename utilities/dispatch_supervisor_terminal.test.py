@@ -189,7 +189,7 @@ class SupervisorTerminalIntegrationTest(unittest.TestCase):
                 child = receipt["children"][0]
                 self.assertEqual(child["reason"], "terminal-failure-or-unclosed")
                 self.assertEqual(child["required_action"], "inspect-done-failure")
-                # The delivery identity is the one an earlier gateway accepts.
+                # The delivery identity does not depend on the added field.
                 without = {k: v for k, v in closed.metadata.items() if k != "provider_failure_kind"}
                 self.assertEqual(receipt, _terminal_delivery_receipt(without))
                 self.assertNotIn("provider_failure_kind", json.dumps(receipt))

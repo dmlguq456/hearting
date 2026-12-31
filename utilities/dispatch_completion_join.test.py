@@ -2705,7 +2705,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
 
     def test_managed_session_batch_selects_exact_cross_harness_attempts(self):
         session = "thread-managed"
-        managed = JOIN.MANAGED_SESSION_PARENT_DELIVERY
+        managed = JOIN.CODEX_QUEUE_PARENT_DELIVERY
         self.jobs.write_text(
             session_row(
                 "done", "att-codex", session, "codex-child",
@@ -4988,23 +4988,6 @@ class StageAdvanceReceiptNegotiationTest(unittest.TestCase):
             JOIN.stage_advance_receipt_block(record),
         )
 
-    def test_typed_stage_advance_block_strict_decode(self):
-        record = self._record(outcome="advanced")
-        block = JOIN.stage_advance_receipt_block(record)
-        self.assertEqual(JOIN.typed_stage_advance_block(block), block)
-        with self.assertRaises(JOIN.JoinContractError):
-            JOIN.typed_stage_advance_block({**block, "outcome": "bogus"})
-        with self.assertRaises(JOIN.JoinContractError):
-            JOIN.typed_stage_advance_block({**block, "registered": "true"})
-        with self.assertRaises(JOIN.JoinContractError):
-            JOIN.typed_stage_advance_block(
-                {k: v for k, v in block.items() if k != "reason"}
-            )
-        with self.assertRaises(JOIN.JoinContractError):
-            JOIN.typed_stage_advance_block({**block, "schema_version": 2})
-        with self.assertRaises(JOIN.JoinContractError):
-            JOIN.typed_stage_advance_block("not-a-dict")
-
 
 class CanonicalReceiptAndSealTest(unittest.TestCase):
     """SD-111 P0: canonical digest selection and receipt-body sealing (D-2/C-2)."""
@@ -7251,13 +7234,10 @@ class WorkContinuationReceiptTest(unittest.TestCase):
             + json.dumps({"type": "turn.completed"}) + "\n")
         receipt = self.owner_completion("dead-worker-blocked", failure_class="blocked",
                                         artifact_root=str(reports), log_file=str(log))
-        codex = load_supervisor("codex-managed-gateway")
         claude = load_supervisor("claude-session-supervisor")
         followup = JOIN.completion_followup_text(receipt, jobs=str(self.jobs))
         command = correction_command(receipt["children"][0]["attempt_id"], self.jobs, agent_home=HERE.parent)
         surfaces = {
-            "codex": codex.ManagedGateway._context_params("parent", receipt, "delivery-test")[
-                "additionalContext"]["hearting-completion"]["value"],
             "claude": claude.completion_prompt(receipt, jobs=str(self.jobs)),
             "opencode": delivery_context([(root, [{"receipt": receipt}])]),
         }

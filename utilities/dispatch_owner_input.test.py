@@ -292,7 +292,7 @@ class OwnerInputTest(unittest.TestCase):
         I._path(self.jobs, self.attempt).unlink()
         self.jobs.write_text(self.jobs.read_text().rstrip() +
             ",parent_sid=0100000c-0000-7000-8000-000000000014,"
-            "parent_completion_delivery=codex-managed-gateway,managed_sealed_batch_id=batch-test\n")
+            "parent_completion_delivery=codex-native-queue,managed_sealed_batch_id=batch-test\n")
         control = I.OwnerInput(self.jobs, self.attempt, 'thread-1', 'codex-active-turn', self.events.append)
         I.submit(self.jobs, self.attempt, 'preserve this correction')
         control.take('active-turn')
@@ -315,7 +315,7 @@ class OwnerInputTest(unittest.TestCase):
         lease = supervisor_lease_path(jobs, self.attempt)
         jobs.write_text(owner_row(lease).rstrip() +
             ",parent_sid=0100000c-0000-7000-8000-000000000014,"
-            "parent_completion_delivery=codex-managed-gateway,managed_sealed_batch_id=batch-test\n")
+            "parent_completion_delivery=codex-native-queue,managed_sealed_batch_id=batch-test\n")
         script = child_root/'consumer.py'
         script.write_text("""import sys
 from pathlib import Path
@@ -761,7 +761,7 @@ class RegisteredOwnerInputTest(unittest.TestCase):
     def test_consumer_that_attached_and_died_stores_for_parent_recovery(self):
         self.jobs.write_text(self.jobs.read_text().rstrip() +
             ",parent_sid=0100000c-0000-7000-8000-000000000014,"
-            "parent_completion_delivery=codex-managed-gateway,managed_sealed_batch_id=batch-test\n")
+            "parent_completion_delivery=codex-native-queue,managed_sealed_batch_id=batch-test\n")
         I.initialize_owner_input(self.jobs, self.attempt, 'codex-active-turn')
         with hold_supervisor_lease(self.jobs, self.attempt, self.lease):
             I.OwnerInput(self.jobs, self.attempt, 'thread-1', 'codex-active-turn', self.events.append)
@@ -794,7 +794,7 @@ class RegisteredOwnerInputTest(unittest.TestCase):
     def test_non_parent_stores_once_and_leaves_existing_parent_notice(self):
         self.jobs.write_text(self.jobs.read_text().rstrip() +
             ",parent_sid=0100000c-0000-7000-8000-000000000014,"
-            "parent_completion_delivery=codex-managed-gateway,managed_sealed_batch_id=batch-test\n")
+            "parent_completion_delivery=codex-native-queue,managed_sealed_batch_id=batch-test\n")
         I.initialize_owner_input(self.jobs, self.attempt, 'codex-active-turn')
         I.OwnerInput(self.jobs, self.attempt, 'thread-1', 'codex-active-turn', self.events.append)
         import route_authority
@@ -813,7 +813,7 @@ class RegisteredOwnerInputTest(unittest.TestCase):
         # RV-OWNS-TRI: unknown is neither the parent nor "awaiting" another one.
         self.jobs.write_text(self.jobs.read_text().rstrip() +
             ",parent_sid=0100000c-0000-7000-8000-000000000014,"
-            "parent_completion_delivery=codex-managed-gateway,managed_sealed_batch_id=batch-test\n")
+            "parent_completion_delivery=codex-native-queue,managed_sealed_batch_id=batch-test\n")
         I.initialize_owner_input(self.jobs, self.attempt, 'codex-active-turn')
         I.OwnerInput(self.jobs, self.attempt, 'thread-1', 'codex-active-turn', self.events.append)
         import route_authority

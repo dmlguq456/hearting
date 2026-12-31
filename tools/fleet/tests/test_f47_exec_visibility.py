@@ -308,19 +308,6 @@ class CodexExecDetail(unittest.TestCase):
         self.assertEqual(state, "idle")
         self.assertEqual(evidence["source"], "codex-lifecycle")
 
-    def test_managed_dir_join_moves_exec_child_to_visible_row(self):
-        # The exec child hangs off the hidden app-server; v29's exact managed-dir join is
-        # reused so the work surfaces on the visible `--remote` TUI row.
-        mdir = "/tmp/managed-sessions/abc"
-        server = Session(harness="codex", pid=100, cwd="/w", app_server=True,
-                         managed_dir=mdir,
-                         exec_child={"pid": 300, "comm": "python3", "etime_s": 720})
-        client = Session(harness="codex", pid=200, cwd="/w", managed_dir=mdir)
-        paths = {100: "/rollout.jsonl"}
-        donated = codex._transfer_managed_rollouts([server, client], paths)
-        self.assertEqual(donated, {100})
-        self.assertEqual(client.exec_child["comm"], "python3")
-        self.assertEqual(paths[200], "/rollout.jsonl")
 
 
 class ExecDetailRender(unittest.TestCase):

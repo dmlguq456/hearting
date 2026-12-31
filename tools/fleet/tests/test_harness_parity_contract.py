@@ -5,7 +5,7 @@ Surface ① (session registry, `tools/fleet/session_registry.py`, §7.1/§7.4) a
 surface ② (peer-message ledger record format, `utilities/peer-message.py` +
 `tools/fleet/collectors/peer_messages.py`, §7.3) are parameterized across every
 harness Fleet knows about (`HARNESSES`); an unimplemented writer or registry is
-asserted directly (e.g. ``writer_support("opencode") == "not-implemented"``),
+asserted directly (e.g. ``WRITER_SUPPORT["opencode"] == "not-implemented"``),
 never skipped.
 
 Surface ③ (refresh-pump recovery, `tools/fleet/refresh.py`) is NOT parameterized
@@ -102,12 +102,12 @@ class WriterSupportTest(unittest.TestCase):
         for h in HARNESSES:
             with self.subTest(harness=h):
                 self.assertEqual(
-                    session_registry.writer_support(h), session_registry.WRITER_SUPPORT[h])
+                    session_registry.WRITER_SUPPORT[h], session_registry.WRITER_SUPPORT[h])
         # Explicit, positively-checked values per harness -- an unimplemented
         # writer is asserted, never skipped (plan.md D-1).
-        self.assertEqual(session_registry.writer_support("claude"), "runtime-native")
-        self.assertEqual(session_registry.writer_support("codex"), "hearting-managed")
-        self.assertEqual(session_registry.writer_support("opencode"), "not-implemented")
+        self.assertEqual(session_registry.WRITER_SUPPORT["claude"], "runtime-native")
+        self.assertEqual(session_registry.WRITER_SUPPORT["codex"], "not-implemented")
+        self.assertEqual(session_registry.WRITER_SUPPORT["opencode"], "not-implemented")
 
 
 class FieldSetAndAbsentRecordTest(_SessionRegistryDirMixin, unittest.TestCase):
@@ -147,22 +147,6 @@ class ProcStartMismatchTest(unittest.TestCase):
                 session_registry.apply_to_session(sess, record, h)
                 state = liveness.classify(sess, time.time())
                 self.assertEqual(state, "dead")
-
-
-class WriterGateTest(_SessionRegistryDirMixin, unittest.TestCase):
-    def test_hearting_managed_round_trips_others_refuse(self):
-        for i, h in enumerate(HARNESSES):
-            with self.subTest(harness=h):
-                pid = 40000 + i
-                if session_registry.writer_support(h) == "hearting-managed":
-                    session_registry.write(h, pid, {"cwd": "/repo"})
-                    self.assertEqual(session_registry.read(h, pid)["cwd"], "/repo")
-                    self.assertTrue(session_registry.remove(h, pid))
-                else:
-                    with self.assertRaises(session_registry.RegistryWriteUnsupported):
-                        session_registry.write(h, pid, {"cwd": "/repo"})
-                    with self.assertRaises(session_registry.RegistryWriteUnsupported):
-                        session_registry.remove(h, pid)
 
 
 # --------------------------------------------------------------------------

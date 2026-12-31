@@ -137,7 +137,7 @@ from .render_rows import (  # noqa: F401
     _reconcile_live_order, _reserve_age_tail, _reserve_frame_prefix, _RFLUSH, _ROLE_SHORT,
     _SESSION_DETAIL_COL, _short_level, _short_role, _sort_group_jobs, _sort_group_sessions,
     _stack_split, _steward_hierarchy, _STEWARD_LINE_COL, _STEWARD_LINE_MARK, _strip_autopilot,
-    _SYSTEM_GROUP, _under_id_connector, _unique_managed_parents, _visible_group_jobs,
+    _SYSTEM_GROUP, _under_id_connector, _visible_group_jobs,
     _WORKER_RAIL_COL, bottom_label_budget,
 )
 from .render_select import (  # noqa: F401
@@ -582,10 +582,6 @@ def _dim_with_color():
     except Exception:
         return False
     return not (isinstance(ncv, int) and ncv > 0 and ncv & 16)
-
-
-def _attr(key):
-    return _COLOR.get(key, 0)
 
 
 _BLINK_ON = True     # shared manual blink: one second on, one second off
@@ -2647,49 +2643,6 @@ def _gpu_work_strip(entries, term_width=None):
     return _gpu_resource_strip([grouped[key] for key in sorted(grouped)], term_width)
 
 
-def _gpu_work_row(entry, term_width=None):
-    """F-104 card row for a live GPU process no run registry or session line shows."""
-    indent = _conn_indent(0, False)
-    width = max(20, int(term_width or 200)) - 1
-    command = _gpu_safe_text(entry.get("command"))
-    command_label = False
-    if command:
-        name = _gpu_process_label(command)
-        if name == command:
-            command_label = True
-            name = _gpu_display_command(command)
-    else:
-        name = os.path.basename(_gpu_safe_text(entry.get("process_name"))) or "process"
-    indexes = ",".join(str(i) for i in entry.get("gpu_indexes") or ())
-    identity = "GPU %s:%s" % (_gpu_safe_text(entry.get("host") or "?"), indexes)
-    elapsed = entry.get("elapsed_s")
-    tag = _gpu_owner_label(_gpu_safe_text(entry.get("owner_label")) or "unregistered")
-
-    def build(show_time, show_tag, label=name):
-        pulse_key = "g_work" if _BLINK_ON else "g_work_off"
-        segs = [(indent, None), ("●", pulse_key), (" ", None), (identity, "name_dim"),
-                (" · ", "dim"), (label, "name_dim")]
-        if entry.get("used_memory_mib") is not None:
-            segs += [(" · " + _gpu_gib(entry["used_memory_mib"]) + " GB", "dim")]
-        if show_time and isinstance(elapsed, int) and not isinstance(elapsed, bool):
-            segs += [(" · " + fmt_min(elapsed // 60), "dim")]
-        if show_tag and tag:
-            segs += [(" · ", "dim"), (tag, "lvl_y")]
-        return segs
-
-    # Optional time/tag yield first. A command then loses its middle instead
-    # of its script suffix; identifier-based labels keep their existing clip.
-    for show_time, show_tag in ((True, True), (True, False), (False, False)):
-        segs = build(show_time, show_tag)
-        if sum(_dw(text) for text, _key in segs) <= width:
-            return segs
-    bare = build(False, False, "")
-    room = width - sum(_dw(text) for text, _key in bare)
-    label = (_gpu_clip_command(name, max(1, room)) if command_label
-             else _clip_w(name, max(1, room)))
-    return _clip_segs(build(False, False, label), width)[0]
-
-
 def _gpu_session_line_runs(drawn_strip_keys):
     """``(host, pid, proc_start)`` of every run a GPU line drawn on this screen names."""
     index = _gpu_session_resources()
@@ -2997,33 +2950,6 @@ def _explorer_runtime():
     return _EXPLORER_RUNTIME
 
 
-def _explorer_targets(nav_rows):
-    """The s/x target map: the navigation's session and worker rows, through the existing entry
-    builders (``_selectable_session`` / ``_select_entry`` / ``_select_entry_job``). Requests, steps,
-    ledger, output, relations, duties, events and the system section never get one, and a row whose
-    process cannot be read is not a target (fail closed)."""
-    if _EXPLORER_REPLAY_ACTIVE:
-        return []
-    targets = []
-    for index, row in enumerate(nav_rows):
-        target = row.target_ref
-        if target is None:
-            continue
-        try:
-            if row.kind == "session" and getattr(target, "pid", None) and _selectable_session(target) and (
-                    _SHOW_ALL or session_parent_visible(target)):
-                entry = _select_entry(target, index)
-            elif row.kind == "worker" and getattr(target, "pid", None):
-                entry = _select_entry_job(target, index)
-            else:
-                continue
-        except Exception:
-            continue
-        entry["nav_id"] = row.identity
-        targets.append(entry)
-    return targets
-
-
 def _explorer_requests(snapshot, state, model):
     """What the open screen needs read, as ``{kind: (FocusKey, expanded refs, wants)}``.
 
@@ -3278,17 +3204,6 @@ def _explorer_frame_from_model(model, state, cols, rows, *, beat=1):
         model = model.with_updates(hearting=identity)
     return _explorer_runtime().draw_frame(
         model, _explorer_state_for(state, cols), cols, rows, beat=beat)
-
-
-def _explorer_keys_provider(width):
-    """The key row while a confirmation or the kill selection is open; ``None`` keeps the default row."""
-    if _PROMPT is not None:
-        text = _snapshot_line(_prompt_segs(_PROMPT, width))
-    elif _SELECT_MODE:
-        text = ui_text("fleet.keys.kill_select")
-    else:
-        return None
-    return lambda rect: (text,)
 
 
 def _explorer_hit_geometry(frame, snapshot, size):
@@ -4329,12 +4244,12 @@ def _build_process_lines(sessions, jobs, route_views_by_id, malformed, memory, t
     # attached to the stage worker, not the top job) already has a real card via that child;
     # exclude its own bare slug from the degrade pool so it never shows up a second time.
     # ★ code-test verification_round_2.md §10 — `jobs` (live only) under-covers the SAME way
-    # defect 1's `resolve_records` did: once the route-carrying child goes terminal
+    # defect 1's record lookup did: once the route-carrying child goes terminal
     # (done/killed/cancelled), `_scan_jobs_log` drops its row before a live DispatchJob is ever
     # built for it, so `jobs` alone can never see that child's `parent_slug` again — the
     # conductor stops being excluded and a valid record's OWN conductor re-appears as a
     # contradicting "no route record" card 2 lines below its real one. `node_evidence`'s
-    # `parent` field (dispatch.py's `_scan_route_nodes`, same pipe row already parsed) is the
+    # `parent` field (dispatch.py's `_scan_registry_evidence`, same pipe row) is the
     # terminal-surviving half of this same fact.
     covered_slugs = {getattr(j, "parent_slug", None) for j in jobs
                      if getattr(j, "route_id", None) in route_views_by_id
@@ -4633,7 +4548,7 @@ def _classify_group_jobs(name, group_jobs, shown):
                 children.setdefault(edge_sid, []).append(j)
             else:
                 # F-80 L2/C6: same grace consumption as above, for the depth-1 nesting path.
-                # Takes priority over the parent_managed_dir/parent_cwd fallbacks below so a
+                # Takes priority over the parent_cwd fallback below so a
                 # confirmed edge is never re-resolved through a less precise cwd match.
                 grace_jobs.append(j)
         elif not hasattr(j, "_parent_edge_sid") and j.is_child and j.parent_sid and j.parent_sid in shown_sids:
@@ -4934,10 +4849,6 @@ def _build_unbounded_lines(sessions, jobs, section, narrow, malformed, layout="w
         groups.setdefault(gk, {"sessions": [], "jobs": []})["sessions"].append(s)
         if s.session_id:
             session_groups[s.session_id] = gk
-    managed_session_groups = {
-        managed_dir: _group_key_session(session, display_snapshot)
-        for managed_dir, session in _unique_managed_parents(sessions).items()
-    }
     job_groups = {}
     # A route node has one current attempt. Keep older exact attempts in history evidence,
     # but suppress their rows by default so retries do not appear as
@@ -4949,7 +4860,6 @@ def _build_unbounded_lines(sessions, jobs, section, narrow, malformed, layout="w
             j,
             session_groups=session_groups,
             job_groups=job_groups,
-            managed_session_groups=managed_session_groups,
             display_snapshot=display_snapshot,
         )
         groups.setdefault(gk, {"sessions": [], "jobs": []})["jobs"].append(j)
@@ -6970,20 +6880,6 @@ def _explorer_handle(ch, mouse_event=None, size=None, snapshot=None):
         if note_editing != (_EXPLORER_STATE.owner_note is not None):
             _EXPLORER_TEXT = bytearray()
         _explorer_apply_effects(_effects, _EXPLORER_MODEL, snapshot=snapshot)
-
-
-def _explorer_note_earlier(before, key):
-    """Scrolling up in the raw-output pane while it already shows its first row asks for older records."""
-    global _EXPLORER_EARLIER
-    if before.active_region != "output" or key not in ("up", "k", "pageup", "home"):
-        return
-    slot = f"output:{before.tab}"
-    shown = dict(before.scrolls).get(slot)
-    limit = dict(getattr(_EXPLORER_FRAME, "scroll_max", ()) or ()).get(slot)
-    if shown is None:
-        shown = limit
-    if shown is not None and int(shown) == 0 and getattr(_EXPLORER_RESULT, "output_more", False):
-        _EXPLORER_EARLIER = True
 
 
 def _explorer_detail_callback(collector, *, optional=False):

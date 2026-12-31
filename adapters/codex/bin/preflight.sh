@@ -131,7 +131,7 @@ usage: preflight.sh read <file> [session-id]
        preflight.sh qa-policy <quick|light|standard|thorough|adversarial> [code|research|doc|general]
        preflight.sh liveness [jobs.log] [--session <id>|--route <id>|--node <id>|--attempt <id>|--job <slug>] [--all]
        preflight.sh harvest [--jobs <jobs.log>] [--reconcile-local <legacy-jobs.log>] [--attempt-id <id>|--slug <slug>|--worktree <path>] [--status open|done|all] [--mark-done]
-       preflight.sh worktree-cleanup [--check|--apply] (--worktree <path>|--all-eligible [--repo <path>]) [--integration-ref <ref>] [--jobs <jobs.log>]
+       preflight.sh worktree-cleanup [--check|--apply] (--worktree <path>|--all-eligible [--repo <path>]|--daily) [--integration-ref <ref>] [--jobs <jobs.log>]
        preflight.sh mcp [--check]
        preflight.sh worklog [cwd]
        preflight.sh artifact-sink <'--check'|'emit' ...>
@@ -486,11 +486,6 @@ EOF
     shift
     exec "${HEARTING_PYTHON:-python3}" "$ROOT/utilities/interactive-main-recovery.py" "$@"
     ;;
-  managed-entry)
-    shift
-    printf "%s\n" "managed-entry is retired; start the native codex CLI directly" >&2
-    exit 69
-    ;;
   headless)
     shift
     check_only=0
@@ -550,7 +545,7 @@ dispatch_input_validation=capability-info,capability-mode-catalog,optional-worke
 worker_startup_signal=wrapper-validated-metadata-or-immutable-route
 worker_startup_signal_contract=dispatch-wrapper-validates-before-materializing-prompt; worker rechecks only for safety
 physical_project_agents_masking=unsupported-runtime-auto-discovery-may-remain
-constraints=main-or-owner-dispatched,max-dispatch-depth-2-for-standard-plus-owner,register-open-job,headless-owner-supervisor-or-managed-gateway-or-interactive-poll-fallback,explicit-capability-mode-qa-intensity-dispatch_depth-parent-parent_sid,transcript-liveness-required
+constraints=main-or-owner-dispatched,max-dispatch-depth-2-for-standard-plus-owner,register-open-job,headless-owner-supervisor-or-interactive-poll-fallback,explicit-capability-mode-qa-intensity-dispatch_depth-parent-parent_sid,transcript-liveness-required
 claude_headless=unsupported
 fallback=checked-dispatch-chain-or-structured-degradation
 EOF

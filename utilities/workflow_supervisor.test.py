@@ -1189,7 +1189,7 @@ class TestGateRelease(WorkflowFixture):
         self.assertEqual(payload["workflow_root"], str(override))
         self.assertIsNone(payload["jobs_path"])
 
-    def test_codex_gate_record_is_strictly_bound_to_live_gateway_and_owner_batch(self):
+    def test_codex_gate_record_is_strictly_bound_to_its_thread_and_owner_batch(self):
         route, path = self.two_stage_route(
             human_gate="frame-review",
             continuation={"kind": "human-gate", "gate": "frame-review"},
@@ -1212,7 +1212,7 @@ class TestGateRelease(WorkflowFixture):
             "execution_surface=registered-headless", "registered_worker=1",
             "worker_type=owner", "unit=_kernel/owner", "launch_claimed=1",
             "launch_started=1", f"attempt_id={attempt}", f"parent_sid={session}",
-            "parent_completion_delivery=codex-managed-gateway", "harness=codex",
+            "parent_completion_delivery=codex-native-queue", "harness=codex",
             f"owner_route_id={route['route_id']}",
             f"owner_route_hash={route['route_hash']}", f"owner_route_file={path}",
             f"managed_sealed_batch_id={batch}",
@@ -1222,12 +1222,7 @@ class TestGateRelease(WorkflowFixture):
             "owner", metadata,
         ]) + "\n", encoding="utf-8")
         output = io.StringIO()
-        env = {"AGENT_CODEX_MANAGED_CONTROL_SOCKET": str(self.base / "control.sock")}
-        with mock.patch.dict(os.environ, env), \
-             mock.patch.object(SUP.HUMAN_GATE, "probe_consumer", return_value={
-                 "schema_version": 1, "thread_id": session, "epoch": 7,
-                 "recipient_kind": "codex-managed-gateway",
-             }), contextlib.redirect_stdout(output):
+        with contextlib.redirect_stdout(output):
             SUP.main(["gate", "--route", str(path), "--gate", "frame-review",
                       "--block", "--artifact", str(artifact), "--jobs", str(jobs)])
         payload = json.loads(output.getvalue())
@@ -1235,7 +1230,7 @@ class TestGateRelease(WorkflowFixture):
         self.assertEqual(record["receipt"]["kind"], "human-gate")
         self.assertEqual(record["row_revisions"][attempt], "human-gate:frame-review:1")
         normalized = SUP.HUMAN_GATE.validate_pending_record(
-            record, jobs=jobs, expected_thread_id=session, expected_epoch=7,
+            record, jobs=jobs, expected_thread_id=session, expected_epoch=1,
             expected_attempts={attempt}, expected_sealed_batch_id=batch,
         )
         self.assertEqual(normalized["receipt"]["pending_delivery_id"],
@@ -3023,10 +3018,9 @@ class TestGateSubjectNotCaller(WorkflowFixture):
                          "headless-owner")
 
     def test_only_a_taught_carrier_may_receive_a_gate(self):
-        """Finding #5: `gate_recipient` admitted all four recipient kinds, but the
-        Codex gateway rejects this receipt on three counts — the record would be
-        written, never deliverable, and would poison that session's delivery
-        pass. Codex/OpenCode parity is SD-OPEN-33."""
+        """Finding #5: `gate_recipient` admitted every recipient kind, but a kind whose
+        carrier does not know this receipt leaves a record that is never deliverable
+        and poisons that session's delivery pass (SD-OPEN-33)."""
         route, path = self.two_stage_route(human_gate="frame-review")
         jobs, _session, _attempt = self.owner_registry(
             route_id="rt-fixture0000000", recipient_kind="codex-stop-hook")
@@ -4039,7 +4033,6 @@ class TestInteractiveFrameGate(WorkflowFixture):
         jobs.write_text("\n".join(lines))
         with mock.patch.dict(os.environ, {session_key: "test-depth0", "AGENT_DISPATCH_CALLER_HARNESS": harness,
                 "AGENT_DISPATCH_ATTEMPT_ID": "", "AGENT_DISPATCH_REGISTERED_WORKER": ""}, clear=True), \
-             mock.patch.object(SUP.HUMAN_GATE, "probe_consumer") as probe_consumer, \
              patch_split(DC, "completion_marker_is_current", return_value=True), \
              patch_split(DC, "completion_attempt_readiness", return_value=DC.AttemptReadiness("ready", "fixture")):
             kwargs = dict(route_path=path, release_authority="depth-0", interview=True, questions=1)
@@ -4049,7 +4042,6 @@ class TestInteractiveFrameGate(WorkflowFixture):
             self.assertEqual(record["kind"], "interactive-frame-handback")
             self.assertEqual(record["recipient_session"], "test-depth0")
             self.assertEqual(len(record["attempt_ids"]), 2)
-            probe_consumer.assert_not_called()
             self.assertEqual(SUP.create_gate_delivery(route, "frame-review", str(artifact), jobs, 0, **kwargs),
                              (record_path, False))
             self.assertIsNone(SUP._owner_row(SUP._registry_rows(jobs), route["route_id"]))
@@ -4528,7 +4520,7 @@ class TestGateDeliveredInParentReceipt(WorkflowFixture):
     """
     GATE = "full-run-authorization"
     OPTION = "AGENT_GATE_RECEIPT_DELIVERY"
-    NO_PUSH_CARRIER = ("codex-stop-hook", "codex-native-queue", "codex-managed-gateway")
+    NO_PUSH_CARRIER = ("codex-stop-hook", "codex-native-queue")
 
     def setUp(self):
         super().setUp()
@@ -4567,17 +4559,6 @@ class TestGateDeliveredInParentReceipt(WorkflowFixture):
                 self.assertEqual(self.state(jobs), "BLOCKED_HUMAN_GATE")
                 self.assertEqual(WS.human_gate_resolution(SUP.ledger_for(self.route, jobs).journal(), self.GATE)["status"],
                                  "blocked")
-
-    def test_a_codex_queue_gate_outlives_its_owner_but_the_gateway_does_not(self):
-        # The Codex prompt sweep reads the strict gate receipt after the owner's watcher ended;
-        # the managed gateway still needs the owner alive. Without a sealed receipt to keep,
-        # the parent reads the question in its own receipt (the test above).
-        for kind, holds in (("codex-native-queue", True), ("codex-managed-gateway", False),
-                            ("codex-stop-hook", False), ("claude-parent-runtime", True)):
-            with self.subTest(kind=kind):
-                self.setUp()
-                jobs = self.exited_owner(kind)
-                self.assertEqual(SUP.gate_carrier_holds(kind, self.route, jobs), holds)
 
     def test_a_kind_with_a_push_carrier_keeps_its_record_whatever_the_option_says(self):
         # Both read the parent's records themselves, so the record reaches it after the owner exited.

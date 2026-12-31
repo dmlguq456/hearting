@@ -118,7 +118,7 @@ class Asked(t.Native, t.Cases):
                                   parent_attempt_id=None, parent_session_id=A)
         duty, _record = couriers.create(args)
         watch = t.codex_completion.NoticeWatcher(argparse.Namespace(
-            **vars(args), interval=0.05, queue_socket=self.socket, control_socket=None), {meta["attempt_id"]}, {"epoch": 1})
+            **vars(args), interval=0.05, queue_socket=self.socket), {meta["attempt_id"]})
 
         def look():
             for record, storage in watch._candidate_paths():

@@ -203,24 +203,6 @@ def may_report(harness: str, session_id: str, *, worker=None, pane_id=None) -> b
     return True
 
 
-def _runtime_name(harness: str, session_id: str) -> str:
-    """The name the runtime itself exposes (Codex's `thread_name`, a user-set Claude
-    name). Same resolver Fleet's collectors use, so the pane and the board agree."""
-    try:
-        if harness == "codex":
-            from fleet.collectors.codex import _home, _thread_runtime_names
-            name = _thread_runtime_names(_home()).get(session_id)
-            if isinstance(name, str) and name.strip():
-                return name.strip()
-    except Exception:
-        pass
-    try:
-        inputs = resolve_display_inputs(harness, session_id)
-        return inputs.get("runtime_name") or inputs.get("registry_name") or ""
-    except Exception:
-        return ""
-
-
 def session_title(harness: str, session_id: str) -> str:
     """Share Fleet's explicit-user-name / last-successful-title / blank ladder."""
     runtime_name = None
@@ -561,7 +543,7 @@ def _in_shared_codex_service() -> bool:
                     args = handle.read().split(b"\0")
             except OSError:
                 return False
-            return b"app-server" in args and not any(b"managed-sessions" in arg for arg in args)
+            return b"app-server" in args
         pid = _parent(pid)
     return False
 
@@ -570,7 +552,7 @@ def _defer_until_proven(session_id: str, report_session: bool, *,
                         session_seq=None, session_start_source=None, reopened=False) -> None:
     """Report a Codex session its own hook could not prove, once its TUI is proven.
 
-    A Codex TUI started without the managed app-server attaches to the user's shared
+    A Codex TUI attaches to the user's shared
     background Codex service, which runs the hooks in that service's environment: no
     HERDR_PANE_ID, and the hook's ancestor is the service rather than the pane's TUI. The
     TUI also has no provable thread until its first turn starts. Either way the pane
@@ -628,21 +610,6 @@ def _codex_tui_endpoint(session_id: str, **only):
         return codex_tui_pane_endpoint(session_id, **only)
     except Exception:
         return None
-
-
-def _codex_tui_pane(session_id: str, *, transport=None):
-    """The unique pane whose live foreground Codex TUI proves ``session_id``, or None.
-
-    Two panes resolving to one session stay unknown: a badge on the wrong pane
-    also misdirects peer messages.
-    """
-    pair = _codex_tui_endpoint(session_id)
-    if pair is None:
-        return None
-    pane, socket_path = pair
-    if transport is not None:
-        transport.update(socket_path=socket_path)
-    return pane
 
 
 def _reopened_seats(session_id: str) -> list:

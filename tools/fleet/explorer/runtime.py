@@ -689,7 +689,7 @@ class ExplorerRuntime:
                         stable = "sid:" + harness + ":" + str(sid)
                     elif source is not None:
                         stable = "process:" + ":".join(str(live._get(source, key, default=""))
-                                                           for key in ("harness", "pid", "proc_start", "managed_dir"))
+                                                           for key in ("harness", "pid", "proc_start"))
                     else:
                         # Unknown identity remains ephemeral for this generation and is never
                         # persisted as a display-tag key.

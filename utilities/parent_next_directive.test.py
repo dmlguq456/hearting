@@ -47,7 +47,7 @@ def _resolver_return_values(source_path: Path) -> set[str]:
     """
     tree = ast.parse(source_path.read_text(encoding="utf-8"))
     constants = _string_constants(tree)
-    # A wrapper may return a constant it imported (e.g. MANAGED_PARENT_DELIVERY).
+    # A wrapper may return a constant it imported (e.g. SESSION_PARENT_DELIVERY).
     # Resolve those only from the modules this wrapper actually imports, so an
     # unrelated utility that happens to share a constant name cannot answer for
     # it (review round 2, minor 1).

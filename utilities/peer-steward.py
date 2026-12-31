@@ -89,8 +89,8 @@ from peer_steward_base import (  # noqa: F401
     _codex_home_dir, _CWD_FLAG, _default_permission_mode, _DEFAULTS_SPEC,
     _ensure_steward_runner, _fallback, _from_name, _handoff_lifetime_valid,
     _headless_session_bindings, _herdr_env_for_server, _HERDR_GET_TIMEOUT_SECONDS,
-    _herdr_missing, _interpret_payload, _MANAGED_ENTRY_MARK, _MANAGED_ENV_MARK,
-    _MANAGED_INGRESS, _managed_ingress_dir, _OPENCODE_RETIRE_SECONDS, _SHELL_RETIRE_GRACE_SECONDS,
+    _herdr_missing, _interpret_payload,
+    _OPENCODE_RETIRE_SECONDS, _SHELL_RETIRE_GRACE_SECONDS,
     _opencode_tui_scoped_config, _PATHS_SPEC, _payload_cwd, _PERMISSION_FLAGS, _plain,
     _PM_SPEC, _print_steward_limited, _proc_cwd, _proc_start_ticks, _project_of,
     _PROMPT_BARE_TAG_ADDRESS, _prompt_collapse_rows, _prompt_fleet_tag, _PROMPT_HARNESSES,
@@ -1214,14 +1214,12 @@ def _pane_foreground_shell(pane):
 
 
 def _ensure_pane_ingress(pane, kind, cwd=None):
-    """Put hearting's launcher wrapper first on the PANE's PATH. Returns a typed reason.
+    """Move the PANE's shell to the asked folder for a kind with no flag for it. Returns a typed reason.
 
-    ``None`` means nothing was needed or nothing was typed; any other value names why, and
-    is carried into the launch receipt so an unmanaged launch can never be silent.
+    ``None`` means nothing was needed or it was typed; any other value names why, and is
+    carried into the launch receipt.
     """
-    directory = _managed_ingress_dir(kind)
-    bootstrap_cwd = cwd if kind == "claude" and cwd else None
-    if directory is None and bootstrap_cwd is None:
+    if kind != "claude" or not cwd:
         return None
     pane_state = _pane_has_agent(pane)
     if pane_state:
@@ -1233,12 +1231,7 @@ def _ensure_pane_ingress(pane, kind, cwd=None):
     pane_state = _pane_has_agent(pane) or _pane_foreground_shell(pane)
     if pane_state:
         return _native_trust_reason(kind, _read_screen(pane)) or pane_state
-    commands = []
-    if bootstrap_cwd:
-        commands.append("cd -- %s" % shlex.quote(bootstrap_cwd))
-    if directory:
-        commands.append('export PATH="%s:$PATH"' % directory)
-    line = " && ".join(commands)
+    line = "cd -- %s" % shlex.quote(cwd)
     try:
         block = _blocking_screen(kind, _read_screen(pane))
         if block:
@@ -1254,42 +1247,6 @@ def _ensure_pane_ingress(pane, kind, cwd=None):
     except Exception:
         return "ingress-send-failed"
     return None
-
-
-def _pane_is_managed(pane):
-    """Did a hearting-managed entry actually run in this pane? Read, never inferred.
-
-    Two shapes, because the managed launch has two: the entry process itself is
-    `codex-managed-entry.py` in its own argv, and the app-server and TUI client it spawns
-    carry `AGENT_CODEX_MANAGED_GATEWAY` in their environment instead. The first version of
-    this check looked only for the env var on the foreground process and reported
-    `managed=false` for a launch that was, in fact, managed (measured 2026-09-10) — the
-    entry sets that variable for its CHILDREN, not for itself.
-    """
-    try:
-        if terminal_surface.is_tmux_pane(pane):
-            processes = (_retire_pane_info(pane) or {}).get("foreground_processes") or []
-        else:
-            proc = subprocess.run(_herdr_argv("pane", "process-info", "--pane", pane),
-                                  capture_output=True, text=True, timeout=5)
-            payload = json.loads(proc.stdout or "")
-            info = (payload.get("result") or {}).get("process_info") or {}
-            processes = info.get("foreground_processes") or []
-    except Exception:
-        return None
-    for process in processes:
-        if not isinstance(process, dict):
-            continue
-        argv = " ".join(str(part) for part in (process.get("argv") or []))
-        if _MANAGED_ENTRY_MARK in argv or _MANAGED_ENTRY_MARK in str(process.get("cmdline") or ""):
-            return True
-        pid = process.get("pid")
-        if not pid:
-            continue
-        if any(entry.startswith(_MANAGED_ENV_MARK.encode() + b"=")
-               for entry in process_row.environ(pid) or ()):
-            return True
-    return False if processes else None
 
 
 def _start_shell_identity(pane):
@@ -2408,12 +2365,8 @@ def _tmux_started(args, surface, agent, start_verify, cwd_note):
     if getattr(args, "beside", None) and args.pane != args.beside:
         _mark_seat_successor(args.pane, args.beside, args.kind, sid)
     trust_wait = _native_trust_reason(args.kind, _read_screen(args.pane))
-    managed = "-"
-    if _MANAGED_INGRESS.get(args.kind):
-        verdict = _pane_is_managed(args.pane)
-        managed = "unknown" if verdict is None else str(verdict).lower()
     print(f"started=true agent={args.kind} name={args.name} pane={args.pane} "
-          f"permission_mode={mode} session_id={sid or '-'} managed={managed}"
+          f"permission_mode={mode} session_id={sid or '-'}"
           + (" hint=use-pane-address-instead-of-name" if args.kind == "codex" and not sid else "")
           + (f" ready=false reason={trust_wait}" if trust_wait else "")
           + cwd_note + " surface=tmux"
@@ -2455,7 +2408,7 @@ def _start_in_pane(args):
             _mark_started(args, sid, mode)
             trust_wait = _native_trust_reason(args.kind, _read_screen(args.pane))
             print(f"started=true agent={args.kind} name={args.name} pane={args.pane} "
-                  f"permission_mode={mode} session_id={sid or '-'} managed=- "
+                  f"permission_mode={mode} session_id={sid or '-'} "
                   "start_verify=observed-pane" + (f" cwd={pane_cwd}" if pane_cwd else "")
                   + (" hint=use-pane-address-instead-of-name" if args.kind == "codex" and not sid else "")
                   + (f" ready=false reason={trust_wait}" if trust_wait else ""))
@@ -2516,8 +2469,6 @@ def _start_in_pane(args):
                       f"pane={args.pane}" + (f" cwd={pane_cwd}" if pane_cwd else "") + cleanup())
                 return 1
 
-    # Before the agent is started, not after: this is the line that decides whether the
-    # session that comes up is hearting-managed at all.
     # split --cwd already supplies cwd in our new shell. Do not type a second
     # Claude cd; existing caller-provided panes still use their normal bootstrap.
     ingress_note = _ensure_pane_ingress(args.pane, args.kind, None if created_pane else pane_cwd)
@@ -2656,20 +2607,11 @@ def _start_in_pane(args):
     #
     # `cwd=` only when one was asked for: it is the receipt that the flag was honored,
     # and an unasked-for value would cost an extra herdr call on every start.
-    # `managed=` is read off the started process, not inferred from how it was launched.
-    # Interactive managed ingress is retired, so `managed=false` is no longer a defect
-    # signal; the field stays for receipt compatibility and `session_id=` is what says
-    # whether the session got an identity.
     if started and getattr(args, "beside", None) and args.pane != args.beside:
         _mark_seat_successor(args.pane, args.beside, args.kind, started_sid)
-    managed = "-"
-    if started and _MANAGED_INGRESS.get(args.kind):
-        verdict = _pane_is_managed(args.pane)
-        managed = "unknown" if verdict is None else str(verdict).lower()
     print(
         f"started={str(started).lower()} agent={args.kind} name={args.name} "
-        f"pane={args.pane} permission_mode={mode} session_id={started_sid or '-'} "
-        f"managed={managed}"
+        f"pane={args.pane} permission_mode={mode} session_id={started_sid or '-'}"
         + (" hint=use-pane-address-instead-of-name" if started and args.kind == "codex" and not started_sid else "")
         + (f" ready=false reason={trust_wait}" if trust_wait else "")
         + (f" reason={failure_reason} herdr_rc={proc.returncode}" if failure_reason else "")

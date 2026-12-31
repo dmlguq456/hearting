@@ -7891,7 +7891,7 @@ class TerminalTransactionIntegrationTest(ProducerTestBase):
             meta.update(attempt_schema_version="2", execution_surface="registered-headless", transport="headless",
                         fallback_hop="same-harness-headless", failure_class="pass", note="completed-supervisor",
                         workflow_completion="runtime-v1", launch_outcome="reaped-before-publish",
-                        parent_sid="fixture-parent", parent_completion_delivery="codex-managed-gateway")
+                        parent_sid="fixture-parent", parent_completion_delivery="codex-native-queue")
             fields[5]=",".join(f"{k}={v}" for k,v in meta.items());lines[i]="\t".join(fields)
         jobs.write_text("\n".join(lines)+"\n")
         # Use the normal close edge so recovery has the same immutable delivery

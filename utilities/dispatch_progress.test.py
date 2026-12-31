@@ -67,7 +67,7 @@ class ProgressTest(unittest.TestCase):
         metadata = D.parse_registry_metadata(fields[5])
         metadata.update(attempt_id=attempt, harness="codex", worker_type="stage",
                         parent_sid="parent-fixture",
-                        parent_completion_delivery="codex-managed-gateway", **extra)
+                        parent_completion_delivery="codex-native-queue", **extra)
         if log_file is not None:
             metadata["log_file"] = str(log_file)
         fields[5] = ",".join(f"{key}={value}" for key, value in metadata.items())
@@ -166,7 +166,7 @@ class ProgressTest(unittest.TestCase):
         self.assertEqual(fourth["action"],"warning")
 
     def test_stall_notifies_without_signal_failure_or_retry_then_progress_resumes(self):
-        text=self.jobs.read_text().rstrip()+",parent_sid=thread-fixture,parent_completion_delivery=codex-managed-gateway\n"
+        text=self.jobs.read_text().rstrip()+",parent_sid=thread-fixture,parent_completion_delivery=codex-native-queue\n"
         self.jobs.write_text(text)
         P.heartbeat(self.args(), 0)
         execution=SimpleNamespace(state="active",reason="runtime-command-live",identities=())

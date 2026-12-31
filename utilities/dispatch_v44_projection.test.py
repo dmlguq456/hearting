@@ -47,9 +47,6 @@ CODEX_SUPERVISOR = load_module(
 MANAGED_COMPLETION = load_module(
     "v44_managed_completion", UTILITIES / "codex-managed-completion.py"
 )
-MANAGED_GATEWAY = load_module(
-    "v44_managed_gateway", UTILITIES / "codex-managed-gateway.py"
-)
 FLEET_ROUTE = load_module("v44_fleet_route", ROOT / "tools/fleet/route.py")
 
 
@@ -159,7 +156,6 @@ class DispatchV44ProjectionTest(unittest.TestCase):
         self.assertEqual(claude, codex)
         self.assertEqual(codex["children"], receipt["children"])
         self.assertIn("finish-workflow", MANAGED_COMPLETION.REQUIRED_ACTIONS)
-        self.assertIn("finish-workflow", MANAGED_GATEWAY.REQUIRED_ACTIONS)
 
     def test_launch_tuple_and_all_three_wrappers_project_the_same_fields(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -385,19 +381,6 @@ class DispatchV44ProjectionTest(unittest.TestCase):
         self.assertEqual(set(claude["children"][0]), {
             "attempt_id", "status", "readiness", "reason", "required_action",
         })
-        self.assertEqual(
-            MANAGED_COMPLETION.REQUIRED_ACTIONS,
-            MANAGED_GATEWAY.REQUIRED_ACTIONS,
-        )
-        self.assertEqual(
-            MANAGED_COMPLETION.ALLOWED_REASONS,
-            MANAGED_GATEWAY.ALLOWED_REASONS,
-        )
-        self.assertEqual(MANAGED_GATEWAY.ALLOWED_RECEIPT_KEYS, {
-            "schema_version", "state", "parent_attempt_id", "job_registry",
-            "children", "delivery_timing", "delivery_classification",
-            "replacement_lineage", "replacement_attention",
-        })
         optional = {
             "replacement_lineage": [{"original_attempt_id": "att-original",
                 "replacement_attempt_id": "att-v44", "family_id": "a" * 64,
@@ -417,20 +400,12 @@ class DispatchV44ProjectionTest(unittest.TestCase):
                 canonical = JOIN.canonical_delivery_receipt(extended)
                 self.assertEqual(canonical[key], value)
                 self.assertEqual(JOIN.unseal_delivery_receipt(JOIN.seal_delivery_receipt(canonical)), canonical)
-                self.assertTrue(set(canonical) <= MANAGED_GATEWAY.ALLOWED_RECEIPT_KEYS)
-        # `next_leg` is the one optional child key: the route plan's next leg on a completed owner
-        # (information only). The native decoders above still keep the base shape; the delivery
-        # observability pass adds it fresh from the route, and the gateway passes it through.
-        self.assertEqual(MANAGED_GATEWAY.ALLOWED_CHILD_KEYS, {
-            "attempt_id", "status", "readiness", "reason", "required_action",
-            "harness", "delivery_classification", "next_leg",
-        })
         timing = JOIN.delivery_timing_fields(join_completed_ns=17)
         self.assertEqual(set(timing), {
             "delivery_timing_schema_version", *JOIN.DELIVERY_TIMING_POINTS,
         })
         self.assertEqual(timing["delivery_timing_schema_version"], 1)
-        self.assertEqual(MANAGED_GATEWAY.validate_delivery_timing(timing), timing)
+        self.assertEqual(JOIN.validate_delivery_timing(timing), timing)
 
     def test_receipt_v1_v2_decoder_bytes_and_decisions_are_unchanged(self):
         fixtures = (

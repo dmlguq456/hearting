@@ -667,13 +667,13 @@ class PaneOwnershipTest(unittest.TestCase):
                 mock.patch.object(hp, "_comm", return_value="codex"), \
                 mock.patch.object(procscan, "read_environ", return_value={"HERDR_PANE_ID": "wB:p3N"}), \
                 mock.patch.object(po, "_native_session", return_value=""):
-            self.assertIsNone(hp._codex_tui_pane("guessed-session"))
+            self.assertIsNone(hp._codex_tui_endpoint("guessed-session"))
             actual = "01000005-0000-7000-8000-000000000008"
             with mock.patch.object(po, "_native_session", return_value=actual):
-                self.assertIsNone(hp._codex_tui_pane("guessed-session"))
+                self.assertIsNone(hp._codex_tui_endpoint("guessed-session"))
                 with mock.patch.object(po, "_read_codex_footer_threads",
                                        return_value={actual}):
-                    self.assertEqual(hp._codex_tui_pane(actual), "wB:p3N")
+                    self.assertEqual(hp._codex_tui_endpoint(actual)[0], "wB:p3N")
 
     def test_recovery_default_does_not_use_an_inherited_pane(self):
         foreground, unrelated = self.runtime(), self.runtime()
