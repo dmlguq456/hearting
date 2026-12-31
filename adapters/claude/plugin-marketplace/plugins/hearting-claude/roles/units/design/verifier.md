@@ -104,7 +104,7 @@ iteration; a false positive wastes cost).
 | `typography.role_consistent` | typography | Consistent serif/sans/mono roles by position |
 | `content.intent_match` | content | Structure and content match the brief; no missing section |
 | `content.no_slop_filler` | content | No dummy or placeholder filler (Lorem Ipsum class) |
-| `components.structure_sound` | components | Repeated patterns (cards, lists, nav) have consistent internal structure |
+| `components.structure_sound` | components | Repeated patterns (cards, lists, nav) have consistent internal structure; in an existing file, new pieces match its own in size, line, type and symbols, seen side by side at one scale, save for differences the maker reported with a reason |
 
 `vision_passrate = passed / total` over Layer-2 booleans only — **the model does not
 invent a score**; it emits per-item booleans and the score is derived. Bounded-enum

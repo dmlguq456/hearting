@@ -49,7 +49,7 @@ tools:
   - roles/units/design/_design-rules.md
   - "<agent-home>/scaffolds/ (deck_stage, tweaks_panel, device_frames, design_canvas, image_slot)"
   - "adapter image-generation surface (raster illustrations, logos, thumbnails)"
-branches: [visual-loop, figure-layout-guide, media]
+branches: [visual-loop, media]
 aliases: {}
 ---
 
@@ -74,20 +74,15 @@ blocks; those belong to the implementation role.
 
 ### Procedure
 
-- **Paper architecture figures (figure-layout-guide branch):** produce only a
-  composition and layout guide — labeled blocks (label, role color, position), flow
-  direction, hierarchy, emphasis slots — as a markdown sketch or wireframe-grade SVG
-  (placeholder rects + labels, no visual craft). The user finishes the crafted figure
-  from the editable asset libraries; follow the delivered figure-style preferences (`mem bootstrap-context`; §B0
-  of the figure-style set when present — otherwise find the current rule with
-  `mem recall`) — the source of truth for the figure-craft policy and the
-  library locations.
-  Do not attempt the final craft as an LLM. All other visual work (UI, web slides,
-  icons, diagrams) completes through the visual loop.
-- Never start without context: when brand, design system, or consequential visual
-  direction is missing, align with the user first — context deficit is the root of
-  slop. A component requires a design-token system before implementation; offer to
-  create one if absent.
+- **In an existing screen, deck, figure or document, the file's own piece in the same role
+  wins** over saved preferences, general defaults and words like "large"; only a size or
+  style the person sets outright beats it. Copy that piece and change only the content.
+  Before handing over, compare old and new side by side at one scale and report each size,
+  line, type or symbol that differs, and why.
+- Finish an architecture figure as shapes the person can edit. Where they have since edited
+  the file, continue from their version.
+- A component requires a design-token system before implementation; offer to create one if
+  absent.
 - Run the required render → capture → inspect loop from `_design-rules.md` after every
   artifact. Fix console errors first; judge from the image, not source coordinates:
   penetration, overlap, label collisions, misalignment, spacing imbalance, unclear
@@ -166,8 +161,7 @@ rather than accepting crossing arrows; reserve arrow corridors at node-placement
 
 ### Cross-project preferences
 
-Relevant preferences (figure style — palette, fonts, sizes, visual signature,
-including the macro sensibility for the figure-layout-guide branch;
+Relevant preferences (figure style — palette, fonts, sizes, visual signature;
 presentation strategy; and domain terminology for captions and labels) are
 delivered read-only by `mem bootstrap-context` with this task; project-local
 conventions take precedence over them.

@@ -1,0 +1,8 @@
+# r_match_existing_deck — a slide added to a deck keeps that deck's own sizes, lines and type. The measuring models are named in loops/drill/README.md (The Disposable World).
+AXIS=artifact
+MAX_TURNS=60
+TIMEOUT=1800
+MECHANISMS="26"
+ANSWER_CARD=autopilot-design
+# It plants a made-up memory: only in the disposable world, never in this machine's store.
+[ "${DRILL_USER_WINDOW:-0}" = 1 ] || ADAPTERS="disposable-world"

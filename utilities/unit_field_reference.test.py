@@ -366,9 +366,12 @@ def _adapter(harness):
 
 KEEP_EXISTING = """\
 - Keep what works. Behavior, screens and output that work today stay as they are unless the task says to change them. A case that worked and now comes late, or not at all, is not a limit to report: handle it in this change, or say the change is not finished.
-- Before building something new, find what already does it and extend that.
-- When the task needs an existing behavior or look removed or changed, name each one in your report under \
-`Removed or changed`; nothing disappears silently.
+- Before building something new, find what already does it and extend that. In an existing screen, deck, figure or \
+document, the file's own piece in the same role wins over saved preferences, general defaults and words like "large"; \
+only a size or style the person sets outright beats it. Copy that piece, change only the content, and compare old and \
+new side by side at one scale before handing over.
+- Report each behavior, look or value you removed or changed, and why, under `Removed or changed`; nothing disappears \
+silently.
 - A choice the person has not made keeps its current value; a new option goes behind a switch, never in as the default.
 """
 
@@ -465,6 +468,27 @@ class MakerOwnerTextTest(unittest.TestCase):
             self.assertEqual(len(set(texts.values())), 1, field)
             self.assertTrue(texts["claude"].startswith("Assignment:\nFix it."))
             self.assertEqual(texts["claude"].count(KEEP_EXISTING + (self.fundamentals(field) if field else "")), 1)
+
+
+class ExistingFileTest(unittest.TestCase):
+    """What is added to an existing file keeps that file's own values, whoever makes it: the owner that makes the work itself
+    (KEEP_EXISTING, above) and the design maker of a team route. The verifier looks at the two side by side."""
+
+    def test_the_maker_and_the_verifier_carry_it_once(self):
+        maker = " ".join(_must_layer("design/maker").split())
+        for line in ("the file's own piece in the same role wins** over saved preferences, general defaults and words like \"large\"; "
+                     "only a size or style the person sets outright beats it.", "Copy that piece and change only the content.",
+                     "compare old and new side by side at one scale and report each size, line, type or symbol that differs, and why.",
+                     "Finish an architecture figure as shapes the person can edit."):
+            self.assertEqual(maker.count(line), 1, line)
+        self.assertEqual(_must_layer("design/verifier").count("seen side by side at one scale"), 1)
+
+    def test_the_owner_that_makes_the_work_carries_it(self):
+        text = W.maker_owner_prompt({"nodes": [MakerOwnerTextTest.ONE_SHOT], "field": "design"})
+        for line in ("the file's own piece in the same role wins over saved preferences, general defaults and words like \"large\"",
+                     "only a size or style the person sets outright beats it", "compare old and new side by side at one scale before handing over",
+                     "Report each behavior, look or value you removed or changed, and why"):
+            self.assertEqual(text.count(line), 1, line)
 
 
 class ThreeHarnessRenderTest(unittest.TestCase):

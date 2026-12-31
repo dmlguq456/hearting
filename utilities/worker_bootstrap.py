@@ -285,9 +285,12 @@ _KEEP_EXISTING = (
     "Keep what works. Behavior, screens and output that work today stay as they are unless the task says to "
     "change them. A case that worked and now comes late, or not at all, is not a limit to report: handle it in "
     "this change, or say the change is not finished.",
-    "Before building something new, find what already does it and extend that.",
-    "When the task needs an existing behavior or look removed or changed, name each one in your report under "
-    "`Removed or changed`; nothing disappears silently.",
+    "Before building something new, find what already does it and extend that. In an existing screen, deck, figure "
+    "or document, the file's own piece in the same role wins over saved preferences, general defaults and words like "
+    "\"large\"; only a size or style the person sets outright beats it. Copy that piece, change only the content, and "
+    "compare old and new side by side at one scale before handing over.",
+    "Report each behavior, look or value you removed or changed, and why, under `Removed or changed`; nothing "
+    "disappears silently.",
     "A choice the person has not made keeps its current value; a new option goes behind a switch, never in as "
     "the default.",
 )

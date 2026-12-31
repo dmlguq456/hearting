@@ -25,7 +25,7 @@ Collect:
   - `slide` → `03_components/slides/slides.html`
 - accepted issues from `04_review/critique.md`
 
-Place the browser-openable preview at the top of the handoff. The only preview exception is a paper architecture figure intentionally handed to the user as a PPTX/layout workflow rather than generated as a final render.
+Place the browser-openable preview at the top of the handoff.
 
 ### Step 1.5: Export Delivery Formats
 
@@ -65,7 +65,7 @@ Write `05_handoff/handoff.md` using the selected artifact language and this sche
 
 ## Preview
 
-> Required for every scope except a paper architecture figure explicitly handed off as a user-owned PPTX/layout workflow.
+> Required for every scope.
 
 | File | Location | Validated screenshot |
 |---|---|---|
