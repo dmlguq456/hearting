@@ -980,6 +980,19 @@ class CodexDispatchTerminalTest(unittest.TestCase):
         mismatch = self.inspect(log, metadata=self.base / "other-root")
         self.assertEqual(mismatch["artifact_state"], "unsafe-root")
 
+    def test_a_checkout_kept_inside_the_reports_folder_keeps_its_finished_result(self):
+        # A worker sent to look at a copy that lives under `.agent_reports/` ends there as anywhere else.
+        inside = self.root / "research" / "copy"
+        inside.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(inside)], check=True)
+        report = self.root / "campaigns" / "report.md"
+        report.parent.mkdir()
+        report.write_text("answer\n")
+        log = self.write_log(verdict="PASS", blocker="none", artifact=str(report), sandbox=False)
+        result = inspect_terminal_attempt(log, worktree=inside, artifact_root_metadata=self.root)
+        self.assertEqual((result["state"], result["verdict"], result["artifact_state"]),
+                         ("valid", "PASS", "readable"))
+
     def test_control_worktree_and_oversized_tail_fail_without_raw_leakage(self):
         path = self.write_log(verdict="PASS", blocker="none", sandbox=False)
         controlled = inspect_terminal_attempt(

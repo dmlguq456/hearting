@@ -636,12 +636,13 @@ def _resolve_safe_root(
     if not root.is_dir():
         return None, "artifact-root-not-directory"
     primary = _primary_worktree(worktree_resolved)
+    # A reports folder stays one when a checkout kept inside it is the worktree.
     if (
         root == Path("/")
-        or root == worktree_resolved
-        or root in worktree_resolved.parents
-        or primary is not None
-        and (root == primary or root in primary.parents)
+        or root in {worktree_resolved, primary}
+        or root.name not in {".agent_reports", ".claude_reports"}
+        and (root in worktree_resolved.parents
+             or primary is not None and root in primary.parents)
     ):
         return None, "artifact-root-over-broad"
 

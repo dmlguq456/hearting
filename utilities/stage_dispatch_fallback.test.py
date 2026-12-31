@@ -2131,6 +2131,11 @@ class FallbackTest(unittest.TestCase):
  def test_new_execute_request_can_reuse_its_failed_slug(self):
   self.assert_new_execute_request("gap-two")
 
+ def test_the_same_request_after_the_workers_own_fail_is_a_new_attempt(self):
+  for harness,written in (("claude",True),("opencode",True),("codex",False)):
+   with self.subTest(harness=harness,written=written):
+    self.assert_new_execute_request("gap-two",outcome="judged",harness=harness,written=written)
+
  def test_new_execute_request_after_success_has_a_fresh_unlinked_attempt(self):
   for harness in ("claude","codex","opencode"):
    with self.subTest(harness=harness):
@@ -2195,7 +2200,7 @@ class FallbackTest(unittest.TestCase):
     self.assertEqual(len(called),1)
     self.assertIn("attempt_trace",receipt)
 
- def assert_new_execute_request(self, slug, outcome="failed", harness="codex"):
+ def assert_new_execute_request(self, slug, outcome="failed", harness="codex", written=True):
   import dispatch_contract as DC
   import dispatch_replacement as REPLACEMENT
   with self.dispatch_env():
@@ -2219,6 +2224,8 @@ class FallbackTest(unittest.TestCase):
          "parent_sid":"fixture-native-parent","launch_outcome":"never-launched"}
    if outcome=="succeeded":
     meta.update(note="completed-marker",failure_class="pass")
+   elif outcome=="judged":
+    meta.update(note="dead-worker-fail",failure_class="fail")
    else:
     meta.update(automatic_retry_of="att-execute-gap-one",note="dead-parent-terminated",failure_class="runtime")
    meta.update(DC.parse_registry_metadata(REPLACEMENT.seal_launch_input(args,harness,old_task)))
@@ -2227,7 +2234,7 @@ class FallbackTest(unittest.TestCase):
                  ",".join(f"{k}={v}" for k,v in meta.items())+"\n")
    original=self.jobs.read_bytes()
    prompt=self.art/"execute-gap-three.md"
-   prompt.write_text("Close historical/current conflict and actual DB parity.")
+   prompt.write_text(old_task if outcome=="judged" else "Close historical/current conflict and actual DB parity.")
    commands=[]
    def wrapper(command):
     aid=self.arg(command,"--attempt-id")
@@ -2252,7 +2259,7 @@ class FallbackTest(unittest.TestCase):
                  {"ordinal":2,"fallback_hop":"cross-harness-headless","candidates":[self.tuple(other,"supported")]}]
    argv=["stage-dispatch-fallback.py","--route",str(path),"--node","execute","--slug",slug,
          "--parent","owner","--capability-mode","dev","--jobs",str(self.jobs),
-         "--prompt-file",str(prompt),"--start"]
+         *(["--prompt-file",str(prompt)] if written else []),"--start"]
    out=io.StringIO()
    with mock.patch.object(sys,"argv",argv),self.compiled_order(), \
         mock.patch.object(F,"run_wrapper",side_effect=run_wrapper), \
@@ -2270,7 +2277,15 @@ class FallbackTest(unittest.TestCase):
    self.assertEqual(launched["completion_gate"],"code-execute")
    self.assertNotIn("automatic_retry_of",launched)
    self.assertNotEqual(launched["attempt_id"],old_id)
-   if slug=="gap-two":
+   if outcome=="judged":
+    # Each settled FAIL hands the same words to the next attempt, never back to a settled one.
+    prior=F.registry_rows(self.jobs,route["route_id"],"execute")
+    args.attempt_id=launched["attempt_id"]
+    prior[-1]={**prior[0],"attempt_id":args.attempt_id,
+               **DC.parse_registry_metadata(REPLACEMENT.seal_launch_input(args,launched["harness"],old_task))}
+    self.assertNotIn(F.request_attempt_identity(old_id,prior,jobs=self.jobs,task=old_task if written else None),
+                     {old_id,launched["attempt_id"]})
+   elif slug=="gap-two":
     prior=F.registry_rows(self.jobs,route["route_id"],"execute")
     self.assertEqual(F.request_attempt_identity(old_id,prior,jobs=self.jobs,task=prompt.read_text()),
                      launched["attempt_id"])
