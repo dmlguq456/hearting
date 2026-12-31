@@ -25,6 +25,27 @@ from split_module_fixture import patch_split  # noqa: E402
 import human_wait_state  # noqa: E402
 
 
+def _quiet_sources(stack):
+    """Every source but the resource runs is present and empty."""
+    for target, result in (
+        ("fleet.collectors.procscan.scan", []),
+        ("fleet.collectors.herdr.list_agents", []),
+        ("fleet.collectors.herdr.enrich", None),
+        ("fleet.collectors.usage_cache.account_usage", {}),
+        ("fleet.projection.attach_projections", None),
+        ("fleet.session_tags.assign", []),
+        ("fleet.herdr_projection._report", None),
+        ("fleet.route_chain.enrich", None),
+        ("fleet.collectors.peer_messages.collect", None),
+    ):
+        stack.enter_context(mock.patch(target, return_value=result))
+    dispatch_reader = stack.enter_context(mock.patch.object(dispatch, "collect", return_value=[]))
+    dispatch_reader.last_malformed = 0
+    dispatch_reader.last_route_nodes = {}
+    dispatch_reader.last_degradations = {}
+    dispatch_reader.last_pending_delivery = None
+
+
 class PaneFailures(unittest.TestCase):
     def test_partial_probe_preserves_positive_match_and_unknown_nonmatch(self):
         panes = [{"pane_id": "good", "agent": "codex"},
@@ -261,29 +282,52 @@ class JobFailures(unittest.TestCase):
         self.assertEqual(recovered.jobs, [])
         self.assertEqual(recovered.observations["jobs"]["state"], "idle")
 
+    def test_one_unreadable_item_holds_the_screen_once_and_the_whole_list_always(self):
+        from fleet.explorer.runtime import ExplorerRuntime
+        from fleet.explorer.view_model import ExplorerViewModel
+
+        def record(name):
+            return {"kind": "malformed-registry", "path": name, "error": "registry-link-unverifiable:/moved"}
+
+        whole = {"kind": "malformed-index", "path": "index", "error": "bad"}
+        gone = {"kind": "missing-registry", "path": "x", "reason": "registered-path-absent", "blocking": False}
+        with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
+            _quiet_sources(stack)
+            reader = stack.enter_context(mock.patch.object(resource_runs, "collect", return_value=[]))
+            runtime = ExplorerRuntime(Path(td) / "state", strict_readiness=True)
+            runtime.configure_persistence({"codex"}, strict_readiness=True)
+            vm = ExplorerViewModel.from_mapping({"identity": "unread-test", "clock": 100.0})
+
+            def shown(diagnostics=(), rows=()):
+                """(on the screen, kept as the saved one) of one pass; asked twice, as a redraw asks."""
+                reader.last_diagnostics = list(diagnostics)
+                snapshot = collectors.collect_all(
+                    harness_filter={"codex"}, jobs_path=str(Path(td) / "jobs.log"), fast_first=True)
+                snapshot.observations.update({
+                    "required-details": {
+                        "state": "partial" if rows else "ok", "all_new": True, "unread": list(rows),
+                        "generation_identity": snapshot.observations["basic"]["generation_identity"]},
+                    "usage:codex": {"state": "absent", "attempted": True, "all_new": True},
+                    "remote-host": {"state": "absent", "attempted": True},
+                })
+                answers = {(ready["ready"], ready["all_new"]) for ready in (
+                    runtime.prepare(snapshot, None, vm=vm, generation=1, now=101.0)[1] for _ in range(2))}
+                self.assertEqual(len(answers), 1)
+                return answers.pop()
+
+            yes, no = (True, True), (False, False)
+            self.assertEqual([shown([gone, record("a")], ["old"]), shown([gone, record("a")], ["old"])], [yes, yes])
+            self.assertEqual([shown([record("a"), record("b")]), shown([record("a"), record("b")])], [no, yes])
+            self.assertEqual([shown(rows=["old"]), shown(rows=["old"]), shown(rows=["new"])], [no, yes, no])
+            self.assertEqual([shown([whole]), shown([whole]), shown()], [no, no, yes])
+
     def test_resource_census_failure_blocks_cache_and_recovers_without_dropping_rows(self):
         from fleet.explorer.runtime import ExplorerRuntime
         from fleet.explorer.view_model import ExplorerViewModel
 
         with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
             jobs_path = Path(td) / "jobs.log"
-            for target, result in (
-                ("fleet.collectors.procscan.scan", []),
-                ("fleet.collectors.herdr.list_agents", []),
-                ("fleet.collectors.herdr.enrich", None),
-                ("fleet.collectors.usage_cache.account_usage", {}),
-                ("fleet.projection.attach_projections", None),
-                ("fleet.session_tags.assign", []),
-                ("fleet.herdr_projection._report", None),
-                ("fleet.route_chain.enrich", None),
-                ("fleet.collectors.peer_messages.collect", None),
-            ):
-                stack.enter_context(mock.patch(target, return_value=result))
-            dispatch_reader = stack.enter_context(mock.patch.object(dispatch, "collect", return_value=[]))
-            dispatch_reader.last_malformed = 0
-            dispatch_reader.last_route_nodes = {}
-            dispatch_reader.last_degradations = {}
-            dispatch_reader.last_pending_delivery = None
+            _quiet_sources(stack)
             resource_reader = stack.enter_context(mock.patch.object(
                 resource_runs, "collect",
                 side_effect=[OSError("first resource read failed"), [],

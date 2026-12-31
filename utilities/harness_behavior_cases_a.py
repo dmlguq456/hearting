@@ -340,6 +340,22 @@ def _summary(record: dict) -> dict:
             "last_text": record["last_text"][-500:], "reply": record.get("reply")}
 
 
+# OpenCode's window shows a finished work as one `↳` line and the plugin puts the whole notice in the same request's
+# context, after this line (both languages of the catalog).
+_DELIVERY_LINES = tuple(json.loads((Path(__file__).resolve().parents[1] / "tools" / "i18n" / "messages.json").read_text(
+    encoding="utf-8"))["messages"]["notice.peer.delivery_line"].values())
+
+
+def brought(record: dict) -> str:
+    """What this request newly brought: its newest input and, when that is the one `↳` line a window shows for a notice,
+    the whole notice the request carries beside it.  The line without its notice is only the line."""
+    last = record["last_text"]
+    if not last.lstrip().startswith("↳ "):
+        return last
+    whole = [part.split(line, 1)[1] for part in record.get("parts") or () for line in _DELIVERY_LINES if line in part]
+    return "\n".join([last, *whole])
+
+
 def _hits(record: dict, marker) -> int:
     if isinstance(marker, CompletionReceipt):
         return len(marker.findall(record))

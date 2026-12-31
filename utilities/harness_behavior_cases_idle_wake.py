@@ -68,6 +68,7 @@ from harness_behavior_scenarios import Reply, wait_for  # noqa: E402
 from harness_behavior_cases_a import (  # noqa: E402
     CompletionReceiptScenario, _carrying, _helper, _install_helper, _shell, _summary,
 )
+from harness_behavior_cases_b import session_id  # noqa: E402
 
 
 NATIVE_WAKE = "Hearting dispatch completed"
@@ -299,12 +300,18 @@ class IdleWakeRestartScenario(_IdleWake):
     summary = ("The resting parent's TUI is closed and reopened on the same conversation; "
                "its child then finishes and the reopened parent is woken.")
 
+    def make_tui(self, run, root, argv):
+        # OpenCode as a person opens it: its window is a client of the home's background service (this fixture's own:
+        # its state, config and port are private), which goes on when the window is closed.  A `--standalone` window
+        # takes its server, and with it Hearting's plugin, along (PG-55).
+        return super().make_tui(run, root, [part for part in argv if part != "--standalone"])
+
     def native_resume(self, run, binary, model) -> list[str]:
         """Claude and Codex through their session pickers; OpenCode has no CLI
         picker, so its explicit session selector."""
         if run.harness == "opencode":
             state = json.loads((run.home.root / "hb_fx_state.json").read_text(encoding="utf-8"))
-            return [binary, "--standalone", "--session", state["session_id"]]
+            return [binary, "--session", state["session_id"]]
         return {"claude": [binary, "--model", model, "--resume"],
                 "codex": [binary, "--no-alt-screen", "resume"]}[run.harness]
 
@@ -362,7 +369,7 @@ class IdleWakeRestartContinueScenario(IdleWakeRestartScenario):
     def native_resume(self, run, binary, model) -> list[str]:
         return {"claude": [binary, "--model", model, "--continue"],
                 "codex": [binary, "--no-alt-screen", "resume", "--last"],
-                "opencode": [binary, "--standalone", "--continue"]}[run.harness]
+                "opencode": [binary, "--continue"]}[run.harness]
 
 
 class IdleWakeRestartPeerScenario(IdleWakeRestartScenario):
@@ -388,23 +395,15 @@ class IdleWakeRestartPeerScenario(IdleWakeRestartScenario):
             return Reply("Noted; resting.")
         return answer
 
-    def _session_id(self, run) -> str:
-        if run.harness == "claude":
-            found = sorted(Path(run.home.env["CLAUDE_CONFIG_DIR"], "projects").glob("*/*.jsonl"),
-                           key=lambda path: path.stat().st_mtime)
-            return found[-1].stem if found else ""
-        return ""
-
     def native_resume(self, run, binary, model) -> list[str]:
         if run.harness == "opencode":
-            return [binary, "--standalone", "--session", self.sid]
+            return [binary, "--session", self.sid]
         return super().native_resume(run, binary, model)
 
     def drive(self, run):
         run.prompt(self.PROMPT)
         run.wait_idle(6, 90)
-        self.sid = self._session_id(run)
-        run.evidence["session_id"] = self.sid
+        self.sid = session_id(run) or ""
         if not self.sid:
             run.note("no session id for this harness in the fixture")
             return "inconclusive"

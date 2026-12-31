@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-from collections import deque
 from pathlib import Path
 
 
@@ -120,17 +119,37 @@ def _metadata(value: str) -> dict[str, str]:
     }
 
 
+_TAIL_BLOCK = 1024 * 1024
+
+
+def _newest_lines(path):
+    """The registry's lines from the last one back, reading the file from its end only as far as asked."""
+    try:
+        with open(path, "rb") as registry:
+            left, held = registry.seek(0, 2), b""
+            while left > 0:
+                size = min(_TAIL_BLOCK, left)
+                left -= size
+                registry.seek(left)
+                held = registry.read(size) + held
+                # The first line of what is held may begin in the block before it.
+                cut = held.find(b"\n") + 1 if left else 0
+                if left and not cut:
+                    continue
+                rows, held = held[cut:], held[:cut]
+                yield from reversed(rows.decode("utf-8", errors="replace").splitlines())
+    except OSError:
+        return
+
+
 def _attempt_counts_by_partition(jobs, *, window, partitions, lines=None):
     if not isinstance(window, int) or window <= 0:
         raise ValueError("allocation window must be a positive integer")
-    recent = {partition: deque(maxlen=window) for partition in partitions}
-    path = Path(jobs)
-    if lines is None:
-        try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            lines = []
-    for line in lines:
+    recent = {partition: [] for partition in partitions}
+    # Only each partition's newest rows count, so the walk starts at the end and stops once it has them.
+    for line in _newest_lines(Path(jobs)) if lines is None else reversed(lines):
+        if all(len(rows) == window for rows in recent.values()):
+            break
         fields = line.split("\t")
         if len(fields) != 6:
             continue
@@ -143,11 +162,10 @@ def _attempt_counts_by_partition(jobs, *, window, partitions, lines=None):
             or metadata.get("registered_worker") not in {"1", "true"}
         ):
             continue
-        if None in recent:
-            recent[None].append(harness)
         partition = "light" if metadata.get("model_profile") == "light" else "other"
-        if partition in recent:
-            recent[partition].append(harness)
+        for held in (None, partition):
+            if held in recent and len(recent[held]) < window:
+                recent[held].append(harness)
     return {
         partition: {harness: rows.count(harness) for harness in HARNESSES}
         for partition, rows in recent.items()

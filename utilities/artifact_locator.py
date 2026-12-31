@@ -295,15 +295,30 @@ def campaigns_dir(root: Path) -> Path:
     return Path(root) / "campaigns"
 
 
+def _read_many(read: Callable[[Any], Any], items: Iterable[Any]) -> List[Any]:
+    """The producer store's reader of many small files: several at a time, answers in order."""
+    import artifact_producer_store
+    return artifact_producer_store._read_many(read, items)
+
+
+def _answer(read: Callable[..., Any], *arguments: Any) -> Tuple[Any, Optional[Exception]]:
+    """What a read gave or raised: read together with others, its refusal is raised at its own turn."""
+    try:
+        return read(*arguments), None
+    except Exception as exc:  # noqa: BLE001 - raised by the caller, in order
+        return None, exc
+
+
 def iter_campaign_dirs(root: Path) -> Iterator[Path]:
     import artifact_manifest
 
     base = campaigns_dir(root)
     if not base.is_dir() or base.is_symlink():
         return
-    for entry in sorted(base.iterdir(), key=lambda p: p.name):
-        if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
-            continue
+
+    def holds_a_campaign(entry: Path) -> bool:
+        if entry.is_symlink() or not entry.is_dir():
+            return False
         record_path = entry / "campaign.json"
         try:
             mode = os.lstat(record_path).st_mode
@@ -314,7 +329,14 @@ def iter_campaign_dirs(root: Path) -> Iterator[Path]:
                               str(root), entry.relative_to(root).as_posix(), None,
                               "control", record_path.relative_to(root).as_posix(), "regular",
                           ).allowed)
-        if record_control or _campaign_from_manifests(entry) is not None:
+        return record_control or _campaign_from_manifests(entry) is not None
+
+    # Each folder waits for the file server a few times; hundreds of them are looked at together.
+    entries = sorted((entry for entry in base.iterdir() if not entry.name.startswith(".")), key=lambda p: p.name)
+    for entry, (held, refused) in zip(entries, _read_many(partial(_answer, holds_a_campaign), entries)):
+        if refused is not None:
+            raise refused
+        if held:
             yield entry
 
 
@@ -389,13 +411,20 @@ def iter_cycle_dirs(campaign: Path, *, skip_without_executions: bool = False,
     legacy = _seen_place(_seen, campaign / "cycles", partial(_folder_place, campaign / "cycles", _any_name))
     if legacy[0] == "dir":
         rows += [(campaign / "cycles" / name, "legacy-id") for name, _inode in legacy[1]]
-    for row in sorted(rows, key=lambda item: item[0].as_posix()):
+    rows.sort(key=lambda item: item[0].as_posix())
+    import artifact_request
+    # One look per folder waits for the file server once per folder; they are taken together.
+    looks = iter(_read_many(artifact_request.has_execution_folder, [path for path, _layout in rows])
+                 if skip_without_executions else ())
+    for row in rows:
         yield row
-        import artifact_request
-        if skip_without_executions and not _seen_place(
-                _seen, row[0] / Path(*artifact_request.EXECUTIONS),
-                partial(artifact_request.has_execution_folder, row[0])):
-            continue
+        if skip_without_executions:
+            found = next(looks)
+            if _seen is not None:
+                _seen[row[0] / Path(*artifact_request.EXECUTIONS)] = (
+                    partial(artifact_request.has_execution_folder, row[0]), found)
+            if not found:
+                continue
         for member in artifact_request.members(campaign.parent.parent, row[0], _seen=_seen):
             yield member, "request-execution"
 
@@ -786,22 +815,35 @@ def scan_campaign(root: Path, campaign_path: Path, *,
     if standing:   # a folder with no identity file is matched against the records of the other cycles
         held = set(standing.values())
         others = dict(campaign, cycles=[item for item in campaign.get("cycles") or [] if item not in held])
-    for cycle_path, layout in iter_cycle_dirs(campaign_path, skip_without_executions=True,
-                                              _seen=_reads.places if _reads is not None else None):
-        cycle_id = standing.get(cycle_path.relative_to(root).as_posix()) if standing else None
+    # On a network share each folder below costs a few round trips and a campaign holds hundreds of
+    # folders: they are read several at a time, then judged one by one in the order listed.
+    folders: List[Tuple[Path, str]] = []
+    _none, stopped = _answer(folders.extend, iter_cycle_dirs(
+        campaign_path, skip_without_executions=True, _seen=_reads.places if _reads is not None else None))
+    listed = others.get("cycles") if isinstance(others.get("cycles"), list) else []
+    _read_many(partial(_answer, record_of), [item for item in listed if isinstance(item, str)])
+    held_ids = [standing.get(path.relative_to(root).as_posix()) if standing else None for path, _layout in folders]
+    looks = iter(_read_many(
+        lambda row: _answer(_cycle_entry_id, root, others, campaign_id, *row, record_of),
+        [row for row, held_id in zip(folders, held_ids) if held_id is None]))
+    for (cycle_path, layout), cycle_id in zip(folders, held_ids):
         if cycle_id is not None:
             row = _reads.published[cycle_id]
             if rows.setdefault(cycle_id, dict(row))["path"] != row["path"]:
                 raise LocatorError("locator-index-duplicate-id", cycle_id)
             assigned_ids.add(cycle_id)
             continue
-        cycle_id = _cycle_entry_id(root, others, campaign_id, cycle_path, layout, record_of)
+        cycle_id, refused = next(looks)
+        if refused is not None:
+            raise refused
         if cycle_id is None:
             if layout == "readable" and (cycle_path / "artifacts").is_dir():
                 unresolved.append(cycle_path)
             continue
         assigned_ids.add(cycle_id)
         _add_cycle_row(root, add, campaign_path, cycle_id, cycle_path, campaign_title, record_of)
+    if stopped is not None:
+        raise stopped
     # A manual rename changes only the display locator. For an open cycle
     # there is no manifest yet, so bind the sole remaining record to the
     # sole remaining direct cycle directory. Ambiguity stays unresolved;

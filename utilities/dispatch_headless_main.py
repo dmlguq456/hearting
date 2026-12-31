@@ -28,6 +28,7 @@ from typing import Any, Callable, Mapping
 
 import dispatch_parent_completion as parent_completion
 import dispatch_registry_cache
+from dispatch_contract_base import line_may_hold, parse_registry_metadata, row_has_attempt
 from dispatch_lifecycle import timeout_by_end
 from launch_receipt import timed_start_call
 # The inheritance rule lives in its own small module so the summary owner and the
@@ -259,12 +260,32 @@ def carry_session(h, args, home, *, jobs: Path, prompt_path: Path, fresh_prompt:
 def record_input_digest(h, args, jobs: Path, text: str) -> None:
     """Record the digest of the input just written, which later proves a kept copy is that input.
 
-    A digest that cannot be recorded costs only that proof, never the launch."""
+    A new row is registered with its digest (`append_job`), so only a row that says something else
+    is written again. A digest that cannot be recorded costs only that proof, never the launch."""
+    digest = input_digest(text)
     try:
-        h.annotate_attempt_row(jobs, args.attempt_id,
-                               {"input_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()})
+        if _recorded_input_digest(jobs, args.attempt_id) != digest:
+            h.annotate_attempt_row(jobs, args.attempt_id, {"input_sha256": digest})
     except (h.DispatchContractError, OSError):
         pass
+
+
+def input_digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _recorded_input_digest(jobs: Path, attempt_id: str) -> str | None:
+    """The input digest the registry's row of this attempt holds; None too when it cannot be read."""
+    try:
+        lines = dispatch_registry_cache.registry_file_lines(jobs)
+    except OSError:
+        return None
+    for line in lines:
+        if line_may_hold(line, attempt_id):
+            fields = line.split("\t")
+            if len(fields) == 6 and row_has_attempt(fields[5], attempt_id):
+                return parse_registry_metadata(fields[5]).get("input_sha256")
+    return None
 
 
 def assignment_prompt_tail(h, args, task: str, *, heartbeat: str, commit_clause: str) -> str:
@@ -960,6 +981,7 @@ def claim_registered_attempt(h, args, action: str, *, jobs: Path, prompt_path: P
                                   **h.governor_refusal_fields(exc))
                 return claim
         reservation_token = claim.reservation_token
+        args.input_sha256 = input_digest(prompt_text)
         try:
             args.attempt_claimed = h.append_job(jobs, args)
             if action == "start" and not args.attempt_claimed:
@@ -1062,6 +1084,17 @@ def launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, 
             child_spawned="0",
         )
     fence_failure_read_fd, fence_failure_write_fd = os.pipe()
+
+    def close_fence_failure_write():
+        """Close the wrapper's end once: a number closed again may by then be another file's."""
+        nonlocal fence_failure_write_fd
+        fd, fence_failure_write_fd = fence_failure_write_fd, -1
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
     if args.launch_lifecycle == h.FOREGROUND_SCOPED:
         args.foreground_timeout = timeout_by_end(args.foreground_timeout, os.environ)
     args.watchdog_budget = h.begin_finite_watchdog(args.foreground_timeout)
@@ -1103,10 +1136,7 @@ def launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, 
                     }, jobs=jobs,
                 )
             finally:
-                try:
-                    os.close(fence_failure_write_fd)
-                except OSError:
-                    pass
+                close_fence_failure_write()
             return args.review_watchdog_handle.process
         try:
             return subprocess.Popen(
@@ -1119,10 +1149,7 @@ def launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, 
                 stderr=subprocess.DEVNULL,
             )
         finally:
-            try:
-                os.close(fence_failure_write_fd)
-            except OSError:
-                pass
+            close_fence_failure_write()
     launch_metadata = {
         **args.launch_lifecycle_resolution.metadata(),
         "runtime_sandbox": spec.runtime_sandbox(),
@@ -1175,11 +1202,8 @@ def launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, 
             post_claim=lambda identity: h.acquire_review_lease_after_claim(args, jobs, identity),
         )
     except h.DispatchContractError as exc:
-        for fd in (fence_failure_read_fd, fence_failure_write_fd):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        close_fence_failure_write()
+        os.close(fence_failure_read_fd)
         if exc.reason == "attempt-launch-already-claimed":
             h.cancel_governor_reservation(
                 governor, governor_root, reservation_token
@@ -1222,11 +1246,8 @@ def launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, 
             child_spawned="1" if outcome == "post-release-failed" else "0",
         )
     except OSError as exc:
-        for fd in (fence_failure_read_fd, fence_failure_write_fd):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        close_fence_failure_write()
+        os.close(fence_failure_read_fd)
         h.annotate_attempt_row(
             jobs, args.attempt_id, {"launch_outcome": "never-launched"}
         )

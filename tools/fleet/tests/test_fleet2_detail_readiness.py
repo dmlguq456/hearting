@@ -10,7 +10,7 @@ from unittest import mock
 from tools.fleet import details, projection, route_chain
 from tools.fleet.collectors import _usage_cache_observation
 from tools.fleet.model import DispatchJob, Session, WorkProjection
-from tools.fleet.projection import required_projection_details_complete
+from tools.fleet.projection import required_projection_details_complete, unread_projection_details
 from tools.fleet.refresh import (
     LiveSnapshot,
     required_details_all_new,
@@ -259,6 +259,21 @@ class Fleet2DetailReadinessTests(unittest.TestCase):
         row._required_detail_error = False
         row.work_projection = WorkProjection(route_id="route-1", ambiguity="route-record-mismatch")
         self.assertFalse(required_projection_details_complete([row]))
+
+    def test_only_rows_a_pass_tried_are_named_unread(self):
+        good = DispatchJob(key="execute", slug="good", attempt_id="good")
+        old = DispatchJob(key="execute", slug="old", attempt_id="old", route_id="route-old")
+        old.work_projection = WorkProjection(route_id="route-old", ambiguity="route-record-mismatch")
+        failed = DispatchJob(key="execute", slug="failed", attempt_id="failed")
+        failed._required_detail_error = True
+        self.assertEqual(unread_projection_details([good]), [])
+        self.assertEqual(unread_projection_details([good, old, failed]), ["failed/-/-/-", "old/-/route-old/-"])
+        # Rows of an earlier run stand here: a failed read beside them waits for the pass that reads all.
+        good._continuation_validated = True
+        self.assertEqual(unread_projection_details([good, old]), ["old/-/route-old/-"])
+        self.assertEqual(unread_projection_details([good, old, failed]), [])
+        good._details_pending = True
+        self.assertEqual(unread_projection_details([good, old]), [])
 
     def test_validated_continuation_needs_matching_route_binding(self):
         row = DispatchJob(key="execute", slug="worker", route_id="route-2",

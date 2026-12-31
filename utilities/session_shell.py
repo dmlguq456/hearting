@@ -2361,7 +2361,7 @@ def _display_reads():
 @_one_draw
 def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=None,
                      columns=100, rows=30, state="unknown", expanded=True, native_context=None,
-                     native_badges=None, retained_questions=(), pane_binding=None, answer_busy=False,
+                     native_badges=None, retained_questions=(), pane_binding=None,
                      upgrade_note="", upgrade_reason="", native_model=None, popup_columns=None, table_columns=None, side=False) -> dict:
     """No collection pass: read the same exact native display and question APIs. ``side``: the panel stands beside the native area
     and open, so it draws RESOURCES (the shared producer takes the host sample only for such a panel)."""
@@ -2499,14 +2499,6 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     if pane_binding:
         try:
             from fleet import herdr_projection
-            projector = getattr(herdr_projection, "project_panel", None)
-            if projector is not None:
-                # Mirror the local single action slot for optional metadata;
-                # this restrictive display hint never grants input authority.
-                available = [dict(item, answerable=False, reason="action-pending")
-                             if answer_busy and item.get("answerable") else item for item in board]
-                available += elsewhere  # counted with the rest, answered in their own place
-                projector(pane_binding, values, available)
             herdr_projection.follow_wait(pane_binding, view, held=read_sid)
         except Exception:
             pass  # Optional metadata cannot interrupt this terminal's display.
@@ -4201,7 +4193,6 @@ def _backend_operation(request: dict) -> dict:
             popup_columns=popup, table_columns=table,
             native_context=request.get("native_context"),native_badges=request.get("native_badges"),
             retained_questions=request.get("retained_questions", ()), pane_binding=binding,
-            answer_busy=request.get("answer_busy") is True,
             upgrade_note=request.get("upgrade_note") if request.get("upgrade_note") in ("pending", "scrollback") else "",
             upgrade_reason=request.get("upgrade_reason") if isinstance(request.get("upgrade_reason"), str)
                            and request.get("upgrade_reason") in UPGRADE_REASONS else "",

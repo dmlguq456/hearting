@@ -111,7 +111,7 @@ class UnitContinueScenario(unit.UnitRouteBlockingScenario):
                 return self.final_reply(target)
             if record["last_kind"] == "tool":
                 return Reply("The unit route runs; I will continue when its result arrives.")
-            if WAITING in last and WAITING not in self.ran:      # the end notice names the start: do what it says
+            if WAITING in ca.brought(record) and WAITING not in self.ran:      # the end notice names the start: do what it says
                 self.ran.add(WAITING)
                 return Reply(shell=" ".join(shlex.quote(x) for x in [
                     sys.executable, str(_base().SOURCE / "utilities" / "capability-route.py"), "start",
@@ -431,7 +431,7 @@ class UnitContinueRetainedScenario(UnitContinueScenario):
             wait_for(lambda: bool(route_file and route_file.with_name(route_file.stem + ".outcome.json").exists()), 90, 1)
             run.wait_idle(8, 60)
             ev["rows_after_first_end"] = len(self.unit_rows())
-            ev["notice_names_start"] = any(WAITING in r["last_text"] for r in unit.resting_session_requests(run))
+            ev["notice_names_start"] = any(WAITING in ca.brought(r) for r in unit.resting_session_requests(run))
             if not wait_for(lambda: len(self.unit_rows()) >= 2, 60, 1):     # the notice's own start did not run it
                 run.prompt(AGAIN)
             wait_for(lambda: len(self.unit_rows()) >= 2, 120, 1)
@@ -458,11 +458,6 @@ class UnitCapacityContinueScenario(UnitContinueScenario):
                "once with the original permissions, preserving any earlier review.")
     QUIET = 3
     WAIT = 185
-
-    def extra_argv(self, harness):
-        # The private test pane owns its server directly. Its socket path is
-        # already near the Unix-domain length limit inside the fixture HOME.
-        return ["--no-daemon"] if harness == "codex" else []
 
     def prepare(self, run):
         super().prepare(run)

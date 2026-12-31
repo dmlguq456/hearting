@@ -4461,7 +4461,8 @@ def cmd_watch(args):
     unused = [f"--{name}" for name in ("until", "timeout", "wake", "ref") if getattr(args, name, None) not in (None, [])]
     print(_typed_line("already-listed" if listed else "listed", target["harness"], target["session_id"], name, pane or "-")
           + (f" ignored={','.join(unused)} (nothing waits for a turn to end any more)" if unused else ""))
-    print("Its reports on your requests come to you by themselves, and so does the news that its window closed. "
+    print("Its reports on your requests come to you by themselves, and you are told once when its window closes (one that "
+          "closes within seconds of this shows in the next steward check). "
           f"The steward check reads its state every {_steward_check_module().interval_seconds() // 60} min; "
           "now: `hearting run peer-steward steward check`.")
     return 0
@@ -4509,7 +4510,7 @@ def _tell_closed_targets(store, windows, read_context):
 
 def _end_old_watch_observers():
     """Releases of up to v4.198 kept one process beside each watched window. Ask each one that still runs to end by its
-    own release path, which writes no notice; their files stay."""
+    own release path, which writes no notice (and removes the observation file it kept)."""
     with contextlib.suppress(OSError):
         for path in sorted((peer_message.peer_state_root() / "peer-watches").glob("*.json")):
             if path.name.startswith(".") or path.stem.count(".") or path.with_suffix(".receipt.json").exists():

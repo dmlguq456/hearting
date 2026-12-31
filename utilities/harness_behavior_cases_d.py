@@ -103,6 +103,10 @@ class NoticeMidTurnScenario(Scenario):
     name = "notice-mid-turn"
     summary = ("An ordinary session notice written during a shell step reaches the model "
                "at the next tool boundary of the same turn.")
+    known_gaps = {"opencode": "its notice timing are not closed here"}
+
+    def is_known(self, run):
+        return run.evidence.get("carrier") == "later-request-without-prompt"      # late, yet with nobody typing
 
     def __init__(self):
         nonce = uuid.uuid4().hex[:8]
@@ -351,7 +355,9 @@ class SecondWindowScenario(Scenario):
 
     def prepare(self, run):
         root = Path(run.home.root)
-        argv = harness_argv(run.harness, run.binary)
+        # Started as the run's own window: `--session-shell` is set on the module whose ``Run`` executes.
+        module = sys.modules.get(type(run).__module__)
+        argv = getattr(module, "harness_argv", harness_argv)(run.harness, run.binary)
         self.target_tui = PrivateTui(root, dict(run.home.env), argv, run.home.workspace)
         self.target_tui.start()
         ready = wait_for(lambda: self.target_tui.alive() and run._ready(self.target_tui.screen()), 90)
@@ -368,6 +374,10 @@ class SecondWindowScenario(Scenario):
         if not self.target_address or address.returncode:
             raise RuntimeError("second window's pane address unavailable")
         run.evidence["target_address"] = self.target_address
+        # The steward's window as a person has it: started from an interactive shell, so the harness is the pane's
+        # foreground job.  Codex and OpenCode are promised a wake only on a seat proved that way.
+        from harness_behavior_cases_c import install_tui
+        install_tui(run, host_shell=True)
 
     def cleanup(self, run):
         if self.target_tui is not None:

@@ -913,13 +913,14 @@ def _enrich(snapshot, *, include_report_verification=True, required=True,
             if getattr(work, "_details_deferred", False) is True:
                 entity.work_projection = replace(
                     work, _details_deferred=False, _details_unread=True)
-        detail_ready = (route_chain_ready and degradations_ready and projection_ready
-                        and projection.required_projection_details_complete(
-                            sessions + jobs + route_entities))
+        first_rows = sessions + jobs + route_entities
+        passed = route_chain_ready and degradations_ready and projection_ready
+        detail_ready = passed and projection.required_projection_details_complete(first_rows)
+        unread = projection.unread_projection_details(first_rows) if passed and not detail_ready else []
         set_required_details(
             value, "ok" if detail_ready else "partial",
             reason=None if detail_ready else "required-detail-source-incomplete",
-            all_new=detail_ready and not continued, observed_at=time.time())
+            all_new=(detail_ready or bool(unread)) and not continued, observed_at=time.time(), unread=unread)
         value.degradations = degradations
     else:
         # The complete basic pass already owns current routes and summaries.

@@ -750,7 +750,7 @@ window on an open steward's list was open at the last pass and its exact process
 the steward gets one `session_notice` through the ordinary carriers. A confirmed successor, a move to
 another server, or the steward's own `retire` of that window is no close. Unknown lifetime, a
 namespace mismatch and an unreadable census say nothing. What this leaves out — a window that closed
-while no runner ran — the periodic steward check reports.
+within seconds of being listed, or while no runner ran — the periodic steward check reports.
 
 **Completion readiness.** Exact registered-parent session or confirmed handover
 bindings take precedence over native idle, without requiring a parent-pane field.

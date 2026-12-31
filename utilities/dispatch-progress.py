@@ -36,6 +36,7 @@ from dispatch_contract import (  # noqa: E402
 import dispatch_supervision as supervision  # noqa: E402
 from dispatch_supervision import materialize as materialize_supervision
 from codex_dispatch_terminal import carrier_terminal_note  # noqa: E402
+from dispatch_registry_cache import registry_file_lines  # noqa: E402
 from dispatch_completion_join import (  # noqa: E402
     OWNER_ROUTE_NODE,
     materialize_after_terminal_close,
@@ -70,7 +71,9 @@ def meta(pipe):
 def exact_row(jobs, attempt_id):
     found = None
     if jobs.is_file():
-        for line in jobs.read_text(encoding="utf-8", errors="replace").splitlines():
+        for line in registry_file_lines(jobs):
+            if attempt_id not in line:
+                continue
             fields = line.split("\t")
             if len(fields) == 6 and meta(fields[5]).get("attempt_id") == attempt_id:
                 found = (fields, meta(fields[5]))

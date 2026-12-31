@@ -40,6 +40,24 @@ def set_parent_death_signal(signum: int) -> None:
         raise OSError(errno, os.strerror(errno))
 
 
+def _read_route(route_file: str) -> bytes:
+    return Path(route_file).resolve(strict=True).read_bytes()
+
+
+def _check_route(data: bytes, launch_phase: str) -> None:
+    """Refuse a route that does not verify or that was sealed for another runtime root."""
+    route = ROUTE.verify_route(json.loads(data.decode("utf-8")))
+    compatible, mismatches = ROUTE.revalidate_launch_compatibility(route)
+    if mismatches.get("tuple") == "absent-legacy":
+        raise ValueError("launch-compatibility-tuple-required")
+    if not compatible:
+        raise ValueError(
+            "launch-runtime-root-mismatch "
+            + json.dumps({"phase": launch_phase, "mismatches": mismatches,
+                          "recovery": ROUTE.runtime_root_hint(route)}, sort_keys=True)
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     with frame_repository.process_binding(sys.argv[1:] if argv is None else argv):
         return _main(argv)
@@ -77,6 +95,15 @@ def _main(argv: list[str] | None = None) -> int:
     set_parent_death_signal(signal.SIGKILL)
     if os.getppid() != args.parent_pid:
         return 70
+    # The route is checked while the parent still prepares the launch. A refusal is kept
+    # and raised only once the gate opens, where the parent reads this fence's failures.
+    checked = refusal = None
+    if args.route_file:
+        try:
+            checked = _read_route(args.route_file)
+            _check_route(checked, args.launch_phase)
+        except Exception as exc:  # noqa: BLE001 - raised below, after the gate opens
+            refusal = exc
     try:
         released = os.read(args.gate_fd, 1)
     finally:
@@ -94,17 +121,13 @@ def _main(argv: list[str] | None = None) -> int:
     if post_release_signal and os.getppid() != args.parent_pid:
         return 70
     if args.route_file:
-        route_path = Path(args.route_file).resolve(strict=True)
-        route = ROUTE.verify_route(json.loads(route_path.read_text(encoding="utf-8")))
-        compatible, mismatches = ROUTE.revalidate_launch_compatibility(route)
-        if mismatches.get("tuple") == "absent-legacy":
-            raise ValueError("launch-compatibility-tuple-required")
-        if not compatible:
-            raise ValueError(
-                "launch-runtime-root-mismatch "
-                + json.dumps({"phase": args.launch_phase, "mismatches": mismatches,
-                              "recovery": ROUTE.runtime_root_hint(route)}, sort_keys=True)
-            )
+        # Only the same bytes keep the early answer: a route that could not be read then,
+        # or was rewritten since, is judged as it is now.
+        current = _read_route(args.route_file)
+        if current != checked:
+            _check_route(current, args.launch_phase)
+        elif refusal is not None:
+            raise refusal
     # Detached fences must clear the short-lived launcher's PDEATHSIG before
     # committing launch_started; if the launcher disappears after this point,
     # the detached fence remains the exact governed process and can still exec.
