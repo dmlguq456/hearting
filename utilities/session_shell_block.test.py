@@ -164,7 +164,6 @@ console.log('PASS');"""
         import session_tidy
         from fleet.session_line import answer_wait_word
         from fleet.config import ui_text
-        from fleet import herdr_projection
         native_reason={'claude':'claude-native-response-surface-unavailable',
                        'codex':'codex-native-request-unsupported','opencode':'opencode-native-request-unsupported'}
         def describe(item,**kw):
@@ -186,14 +185,10 @@ console.log('PASS');"""
                  mock.patch.object(hws,'_request_producer'), \
                  mock.patch.object(hws,'_message_source_state',return_value='open'), \
                  mock.patch.object(questions,'describe',side_effect=describe), \
-                 mock.patch.object(session_tidy,'prompt_display',return_value={'human_state':'none'}), \
-                 mock.patch.object(herdr_projection,'project_panel') as pane:
+                 mock.patch.object(session_tidy,'prompt_display',return_value={'human_state':'none'}):
                 self.assertTrue(hws.publish_cache({'items':items,'observed_at':time.time(),'complete':True}))
                 total=hws.cached_view(request=False)['total']
-                result=shell.panel_projection(harness,sid,columns=40,pane_binding=dict(harness=harness,sid=sid))
-                # The pane's own `Q<n>/◑A<n>` reads the same count: every wait, the panel's answerable ones.
-                _binding,values,shown=pane.call_args.args
-                return total,result,herdr_projection._panel_counts(harness,sid,values,shown)
+                return total,shell.panel_projection(harness,sid,columns=40)
         text=lambda parts:''.join(part['text'] for part in parts or ())
         wait=lambda n:answer_wait_word()+' '+str(n)
         below=ui_text('fleet.session_block.compact_answer_below')
@@ -216,10 +211,9 @@ console.log('PASS');"""
             )
             for name,items,shared,count,block,line,notice in cases:
                 with self.subTest(harness=harness,case=name):
-                    total,result,pane=projection(harness,sid,items)
+                    total,result=projection(harness,sid,items)
                     panel=result['panel']
                     self.assertEqual(total,shared)
-                    self.assertEqual(pane,(count,len(block)))
                     self.assertEqual(panel['wait'],wait(count) if count else '')
                     self.assertEqual([row['id'] for row in result['questions']],block)
                     self.assertEqual(panel['wait_guide'],line)
@@ -375,7 +369,6 @@ let now=Date.now();Date.now=()=>now;
         import session_tidy
         from fleet.session_line import answer_wait_word
         from fleet.config import ui_text
-        from fleet import herdr_projection
         def describe(item,**kw):
             row=dict(id=item['id'],source='S4',owner=item['owner'],state='current',
                      questions=[dict(id='message-response',question=item['id'],choices=['Alpha','Beta'])])
@@ -396,12 +389,8 @@ let now=Date.now();Date.now=()=>now;
                     with mock.patch.object(hws,'cached_view',return_value=view), \
                          mock.patch.object(hws,'cached_statusline',return_value=((count,count),'')), \
                          mock.patch.object(questions,'describe',side_effect=describe), \
-                         mock.patch.object(session_tidy,'prompt_display',return_value={'human_state':'none'}), \
-                         mock.patch.object(herdr_projection,'project_panel') as pane:
-                        result=shell.panel_projection(harness,sid,columns=40,pane_binding=dict(harness=harness,sid=sid))
-                    _binding,values,shown=pane.call_args.args
-                    with self.subTest(check='pane Q/A'):
-                        self.assertEqual(herdr_projection._panel_counts(harness,sid,values,shown),(count,count))
+                         mock.patch.object(session_tidy,'prompt_display',return_value={'human_state':'none'}):
+                        result=shell.panel_projection(harness,sid,columns=40)
                     heads=[''.join(part['text'] for part in row['questions'][0]['display']['head'])
                            for row in result['questions'] if row.get('request_state') is None]
                     with self.subTest(check='box head'):

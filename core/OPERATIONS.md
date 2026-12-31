@@ -4120,21 +4120,10 @@ Other unknown or foreign repository targets grant no role or pink tag, a shown
 foreign target draws no connector, and cross-repository messages remain communication
 (`✉`). A foreign launch or watch fills only what the same-repository decision left
 empty, and the per-repository count reads same-repository targets only.
-Wrapped sessions also mirror their existing shell projection through Herdr's
-`hearting:pane` display metadata, guarded by the current native agent label.
-The Agent sidebar keeps the session identity prefix and adds `Q<count>/◑A<count>`
-(current questions / answerable questions), observed work state, model, context
-and account limits. The counts precede optional telemetry in narrow sidebars.
-State labels and namespaced tokens carry the same summary; tokens need an
-existing token row to be drawn. This display path does not set a pane title,
-change native `herdr:<harness>` lifecycle/session reports, or create input
-authority. Question counts come from that exact shell board, with current
-requests and answerable requests counted separately.
-Existing projection events refresh the bounded metadata lifetime. No new
-collector, question store, timer or user configuration is needed. The existing
-birth-bound native attachment and pane-owner check runs immediately before each
-report; a missing or changed binding leaves the previous display to expire.
-No new role probe or execution authority follows from this projection. Fleet
+A wrapped session's shell sends its Herdr title again when the answer-wait mark
+on it is to come or go, after the birth-bound native attachment and pane-owner
+check; it adds no collector, timer or setting.
+No new role probe or execution authority follows from it. Fleet
 reads one steward per target: the newest same-repository start/watch/explicit
 evidence wins (else the newest exact foreign start/watch), with a stable identity tie-break. A session's watch of the
 same-repository steward that started it is reply-wait communication, not

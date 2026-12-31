@@ -631,26 +631,20 @@ class ClosedWindowQuestionTest(unittest.TestCase):
     # 6 ------------------------------------------------------------------------------------------
 
     def test_the_whole_projection_draws_it_for_each_window(self):
-        """``panel_projection`` as the host asks for it: the rows' words, the counts, and what the tab metadata is told."""
-        from fleet import herdr_projection
-        with self.fresh(), mock.patch.object(herdr_projection, "project_panel") as told, \
-                mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"}):
+        """``panel_projection`` as the host asks for it: the rows' words."""
+        with self.fresh(), mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"}):
             signal = self.ask()
             self.over.add("A")
             self.look_again()
             table = self.f.root / "state" / "agent-fleet" / "tag-assignments.json"
             table.write_text(json.dumps({"version": 1, "assignments": [
                 {"harness": "codex", "session_id": "B", "tag": "2c", "first_seen": 1.0, "started_at": 1.0}]}), encoding="utf-8")
-            binding = {"harness": "codex", "sid": "B"}
-            drawn = shell.panel_projection("codex", "B", columns=53, popup_columns=76, side=True, pane_binding=binding)
+            drawn = shell.panel_projection("codex", "B", columns=53, popup_columns=76, side=True)
             (item,) = drawn["questions"]
             words = lambda parts: "".join(part["text"] for part in parts)  # noqa: E731
             view = item["questions"][0]["display"]
             self.assertEqual((item["id"], words(view["brief_word"]), words(view["note"][0])),
                              (signal["id"], "[42] 닫힘", "물은 창 [42]는 닫혔습니다. 고르신 답은 이 창 [2c]가 받아 이어 갑니다."))
-            _binding, values, listed = told.call_args.args
-            self.assertEqual(herdr_projection._panel_counts("codex", "B", values, listed), (0, 0),
-                             "a tab's own question count stays its window's")
 
     def test_a_panel_reads_no_more_files_for_it_than_for_its_own(self):
         def reads(harness, sid):
