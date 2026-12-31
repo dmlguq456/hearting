@@ -1030,8 +1030,8 @@ class SessionShellSuccessionTest(unittest.TestCase):
 
     def test_an_opencode_plugin_reload_keeps_the_question_popup_and_the_answer_being_typed(self):
         window = self.window('opencode', extra={'SUCC_FREE': '1'})
-        first = window.wait_binding(); self.settle(window)
         (window.root/'question').write_text('1')
+        first = window.wait_binding(); self.settle(window)
         window.until('Pend', 60); window.pump(.5)
         native = process_row(window.native_pid()); read_before = (window.root/'native-read').read_bytes()
         window.type(b'\x1d'); window.pump(.3)
