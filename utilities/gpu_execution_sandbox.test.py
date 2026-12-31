@@ -385,6 +385,34 @@ class GpuSandboxTest(SandboxFixture):
         C.apply_gpu_execution_sandbox(args)
         self.assertEqual(args.sandbox, "danger-full-access")
 
+    def test_a_one_shot_experiment_owner_gets_the_gpu_and_other_one_shot_owners_do_not(self):
+        headless = {"candidates": [{"harness": harness, "transport": "headless", "surface": "registered-headless",
+                                    "status": "supported", "probe_source": "fixture",
+                                    "probe_time": "2026-12-31T00:00:00Z"} for harness in ("codex", "claude")]}
+        for capability, mode, sandbox in (("autopilot-lab", "eval", "danger-full-access"),
+                                          ("autopilot-lab", "setup", "danger-full-access"),
+                                          ("autopilot-code", "dev", "workspace-write"),
+                                          ("autopilot-draft", None, "workspace-write")):
+            with self.subTest(capability=capability, mode=mode), \
+                 mock.patch.dict(os.environ, {"AGENT_HOME": str(ROOT)}):
+                route = self.compose_with_evidence(None, capability=capability, capability_mode=mode,
+                                                   shape="solo", intensity="quick", signals=[],
+                                                   registered_headless_evidence=headless)
+                R.verify_route(route, self.worktree)
+                self.assertEqual(route["execution_topology"], "one-shot-owner")
+                self.route = route
+                args = self.args(intensity="quick")
+                C.apply_gpu_execution_sandbox(args)
+                self.assertEqual(args.sandbox, sandbox)
+                rows = [row for row in A.advisories(route, owner_harness="codex") if row["code"] == G.RECEIPT_CODE]
+                self.assertEqual(len(rows), sandbox == "danger-full-access")
+                self.assertEqual(G.gpu_resource_nodes(route), [])       # the lease rules stay as they were
+                # The same route from before this was sealed keeps what it started with.
+                self.route = {key: value for key, value in route.items() if key != "codex_execution_sandbox"}
+                args = self.args(intensity="quick")
+                C.apply_gpu_execution_sandbox(args)
+                self.assertEqual(args.sandbox, "workspace-write")
+
     def test_compose_borrowed_and_extra_compute_parts_match_readiness_seal_and_launch(self):
         cases = [
             ("plan,execute,test,autopilot-lab:smoke,report", None, "autopilot-lab:smoke"),
