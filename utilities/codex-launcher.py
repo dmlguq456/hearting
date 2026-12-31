@@ -109,8 +109,8 @@ def _open_lock_descriptor(path: Path) -> int:
 def _launcher_lock(home: Path) -> int:
     """Join the installer's lock protocol as a reader, without writing to it.
 
-    `tools/install/codex_launcher.py` holds this lock `LOCK_EX` for the whole
-    install transaction, so a reader still has to take it -- otherwise it can
+    An older release's installer holds this lock `LOCK_EX` for its whole
+    transaction, so a reader still has to take it -- otherwise it can
     read a `codex-launcher.json` whose recorded ingress and vendor binary are
     only half in place. But the launcher never mutates that state, so it needs
     the reader half: a shared flock on a descriptor opened read-only.

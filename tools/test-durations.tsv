@@ -381,7 +381,7 @@ tools/improvement/test_proposals.py	0.89
 tools/install/carrier_release_prune.test.py	4.14
 tools/install/claude_managed_settings.test.py	1.84
 tools/install/codex_driver.test.py	2.67
-tools/install/codex_launcher.test.py	1.34
+tools/install/codex_launcher.test.py	0.84
 tools/install/codex_managed_keys.test.py	3.46
 tools/install/codex_override.test.py	0.54
 tools/install/codex_question_config.test.py	1.19

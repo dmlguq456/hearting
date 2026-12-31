@@ -12,12 +12,12 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 
-import codex_launcher
 import paths
 import safe_fs
 
@@ -92,6 +92,72 @@ def _original(harness, launcher):
     return shutil.which(harness, path=search)
 
 
+def _home():
+    raw = os.environ.get("HOME")
+    return Path(raw).expanduser() if raw else Path.home()
+
+
+def _profile_path():
+    """The one startup file edited for the current shell; None for a shell we do not know."""
+    shell = Path(os.environ.get("SHELL", "")).name.lower()
+    if shell in ("bash", "sh"):
+        return _home() / ".bashrc"
+    if shell == "zsh":
+        return Path(os.environ.get("ZDOTDIR", str(_home()))) / ".zshrc"
+    if shell == "fish":
+        return paths.xdg_config_home() / "fish/conf.d/hearting-session-shell.fish"
+    return None
+
+
+def _validate_profile_path(path: Path) -> None:
+    """Fail closed before touching a startup file or any of its parents."""
+    if path.is_symlink():
+        raise ValueError(
+            f"unsafe shell profile: {path} is a link to {os.path.realpath(path)}, and only a regular file is edited; "
+            f"put a file there that reads the linked one (. {shlex.quote(os.path.realpath(path))}), then run this again")
+    if path.exists() and not path.is_file():
+        raise ValueError(f"unsafe shell profile: {path}")
+    current = path.parent
+    creation_anchor_checked = False
+    while True:
+        if current.is_symlink():
+            raise ValueError(f"unsafe shell profile parent: {current}")
+        if current.exists():
+            info = current.stat()
+            shared_temp = stat.S_ISDIR(info.st_mode) and bool(info.st_mode & stat.S_ISVTX) and os.access(current, os.W_OK)
+            system_root = current == current.parent
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError(f"shell profile parent is not owner-writable: {current}")
+            if not creation_anchor_checked:
+                # The nearest existing ancestor is where mkdir/write starts.
+                # It must be writable by this user and either user-owned or a
+                # sticky shared-temp directory.  Higher immutable system
+                # ancestors such as /home and /var are trusted boundaries,
+                # not profile-owned directories.
+                if not os.access(current, os.W_OK) or (
+                    info.st_uid != os.geteuid() and not shared_temp
+                ):
+                    raise ValueError(f"shell profile parent is not owner-writable: {current}")
+                creation_anchor_checked = True
+            elif (
+                not system_root
+                and info.st_uid != os.geteuid()
+                and not shared_temp
+                and os.access(current, os.W_OK)
+            ):
+                raise ValueError(f"shell profile parent is not owner-writable: {current}")
+        if current.parent == current:
+            break
+        current = current.parent
+    if path.exists():
+        info = path.stat()
+        if info.st_uid != os.geteuid():
+            raise ValueError(f"shell profile is not owner-controlled: {path}")
+        if stat.S_IMODE(info.st_mode) & 0o022:
+            raise ValueError(f"shell profile is not owner-controlled: {path} can be written by others; "
+                             f"run chmod go-w {shlex.quote(str(path))}, then run this again")
+
+
 def _login_profiles(enabled, skipped):
     """The files a bash login shell (ssh, a tmux pane) reads in place of ``~/.bashrc``.
 
@@ -102,7 +168,7 @@ def _login_profiles(enabled, skipped):
     """
     if Path(os.environ.get("SHELL", "")).name.lower() != "bash":
         return []
-    home = codex_launcher._home()
+    home = _home()
     editable = []
     for name in (".bash_profile", ".bash_login", ".profile"):
         path = home / name
@@ -113,13 +179,13 @@ def _login_profiles(enabled, skipped):
             if not path.exists():
                 continue
             if not linked:
-                codex_launcher._validate_profile_path(path)
+                _validate_profile_path(path)
                 before = safe_fs.capture_state(path, include_payload=True)
                 if before.kind == "file":
                     editable.append((path, before))
                 else:
                     skipped[path] = "symlink" if before.kind == "symlink" else "changed"
-        except codex_launcher.CodexLauncherError:
+        except ValueError:
             skipped[path] = "unsafe"
         except FileNotFoundError:
             skipped[path] = "changed"
@@ -135,11 +201,10 @@ def _login_profiles(enabled, skipped):
 
 def _profile(enabled, *, dry_run=False):
     fish = Path(os.environ.get("SHELL", "")).name.lower() == "fish"
-    path = (paths.xdg_config_home() / "fish/conf.d/hearting-session-shell.fish"
-            if fish else codex_launcher._profile_path())
+    path = _profile_path()
     if path is None:
         raise ValueError("cannot identify one supported shell profile")
-    codex_launcher._validate_profile_path(path)
+    _validate_profile_path(path)
     before = safe_fs.capture_state(path, include_payload=True)
     if before.kind not in ("file", "missing"):
         raise ValueError(f"unsafe shell profile: {path}")

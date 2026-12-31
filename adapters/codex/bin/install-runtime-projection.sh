@@ -7,11 +7,10 @@
 # trust/plugin/model settings, or local databases. It applies only the managed
 # TUI status-line preference to config.toml and creates/refreshes harness `agent-*`
 # pointers, `hooks.json`, selected per-skill / per-agent symlinks, and the
-# one-time user model default, and the manifest-backed interactive launcher in
-# the user's harness bin directory. A
+# one-time user model default. A
 # pre-existing real `hooks.json` is backed up once to `hooks.json.pre-harness`
-# before it is replaced by the projection symlink. The launcher records the real
-# Codex binding and restores it through `harness uninstall codex`.
+# before it is replaced by the projection symlink. A `codex` wrapper an older
+# release installed is retired from its own record.
 #
 # Plugin install is opt-in: pass --install-plugin to run the `codex plugin`
 # commands; otherwise the plugin is left untouched (the checker reports it). Skill
@@ -274,8 +273,8 @@ fi
 
 # Retirement follows the exact recorded owner and restoration metadata; it
 # needs no vendor CLI lookup and never removes an unowned PATH entry.
-launcher_result=$(python3 "$AGENT_HOME/tools/install/codex_launcher.py" uninstall \
-  --codex-home "$CODEX_HOME" --json) || {
+launcher_result=$(python3 "$AGENT_HOME/tools/install/codex_launcher.py" \
+  --codex-home "$CODEX_HOME") || {
     printf '%s\n' "$launcher_result" >&2
     echo "install-runtime-projection: managed Codex launcher retirement failed" >&2
     exit 3
