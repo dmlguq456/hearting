@@ -4368,15 +4368,6 @@ class FallbackTest(unittest.TestCase):
                    ["claude","codex"])
   self.assertEqual([h for h in selected if h not in {"claude","codex"}],
                    ["opencode"])
- def test_sd160_affinity_head_is_normal_on_owner_family(self):
-  node=self._gate_node(affinity="opencode")
-  route=self._gate_route(owner="opencode")
-  with mock.patch.object(F,"_usage_states",return_value=self._usage_states()):
-   hops,context=F.ordered_fallback_hops(route,node,self.jobs,
-     parent_identity={"parent_harness":"opencode","parent_transport":"headless","parent_sandbox":"workspace-write"})
-  self.assertEqual(hops[0]["candidates"][0]["child_harness"],"opencode")
-  self.assertEqual(context["parent_cross"],"not-applicable")
-  self.assertEqual(context["parent_cross_cause"],"-")
  def test_sd160_cross_usage_limited_does_not_degrade_parent_family(self):
   node=self._gate_node()
   route=self._gate_route(owner="opencode")

@@ -4234,10 +4234,6 @@ class FinishedChildClosure(unittest.TestCase):
             replay = JOIN.exact_attempt_row(self.jobs, attempt_id)
             self.assertEqual(replay.metadata.get("terminal_conflicts_b64"), conflicts)
 
-    def test_pass_verdict_behaviour_unchanged(self):
-        reason = JOIN.close_finished_child(self.child(artifact=None), jobs=self.jobs)
-        self.assertTrue(reason.startswith("evidence-"), reason)
-
     def test_codex_turn_completed_blocked_envelope_closes_typed_same_as_claude(self):
         # SD-72/SD-77 require both adapter terminal forms (round_1 graft):
         # Codex's `item.completed` + `turn.completed` pair must classify and

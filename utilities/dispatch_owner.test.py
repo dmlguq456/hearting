@@ -290,11 +290,6 @@ class FrameAlternativeSelectionTest(unittest.TestCase):
         self.assertEqual(self.choose("codex", "codex", ranks={
             "primary": ["codex"], "relief": [], "last_resort": []}), "codex")
 
-    def test_limited_other_harness_does_not_fake_diversity(self):
-        # A limited harness is not ranked eligible by the first selection at all.
-        self.assertEqual(self.choose("codex", "codex", ranks={
-            "primary": ["codex"], "relief": [], "last_resort": []}), "codex")
-
     def test_explicit_same_harness_is_preserved(self):
         # The call site never reaches the tie-break for an explicit or pinned choice; a
         # selection that already differs from the first leg is left alone as well.
