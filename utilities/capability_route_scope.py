@@ -595,6 +595,22 @@ def _compose_field_line(route):
     return f"  field {field} ({source})\n" if field else ""
 
 
+def direct_docs_lines(route) -> list[str]:
+    """What a session that does `docs` work itself is told as it starts, as a worker already is: the field's first
+    fundamental and the titles of up to two of the user's rules tagged for the field. ``[]`` for any other route;
+    what cannot be read in time is left out and the start goes on."""
+    if route.get("effective_intensity") != "direct" or TOPO.route_field(route)[0] != "docs":
+        return []
+    try:
+        import worker_bootstrap
+        t = UI_TEXT.translator()
+        return ([t("route.docs.fundamental", line=line) for line in worker_bootstrap.field_fundamentals(ROOT, "docs")[:1]]
+                + [t("route.docs.rule", id=record, title=title)
+                   for record, title in worker_bootstrap.rule_titles("field:docs", route["cwd"], 2)])
+    except Exception:  # noqa: BLE001 -- the start goes on without them
+        return []
+
+
 def result_path(route) -> str | None:
     """The first existing project file a design or research request names, for the one line that says how its
     result can replace that file. The line decides nothing: the route is open either way. `direct`, a framed

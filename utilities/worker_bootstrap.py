@@ -3808,6 +3808,16 @@ def _read_memory(cmd, context, worktree, child_env, timeout_s: float) -> str:
     return out
 
 
+def rule_titles(label: str, worktree, count: int, *, timeout_s: float = 1.5) -> list[tuple[str, str]]:
+    """``(id, title)`` of the first ``count`` user rules tagged ``label``, from the read a worker's prompt makes.
+
+    One record takes the body the read always gives; its first line stands for its title. Any failure is ``[]``."""
+    cmd, context, folder, child_env = _memory_command((), None, worktree, labels=(label,))
+    lines = _read_memory([*cmd, "--limit", "1"], context, folder, child_env, timeout_s).splitlines()
+    rows = [(row, lines[at + 1:at + 2]) for at, line in enumerate(lines) if (row := _delivered_line(line))]
+    return [(row[1], row[3] or "".join(body).strip()[:119]) for row, body in rows if label in row[2]][:count]
+
+
 BOOTSTRAP_SECTION_HEAD = "Unit bootstrap material (runtime-supplied, read-only reference):"
 # What the assembly puts right after the bootstrap section (`assignment_prompt`, a frame's goal, a unit leg).
 _BOOTSTRAP_NEXT_HEADS = ("Assignment:", "User goal to analyze (the later owner's task):")
