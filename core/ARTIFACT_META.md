@@ -218,8 +218,6 @@ with, what it scored, and what the goal and deciding metric are. One file per pr
   mixed into a latest comparison. Anything else is `no-data` or `not-comparable` with the
   reason; no number is invented. A linked row is read on its own: a row that has ended is not
   running and has no expected time, and the run's progress or ETA never stands in for the row's.
-  Two `results` rows go side by side only when metric, unit, direction, split, scoring,
-  `measured_on`, and time point all agree (`result_mismatch`).
 - Commands: `python3 utilities/experiment_catalog.py show|status|lint|leaderboard|register|result|rename|merge|link|add-term`
   (`--artifact-root ROOT` or `--path PROJECT`; writes take `--dry-run`). `register --why` writes why a
   condition was tried (`problem`). `status --json` carries each condition's `results`.

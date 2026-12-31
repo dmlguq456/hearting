@@ -590,29 +590,6 @@ def _time_point(row: Mapping[str, Any]) -> Tuple[Optional[float], str]:
     return _num(row.get("epoch")), _fold(row.get("checkpoint") or "").strip()
 
 
-def result_mismatch(one: Mapping[str, Any], other: Mapping[str, Any]) -> Optional[str]:
-    """Why two `conditions[].results` rows cannot be set side by side; None when they were measured
-    alike: metric, unit, direction, split, scoring, `measured_on`, and time point (epoch and
-    checkpoint).  `measured_at`, the day of the scoring, is not part of it."""
-    metric = one.get("metric")
-    if not isinstance(metric, Mapping) or not metric.get("key"):
-        return "split-or-scoring-unverified"
-    mismatch = _declaration_mismatch(metric, other.get("metric"))
-    if mismatch:
-        return mismatch
-    data = [_fold(row.get("measured_on") or "").strip() for row in (one, other)]
-    if not all(data):
-        return "measured-on-unverified"
-    if data[0] != data[1]:
-        return "measured-on-mismatch"
-    points = [_time_point(one), _time_point(other)]
-    if (None, "") in points:
-        return "epoch-unverified"
-    if points[0][0] != points[1][0]:
-        return "epoch-mismatch"
-    return "checkpoint-mismatch" if points[0][1] != points[1][1] else None
-
-
 def _result_slot(row: Mapping[str, Any]) -> Tuple[Any, ...]:
     """Which line of a condition a value belongs to: metric, split, scoring, data, and time point.
     A row with neither epoch nor checkpoint has only its date to tell the time."""
@@ -2610,6 +2587,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             mutate: Callable[[Ctx], Any] = lambda ctx: op_register(ctx, spec)  # noqa: E731
         elif args.command == "result":
             rows, today = _result_specs(args), time.strftime("%Y-%m-%d", time.localtime(now))
+            for row in rows:  # a path under this root is kept as one that also holds on another host
+                if isinstance(row, dict) and isinstance(row.get("evidence"), str) and os.path.isabs(row["evidence"]):
+                    with contextlib.suppress(ValueError, OSError):
+                        row["evidence"] = Path(row["evidence"]).resolve().relative_to(root).as_posix()
             mutate = lambda ctx: op_result(ctx, rows, today)  # noqa: E731
         elif args.command == "rename":
             mutate = lambda ctx: op_rename(ctx, args.token, args.name)  # noqa: E731

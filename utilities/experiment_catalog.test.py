@@ -1221,19 +1221,24 @@ class Results(Base):
                 if e["operation"] == "delete" and e["field"].endswith("].value")]
         self.assertEqual(gone, [8.0])
 
-    def test_results_are_side_by_side_only_when_measured_alike(self):
+    def test_a_line_is_told_apart_by_how_and_when_it_was_measured(self):
         one = {"metric": {**METRIC, "split": "test"}, "value": 1.0, "measured_on": "가상 자료", "epoch": 30,
                "checkpoint": None, "measured_at": "2026-01-01"}
-        self.assertIsNone(E.result_mismatch(one, {**one, "value": 2.0, "measured_at": "2026-02-02"}))
-        for change, why in (({"metric": {**one["metric"], "key": "cer"}}, "metric-mismatch"),
-                            ({"metric": {**one["metric"], "unit": ""}}, "unit-mismatch"),
-                            ({"metric": {**one["metric"], "split": "validation"}}, "split-mismatch"),
-                            ({"metric": {**one["metric"], "scoring": "other"}}, "scoring-mismatch"),
-                            ({"measured_on": "다른 자료"}, "measured-on-mismatch"),
-                            ({"epoch": 31}, "epoch-mismatch"),
-                            ({"checkpoint": "평균"}, "checkpoint-mismatch"),
-                            ({"epoch": None}, "epoch-unverified")):
-            self.assertEqual(E.result_mismatch(one, {**one, **change}), why, change)
+        self.assertEqual(E._result_slot(one), E._result_slot({**one, "value": 2.0, "measured_at": "2026-02-02"}))
+        for change in ({"metric": {**one["metric"], "key": "cer"}}, {"metric": {**one["metric"], "split": "validation"}},
+                       {"metric": {**one["metric"], "scoring": "other"}}, {"measured_on": "다른 자료"},
+                       {"epoch": 31}, {"checkpoint": "평균"}, {"epoch": None}):
+            self.assertNotEqual(E._result_slot(one), E._result_slot({**one, **change}), change)
+
+    def test_evidence_under_the_root_is_kept_relative(self):
+        root = self.make_root()
+        self.one_group(root)
+        for epoch, given, kept in (("1", str(root / "campaigns/c/REPORT.md"), "campaigns/c/REPORT.md"),
+                                   ("2", "/elsewhere/REPORT.md", "/elsewhere/REPORT.md"),
+                                   ("3", "campaigns/c/REPORT.md", "campaigns/c/REPORT.md")):
+            self.cli(root, "result", "toy", "--value", "1", "--epoch", epoch, "--measured-on", "가상 자료",
+                     "--evidence", given)
+            self.assertEqual(self.conditions(root)[0]["results"][-1]["evidence"], kept)
 
     def test_a_table_without_results_reads_and_writes_as_before(self):
         root = self.make_root()
