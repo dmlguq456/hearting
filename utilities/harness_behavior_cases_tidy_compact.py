@@ -282,6 +282,13 @@ def _fresh_continue(record, earlier) -> bool:
     return any(t.strip() == CONTINUE_TEXT and k not in before for k, t in _inputs(record))
 
 
+def _goes_on(record) -> bool:
+    """OpenCode going on with the turn a /compact typed meanwhile cut: its newest input is the checkpoint of that
+    turn's own history.  Nobody resumed the session with it."""
+    given = _inputs(record)
+    return bool(given) and given[-1][1].lstrip().startswith("<conversation-checkpoint>")
+
+
 def _input_kind(text: str) -> str:
     if text.strip() == CONTINUE_TEXT:
         return "continue"
@@ -318,7 +325,7 @@ def read_flow(requests, booking=None) -> dict:
     flow["compaction_requests"] = len(compactions)
     flow["compaction_main"] = [bool(r["main"]) for r in compactions]
     after = compactions[0]["at"] if compactions else 0
-    turns = [(r, f) for r, f in window if r["main"] and not _is_compaction(r) and r["at"] >= after]
+    turns = [(r, f) for r, f in window if r["main"] and not _is_compaction(r) and r["at"] >= after and not _goes_on(r)]
     flow["new_inputs"] = [{"main_index": r["main_index"], "kind": _input_kind(t)}
                           for r, fresh in turns for _k, t in fresh]
     continues = [(r, k) for r, fresh in turns for k, t in fresh if _input_kind(t) == "continue"]
@@ -818,7 +825,7 @@ class TidyCompactHerdrBetween(TidyCompactHerdr):
 
 class TidyCompactGuard(TidyCompactHerdr):
     """The booked /compact is not typed while the session works, over a person's
-    unsent text, or over an open question form (private Herdr)."""
+    unsent text, or under an open answer popup (private Herdr)."""
     name = "tidy-compact-guard-draft"
     summary = ("tidy-compact-herdr: no /compact while the tidy turn still works, nor over "
                "text the person typed and has not sent.")
@@ -830,29 +837,39 @@ class TidyCompactGuard(TidyCompactHerdr):
     def script(self, run):
         def answer(record, earlier):
             tidied = any("FX-TIDY-RC" in (r["reply"].get("shell") or "") for r in earlier)
+            asked = any(r["reply"].get("shell") == "native-question" for r in earlier)
             if record["last_kind"] == "tool" and "FX-TIDY-RC" in record["last_text"]:
-                if self.guard == "form":
-                    import harness_behavior_cases_b as cb
-                    return Reply(text="I need one choice.", shell=cb.native_question())
                 return Reply("정리 요청 완료")
+            if START in record["text"] and self.guard == "form" and not asked:
+                # Hearting takes the question over and the turn goes on; the person opens its answer popup meanwhile.
+                import harness_behavior_cases_b as cb
+                return Reply(text="I need one choice.", shell=cb.native_question())
             if START in record["text"] and not tidied:
-                sleep = f"; sleep {self.WORK_SEC}" if self.guard == "draft" else ""
                 return Reply(shell=("python3 " + shlex.quote(str(run.home.root / "hb_fx.py"))
                                     + " register routed && "
                                     'python3 "$AGENT_HOME/utilities/session_tidy.py" tidy --text '
-                                    + shlex.quote(CARD_BODY) + " 2>&1; echo FX-TIDY-RC=$?" + sleep))
+                                    + shlex.quote(CARD_BODY) + f" 2>&1; echo FX-TIDY-RC=$?; sleep {self.WORK_SEC}"))
             if _is_compaction(record):
                 return summary_reply(record, "guard")
             return Reply(f"guard reply {record['main_index']}")
         return answer
 
-    def _send_text(self, run, text):
+    @staticmethod
+    def _herdr_status(run):
+        """What Herdr says the window does now: the booking waits on this word (``session_tidy_clear.run_helper``)."""
+        try:
+            done = run.tui.h("agent", "get", run.tui.pane)
+            return json.loads(done.stdout)["result"]["agent"].get("agent_status")
+        except Exception as exc:  # noqa: BLE001 - evidence only
+            return f"unread: {type(exc).__name__}"
+
+    def _send_text(self, run, text, shown=True):
         tui = run.tui
         if hasattr(tui, "h") and getattr(tui, "pane", None):
             tui.h("pane", "send-text", tui.pane, text)
         else:
             tui._tmux("send-keys", "-t", "scenario", "-l", text)
-        return wait_for(lambda: text[:12] in tui.screen(), 8)
+        return not shown or wait_for(lambda: text[:12] in tui.screen(), 8)
 
     def drive(self, run):
         ev = run.evidence
@@ -875,21 +892,24 @@ class TidyCompactGuard(TidyCompactHerdr):
             time.sleep(3)
             ev["draft_typed"] = bool(self._send_text(run, self.DRAFT))
             ev["while_working"] = {"compactions": compactions(),
-                                   "booking": self._brief(self._booking(run))}
+                                   "booking": self._brief(self._booking(run)),
+                                   "herdr_status": self._herdr_status(run)}
         else:
-            ev["form_shown"] = bool(wait_for(lambda: "Alpha-route" in run.tui.screen(), 60))
+            wait_for(lambda: "QUESTIONS" in run.tui.screen(), 10)       # the panel's row for it
+            self._send_text(run, "\x1d", shown=False)                    # Ctrl+] opens the answer popup
+            ev["form_shown"] = bool(wait_for(lambda: "Alpha-route" in run.tui.screen(), 10))
         run.wait_idle(8, 120)
         time.sleep(self.HOLD_SEC)
         ev["compactions_during_hold"] = compactions()
         ev["booking_after_hold"] = self._brief(self._booking(run))
         screen = run.tui.screen()
         ev["screen_tail"] = screen[-1200:]
-        held = self.DRAFT[:12] in screen if self.guard == "draft" else ev["form_shown"]
+        held = (self.DRAFT[:12] if self.guard == "draft" else "Alpha-route") in screen
         ev["guard_still_visible"] = bool(held)
         status = (ev["booking_after_hold"] or {}).get("status")
         ok = (ev["compactions_during_hold"] == 0 and status != "cleared"
-              and (self.guard != "draft" or (ev["draft_typed"]
-                                             and ev["while_working"]["compactions"] == 0)))
+              and held and (self.guard != "draft" or (ev["draft_typed"]
+                                                      and ev["while_working"]["compactions"] == 0)))
         claim = (ev["booking_after_hold"] or {}).get("clear_claim") or {}
         run.note(f"guard={self.guard} surface={ev['tui']['kind']} compactions={ev['compactions_during_hold']} "
                  f"booking={status}/{(ev['booking_after_hold'] or {}).get('reason')} "
@@ -901,7 +921,7 @@ class TidyCompactGuard(TidyCompactHerdr):
 
 class TidyCompactGuardForm(TidyCompactGuard):
     name = "tidy-compact-guard-form"
-    summary = "tidy-compact-herdr: no /compact while the native question form is open."
+    summary = "tidy-compact-herdr: no /compact while the answer popup of a question the session asked is open."
     guard = "form"
 
 

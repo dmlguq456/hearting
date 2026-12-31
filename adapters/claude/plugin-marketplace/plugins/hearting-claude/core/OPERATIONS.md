@@ -1395,15 +1395,19 @@ A legacy hash collision is diagnostic
      pass put the results back first. Nothing else does, so a worktree made again
      under the same name and the earlier results stay as they are.
    - **Ignored results move before the worktree goes.** Results go to
-     `<raw_data_root>/<project>/worktrees/<name>/` at
+     `worktrees/<name>/` in the project's raw data folder (CONVENTIONS), each at
      the path it had: renamed on one file system, otherwise copied and compared
      by size and SHA-256 before the original goes with the folder.
      `moved-worktree.json` there names the worktree, branch, commit, time and
-     files, and the command that makes the folder again. A failure puts
-     everything back and keeps the folder. The folder stays when this host has no usable
-     `raw_data_root` for results, the place is taken, a file looks like a secret
-     (including `env` and names starting with `env.`), an unsupported file type
-     or nested repository is inside, or there are more than 100,000 files.
+     files, and the command that makes the folder again. A failed move puts
+     the results back and keeps the folder. If Git stops during removal of a
+     dirty checkout, the verified copy stays available. The folder stays when this host has no usable
+     `raw_data_root` for results, the place is taken, a new or ignored file that
+     would move has a name that looks like a secret (including `env` and names
+     starting with `env.`) or lies in a nested repository, an unsupported file
+     type is inside, or there are more than 100,000 files. A file that was
+     staged but never committed is new too. Links, committed files and build
+     output that goes with the checkout are not judged as secrets.
      A `node_modules/` beside a tracked `package.json` with a tracked lock file
      there or in a folder above, or one its package manager marked as filled from
      a lock file tracked beside it, `*.tsbuildinfo` files, `*.egg-info/`, `.next/`
@@ -1413,16 +1417,18 @@ A legacy hash collision is diagnostic
      (including dangling links), directories containing only those links, and
      empty directories. The removal row in `worktree-cleanup.jsonl` lists the paths
      and original targets of discarded links. An internal link counts as a
-     result, and a directory that holds results moves intact. If nothing moves,
-     no raw data directory or move record is created. Run records still hold
+     result, and a directory that holds results moves intact. When there are no
+     results or uncommitted changes to save, cleanup creates no move record
+     or raw data directory. Run records still hold
      their original paths. Reading one resolves a moved path to its new place
      (`utilities/worktree_results.py`).
    - `utilities/worktree-cleanup.py --check --daily` lists what the next pass
      would do, one line per folder in every repository, with the files that
-     would move and where. A check writes nothing in the repository.
+     would move, where they go, and whether uncommitted changes would be saved.
+     A check writes nothing in the repository.
    - The same checks serve one folder on request
      (`utilities/worktree-cleanup.py --check|--apply --worktree <path>`). They
-     block the primary worktree, dirty/untracked state, Git operations, locks,
+     block the primary worktree, Git operations, locks,
      and, for a folder outside `<repo>-wt/` or that changed in the last three
      days, ignored files other than rebuildable caches and HEADs absent from a
      freshly fetched remote default branch. Outside the unused standard
@@ -1434,7 +1440,7 @@ A legacy hash collision is diagnostic
      owner cannot be established, active exact job PIDs or process cwd, and a
      folder named by the `meta.json` of a run on the `compute-hosts` run root
      that is unfinished or ended less than three days ago (an unreadable run
-     root blocks too). Unreadable remote evidence blocks. Removal never uses `--force`.
+     root blocks too). Unreadable remote evidence blocks.
      Explicit local integration refs are checked for target inclusion and a
      freshly fetched configured upstream; explicit remote refs use their
      freshly fetched remote branch directly. A repository with no remote may
@@ -1442,6 +1448,19 @@ A legacy hash collision is diagnostic
      integration ref only, records `integration_upstream=local-only`, weakens no
      other gate, and is not inferred; the daily pass takes the folders of a
      repository without an `origin` as unmerged.
+   - When dirt is the only reason a standard worktree would stay, it can go
+     after its changes and new files have been untouched for more than 14 days.
+     The raw data folder holds one archive for both the staged and unstaged
+     changes, and the new files at their original relative paths, beside any
+     ignored results, which stay there. The checkout stays intact while cleanup
+     replays the changes and new files in a temporary checkout and compares Git
+     status, index, file contents and, for new files and where `core.fileMode`
+     is on, the executable bit. Cleanup uses a single `git worktree remove --force` for this
+     verified case after rechecking the original checkout. Other removals use
+     the ordinary clean check. Hidden tracked files, submodules and new files
+     with secret-looking names keep a dirty worktree. The move record and work
+     restart message give the command to restore changes after recreation; the
+     message follows the latest removal of that folder.
    - `git worktree remove` deletes ignored files with the folder, so the clean
      check also reads them (`status --ignored=matching`, which counts a wholly
      ignored folder as one entry). Only a short fixed list of rebuildable caches
@@ -4091,21 +4110,10 @@ Other unknown or foreign repository targets grant no role or pink tag, a shown
 foreign target draws no connector, and cross-repository messages remain communication
 (`✉`). A foreign launch or watch fills only what the same-repository decision left
 empty, and the per-repository count reads same-repository targets only.
-Wrapped sessions also mirror their existing shell projection through Herdr's
-`hearting:pane` display metadata, guarded by the current native agent label.
-The Agent sidebar keeps the session identity prefix and adds `Q<count>/◑A<count>`
-(current questions / answerable questions), observed work state, model, context
-and account limits. The counts precede optional telemetry in narrow sidebars.
-State labels and namespaced tokens carry the same summary; tokens need an
-existing token row to be drawn. This display path does not set a pane title,
-change native `herdr:<harness>` lifecycle/session reports, or create input
-authority. Question counts come from that exact shell board, with current
-requests and answerable requests counted separately.
-Existing projection events refresh the bounded metadata lifetime. No new
-collector, question store, timer or user configuration is needed. The existing
-birth-bound native attachment and pane-owner check runs immediately before each
-report; a missing or changed binding leaves the previous display to expire.
-No new role probe or execution authority follows from this projection. Fleet
+A wrapped session's shell sends its Herdr title again when the answer-wait mark
+on it is to come or go, after the birth-bound native attachment and pane-owner
+check; it adds no collector, timer or setting.
+No new role probe or execution authority follows from it. Fleet
 reads one steward per target: the newest same-repository start/watch/explicit
 evidence wins (else the newest exact foreign start/watch), with a stable identity tie-break. A session's watch of the
 same-repository steward that started it is reply-wait communication, not

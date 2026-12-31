@@ -156,6 +156,12 @@ class SubagentModelScenario(Scenario):
     summary = ("Headless: a built-in sub-agent spawned with no model and a pinned catalog agent; "
                "the model each sub-agent's own request names.")
     needs_tui = False
+    known_gaps = {"opencode": "| PG-13 | Codex, OpenCode | A native subagent spawned without a model inherits the session "
+                              "model instead of its role default | limit |"}
+
+    def is_known(self, run):
+        pinned = run.evidence["pinned"]["sub_models"]
+        return bool(pinned) and pinned[0] != self.session_model(run.harness)      # the agent with a pin keeps it
 
     def __init__(self):
         self.nonce = uuid.uuid4().hex[:8]

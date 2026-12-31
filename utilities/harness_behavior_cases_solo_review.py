@@ -9,7 +9,7 @@ harness's dispatch wrapper, so the park, the join and the wake are the ones used
 From `strong` the same owner starts the kind's review *group* with the same one command (two legs at `strong`,
 three at `thorough`): ``solo-strong-pass`` / ``solo-strong-fix`` / ``solo-strong-spent`` / ``solo-thorough-pass``
 run the first three scenarios' shapes on the group (one leg blocks, the owner corrects once, every leg is judged
-again, or the rounds are spent and the owner ends `verdict: FAIL`). Once every leg passes, the route's test runs
+again, or the review stops converging and the owner ends `verdict: FAIL`). Once every leg passes, the route's test runs
 (its start is the `Next ready:` line): ``solo-strong-test-fix`` (the test fails, the owner fixes, the reviews and
 then the test run again, the route closes) and ``solo-strong-test-spent`` (the test fails again: the owner ends
 `verdict: FAIL`).
@@ -17,7 +17,9 @@ then the test run again, the route closes) and ``solo-strong-test-spent`` (the t
 ``solo-review-pass``      work, review `mergeable`, final handoff, the route closes, one completion notice.
 ``solo-review-fix``       review `changes requested`: the same owner session fixes, the closure check (second
                           round) is `mergeable`, the route closes.
-``solo-review-spent``     the closure check blocks again: no third round, the owner is told to end `verdict: FAIL`.
+``solo-review-spent``     the closure check blocks again and nothing shows progress: the review stalls, the owner
+                          corrects once more for the one last check, which blocks too, and is told to end
+                          `verdict: FAIL` (`review_convergence.py`: judged by what the findings did, not a round count).
 ``solo-review-missed``    the owner ends PASS without a review: the same session is woken with the start command.
 ``solo-review-stale``     the owner changes source after the review passed: its end is not accepted.
 ``solo-review-verdictless`` the review ends with no verdict: the run ends readable, never as a PASS.
@@ -38,7 +40,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness_behavior_scenarios import Reply, wait_for  # noqa: E402
-from harness_behavior_cases_a import _carrying  # noqa: E402
+from harness_behavior_cases_a import _carrying, brought  # noqa: E402
 from harness_behavior_cases_e import TERMINAL_STATES, registry_rows, _base  # noqa: E402
 import harness_behavior_cases_unit_route as unit  # noqa: E402
 
@@ -150,7 +152,7 @@ class SoloReviewScenario(unit.UnitRouteScenario):
                             return Reply(shell=shell_edit("changed after the review passed"))
                         steps.append("final")
                         return Reply(handoff(text, "PASS")[1])
-                    if "fix" not in steps:
+                    if steps.count("fix") < len(cell.reviews) - 1:
                         steps.append("fix")
                         return Reply(shell=shell_edit("solo fix"))
                     steps.append("fail")
@@ -178,7 +180,8 @@ class SoloReviewScenario(unit.UnitRouteScenario):
             if "Do not correct further" in last:
                 steps.append("fail")
                 return Reply(f"artifact: {target}\nverdict: FAIL\nblocker: {FAIL_FINDING} the closure check still blocks")
-            if ("Fix every blocking finding" in last or "Test FAIL" in last) and "fix" not in steps:
+            if "Fix every blocking finding" in last or ("Test FAIL" in last and "fix" not in steps):
+                # a stalled review asks for it once more, before its one last check
                 steps.append("fix")
                 return Reply(shell=shell_edit("solo fix"))
             if TEST_COMMAND.search(last) and "Next ready:" in last and steps[-1] == "wait":
@@ -298,13 +301,13 @@ class SoloReviewScenario(unit.UnitRouteScenario):
         reviews = [r for r in rows if r.get("worker_type") == "review" or r.get("route_node") == "test"]
         requests = unit.resting_session_requests(run)
         route_id = route.get("route_id") or "rt-unknown"
-        carriers = [r for r in requests[before:] if route_id in r["last_text"] and "HEARTING_RECEIPT_V1" in r["last_text"]
+        carriers = [r for r in requests[before:] if route_id in brought(r) and "HEARTING_RECEIPT_V1" in brought(r)
                     and "Dispatch metadata:" not in r["text"]]
         # A supervision "Needs attention" notice is not a completion notice: with two review legs finishing a
         # moment apart, the shared stall observer can see the first leg's process gone before its row closes.
         # It is counted on its own (`attention_notices`) and never as the route's completion notice. A route with
         # one review leg has no such moment, so its notices stay exactly as they were: the one completion notice.
-        attention = [r for r in carriers if "Needs attention:" in r["last_text"]] if len(self.legs) > 1 else []
+        attention = [r for r in carriers if "Needs attention:" in brought(r)] if len(self.legs) > 1 else []
         carriers = [r for r in carriers if r not in attention]
         ev["route"] = {"effective_intensity": route.get("effective_intensity"),
                        "shape": (route.get("selection") or {}).get("shape"),
@@ -320,9 +323,9 @@ class SoloReviewScenario(unit.UnitRouteScenario):
         ev["route_closed"] = bool(outcome and outcome.exists())
         ev["outcome"] = json.loads(outcome.read_text(encoding="utf-8")) if ev["route_closed"] else None
         ev["completion_notices"] = len(carriers)
-        ev["attention_notices"] = [r["last_text"][r["last_text"].find("Needs attention:"):][:160] for r in attention]
-        ev["notice_tail"] = carriers[0]["last_text"][-900:] if carriers else ""
-        ev["notice_full"] = carriers[0]["last_text"][:3500] if carriers else ""
+        ev["attention_notices"] = [brought(r)[brought(r).find("Needs attention:"):][:160] for r in attention]
+        ev["notice_tail"] = brought(carriers[0])[-900:] if carriers else ""
+        ev["notice_full"] = brought(carriers[0])[:3500] if carriers else ""
         ev["after_requests"] = [r["last_text"][:260].replace("\n", " | ") for r in requests[before:]]
         ev["task_paragraph_seen"] = any("This route is one session that makes the work" in r["text"]
                                         for r in self.owner_requests(run))
@@ -331,7 +334,7 @@ class SoloReviewScenario(unit.UnitRouteScenario):
         first = owner_requests[0]["text"] if owner_requests else ""
         mark = first.find("This route is one session that makes the work")
         ev["task_paragraph"] = first[mark:mark + 1500].split("\n\n")[0] if mark >= 0 else ""
-        ev["verdict_texts"] = [r["last_text"][r["last_text"].index("Review FAIL"):][:700] for r in owner_requests
+        ev["verdict_texts"] = [r["last_text"][r["last_text"].index("Review FAIL"):][:1500] for r in owner_requests
                                if "Review FAIL" in r["last_text"]]
         ev["pending_texts"] = [r["last_text"][r["last_text"].index("[workflow-completion-pending]"):][:2600]
                                for r in owner_requests if "[workflow-completion-pending]" in r["last_text"]]
@@ -348,8 +351,8 @@ class SoloReviewScenario(unit.UnitRouteScenario):
                                if r["last_kind"] == "tool" and ("selected_hop" in r["last_text"]
                                                                 or "check=failed" in r["last_text"]
                                                                 or "reason=" in r["last_text"])]
-        ev["resting_fail_notice"] = next((r["last_text"][:1400] for r in requests[before:]
-                                          if "NOTIFICATION" in r["last_text"] or "HEARTING_RECEIPT_V1" in r["last_text"]
+        ev["resting_fail_notice"] = next((brought(r)[:1400] for r in requests[before:]
+                                          if "NOTIFICATION" in r["last_text"] or "HEARTING_RECEIPT_V1" in brought(r)
                                           or "AGENT_HARNESS_COMPLETION_V1" in r["last_text"]), "")
         ev["session_proof"] = self.session_proof(ev)
         ok = self.judge(run, ev, owners, reviews)
@@ -444,16 +447,21 @@ class SoloReviewFixScenario(SoloReviewScenario):
 
 class SoloReviewSpentScenario(SoloReviewScenario):
     name = "solo-review-spent"
-    summary = ("The closure check blocks again: no third round, no owner-closure, the owner ends `verdict: FAIL` "
-               "and the end reads as a failure.")
-    reviews = ("block", "block")
+    summary = ("The closure check blocks again and the review stalls: one last check of the corrected work, which "
+               "blocks too; no round after it, no owner-closure, the owner ends `verdict: FAIL` and the end reads as a "
+               "failure.")
+    reviews = ("block", "block", "block")
 
     def judge(self, run, ev, owners, reviews):
         steps = next(iter(ev["owner_sessions"].values()), [])
-        # the second verdict text told the owner to stop correcting and end failed, and it did
+        # the second verdict text said that the review stalled and the next check is the last one; the third told the
+        # owner to stop correcting and end failed, and it did
+        stalled = any("Review convergence stalled" in text and "Fix every blocking finding" in text
+                      for text in ev["verdict_texts"])
         verdict = any("Do not correct further" in text and "`verdict: FAIL`" in text for text in ev["verdict_texts"])
-        rows = 2 * len([leg for leg in self.legs if leg != "test"])      # the test never runs: a leg still blocks
-        return (len(owners) == 1 and len(reviews) == rows and verdict and steps[-1] == "fail"
+        rows = 3 * len([leg for leg in self.legs if leg != "test"])      # the test never runs: a leg still blocks
+        return (len(owners) == 1 and len(reviews) == rows and stalled and verdict and steps[-1] == "fail"
+                and steps.count("fix") == 2 and steps.count("start") == 3
                 and ev["session_proof"] != "broken" and not self.closed(ev) and bool(ev["resting_fail_notice"])
                 and self.next_ready_carried(ev))
 
@@ -530,11 +538,11 @@ class SoloStrongFixScenario(SoloReviewFixScenario):
 
 class SoloStrongSpentScenario(SoloReviewSpentScenario):
     name = "solo-strong-spent"
-    summary = ("`solo·strong`: the blocked leg blocks its closure check too: no third round, the owner ends "
-               "`verdict: FAIL` and the end reads as a failure.")
+    summary = ("`solo·strong`: the blocked leg blocks its closure check and the one last check too: no round after it, "
+               "the owner ends `verdict: FAIL` and the end reads as a failure.")
     intensity = "strong"
     legs = ("impl-review", "impl-review-alternative", "test")
-    reviews = ({"impl-review-alternative": "block", "*": "ok"}, {"impl-review-alternative": "block", "*": "ok"})
+    reviews = ({"impl-review-alternative": "block", "*": "ok"},) * 3
 
 
 class SoloStrongTestFixScenario(SoloReviewScenario):

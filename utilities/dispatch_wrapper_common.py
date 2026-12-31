@@ -24,12 +24,14 @@ import subprocess
 import sys
 import frame_repository
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 
 from artifact_producer import ProducerError, prepare_review_output_binding
 import dispatch_contract
+import dispatch_registry_cache
 from dispatch_contract import (
     REPLICA_RESERVATION_ROW_KEYS, STANDARD_PLUS_INTENSITIES, SUPERVISOR_LEASE_KIND,
     DispatchContractError, diff_attribution_lines,
@@ -500,6 +502,16 @@ def process_start_ticks(pid: int) -> str:
     return dispatch_contract.process_start_ticks(pid) or ""
 
 
+class Beside:
+    """One check started while another is waited for; `result` gives its value, or raises its error,
+    where the check stood before, so the first refusal of a launch stays the first."""
+
+    def __init__(self, check, *arguments, **options):
+        pool = ThreadPoolExecutor(max_workers=1)
+        self.result = pool.submit(check, *arguments, **options).result
+        pool.shutdown(wait=False)
+
+
 def seed_launch_heartbeat(args: argparse.Namespace, jobs: Path, pid: int, start: str) -> str:
     if not (args.attempt_id and args.route_id and args.route_node):
         return "not-route-bound"
@@ -538,6 +550,9 @@ def initialize_owner_input_when(args: argparse.Namespace, jobs: Path, *, supervi
         sys.stderr.write(f"owner-input-init-skipped attempt_id={args.attempt_id} reason={type(exc).__name__}\n")
 
 
+EARLY_DEATH_LOOK_SECONDS = 0.1   # the launch command returns at the look that sees the answer
+
+
 def watch_early_death(
     proc: subprocess.Popen, log_path: Path, watch_secs: float, *,
     jobs: Path | None = None, attempt_id: str | None = None,
@@ -548,7 +563,7 @@ def watch_early_death(
     matches a DEATH_PATTERN. SD-59 capacity is the one proactive exception: an
     anchored live capacity line interrupts the exact process group for failover.
     A failed exit whose attempt log ends on the native usage-limit result is capacity
-    too, even past the short-line scan. Otherwise returns None. Polls in 0.5s steps.
+    too, even past the short-line scan. Otherwise returns None.
 
     The window ends early once the log shows the model answering: the launch is past
     the deaths it looks for, and a later one is judged by the reap watch and liveness.
@@ -573,7 +588,7 @@ def watch_early_death(
             return live_death
         if route_authority.model_answered(live_log) and proc.poll() is None:
             return None  # an exited child is judged below, answer or not
-        time.sleep(0.5)
+        time.sleep(EARLY_DEATH_LOOK_SECONDS)
     if proc.poll() is None:
         return None  # still alive past the watch window — not an early death
     try:
@@ -924,6 +939,8 @@ def append_job(jobs: Path, args: argparse.Namespace, *, harness: str, runtime_sa
             f",attempt_id={args.attempt_id},launch_authority={args.launch_authority}"
             f",fallback_ordinal={args.fallback_ordinal},launch_fence=registry-v1"
         )
+        if getattr(args, "input_sha256", ""):
+            pipe += f",input_sha256={args.input_sha256}"
     replica_reservation = getattr(args, "replica_batch_reservation", {})
     if replica_reservation:
         pipe += (
@@ -1316,6 +1333,11 @@ def validate_route_record(args: argparse.Namespace, *, marker_gate, runtime_harn
         "--model-profile", args.model_profile or ""]
     if args.attempt_id:
         command += ["--current-attempt", args.attempt_id]
+    if args.action == "start":
+        # The gate below and the prompt need these once the guard answers; read them beside it.
+        dispatch_registry_cache.read_ahead(jobs)
+        from worker_bootstrap import read_memory_ahead
+        read_memory_ahead(args, os.environ)
     result = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if result.returncode:
         if result.stdout: print(result.stdout, end="")

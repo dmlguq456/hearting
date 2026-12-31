@@ -5,12 +5,13 @@
     BC-LAB-REPORT-LEGIBILITY requirement 6 asks to warn about an internal name *before* a reply or
     a choice list is sent.  Whether any native hook can do that is a fact about each harness, so it
     is measured, not assumed.  On the real Claude, Codex and OpenCode TUIs (private tmux, loopback
-    model, throwaway HOME; no account, no operator session) the model asks one native question and
-    the person answers in the TUI.  A probe the scenario installs in the throwaway HOME records:
+    model, throwaway HOME; no account, no operator session) the model asks one native question,
+    Hearting's own hook takes it over (the native form never opens; the question stands in the panel) and
+    the person answers it there.  A probe the scenario installs in the throwaway HOME records:
 
     * when the earliest hook for the question (Claude ``PreToolUse[AskUserQuestion]``, Codex
       ``PreToolUse[request_user_input]``, OpenCode ``tool.execute.before`` for ``question``) ran,
-    * when the form was first seen on the screen (polled every 50 ms),
+    * when the question was first seen on the screen (polled every 50 ms),
     * when the final reply text first appeared, against the harness's end-of-reply carriers
       (Claude/Codex ``Stop``, OpenCode ``experimental.text.complete`` and ``session.idle``),
     * whether the probe's own string (``LABWARN-PROBE``, added as ``additionalContext`` by the
@@ -34,6 +35,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness_behavior_cases_b as qb  # noqa: E402
+from harness_behavior_cases_e import prompt_until  # noqa: E402
 from harness_behavior_scenarios import wait_for  # noqa: E402
 
 PROBE_STRING = "LABWARN-PROBE"
@@ -137,7 +139,8 @@ class LabWarningTimingScenario(qb.QuestionAnswerScenario):
         else:
             plugins = Path(run.home.env["XDG_CONFIG_HOME"]) / "opencode" / "plugins"
             plugins.mkdir(parents=True, exist_ok=True)
-            (plugins / "labwarn-probe.js").write_text(OPENCODE_PROBE.replace("__MARKS__", json.dumps(str(marks))), encoding="utf-8")
+            # First by name: OpenCode asks the plugins one after another, and Hearting's own ends the call.
+            (plugins / "00-labwarn-probe.js").write_text(OPENCODE_PROBE.replace("__MARKS__", json.dumps(str(marks))), encoding="utf-8")
 
     @staticmethod
     def _marks(run) -> list:
@@ -151,12 +154,17 @@ class LabWarningTimingScenario(qb.QuestionAnswerScenario):
             pass
         return rows
 
+    # The first sign of the question the person can see: the panel's section, or (with no session shell) the
+    # hook's own line in the conversation.
+    ON_SCREEN = ("QUESTIONS", "Registered as Hearting question")
+
     @staticmethod
-    def _first_seen(run, needle: str, timeout: float):
-        """The wall-clock second `needle` is first on the screen (polled every 50 ms), or None."""
+    def _first_seen(run, needles, timeout: float):
+        """The wall-clock second one of `needles` is first on the screen (polled every 50 ms), or None."""
         deadline = time.time() + timeout
         while time.time() < deadline:
-            if needle in run.tui.screen():
+            screen = run.tui.screen()
+            if any(needle in screen for needle in needles):
                 return time.time()
             time.sleep(0.05)
         return None
@@ -167,13 +175,17 @@ class LabWarningTimingScenario(qb.QuestionAnswerScenario):
         if not run.wait_requests(1, 60):
             run.note("no first model request")
             return "inconclusive"
-        seen_form = self._first_seen(run, qb.OPTION_A, 40)
+        seen_form = self._first_seen(run, self.ON_SCREEN, 40)
         ev["form_seen_at"] = seen_form
         ev["screen_question"] = run.tui.screen()[-1200:]
         if seen_form is None:
-            run.note("question form never rendered")
+            run.note("the question was never shown")
             return "inconclusive"
-        time.sleep(1)
+        ev["question_id"] = qid = wait_for(lambda: self.registered(run), 30)
+        if not qid or not qb.session_id(run):
+            run.note("the native question was not taken over")
+            return "inconclusive"
+        run.wait_idle(4, 40)
         marks = self._marks(run)
         asks = [m for m in marks if m["event"] == "pre-question" or (m["event"] == "pre-tool" and m.get("tool") == "question")]
         pre = [m["t"] for m in asks]
@@ -181,21 +193,19 @@ class LabWarningTimingScenario(qb.QuestionAnswerScenario):
         before = len(run.main_requests())
         watch = {"text_seen": None, "stop": False}
 
-        def watcher():
+        def watcher():      # the reply to the answer: the fixture numbers each one by its request
             while not watch["stop"] and watch["text_seen"] is None:
-                if "answer noted" in run.tui.screen():
+                screen = run.tui.screen()
+                if any(f"answer noted {n}" in screen for n in range(before, before + 5)):
                     watch["text_seen"] = time.time()
                 time.sleep(0.05)
         thread = threading.Thread(target=watcher, daemon=True)
         thread.start()
-        sent = []
-        for keys in (["Enter"], ["Enter"], ["Enter"], ["Tab", "Enter"]):
-            run.tui.key(*keys)
-            sent.append("+".join(keys))
-            if wait_for(lambda: len(run.main_requests()) > before, 8):
-                break
-        ev["answer_keys"] = sent
+        if not self.give_answer(run, qid):
+            run.note("the answer was refused")
+            return "inconclusive"
         answered_at = time.time()
+        ev["flow"] = prompt_until(run, [self.answer], 2, "SCENARIO-QUESTION anything new?")
         run.wait_idle(5, 60)
         time.sleep(1)
         watch["stop"] = True
@@ -206,7 +216,7 @@ class LabWarningTimingScenario(qb.QuestionAnswerScenario):
         ev["all_marks"] = marks
         end_marks = {m["event"]: m["t"] for m in marks if m["event"] in ("stop", "http-response", "text-complete", "session-idle")}
         requests = run.main_requests()
-        answer_index = next((r["main_index"] for r in requests[before:] if qb.OPTION_A in r.get("last_text", "")), None)
+        answer_index = next((r["main_index"] for r in requests[before:] if self.answer in r["text"]), None)
         probe_index = next((r["main_index"] for r in requests if PROBE_STRING in r["text"]), None)
         ev["answer_request"], ev["probe_first_request"] = answer_index, probe_index
         table = {
@@ -224,7 +234,8 @@ class LabWarningTimingScenario(qb.QuestionAnswerScenario):
         }
         ev["timing"] = table
         run.note(json.dumps(table, ensure_ascii=False))
-        return "pass"
+        # Complete only with both ends measured: the question's hook seen, and the answer in a model request.
+        return "pass" if pre and answer_index is not None else "inconclusive"
 
 
 SCENARIOS = (LabWarningTimingScenario,)

@@ -1696,6 +1696,21 @@ def hold_registry() -> None:
     _HELD = True
 
 
+def read_ahead(jobs) -> None:
+    """Read the registry a holding process is about to need while it waits for something else.
+
+    The generation lands in the cache this process shares; every reader still compares it with
+    the file as it is then, so a read made too early costs only itself."""
+    if not _HELD:
+        return
+
+    def read():
+        with contextlib.suppress(Exception):    # the reader that needs it reports what is wrong
+            registry_view(Path(jobs))
+
+    threading.Thread(target=read, name="registry-read-ahead", daemon=True).start()
+
+
 def _held_view(path: Path) -> "RegistryView | None":
     """The held generation while the file is unchanged, without reading it; never scoped."""
     os.close(os.open(path, os.O_RDONLY))    # a network file system refreshes what stat reports on open
@@ -1708,6 +1723,20 @@ def _held_generation(path: Path) -> list:
     if current is not None and current._prefix_reuse_eligible and not current.has_invalid_utf8:
         return [current, None]
     return _observe_generation(path)
+
+
+def _plain_lines(path: Path, errors: str) -> list[str]:
+    """``path.read_text(encoding="utf-8", errors=errors).splitlines()``, decoded row by row.
+
+    Only LF separates rows in a registry its writers kept; a file with any other separator
+    is read the plain way."""
+    data = path.read_bytes()
+    if any(separator in data for separator in _NON_CANONICAL_LINE_SEPARATORS):
+        return path.read_text(encoding="utf-8", errors=errors).splitlines()
+    lines = [row.decode("utf-8", errors) for row in data.split(b"\n")]
+    if not lines[-1]:
+        lines.pop()
+    return lines
 
 
 def registry_file_lines(jobs, *, errors: str = "replace") -> list[str]:
@@ -1732,7 +1761,7 @@ def registry_file_lines(jobs, *, errors: str = "replace") -> list[str]:
             raise
         except OSError:
             pass    # no stable generation to hold: the plain read below answers
-    return path.read_text(encoding="utf-8", errors=errors).splitlines()
+    return _plain_lines(path, errors)
 
 
 def hold_registry_write(jobs, parent_key, child_key, data: bytes, fd: int, *, appended: bool) -> None:

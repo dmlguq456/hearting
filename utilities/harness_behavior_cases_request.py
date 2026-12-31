@@ -541,6 +541,10 @@ class RequestFlowScenario(_RequestScenario):
         ev["partial_wake"] = bool(partial_wake)
         ev["state_after_partial"] = self.records(run).get(request_id, {}).get("state")
         final_state = self.wait_state(run, request_id, "final", 150)
+        # The final report wakes A as the partial one did: read when it came, not after a fixed pause (OpenCode's
+        # plugin looks for a resting session's messages every 5 s). The pause after it is for a second wake.
+        wait_for(lambda: any(f"[요청 답 {request_id}" in turn(r) and "최종" in turn(r)
+                             for r in self.a_requests(run)), 120 if final_state else 0)
         time.sleep(4)
         record = self.records(run).get(request_id, {})
         wakes = [r for r in self.a_requests(run) if f"[요청 답 {request_id}" in turn(r)

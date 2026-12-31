@@ -12,6 +12,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import time
@@ -141,8 +142,322 @@ class Case(unittest.TestCase):
         if reason:
             self.assertIn(reason, out)
 
+    def dirty_tree(self, name="draft", days=15):
+        path = self.tree(name, results=False, days=days)
+        git = lambda *args: run(["git", "-C", str(path), *args])
+        for filename in ("staged", "unstaged", "deleted", "bin", "script"):
+            (path / filename).write_bytes(b"original\n")
+        git("add", ".")
+        git("commit", "-qm", "files to edit")
+        (path / "staged").write_text("index edit\n")
+        git("add", "staged")
+        (path / "staged").write_text("working edit after staging\n")
+        (path / "unstaged").write_text("working edit\n")
+        (path / "deleted").unlink()
+        (path / "bin").write_bytes(b"\x00\xff\xfe\n" * 80)
+        git("add", "bin")
+        (path / "script").chmod(0o755)
+        (path / "drafts").mkdir()
+        (path / "drafts" / "new note").write_bytes(b"new\x00file\n")
+        (path / "log").mkdir()
+        (path / "log" / "result").write_bytes(b"ignored result")
+        then = time.time() - days * 86400
+        for item in path.rglob("*"):
+            os.utime(item, (then, then), follow_symlinks=False)
+        self.age(path, days)
+        return path
+
+    def draft_state(self, path):
+        git = lambda *args: run(["git", "-C", str(path), *args])
+        status = git("status", "--porcelain=v1", "--untracked-files=all").stdout
+        index = git("ls-files", "--stage").stdout
+        contents = {  # without the ignored result: that one stays in the raw data folder
+            str(item.relative_to(path)): (item.stat().st_mode & 0o111, item.read_bytes())
+            for item in path.rglob("*") if item.is_file() and item.name != ".git" and path / "log" not in item.parents
+        }
+        return status, index, contents
+
+    def make_old(self, path, *items):
+        then = time.time() - 15 * 86400
+        for item in items:
+            os.utime(path / item, (then, then), follow_symlinks=False)
+        self.age(path, 15)
+
+    def restored(self, path):
+        """What the recorded commands bring back."""
+        record = json.loads((self.place(path.name) / RESULTS.RECORD).read_text())
+        for command in (record["recreate"], record["restore"]):
+            run(["sh", "-c", command])
+        return self.draft_state(path)
+
 
 class Goes(Case):
+    def test_stale_dirty_worktree_is_previewed_removed_and_restored_exactly(self):
+        path = self.dirty_tree()
+        before = self.draft_state(path)
+        self.age(path, 15)  # the fixture's status command can refresh the index
+        line = next(row for row in self.preview() if row[1] == str(path))
+        self.assertEqual(line[0], "remove", line)
+        self.assertIn("save uncommitted changes", "\t".join(line))
+        out = self.sweep()
+        self.assertFalse(path.exists(), out)
+        record = json.loads((self.place(path.name) / RESULTS.RECORD).read_text())
+        from work_start import work_folder_gone
+        hint = work_folder_gone(path, self.jobs)
+        self.assertIn(record["restore"], hint)
+        self.assertEqual(self.restored(path), before)
+        self.assertEqual(Path(RESULTS.moved_path(str(path / "log" / "result"))).read_bytes(), b"ignored result")
+
+    def test_names_git_tracks_do_not_hold_a_folder_and_a_new_secret_file_does(self):
+        repo = self.fx.repo
+        (repo / ".env.example").write_text("KEY=\n")
+        run(["git", "-C", str(repo), "add", ".env.example"])
+        run(["git", "-C", str(repo), "commit", "-qm", "example settings"])
+        run(["git", "-C", str(repo), "push", "-q", "origin", "main"])
+        same, edited, new = (self.dirty_tree(name) for name in ("same-env", "edited-env", "new-env"))
+        (edited / ".env.example").write_text("KEY=\nOTHER=\n")
+        self.make_old(edited, ".env.example")
+        (new / ".env.local").write_text("fixture only\n")
+        self.make_old(new, ".env.local")
+        before = {path: self.draft_state(path) for path in (same, edited)}
+        for path in before:
+            self.age(path, 15)
+        out = self.sweep()
+        self.assertEqual([path.exists() for path in (same, edited, new)], [False, False, True], out)
+        self.assertIn("stays=secret-looking-file: .env.local", out)
+        for path, state in before.items():
+            self.assertEqual(self.restored(path), state)
+        self.assertEqual((edited / ".env.example").read_text(), "KEY=\nOTHER=\n")
+
+    def test_a_link_with_a_secret_looking_name_is_saved_as_a_link(self):
+        linked, plain = self.dirty_tree("linked"), self.dirty_tree("plain")
+        links = {".dispatch/home/auth.json": "/nowhere/auth.json", "skills/design-tokens": "../drafts"}
+        for name, target in links.items():
+            (linked / name).parent.mkdir(parents=True)
+            (linked / name).symlink_to(target)
+        self.make_old(linked, *links)
+        (plain / "skills").mkdir()
+        (plain / "skills" / "design-tokens").write_text("fixture only\n")
+        self.make_old(plain, "skills/design-tokens")
+        before = self.draft_state(linked)
+        self.age(linked, 15)
+        out = self.sweep()
+        self.assertEqual((linked.exists(), plain.exists()), (False, True), out)
+        self.assertIn("stays=secret-looking-file: skills/design-tokens", out)
+        self.assertEqual(self.restored(linked), before)
+        self.assertEqual({name: os.readlink(linked / name) for name in links}, links)
+
+    def test_a_git_file_holds_a_folder_only_outside_the_build_output_that_goes_with_it(self):
+        clean, dirty, kept = (self.tree(name, results=False, days=15) for name in ("clean", "dirty", "kept"))
+        for path, folder in ((clean, ".next/standalone"), (dirty, ".next/standalone"), (kept, "out/standalone")):
+            (path / "package.json").write_text("{}\n")
+            run(["git", "-C", str(path), "add", "package.json"])
+            run(["git", "-C", str(path), "commit", "-qm", "track the package manifest"])
+            (path / folder).mkdir(parents=True)
+            (path / folder / ".git").write_text("gitdir: /nowhere\n")
+            (path / folder / "server.js").write_text("built\n")
+            self.make_old(path, f"{folder}/.git", f"{folder}/server.js")
+        (dirty / "note").write_text("new\n")
+        self.make_old(dirty, "note")
+        out = self.sweep()
+        self.assertEqual([path.exists() for path in (clean, dirty, kept)], [False, False, True], out)
+        self.assertIn("stays=nested-repository: out/standalone/.git", out)
+
+    def test_an_executable_bit_git_does_not_look_at_does_not_hold_a_folder(self):
+        run(["git", "-C", str(self.fx.repo), "config", "core.fileMode", "false"])
+        path = self.dirty_tree()  # its tracked "script" differs in that bit only
+        (path / "drafts" / "tool").write_text("new\n")
+        (path / "drafts" / "tool").chmod(0o755)
+        self.make_old(path, "drafts/tool")
+        status, index, contents = self.draft_state(path)
+        self.assertNotIn("script", status)
+        self.age(path, 15)
+        out = self.sweep()
+        self.assertFalse(path.exists(), out)
+        contents["script"] = (0, contents["script"][1])
+        self.assertEqual(self.restored(path), (status, index, contents))
+        self.assertTrue((path / "drafts" / "tool").stat().st_mode & 0o100)
+
+    def test_a_sparse_checkout_goes_and_its_changes_come_back(self):
+        path = self.dirty_tree()
+        git = lambda *args: run(["git", "-C", str(path), *args])
+        (path / "far").mkdir()
+        (path / "far" / "note").write_text("committed\n")
+        git("add", "far")
+        git("commit", "-qm", "a folder left out", "--", "far")
+        git("sparse-checkout", "set", "--no-cone", "/*", "!/far/")
+        self.assertFalse((path / "far").exists())
+        before = self.draft_state(path)
+        self.age(path, 15)
+        out = self.sweep()
+        self.assertFalse(path.exists(), out)
+        status, index, contents = self.restored(path)
+        self.assertEqual(contents.pop("far/note")[1], b"committed\n")  # the folder is made again whole
+        self.assertEqual((status, index, contents), before)
+
+    def test_a_secret_looking_file_that_was_only_staged_holds_a_folder(self):
+        staged, linked, committed = (self.dirty_tree(name) for name in ("staged-env", "linked-env", "committed-env"))
+        git = lambda path, *args: run(["git", "-C", str(path), *args])
+        (staged / ".env.local").write_text("fixture only\n")
+        (linked / ".env.local").symlink_to("/nowhere/.env.local")
+        (committed / ".env.local").write_text("fixture only\n")
+        for path in (staged, linked, committed):
+            git(path, "add", ".env.local")
+        git(committed, "commit", "-qm", "settings", "--", ".env.local")
+        (committed / ".env.local").write_text("edited fixture\n")
+        for path in (staged, linked, committed):
+            self.make_old(path, ".env.local")
+        before = {path: self.draft_state(path) for path in (linked, committed)}
+        for path in before:
+            self.age(path, 15)
+        out = self.sweep()
+        self.assertEqual([path.exists() for path in (staged, linked, committed)], [True, False, False], out)
+        self.assertIn("stays=secret-looking-file: .env.local", out)
+        for path, state in before.items():
+            self.assertEqual(self.restored(path), state)
+        self.assertEqual(os.readlink(linked / ".env.local"), "/nowhere/.env.local")
+
+    def test_ignored_results_are_not_copied_into_the_checkout_that_verifies(self):
+        path = self.dirty_tree()
+        (path / "log" / "large").write_bytes(b"\0" * (8 << 20))
+        self.make_old(path, "log/large")
+        restore, real_run, checkouts, seen = RESULTS._restore_command, CLEANUP.run, [], []
+
+        def restoring(place, destination, head):
+            if destination != path:
+                checkouts.append(destination)
+            return restore(place, destination, head)
+
+        def command(argv, **kwargs):
+            done = real_run(argv, **kwargs)
+            if argv[0] == "sh":
+                seen.extend(str(item.relative_to(checkouts[-1])) for item in checkouts[-1].rglob("*"))
+            return done
+
+        with mock.patch.object(RESULTS, "_restore_command", side_effect=restoring), \
+                mock.patch.object(CLEANUP, "run", side_effect=command):
+            out = self.sweep()
+        self.assertFalse(path.exists(), out)
+        self.assertIn("drafts/new note", seen)
+        self.assertEqual([name for name in seen if name.startswith("log")], [])
+        there = RESULTS.moved_path(str(path / "log" / "large"))
+        self.assertEqual(there, str(self.place(path.name) / "log" / "large"))
+        self.assertEqual(os.path.getsize(there), 8 << 20)
+
+    def test_the_hint_follows_the_later_removal(self):
+        from work_start import work_folder_gone
+        path = self.dirty_tree()
+        self.sweep()
+        self.assertIn("Restore its uncommitted changes", work_folder_gone(path, self.jobs))
+        self.restored(path)
+        run(["git", "-C", str(path), "add", "-A"])
+        run(["git", "-C", str(path), "commit", "-qm", "finish the draft"])
+        self.age(path, 15)
+        out = self.sweep()
+        self.assertFalse(path.exists(), out)
+        said = work_folder_gone(path, self.jobs)
+        self.assertIn(f"`git -C {self.fx.repo} worktree add {path} {path.name}`", said)
+        self.assertNotIn("Restore its uncommitted changes", said)
+
+    def test_more_changed_names_than_one_command_line_holds_are_saved(self):
+        path = self.tree("long-names", results=False, days=15)
+        folder = path.joinpath(*(letter * 240 for letter in "abcdefghijkl"))
+        folder.mkdir(parents=True)
+        names = [folder / str(index) for index in range(os.sysconf("SC_ARG_MAX") // 2880 + 1)]
+        for name in names:
+            name.write_text("original\n")
+        run(["git", "-C", str(path), "add", "."])
+        run(["git", "-C", str(path), "commit", "-qm", "long names"])
+        for name in names:
+            name.write_text("edited\n")
+        self.make_old(path, *names)
+        out = self.sweep()
+        self.assertFalse(path.exists(), out)
+        self.restored(path)
+        self.assertEqual({name.read_text() for name in names}, {"edited\n"})
+
+    def test_recent_conflicting_secret_and_submodule_worktrees_stay(self):
+        recent = self.dirty_tree("recent-draft", days=13)
+        recent_file = self.dirty_tree("recent-file")
+        then = time.time() - 13 * 86400
+        os.utime(recent_file / "drafts" / "new note", (then, then))
+        conflict = self.dirty_tree("conflict")
+        (self.git_dir(conflict) / "MERGE_HEAD").write_text(
+            run(["git", "-C", str(conflict), "rev-parse", "HEAD"]).stdout)
+        secret = self.dirty_tree("secret")
+        (secret / "drafts" / "api-key.txt").write_text("fixture")
+        submodule = self.dirty_tree("submodule")
+        head = run(["git", "-C", str(submodule), "rev-parse", "HEAD"]).stdout.strip()
+        run(["git", "-C", str(submodule), "update-index", "--add", "--cacheinfo",
+             f"160000,{head},module"])
+        self.age(submodule, 15)
+        old_submodule = self.dirty_tree("old-submodule")
+        (self.git_dir(old_submodule) / "modules" / "module").mkdir(parents=True)
+        out = self.sweep()
+        for path in (recent, recent_file, conflict, secret, submodule, old_submodule):
+            self.assertTrue(path.exists(), out)
+            self.assertFalse(self.place(path.name).exists())
+
+    def test_untracked_only_file_and_exact_base_survive_a_branch_move(self):
+        path = self.tree("new-file-only", results=False, days=15)
+        (path / "new note").write_bytes(b"new file\n")
+        then = time.time() - 15 * 86400
+        os.utime(path / "new note", (then, then))
+        self.age(path, 15)
+        before = self.draft_state(path)
+        self.age(path, 15)
+        out = self.sweep()
+        self.assertFalse(path.exists(), out)
+        record = json.loads((self.place(path.name) / RESULTS.RECORD).read_text())
+        run(["git", "-C", str(self.fx.repo), "branch", "-f", path.name, "main"])
+        for command in (record["recreate"], record["restore"]):
+            run(["sh", "-c", command])
+        self.assertEqual(self.draft_state(path), before)
+
+    def test_a_mismatched_replay_keeps_the_original(self):
+        path = self.dirty_tree()
+        before = self.draft_state(path)
+        self.age(path, 15)
+        restore = RESULTS._restore_command
+
+        def mismatch(place, destination, head):
+            command = restore(place, destination, head)
+            if destination != path:
+                command += f" && printf mismatch > {shlex.quote(str(destination / 'bin'))}"
+            return command
+
+        with mock.patch.object(RESULTS, "_restore_command", side_effect=mismatch):
+            out = self.sweep()
+        self.assertIn("uncommitted-restore-does-not-match", out)
+        self.assertEqual(self.draft_state(path), before)
+        self.assertFalse(self.place(path.name).exists())
+
+    def test_dirty_original_survives_interruption_before_removal(self):
+        for stage in ("save", "copy", "remove"):
+            with self.subTest(stage=stage):
+                path = self.dirty_tree(stage)
+                before = self.draft_state(path)
+                self.age(path, 15)
+                real_copy, real_run = RESULTS._copy, CLEANUP.run
+
+                def copy(plan):
+                    real_copy(plan)
+                    if stage == "copy":
+                        raise KeyboardInterrupt
+
+                def command(argv, **kwargs):
+                    if stage == "save" and "--binary" in argv and "diff" in argv:
+                        raise KeyboardInterrupt
+                    if stage == "remove" and "worktree" in argv and "remove" in argv:
+                        raise KeyboardInterrupt
+                    return real_run(argv, **kwargs)
+
+                with mock.patch.object(RESULTS, "_copy", side_effect=copy), \
+                        mock.patch.object(CLEANUP, "run", side_effect=command):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.sweep()
+                self.assertEqual(self.draft_state(path), before)
+
     def test_an_unmerged_worktree_with_weights_goes_and_loses_nothing(self):
         path = self.tree("exp")
         (path / "model" / "log" / "latest").symlink_to("run1")
@@ -514,7 +829,7 @@ class Stays(Case):
     def test_env_names_keep_the_worktree(self):
         trees = {}
         for name, rel in (("plain-env", "env"), ("dotted-env", "log/env.production"),
-                          ("env-in-cache", "demo.egg-info/env")):
+                          ("env-in-build-output", "demo.egg-info/env")):
             path = self.tree(name, results=False)
             secret = path / rel
             secret.parent.mkdir(parents=True, exist_ok=True)
@@ -526,6 +841,8 @@ class Stays(Case):
         rows = self.preview()
         out = self.sweep()
 
+        self.assertFalse(path.exists(), out)  # nothing of the last one would move
+        del trees[path]
         for path, rel in trees.items():
             self.assertIn(["keep", str(path), f"ignored-files (secret-looking-file: {rel})"], rows)
             self.assertTrue((path / rel).is_file(), out)
@@ -1198,6 +1515,28 @@ class BesideAssets(Case):
         self.place("exp").parent.rename(self.old_place)
         self.assertEqual(RESULTS.moved_path(weight), str(self.old_place / "exp/top.pth"))
 
+    def test_uncommitted_changes_go_below_assets_and_are_found_in_the_old_place_too(self):
+        from work_start import work_folder_gone
+        path = self.dirty_tree()
+        before = self.draft_state(path)
+        self.age(path, 15)
+        out = self.sweep()
+        self.assertFalse(path.exists(), out)
+        self.assertTrue((self.place(path.name) / RESULTS.DRAFT).is_file())
+        self.assertFalse(self.old_place.exists())
+        record = json.loads((self.place(path.name) / RESULTS.RECORD).read_text())
+        self.assertIn(str(self.place(path.name) / RESULTS.DRAFT), record["restore"])
+        self.assertIn(record["restore"], work_folder_gone(path, self.jobs))
+        self.assertEqual(self.restored(path), before)
+        run(["git", "-C", str(self.fx.repo), "worktree", "remove", "--force", str(path)])
+        self.old_place.parent.mkdir(exist_ok=True)
+        self.place(path.name).parent.rename(self.old_place)
+        found = RESULTS.removal(path, self.fx.audit)
+        self.assertEqual(found["results"], str(self.old_place / path.name))
+        for command in (found["recreate"], found["restore"]):
+            run(["sh", "-c", command])
+        self.assertEqual(self.draft_state(path), before)
+
     def test_a_pass_cut_off_before_the_first_folder_is_made_is_taken_over(self):
         path = self.tree("exp")
         before = self.hashes(path)
@@ -1241,7 +1580,8 @@ class Preview(Case):
                           "secret": "keep", "dirty": "keep", "recent": "keep"})
         self.assertEqual(said["exp"][2], "merged")
         self.assertRegex(said["merged"][3], rf"^3 files, 70\.\d KB -> {self.place('merged')}$")
-        self.assertEqual((said["dirty"][2], said["recent"][2]), ("dirty", "recently-changed"))
+        self.assertEqual(said["dirty"][2], "dirty (uncommitted-changes-written-lately)")
+        self.assertEqual(said["recent"][2], "recently-changed")
         self.assertEqual(said["secret"][2], "ignored-files (secret-looking-file: model/log/.env)")
 
         self.sweep()
