@@ -668,7 +668,7 @@ def release_behind(binding: dict) -> bool | None:
 
 
 UPGRADE_REASONS = frozenset({
-    "checking", "channel-unavailable", "composer-unconfirmed", "delivery-in-flight",
+    "checking", "channel-unavailable", "composer-unconfirmed", "delivery-in-flight", "draft-standing",
     "handover", "host-busy", "host-transition", "input-unsettled", "native-busy",
     "paste-mode", "popup-open", "previous-refusal", "state-unconfirmed",
 })

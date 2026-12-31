@@ -3818,7 +3818,7 @@ function successionRefusal(skipEmpty=false) {
   if(displayVTs.size!==0||rebuilding||checkingNativeSelection||modelReading)return 'host-busy';
   if(mouseInput.pending())return 'input-unsettled';
   if(!terminal.modes.bracketedPasteMode)return 'paste-mode';
-  if(!skipEmpty&&!empty)return 'composer-unconfirmed';
+  if(!skipEmpty&&!empty)return lastHold==='draft'?'draft-standing':'composer-unconfirmed';
   // A seat with no session (OpenCode's home route) hands over only once one is selected: a courier's
   // reading of its composer is for its first input, not for this.
   if(!skipEmpty&&!sid)return 'state-unconfirmed';

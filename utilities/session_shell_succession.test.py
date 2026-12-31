@@ -91,6 +91,7 @@ while True:
     if not data or data==b'\x03':break
     with open(os.environ['SUCC_READ'],'ab') as f:f.write(data)
     pending+=data.decode()
+    if os.environ.get('SUCC_ECHO') and '\r' not in pending:print(data.decode(),end='',flush=True)
     while '\r' in pending:
         line,pending=pending.split('\r',1)
         line=line.replace('\x1b[200~','').replace('\x1b[201~','')
@@ -853,6 +854,19 @@ class SessionShellSuccessionTest(unittest.TestCase):
                 break
             window.pump(.1)
         self.assertTrue(any('New release waiting: input?' in line for line in lines), lines)
+
+    def test_text_left_in_the_box_is_named_as_what_holds_the_new_release(self):
+        # A letter left in the box held one window on its old release for a day, under "input?" alone.
+        window = self.window(extra={'SUCC_CARET': '1', 'SUCC_ECHO': '1'})
+        first = window.wait_binding(); self.settle(window)
+        window.type('w'); self.until_read(window, b'w'); window.pump(2.3)
+        self.assertEqual(window.status().get('hold'), 'draft')
+        window.point('rel-b')
+        end, lines = time.monotonic() + 20, []
+        while not any('New release waiting: unsent text' in line for line in lines) and time.monotonic() < end:
+            window.pump(.1); lines = window.screen()['lines']
+        self.assertTrue(any('New release waiting: unsent text' in line for line in lines), lines)
+        self.assertEqual(window.binding()['host_pid'], first['host_pid'])
 
     def test_a_pending_question_does_not_hold_the_hand_over_and_is_still_answerable_after_it(self):
         # A question left open for days must not keep the window on an old release. The new host draws
