@@ -77,7 +77,7 @@ from typing import Callable, NamedTuple
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "utilities"))
 from dispatch_attempt_policy import (
-    decide_attempt, required_action, deferred_completion, success_note,
+    decide_attempt, required_action, deferred_completion, success_note, verdict_pass,
     DEFERRED_COMPLETION_NOTE, DEFERRED_COMPLETION_SOURCE, terminal_conflict_pending,
 )
 from dispatch_receipt_identity import (
@@ -2975,6 +2975,17 @@ def partition_runtime_wait_children(
         candidates - refusal_settled - unstarted - never_launched_terminal
     )
     return RuntimeWaitPartition(joinable, unstarted, refusal_settled)
+
+
+def unpassed_slices_notice(rows) -> str:
+    """Name the joined slices of one split stage that did not pass, for the owner's next turn."""
+    chain_id = next((row.metadata["session_chain_id"] for row in rows if row.metadata.get("session_chain_id")), "")
+    failed = [
+        f"{row.attempt_id}={row.metadata.get('note') or 'unknown'}" for row in rows
+        if chain_id and row.metadata.get("session_chain_id") == chain_id
+        and not (success_note(row.metadata) and verdict_pass(row.metadata))
+    ][:16]
+    return f"Slices of {chain_id} that did not pass: {','.join(failed)}." if failed else ""
 
 
 def cancel_unstarted_chain_successors(

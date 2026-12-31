@@ -52,6 +52,7 @@ from dispatch_completion_join import (
     log_delivery_refusal,
     prepare_supervisor_outbox,
     partition_runtime_wait_children,
+    unpassed_slices_notice,
     refresh_supervisor_outbox_actions,
     reconcile_finished_children,
     read_supervisor_phase_state,
@@ -1843,6 +1844,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 joined = {row.attempt_id: row for row in joined_rows}
                 delivered.update(partition.refusal_settled)
+                slices_notice = unpassed_slices_notice(joined_rows)
                 if runtime_reconcile(args, joined, set(new_attempts)):
                     stop = DECISIONS.quiet_stop(args, state_path, control)
                     receipt = wait_for_batch(join=lambda selected: run_join(args, selected),
@@ -1919,7 +1921,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 delivered = set(prepared.delivered_attempt_ids)
                 active_outbox = prepared.outbox
-                pending_notice = notice
+                pending_notice = _apply_notice(slices_notice, notice) if slices_notice else notice
                 next_prompt = completion_prompt(
                     active_outbox.receipt or {}, active_outbox, jobs=args.jobs,
                     notice=pending_notice,

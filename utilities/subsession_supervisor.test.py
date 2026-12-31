@@ -93,6 +93,32 @@ class SupervisorEdgeAcceptanceTest(unittest.TestCase):
                     finally:
                         harness.doCleanups()
 
+    def test_owner_is_told_which_parallel_slice_did_not_pass(self):
+        for runtime, module in (("claude", CLAUDE_HARNESS), ("codex", CODEX_HARNESS)):
+            for passes in (False, True):
+                with self.subTest(runtime=runtime, passes=passes):
+                    harness = self._harness(runtime)
+                    try:
+                        child = module.child_row().rstrip("\n") + (
+                            ",session_chain_id=ssc-fixture,subsession_mode=parallel,"
+                            "subsession_index=1,subsession_count=2\n")
+                        harness.jobs.write_text(module.owner_row(harness.lease) + child, encoding="utf-8")
+                        if not passes:
+                            script = harness.join.read_text(encoding="utf-8")
+                            settled = "failure_class=pass,note=completed-supervisor"
+                            self.assertIn(settled, script)
+                            harness.join.write_text(script.replace(
+                                settled, "failure_class=fail,note=dead-worker-fail"), encoding="utf-8")
+                        result = harness.run_supervisor()
+                        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                        turns = [row for row in map(json.loads, harness.trace.read_text().splitlines())
+                                 if row["event"] == "turn-start"]
+                        self.assertEqual(len(turns), 2, turns)
+                        line = "Slices of ssc-fixture that did not pass: att-child=dead-worker-fail."
+                        self.assertEqual(turns[1]["prompt"].count(line), 0 if passes else 1)
+                    finally:
+                        harness.doCleanups()
+
     def test_repeated_deadlines_preserve_both_supervisors(self):
         verdicts = {}
         for runtime in ("claude", "codex"):
