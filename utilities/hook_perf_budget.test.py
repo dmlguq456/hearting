@@ -128,7 +128,6 @@ USER_PATH_CASES = (
     # Claude: PreToolUse/PostToolUse Bash.
     ("route-gate", HOOKS / "route-presence-gate.py", "PreToolUse", ()),
     ("rewake-bash", HOOKS / "dispatch-owner-rewake.py", "PostToolUse", ()),
-    ("steward-rewake", HOOKS / "peer-steward-rewake.py", "PostToolUse", ()),
     ("start-receipt", HOOKS / "start-receipt-context.py", "PostToolUse", ()),
     ("git-index-lock", HOOKS / "git-index-lock-context.py", "PostToolUse",
      ("--harness", "claude")),
@@ -158,13 +157,12 @@ GROWTH_RULES = ("growth", "stats")
 LISTED_GROWTH_RATIO = 2.2
 # Hook time budgets the audit shim lifts (multiplied by 10**6 when the hook's
 # main() starts), so a scan is never cut short by machine speed: the peer
-# context budget (Claude prompt/post-tool, Codex post-tool), its watch-sweep
-# share and exit guard, the post-tool record share (`_RECORD_SHARE_S`: 1.5 s after the
+# context budget (Claude prompt/post-tool, Codex post-tool), its exit guard, the post-tool record share (`_RECORD_SHARE_S`: 1.5 s after the
 # hook starts, which cut the scan short on a loaded machine and shrank scale 1's
 # counts against scale 2's), and the Stop header's idle-receive retry window. The
-# peer module's own scans (`_pending_rows`, `undelivered_watch_rows`) also run
+# peer module's own scan (`_pending_rows`) also runs
 # without a deadline, which covers the Codex prompt's literal 2.5 s.
-LIFTED_BUDGETS = ("_HOOK_BUDGET_S", "_SWEEP_SHARE_S", "_EXIT_AFTER_FLUSH_S", "_PEER_BUDGET_S",
+LIFTED_BUDGETS = ("_HOOK_BUDGET_S", "_EXIT_AFTER_FLUSH_S", "_PEER_BUDGET_S",
                   "_RECORD_SHARE_S", "RETRY_BUDGET_NS")
 
 # Measured against main (7f22a46ac, after #1186) on 2026-11-04.
@@ -198,7 +196,7 @@ REQUIRED_MODULE_LIFTS = {
     "peer-post-tool": ("peer-message.py:_pending_rows",),
     "codex-post-tool": ("peer-message.py:_pending_rows",),
     "codex-prompt": ("peer-message.py:_pending_rows",),
-    "peer-prompt": ("peer-message.py:_pending_rows", "peer-steward.py:undelivered_watch_rows"),
+    "peer-prompt": ("peer-message.py:_pending_rows",),
     # The Stop header's idle callback reads only tidy reservations now: peer rows are
     # delivered by the shell host, the native queue or the next callback, never here.
     "stop": (),
@@ -633,8 +631,7 @@ if os.environ.get("HOOK_PERF_ALLOW_REPORT") == "1":
 #   starts (the hook reads them there). The trace function that does this is
 #   installed only when the script names one, and removes itself at once.
 # Every lift is recorded, so the test can tell a renamed budget from a lifted one.
-_UNBOUNDED = {"peer-message.py": ("_pending_rows",),
-              "peer-steward.py": ("undelivered_watch_rows",)}
+_UNBOUNDED = {"peer-message.py": ("_pending_rows",)}
 _BUDGETS = [name for name in os.environ.get("HOOK_PERF_LIFT_BUDGETS", "").split(",") if name]
 if _LOG and _BUDGETS:
     import importlib._bootstrap_external as _external

@@ -644,7 +644,7 @@ def _name_started(steward):
 
 
 def _stewards_first(windows):
-    """In the order they are closed: the end of a window wakes the one that watches it, unless that is closed by then."""
+    """In the order they are closed: the end of a window is told to its steward, unless that is closed by then."""
     waiting = list(windows)
     while waiting:
         window = next((one for one in waiting if not any(one.who in other.under for other in waiting)), waiting[0])

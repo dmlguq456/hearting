@@ -243,8 +243,8 @@ class RefTrailerCleanupTest(unittest.TestCase):
         self.assertIsNone(peer_messages._clean_from_name(None))
 
 
-class FourPathsShareOneRootTest(_PeerLedgerDirMixin, unittest.TestCase):
-    def test_ledger_transfer_steward_and_watch_paths_share_the_canonical_root(self):
+class ThreePathsShareOneRootTest(_PeerLedgerDirMixin, unittest.TestCase):
+    def test_ledger_transfer_and_steward_paths_share_the_canonical_root(self):
         canonical = str(self.peer_message.peer_state_root())
         self.assertTrue(str(self.peer_message._ledger_path("sid-x")).startswith(canonical))
         self.assertTrue(
@@ -253,7 +253,6 @@ class FourPathsShareOneRootTest(_PeerLedgerDirMixin, unittest.TestCase):
             with self.subTest(harness=h):
                 self.assertTrue(
                     str(self.peer_message.steward_marker_path(h, "sid-x")).startswith(canonical))
-        self.assertTrue(str(self.peer_steward._watch_root()).startswith(canonical))
 
     def test_state_roots_index_zero_is_the_canonical_root(self):
         canonical = str(self.peer_message.peer_state_root())

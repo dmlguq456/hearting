@@ -286,13 +286,14 @@ A message you sent that has not gone into the other window reads the same in `ME
 
 **Messages** are short notes, sent with
 `hearting run peer-steward prompt <session> --body-file <file>`; reply text
-addressed to another session in a conversation reaches nobody. **Watching**
-(`hearting run peer-steward watch <session>`) wakes the watcher once when the
-watched session finishes, stops, or needs a person. None of these needs herdr
+addressed to another session in a conversation reaches nobody. **Looking after a session**
+(`hearting run peer-steward watch <session>`) puts it on this session's list: this session is told once
+when that window closes (one that closes within seconds of being listed shows in the next check), and every two hours what
+each listed session is doing. None of these needs herdr
 or tmux.
 
 How an idle session is reached differs by runtime
-([core/ADAPTATION.md](../core/ADAPTATION.md), PG-58 and PG-59):
+([core/ADAPTATION.md](../core/ADAPTATION.md), PG-59):
 
 - In a terminal with the panel, the shell injects a waiting message, request
   line, or report into an idle Claude Code, Codex, or OpenCode session when its
@@ -303,10 +304,6 @@ How an idle session is reached differs by runtime
   (an idle session at your next prompt), and OpenCode at its next idle or tool
   callback. Neither is woken at once; the request stays open and listed on
   both sides.
-- A watch wakes Claude Code everywhere it was measured. Codex is woken where
-  Hearting has proven its terminal; otherwise, and on OpenCode, `watch` prints
-  a command to wait on (`bounded-wait` with a `join`) instead of promising a
-  wake.
 
 Fleet lists a session's requests on its session page, in the `request` zone of its route list, and shows the newest as a PEERS
 link; it has no list of every request across sessions, and you cannot send a request or

@@ -40,31 +40,28 @@ class NativeObservation(f.WrappedPaneResolutionTest):
     # Unknown is not an observed target: nothing is recorded as seen.
     mark.assert_not_called()
 
- def test_watch_arms_the_same_native_identity_without_a_real_observer_process(self):
+ def test_watch_lists_the_same_native_identity_without_any_process(self):
   for harness in sorted(f.session_shell.HARNESSES):
    with self.subTest(harness=harness):
     self.publish_only(harness)
-    args=f.peer.build_parser().parse_args(['watch',self.pane,'--until','unknown','--timeout','1000','--wake','none'])
-    proc=SimpleNamespace(pid=self.children[0].pid)
+    args=f.peer.build_parser().parse_args(['watch',self.pane])
     identity={'harness':harness,'session_id':self.sid,'pane':self.pane}
     native={'result':{'agent':{'agent':harness,'pane_id':self.pane,'agent_status':'unknown',
         'agent_session':{'value':self.sid},'pid':self.native['pid'],'pid_start':str(self.native.get('start') or self.native.get('pid_start') or ''),
         'pid_namespace':''}}}
     with mock.patch('peer_address.resolve',return_value=(identity,None)), \
          mock.patch.object(f.peer,'native_agent',return_value=native), \
-         mock.patch.object(f.peer,'_steward_seat',return_value=None), \
          mock.patch.object(f.peer,'_herdr_missing',side_effect=AssertionError('watch must not ask Herdr')), \
          mock.patch.object(f.peer,'_retire_pane_info',side_effect=AssertionError('watch must not read pane info')), \
-         mock.patch.object(f.peer.subprocess,'Popen',return_value=proc), \
-         mock.patch.object(f.peer,'end_with_test',side_effect=lambda child:child), \
-         mock.patch.object(f.peer,'_mark_observed') as mark,contextlib.redirect_stdout(io.StringIO()) as output:
+         mock.patch.object(f.peer,'_ensure_steward_runner'), \
+         mock.patch.object(f.peer.subprocess,'Popen',side_effect=AssertionError('watch starts nothing of its own')), \
+         mock.patch.object(f.peer,'_mark_observed',return_value={'status':'supervised','written':True}) as mark, \
+         contextlib.redirect_stdout(io.StringIO()) as output:
      code=f.peer.cmd_watch(args)
     self.assertEqual(code,0,output.getvalue())
-    self.assertIn('state=armed',output.getvalue())
-    # Private arms from the previous synthetic harness are complete fixtures,
-    # not a live observer to retire or reuse for the next harness.
-    for path in f.peer._watch_root().glob('*'):
-     if path.is_file():path.unlink()
+    self.assertIn('state=listed',output.getvalue())
+    mark.assert_called_once()
+    self.assertIn(self.sid,output.getvalue())
 
  def test_wait_does_not_grant_a_conflicting_or_reused_attachment(self):
   self.publish('codex')

@@ -82,8 +82,8 @@ When the user says 「인계」 and names no running session, run one command,
 only for another harness), reply with its `say=` line and end the turn. Never
 ask whether to close the old window. The runtime opens the successor in this
 window's own cell and delivers the card (or, if older or missing, the
-transcript's location). Once the successor accepts, the routes, supervisor role
-and watches are its own, and the old window closes when it is idle with an empty
+transcript's location). Once the successor accepts, the routes and the supervisor
+role with its list are its own, and the old window closes when it is idle with an empty
 composer and no open form, leaving its cell and name to the successor. The
 successor replies with its accept command's `say=` line, which says why an old
 window is still open; it closes by itself once that clears. What other sessions
@@ -216,17 +216,15 @@ remains a preview with its full-card location and uses complete lines too; this 
 
 Continue with the existing enqueue and handoff flow. An ordinary peer message or card grants no successor authority and has no session-tidy accept command. A same-session compaction needs no peer acceptance; earlier confirmed same-seat clears keep their recorded snapshot and handover ledger rows. For a typed cross-seat session-tidy handoff, read the card and referenced documents, then use only the exact receiver command supplied in the sealed handoff body. Explicit acceptance revalidates the native receiver, records the logical transfer (a replay reuses that record), and retains reply and retirement separately; it does not infer reading from delivery. The retained reply and predecessor retire keep their existing duties and exact identities. Delivery, queue consumption and ACK are receipt facts, not acceptance; the original requester, predecessor, successor, and completion storage identities remain unchanged. Every handoff closes its predecessor, so the acceptance also moves the predecessor's supervision (its role, targets and open watches) to the successor, whether the handoff opened that window or it was already open. A request or delegation, after which the sender goes on working, moves none of it.
 
-The same-seat snapshot carries already valid steward evidence and unresolved exact watch
-references separately from registered bindings, including when the binding list is empty.
-The common handover ledger preserves the original evidence generation, target, watch ID,
+The same-seat snapshot carries already valid steward evidence
+separately from registered bindings, including when the binding list is empty.
+The common handover ledger preserves the original evidence generation, target
 and registered storage/receipt identity while resolving the confirmed current holder.
 Marker bytes are never copied to a successor session. A card, ordinary message, registered
 batch or display alias cannot create the role. Only the session holding a role now releases
 it, and that release takes priority for role continuity (a released role is not handed over).
 A predecessor holding no role of its own cannot release one its successor took: its
 `steward off` answers `steward=handed-over holder=<harness:session_id>` and keeps its marker.
-An accepted unresolved watch remains owned until its existing settlement or receipt
-condition is met.
 
 Peer messages and `이어서해` select the exact native session through the
 existing harness carrier. A queued message remains owned by its pending record

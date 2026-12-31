@@ -319,23 +319,9 @@ Adapters decide whether each invariant is enforced by native hook, wrapper,
 manual preflight, or unsupported fallback. Realized (steward role, `OPERATIONS §5.14`,
 peer delivery is Hearting-native since 2026-11-11): Claude — `PostToolUse(SendMessage)` + `UserPromptSubmit` (measured,
 `hooks/peer-message-record.py`) for the ledger; `utilities/peer-steward.py wait` and
-`watch/join/status/rearm/ack` read Hearting's exact shell/native records, not Herdr; detached
-watch readiness is refreshed by the existing obligation runner, plus two carriers — a
-`PostToolUse(Bash)` `asyncRewake` hook (`hooks/peer-steward-rewake.py`, exit 2 wakes,
-spec-only until a live-session measurement) and a `UserPromptSubmit` sweep of un-acked
-receipts in the same `hooks/peer-message-record.py` (fail-soft, ≤5 lines of
-`additionalContext`, bounded by the hook's shared prompt budget). The carrier reaches
-watch state only through the utility (its shared undelivered-receipt reader and `ack`
-subcommand, loaded in the hook process), never by treating a status word as a receipt, so a
-runtime without a wake carrier keeps the same schema. Codex — `wait` reads the exact native
-turn record; `watch/join/status/rearm/ack` uses the same receipt schema. A terminal watch receipt is
-queued as one exact self-addressed notice (`peer-watch:<id>`), which the peer courier hands
-to the thread's native queue like any other Codex delivery, so an idle Codex steward is woken
-by the native queue rather than by a hook. The Codex in-turn carrier
-(`adapters/codex/hooks/turn-carrier.py`, §7.4) additionally sweeps un-acked watch receipts at
-`Stop` and continues the turn with them (the Claude prompt sweep's rows and `ack`), measured
-2026-11-10. `wake=auto` still resolves to `none` outside Claude, so a Codex watch line keeps
-its `bounded-wait`/`join` directive; the receipt is not lost either way. OpenCode — measured on 2.0.32 (P-6 measured 2026-11-10; open
+`watch` read Hearting's exact shell/native records, not Herdr, on all three. `watch` only puts the
+session on the supervised list; the existing obligation runner tells the steward once that a window on
+that list closed (§7.3). Codex — `wait` reads the exact native turn record. OpenCode — measured on 2.0.32 (P-6 measured 2026-11-10; open
 differences are listed in `adapters/opencode/ADAPTATION.md`, Behavior carriers): the
 plugin carries the same three meanings for root sessions without a hook process. Completion receipts and
 runtime notices (including the steward periodic check) ride the `opencode-turn` carrier, an
@@ -748,31 +734,24 @@ stamp path in `core/HOOKS.md`.
   remains bounded to 2,048 UTF-8 bytes; the complete typed context has its own
   finite bound.
 
-### 7.3. Detached steward watch carrier (SD-122)
+### 7.3. Supervised list and native readiness (SD-122)
 
-**Detached watch realization.** `peer-steward.py watch <target>` persists one logical
-obligation with native endpoint, pane hint, harness, exact session, and until-set identity
-before starting its observer. New arms include native PID birth and PID namespace. The
-existing obligation runner reads the native agent state once per target per pass and wakes
-observers; it does not start a separate poller or Herdr child. A confirmed exact PID/start
-end or confirmed lineage successor settles as `session-ended` or `session-replaced`; unknown
-lifetime, namespace mismatch, unreadable status, and unresolved lineage stay unknown. A
-meaningful idle/done result passes the shared readiness check before its one receipt;
-blocked results carry an exact open `question_id` when available. Working and unknown results
-write no notice. An explicit timeout is one absolute deadline recorded when the duty is
-armed; reaching it writes the terminal timeout receipt and exit 3. Observer restart preserves
-the same watch id and deadline. It listens for its wake pipe, exact native PID death, steward
-lifetime, and terminal requests; it never waits on Herdr. Old arms remain readable but a
-protocol-2 arm without a native PID birth stays unknown. Same-name or same-pane reuse cannot
-inherit the old session. `join`, `status`, and Fleet report the duty separately from an
-observer receipt. Wake remains adapter-specific and is not an immediate-wake guarantee; no
-always-on daemon or model polling loop is introduced. Idle/done receipts require the shared
-completion-readiness policy: exact registered-parent session or confirmed handover
+**Supervised list.** `peer-steward.py watch <target>` resolves one exact native session, adds it to the
+caller's steward marker through the shared grant, prints what tells of it from then on, and ends. No
+observer process, receipt, acknowledgement or hook belongs to it, so nothing differs between the
+runtimes. The existing obligation runner compares the native sessions its passes read anyway: when a
+window on an open steward's list was open at the last pass and its exact process is gone at this one,
+the steward gets one `session_notice` through the ordinary carriers. A confirmed successor, a move to
+another server, or the steward's own `retire` of that window is no close. Unknown lifetime, a
+namespace mismatch and an unreadable census say nothing. What this leaves out — a window that closed
+within seconds of being listed, or while no runner ran — the periodic steward check reports.
+
+**Completion readiness.** Exact registered-parent session or confirmed handover
 bindings take precedence over native idle, without requiring a parent-pane field.
 Peer input uses the same policy with an input purpose: a parent's idle native
 turn can receive messages while its registered children continue. Only work
 executed by that pane withholds input; exact foreground attempt tags distinguish
-execution from parent or handover bindings. Completion watches and retire keep
+execution from parent or handover bindings. Retire keeps
 all bindings. After installation, the existing reconnect path keeps sealed message refs bound
 to their exact recipient until that runtime's native callback can process them. It
 does not inspect a composer or retry a pane send after a draft or form changes. The
@@ -780,49 +759,9 @@ native carrier records queue acceptance separately from exact receipt; its trans
 claim and idempotent ref prevent duplicate submission. Retire processing still holds
 the legacy runner lock, so the two generations cannot perform session cleanup
 together. No runner is interrupted to reconnect message delivery.
-Non-completion conditions such as working retain their native watch meaning.
-Duplicate watch requests resolve the current server/pane/harness/session before
-reusing a duty; a new session gets a separate duty while the old one is preserved.
 Message observation and transport keep the accepted server selected throughout.
 Retire observations update only their current phase under the existing duty lock;
 stale observations cannot undo an exit claim or reopen a completed/cancelled duty.
-
-A confirmed same-seat steward handover keeps an accepted unresolved watch on the same
-watch ID, exact target, endpoint, until-set and original deadline. Its current steward and
-notification recipient follow the common confirmed holder chain. Session replacement is
-terminal only when that chain does not confirm the successor; missing or interrupted
-adoption remains pending. PID reuse, a different endpoint or pane, and a stale predecessor
-callback cannot adopt or settle the duty. Explicit release revokes role evidence without
-silently deleting an unresolved watch.
-
-On Claude, `PostToolUse(Bash)` `asyncRewake` hook `peer-steward-rewake.py` arms only from a
-same-session armed line with `wake=hook` whose receipt sits under the canonical state root,
-`join`s within one deadline computed at hook entry, acks, and exits 2. Its survival across
-user interrupt, compaction, and session end is **unmeasured**, which is why receipt
-durability and the fallback carrier are mandatory: the `UserPromptSubmit` sweep surfaces up
-to five un-acked receipts for the current session and acks them, so a dead hook or a
-restarted session loses nothing. Wake is at-least-once and display is idempotent — the ack
-file is created `O_EXCL` by whichever carrier gets there first.
-
-On Codex, `watch --wake auto` arms `wake=queue` while the steward's App Server queue socket
-exists, and the armed line says `parent_next=end-turn`. The observer's receipt notice is handed
-to the normal message courier (the same duty a peer report gets), which starts a turn on the
-idle thread through the native queue; the in-turn carrier's `Stop` still carries a receipt
-that lands before the turn ends. Without the socket the watch stays `wake=none` and the line
-is a bounded `join`. Detached watch readiness is not an immediate wake guarantee; real
-`watch-wake` and `native-watch-end` observations are recorded by the host-run verification.
-
-On OpenCode, `watch --wake auto` arms `wake=opencode` (`parent_next=end-turn`) only with a
-proven steward seat and only while the calling command carries `AGENT_STEWARD_WATCH_WAKE=opencode`,
-which only a plugin that can wake an idle session sets. An older plugin sets the completion
-carrier value but cannot wake, so it keeps `wake=none` and the bounded `join`, byte for byte as
-before. The plugin starts the idle session's next turn with the undelivered receipts through
-`promptAsync` and acknowledges them only after that exact text shows in the session's native
-history; an accepted prompt that never shows leaves the receipt un-acked, and it stays visible
-to `status --undelivered`. Within one plugin process a receipt opens at most two such turns (`WATCH_SEND_LIMIT`),
-whether or not its ACK succeeds; a reloaded plugin starts the count again. An idle session is also
-woken by a receipt that appears after it went idle: the plugin's existing five-second timer runs
-the same pass once the completion carrier has settled.
 
 ### 7.4. Carrier taxonomy and selection
 
@@ -890,7 +829,7 @@ mismatched terminal evidence adds no conflict.
 
 A registered headless owner yields after registering a batch; its runtime supervisor joins the exact `parent_attempt_id` batch outside the model and resumes the same owned session once with a bounded typed receipt. A registered Claude owner keeps one realtime stream-input process for the route and submits the next receipt immediately after each non-terminal join; when a freshly verified terminal marker closes every declared terminal gate, the supervisor skips the redundant final owner turn and closes the stream before terminal row reconciliation. An explicit custom-command fallback retains per-turn `--resume`. A Claude interactive parent may instead arm one native `asyncRewake` PostToolUse hook from a successful exact owner-start receipt, or from a successful exact steward watch armed in the same session (`utilities/peer-steward.py watch`, SD-122 §13.37.2-(10)); either way the hook owns exactly one arming event, verifies it against the session that produced it, and never widens to another attempt or watch. It re-reads the exact current row and sealed completion evidence before rendering: every terminal receipt — success or attention — exits two, because Claude Code wakes an idle session for an `asyncRewake` hook only on exit code 2 and delivers exit-0 output no earlier than the next user interaction (corrected 2026-08-29; success additionally carries its structured notification on stdout). An interactive Codex session is reached through its own thread's native queue: the sidecar is prelaunched before the child spawn claim, checks exact pending and consumed history before each send, never subscribes upstream, never sees or answers approvals, and submits no raw child output. Outside those checked entries, hooks must not simulate wake by waiting in Stop, parking every tool, or injecting a synthetic user turn; the parent remains conversational and uses a disclosed finite fallback. A runtime's documented same-turn continuation is not such a simulation when it carries only records that already exist: see the in-turn carrier below. Legacy receipts may be consumed only by exact terminal typed harvest. Runtime-native subagents are a separate surface.
 
-Shared parent-delivery selection, immutable registration checks, and pre-spawn sidecar arming belong to `utilities/dispatch_parent_completion.py` across all three adapters. A child adapter never infers the parent runtime from its own name. What a parent runtime carries is data its adapter declares in `adapters/<harness>/config/harness-capabilities.json` (`parent_completion`: the carrier, what proves it reaches the parent, and the fallback when it cannot); the shared selection reads that declaration instead of branching on a harness name. Select delivery by parent runtime: Codex interactive parent → its thread's native queue (`codex-native-queue`); Claude interactive parent → exact owner or exact steward-watch `asyncRewake` with an exit-2 wake for every terminal receipt, plus the SessionStart/UserPromptSubmit sweep that re-delivers any SD-111 pending record or un-acked watch receipt at the next prompt; OpenCode interactive parent → its plugin's turn carrier (`opencode-turn`), which, while the session is idle, hands the records owed to it to the session's next turn through `promptAsync` and acks them once the exact text is in the session's native user history with a model reply after it (OpenCode 2 runs the plugin in its shared background service, so admission is the exact recorded session as a native root session of the plugin's directory, not the TUI process; a prompt OpenCode accepted without an observed receipt keeps its claim and is settled from history at a later idle pass, not sent again before the claim lease expires, and after two such sends in a row opens no further turn: it stays owed and the session's next user prompt or completed tool carries and acks it; a task (child) session is not woken, so its tool commands name no carrier and its launches keep `poll-fallback`) — its tool commands name that carrier in `AGENT_PARENT_COMPLETION_CARRIER`, so a server that predates the carrier keeps `poll-fallback`; all three render the delivered records with the one shared `dispatch_session_sweep.delivery_context`; registered Claude owner → persistent realtime stream with a sealed-terminal fast path (checked per-turn `--resume` fallback); registered Codex headless owner → its private App Server supervisor. Keep the TUI as the only approval owner. Require private state paths, exact terminal+quiescent membership, durable idempotency, bounded typed context, and fail-closed ambiguity. If those checks are unavailable, report fallback and the missing atomic `continueIfIdle(threadId, idempotencyKey, typedContext)`/native async-rewake primitive rather than widening Stop or PreToolUse.
+Shared parent-delivery selection, immutable registration checks, and pre-spawn sidecar arming belong to `utilities/dispatch_parent_completion.py` across all three adapters. A child adapter never infers the parent runtime from its own name. What a parent runtime carries is data its adapter declares in `adapters/<harness>/config/harness-capabilities.json` (`parent_completion`: the carrier, what proves it reaches the parent, and the fallback when it cannot); the shared selection reads that declaration instead of branching on a harness name. Select delivery by parent runtime: Codex interactive parent → its thread's native queue (`codex-native-queue`); Claude interactive parent → exact owner `asyncRewake` with an exit-2 wake for every terminal receipt, plus the SessionStart/UserPromptSubmit sweep that re-delivers any SD-111 pending record at the next prompt; OpenCode interactive parent → its plugin's turn carrier (`opencode-turn`), which, while the session is idle, hands the records owed to it to the session's next turn through `promptAsync` and acks them once the exact text is in the session's native user history with a model reply after it (OpenCode 2 runs the plugin in its shared background service, so admission is the exact recorded session as a native root session of the plugin's directory, not the TUI process; a prompt OpenCode accepted without an observed receipt keeps its claim and is settled from history at a later idle pass, not sent again before the claim lease expires, and after two such sends in a row opens no further turn: it stays owed and the session's next user prompt or completed tool carries and acks it; a task (child) session is not woken, so its tool commands name no carrier and its launches keep `poll-fallback`) — its tool commands name that carrier in `AGENT_PARENT_COMPLETION_CARRIER`, so a server that predates the carrier keeps `poll-fallback`; all three render the delivered records with the one shared `dispatch_session_sweep.delivery_context`; registered Claude owner → persistent realtime stream with a sealed-terminal fast path (checked per-turn `--resume` fallback); registered Codex headless owner → its private App Server supervisor. Keep the TUI as the only approval owner. Require private state paths, exact terminal+quiescent membership, durable idempotency, bounded typed context, and fail-closed ambiguity. If those checks are unavailable, report fallback and the missing atomic `continueIfIdle(threadId, idempotencyKey, typedContext)`/native async-rewake primitive rather than widening Stop or PreToolUse.
 
 **What closes a record: the model's reply (2026-12-23).** A record is ACKed when the conversation
 holds its receipt and, after it, a reply of that conversation's own model, whoever carried it there:
@@ -927,7 +866,7 @@ documented hook outputs, through `adapters/codex/hooks/turn-carrier.py` and the 
 |---|---|
 | exit-2 wake of an idle session with the completion receipt or notice | native thread queue (`codex-native-queue`, §7.2), unchanged |
 | notice that arrives while the session works (`PostToolUse`/`UserPromptSubmit` `additionalContext`; a completion there is sent by the rewake alone) | `PostToolUse` `hookSpecificOutput.additionalContext` with the owed records for this exact thread, rendered by the shared `delivery_context` and ACKed like the prompt path (`codex-native-prompt:<thread>`) |
-| a turn that ends while records are owed is woken again by the still-armed async hook | `Stop` `decision: block` continues the same turn with the owed records and un-acked steward watch receipts; Codex then runs `Stop` again with `stop_hook_active=true` |
+| a turn that ends while records are owed is woken again by the still-armed async hook | `Stop` `decision: block` continues the same turn with the owed records; Codex then runs `Stop` again with `stop_hook_active=true` |
 | Claude `Stop` (`peer-message-record.py stop`) with the same rule and per-turn state, keyed by Claude's `prompt_id` | once per turn, when the turn received a record whose required action is more than reading or reporting to the person (or a peer message whose sealed transfer the shared `prompt_origin` verifies for this thread arrived as its prompt — on Claude also a sealed peer body shown as hook context — and whose kind in the one table `peer_request.message_kind` asks for work: a sealed request or follow-up, a sealed handoff card, or a first line `[요청 rq-…]`, `[handoff]` or `[gate]` (a long message's sealed preview line when its original cannot be read then); a quoted `(peer-from: …)` is not one, nor a `[report]`/`[notice]`, which only needs reading, nor an untagged ordinary message, which the turn's own reply answers; an answer that is needed is asked with `peer-steward request`) and nothing acted on it, `Stop` continues the turn with that required action; the model may end with a one-line reason. A completion counts as acted on only when a later tool names its attempt (or route) handle; a record with no handle, when any tool ran after it |
 
 The carrier renders only records the bridge may ACK and each at most once per turn, so a
@@ -994,7 +933,7 @@ into the next automatic turn, and one notice never has two carriers.
 
 The four differences the 2026-11-10 review left open were measured on the real TUIs
 (`notice-mid-turn`, `completion-mid-turn`, `completion-mid-turn-nosocket`,
-`follow-through-unrelated`, `watch-wake`; plain terminal and private Herdr) and fixed as
+`follow-through-unrelated`; plain terminal and private Herdr) and fixed as
 above. The three differences that measurement left were measured
 again on 2026-11-11 with `follow-through-unrelated`, `notice-mid-turn`,
 `peer-report-read-only`, `peer-request-follow-through`, `notice-mid-turn-once` and
@@ -1257,7 +1196,7 @@ but not applied were closed in `CP-PARITY-CODEX-OPENCODE-1128.md` (2026-11-28).
 | PG-55 | OpenCode | When the process that runs the Hearting plugin starts again (the fixture's `--standalone` private server after a TUI restart; on the shared service, a service or plugin restart), the plugin's turn carrier knows no session until that session runs a turn or a tool: `--session <id>` and `--continue` alike stay `pending` and ride the next prompt. A TUI restart against the still-running shared service keeps the carrier (not measured here: the fixture never touches the shared service) | open | the restoring selector reads only the plugin process's own argv, which `--standalone` and the shared service do not carry; restoring would mean the plugin reading the sessions owed to `opencode-turn` at initialization. Until then such a completion waits for that session's next prompt; Fleet shows it only inside its global `delivery pending: N` line, with no per-session count, and the shell panel not at all (display is PR #1560's scope). `idle-wake-restart`/`idle-wake-restart-continue` fail before and after; Codex passes every idle-wake scenario before and after (2026-11-12) |
 | PG-56 | OpenCode | A running OpenCode window on its home route (no session selected) does not take a newly installed shell host and shows no waiting line; it switches once a session is selected and idle. Claude and Codex always have a bound session, so they show "새 판 대기" until the safe moment | open | branch `live-session-upgrade-1112`: the host has no proof of an empty composer without a bound session, and the home route has no panel notice slot (`projection()` returns early without a session). A waiting line there needs a home panel path; rerun `session-upgrade` on opencode from the home route |
 | PG-57 | Claude | After a turn is stopped with Escape, Claude sends no stop callback, so the shell host stays `working` and a newly installed host waits until the next submitted turn ends | open | branch `live-session-upgrade-1112` (correction 1, `session-upgrade-turn` with Escape release on claude: `state=working, empty=false` until the next prompt). Codex and OpenCode report an interrupted turn (`blocked`/`stop`) but were not measured with an Escape release |
-| PG-58 | Claude, Codex, OpenCode | Detached watch reads native status, but the wake after the steward ends its turn differs by the carrier each runtime provides | open | Isolated real-TUI measurement on `d45549771` (plain tmux, session shell, Herdr window). Exact end is detected for all three in all three surfaces, and idle after work is detected for all three (Claude by its exact process-bound registry, Codex by its exact rollout lifecycle, OpenCode by that session's own record in its database, read while the exact TUI process's selection record still names it, whose `idle` row or finished step ends the turn). Wake after the steward ends its turn: Claude (rewake hook) everywhere measured; Codex (queue carrier) only with a proven steward seat, measured in plain tmux and a Herdr window, while under the session shell inside plain tmux the seat was not proven live, so `watch` prints `bounded-wait` with the `join` instead of a promised wake; OpenCode's plugin wakes an idle session with the receipt (`wake=opencode`, `end-turn`) only while the plugin that runs says it can (`AGENT_STEWARD_WATCH_WAKE=opencode` on its tool commands) and the steward seat is proven; otherwise (an older plugin, an unproven seat) `watch` prints `bounded-wait` and the printed `join` returns the one receipt. Not measured live: Codex and OpenCode stewards in a Herdr window with the session shell |
+| PG-58 | Claude, Codex, OpenCode | The detached watch and its three wake carriers, which differed by runtime | resolved | `watch` puts the target on the supervised list and nothing waits for its turn to end, so no carrier differs; the notice that a listed window closed rides the ordinary `session_notice` path on all three (`peer_steward.test.py` `WatchListTest`, scenario `watch-list`) |
 | PG-59 | Claude, Codex, OpenCode | A peer request's report wakes the requester through the existing peer carrier, and the carrier differs by runtime: the session shell host injects into an idle shell on all three; Codex takes it through its native queue; Claude hook context reaches a working session, or one outside the shell, at its next callback; OpenCode's plugin takes it at its next idle or post-tool callback. A Claude or OpenCode session that rests outside the session shell is not woken at once. Opening the sealed request body is one ordinary shell command (`peer-steward.py show <rq>`) on all three, so no runtime needs read permission for the payload path. Codex's native queue counts a line as delivered the moment it takes it, so withdrawing a superseded or cancelled revision applies only to a revision still `pending`; a cancel after that goes to the receiver as its own line | open | Isolated real-TUI measurement (private HOME, loopback model, private tmux; r6 on `3a08710de`, repeated on this PR's final head): in the session shell all three pass `request-flow`, `request-revision-cancel` and `request-handoff` (the model opens the sealed body; a partial and a final report wake the requester once each; the request path makes zero Herdr calls under a recording shim). Outside the shell (plain tmux) Codex passes and two gaps remain, both keeping the work: Claude: a resting receiver gets no request line until its next callback (the request stays `open`, its message `pending`, listed on both sides); OpenCode: a final report does not wake the requester at once (state `final`, listed; the next plugin callback takes it). Offline: `peer_request.test.py`, `peer_request_boundaries.test.py` (a writer killed after the seal, 513 open requests, two writers at once, a cancel at the hand-over), `session_shell_pty.test.py`. |
 | PG-60 | OpenCode | A registered dispatch-depth-1 owner started at `standard` or above without a route (the plain `dispatch` command with its defaults, or `dispatch-owner` without `--route-evidence`) runs as one `opencode run` turn: its row records `completion_delivery=one-shot`, it gets no correction (`correct`) input and no supervisor lease, and it waits for its children inside its own turn instead of yielding `runtime_wait: registered-children`. Claude and Codex supervise every registered depth-1 owner (`session-resume-supervised` / `app-server-supervised` when the runtime probe passes; otherwise `poll-fallback` at `standard`+ and one-shot at `quick`). Owners started from a route are supervised on all three | open | Kept on purpose (commit `62a5bacfe`): OpenCode's `_supervised_owner` (`adapters/opencode/bin/dispatch-headless.py`) supervises a route binding, a `quick` owner, or the owner's own `one-shot` node tuple, because Claude's question (`resolve_completion_delivery`: any registered depth-1 owner) would turn that plain start from one-shot into a supervised session. No runtime caller starts this tuple: `work_start`, `dispatch-node` and `dispatch_replacement` always pass `--route-evidence`, and the registry held no such OpenCode row on 2026-12-01 (Claude 12, last 2026-09-06; Codex 1, 2026-10-08). Guarded by `OpenCodeSupervisedOwner` in `adapters/opencode/bin/dispatch-headless.sd45.test.py` (route-free `standard`/`strong` stay `opencode run`) and the `opencode dispatch --dry-run` cases in `hooks/portable-guards.test.sh` (`command=opencode run`). To align: drop the intensity and route clause so any registered depth-1 owner is supervised (one condition), change those assertions to the session supervisor command, and accept that the plain `dispatch` start becomes a supervised session |
 <!-- parity-register:end -->

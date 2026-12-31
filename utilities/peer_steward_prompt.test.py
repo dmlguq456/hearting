@@ -84,160 +84,6 @@ def _install_native_seats(test, rows, tags=None):
     return tags
 
 
-class KillFixtureTest(_WatchMixin, unittest.TestCase):
-    """Detached native observer lifetime, reattachment, and wake ownership."""
-
-    def _native_env(self):
-        env = self._env("held")
-        site = self.tmp_root / "native-watch-site"
-        site.mkdir(exist_ok=True)
-        env["TEST_NATIVE_PID"] = str(self.shell.pid)
-        env["TEST_UTILITIES_ROOT"] = str(_HERE)
-        (site / "sitecustomize.py").write_text(
-            "import os, sys\n"
-            "pid=int(os.environ['TEST_NATIVE_PID'])\n"
-            "start=open(f'/proc/{pid}/stat').read().rsplit(') ',1)[1].split()[19]\n"
-            "namespace=os.readlink(f'/proc/{pid}/ns/pid')\n"
-            "utilities=os.environ['TEST_UTILITIES_ROOT']\n"
-            "sys.path.insert(0,utilities) if utilities not in sys.path else None\n"
-            "import peer_address, peer_steward_native\n"
-            "peer_address.resolve=lambda target,**kw: ({'harness':'claude','session_id':'sid-fake','pane':'w1:p9'},None) if target=='peer-a' else (None,'target-not-found')\n"
-            "peer_steward_native.native_agent=lambda harness,sid,*,pane=None,server=None: {'result':{'agent':{'agent':harness,'agent_status':'working','agent_session':{'value':sid},'name':'peer-a','pane_id':pane or 'w1:p9','pid':pid,'pid_start':start,'pid_namespace':namespace}}} if (harness,sid)==('claude','sid-fake') else None\n"
-            "if os.environ.get('TEST_REFUSE_ARM_WRITE') and b'__watch-run' in open('/proc/self/cmdline','rb').read().split(b'\\0'):\n"
-            " import errno, re\n"
-            " old=os.replace\n"
-            " def replace(src,dst,*a,**kw):\n"
-            "  if re.fullmatch(r'[0-9a-f]{16}\\.json',os.path.basename(str(dst))): raise OSError(errno.ENOSPC,'fixture')\n"
-            "  return old(src,dst,*a,**kw)\n"
-            " os.replace=replace\n",
-            encoding="utf-8")
-        env["PYTHONPATH"] = os.pathsep.join(
-            item for item in (str(site), env.get("PYTHONPATH")) if item)
-        return env
-
-    def _run(self, *argv, env=None, timeout=30, **kw):
-        return subprocess.run([sys.executable, str(_HERE / "peer-steward.py"), *argv],
-                              capture_output=True, text=True,
-                              env=env or self._native_env(), timeout=timeout, **kw)
-
-    def _spawn_caller(self, subcommand):
-        script = (
-            "import subprocess,sys;"
-            f"p=subprocess.run([sys.executable,{str(_HERE / 'peer-steward.py')!r},"
-            f"{subcommand!r},'peer-a'],capture_output=True,text=True);"
-            "open(%r,'w').write(p.stdout);" % str(self.tmp_root / "caller.out")
-            + "import time;time.sleep(300)"
-        )
-        return subprocess.Popen([sys.executable, "-c", script], env=self._native_env(),
-                                start_new_session=True)
-
-    def _run_spawner(self, argv, after_spawn, env=None):
-        source = (
-            "import importlib.util,os,signal,subprocess,sys\n"
-            f"sys.path.insert(0,{str(_HERE)!r})\n"
-            "spec=importlib.util.spec_from_file_location('peer_steward_spawner',"
-            f"{str(_HERE / 'peer-steward.py')!r})\n"
-            "module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)\n"
-            "real_popen=subprocess.Popen\n"
-            "def popen(command,*args,**kwargs):\n"
-            " process=real_popen(command,*args,**kwargs)\n"
-            " if '__watch-run' in command:\n"
-            f"  {after_spawn}\n"
-            " return process\n"
-            "subprocess.Popen=popen\n"
-            f"sys.exit(module.main({list(argv)!r}))\n"
-        )
-        return subprocess.run([sys.executable, "-c", source], env=env or self._native_env(),
-                              capture_output=True, text=True, timeout=30)
-
-    def _armed(self):
-        proc = self._run("watch", "peer-a")
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        fields = self._fields(proc.stdout)
-        watch_id = fields["watch_id"]
-        path = self.watch_root / f"{watch_id}.json"
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            if path.exists():
-                arm = json.loads(path.read_text())
-                if (arm.get("watcher") or {}).get("pid"):
-                    return arm
-            time.sleep(0.02)
-        self.fail("native watch arm did not name its observer")
-
-    def test_watcher_survives_sigkill_of_callers_process_group(self):
-        caller = self._spawn_caller("watch")
-        deadline = time.monotonic() + 10
-        arms = []
-        while time.monotonic() < deadline:
-            arms = self._arm_records()
-            if arms and (json.loads(arms[0].read_text()).get("watcher") or {}).get("pid"):
-                break
-            time.sleep(0.02)
-        self.assertTrue(arms, "watch never armed")
-        arm = json.loads(arms[0].read_text())
-        pid, start = arm["watcher"]["pid"], arm["watcher"]["pid_start"]
-        os.killpg(os.getpgid(caller.pid), signal.SIGKILL)
-        caller.wait(timeout=10)
-        self.assertTrue(peer_steward._pid_identity_ok(pid, start))
-        self.assertEqual(arm["observer_protocol"], 3)
-        observation_path = self.watch_root / f"{arm['watch_id']}.observation.json"
-        deadline = time.monotonic() + 3
-        observation = {}
-        while not observation_path.exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        if observation_path.exists():
-            observation = json.loads(observation_path.read_text())
-            self.assertEqual((observation.get("native_wait") or {}).get("state"), "armed")
-        self.assertTrue(peer_steward.settle_steward_exited_watch(arm["watch_id"]))
-        self.assertEqual(self._wait_for_receipt(arm["watch_id"])["state"], "steward-exited")
-
-    def test_reattach_replaces_only_observer_and_never_starts_a_native_wait_child(self):
-        arm = self._armed()
-        watch_id, first_pid = arm["watch_id"], arm["watcher"]["pid"]
-        os.kill(first_pid, signal.SIGKILL)
-        deadline = time.monotonic() + 5
-        while peer_steward._pid_identity_ok(first_pid, arm["watcher"]["pid_start"]) and time.monotonic() < deadline:
-            time.sleep(0.02)
-        self.assertFalse(peer_steward._pid_identity_ok(first_pid, arm["watcher"]["pid_start"]))
-        peer_steward._HERDR_SESSION = None
-        with mock.patch.object(peer_steward, "native_agent", side_effect=lambda h,sid,**kw:
-                {"result":{"agent":{"agent":h,"agent_status":"working","agent_session":{"value":sid},
-                 "name":"peer-a","pane_id":"w1:p9","pid":self.shell.pid,
-                 "pid_start":peer_steward._proc_start_ticks(self.shell.pid),
-                 "pid_namespace":os.readlink(f"/proc/{self.shell.pid}/ns/pid")}}}):
-            peer_steward._ensure_watch_observers()
-        replacement = json.loads((self.watch_root / f"{watch_id}.json").read_text())
-        self.assertEqual(replacement["watch_id"], watch_id)
-        self.assertGreaterEqual(replacement.get("observer_generation", 1), 2)
-        self.assertNotEqual(replacement["watcher"]["pid"], first_pid)
-        observation_path = self.watch_root / f"{watch_id}.observation.json"
-        if observation_path.exists():
-            record = json.loads(observation_path.read_text())["native_wait"]
-            self.assertEqual(record["state"], "armed")
-            self.assertNotIn("pid", record)
-        # No native wait child and no Herdr call of any kind (the call guard stayed empty).
-        self.assertEqual(self.calllog.read_text() if self.calllog.exists() else "", "")
-
-    def test_failed_self_naming_releases_lock_so_the_same_watch_can_reattach(self):
-        arm = self._armed()
-        watch_id = arm["watch_id"]
-        old_pid, old_start = arm["watcher"]["pid"], arm["watcher"]["pid_start"]
-        os.kill(old_pid, signal.SIGKILL)
-        deadline = time.monotonic() + 5
-        while peer_steward._pid_identity_ok(old_pid, old_start) and time.monotonic() < deadline:
-            time.sleep(0.02)
-        self.assertFalse(peer_steward._pid_identity_ok(old_pid, old_start))
-        env=self._native_env(); env["TEST_REFUSE_ARM_WRITE"] = "1"
-        spawner=self._run_spawner(["rearm",watch_id],"os.kill(os.getpid(),signal.SIGKILL)",env=env)
-        self.assertEqual(spawner.returncode,-signal.SIGKILL,spawner.stdout+spawner.stderr)
-        lock=self.watch_root/f"{watch_id}.lock"
-        deadline=time.monotonic()+5
-        while peer_steward._lock_held(lock) and time.monotonic()<deadline: time.sleep(0.02)
-        self.assertFalse(peer_steward._lock_held(lock))
-        self.assertTrue(self._run("rearm",watch_id).returncode in {0,3})
-
-
 class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
     def setUp(self):
         super().setUp()
@@ -3704,8 +3550,6 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
                                    "_external_obligation_snapshot_unchanged",
                                    return_value=True), \
                  mock.patch.object(peer_steward, "_reconcile_external_obligations"), \
-                 mock.patch.object(peer_steward, "_publish_watch_readiness"), \
-                 mock.patch.object(peer_steward, "_runner_readiness_fds", return_value=[]), \
                  mock.patch.object(peer_steward.time, "sleep",
                                    side_effect=stop_after_four_bounded_passes), \
                  peer_session_fixture.notices_in_step(peer_steward, self.tmp_root):
@@ -3999,18 +3843,15 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
 
     def test_existing_lifecycle_callback_reconnects_through_one_runner(self):
         self.pending_message()
-        with mock.patch.object(peer_steward, "_watch_reconciliation_needed", return_value=False), \
-             mock.patch.object(peer_steward.dispatch_batch_obligations,
+        with mock.patch.object(peer_steward.dispatch_batch_obligations,
                                "has_unowned_work", return_value=False), \
              mock.patch.object(peer_steward.peer_obligations, "ensure_normal_runner", return_value=True) as runner, \
              mock.patch.object(peer_steward, "_reconcile_obligations") as inline, \
-             mock.patch.object(peer_steward, "_ensure_watch_observers") as watches, \
              mock.patch.object(peer_steward.dispatch_batch_obligations,
                                "ensure_observers") as batches:
             self.assertEqual(peer_steward.main(["__ensure-obligations"]), 0)
         self.assert_runner_request(runner, None)
         inline.assert_not_called()
-        watches.assert_not_called()
         batches.assert_not_called()
 
     def test_unavailable_runner_retains_work_without_blocking_the_callback(self):
@@ -4025,40 +3866,32 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
 
     def test_live_peer_runner_does_not_hide_new_external_work_on_next_callback(self):
         self.pending_message()
-        with mock.patch.object(peer_steward, "_watch_reconciliation_needed",
-                               side_effect=[False, True]), \
-             mock.patch.object(peer_steward.dispatch_batch_obligations,
+        with mock.patch.object(peer_steward.dispatch_batch_obligations,
                                "has_unowned_work", side_effect=[False, True]), \
              mock.patch.object(peer_steward.peer_obligations, "ensure_normal_runner", return_value=True) as runner, \
-             mock.patch.object(peer_steward, "_ensure_watch_observers") as watches, \
              mock.patch.object(peer_steward.dispatch_batch_obligations,
                                "ensure_observers") as batches, \
              mock.patch.object(peer_steward, "_reconcile_obligations") as peer_work:
             self.assertEqual(peer_steward.cmd_ensure_obligations(None), 0)
-            watches.assert_not_called()
             batches.assert_not_called()
             self.assertEqual(peer_steward.cmd_ensure_obligations(None), 0)
-        watches.assert_not_called()
         batches.assert_not_called()
         self.assertEqual(runner.call_count, 2)
         peer_work.assert_not_called()
 
     def test_external_only_callback_recovers_without_an_idle_peer_runner(self):
-        with mock.patch.object(peer_steward, "_watch_reconciliation_needed", return_value=True), \
-             mock.patch.object(peer_steward.dispatch_batch_obligations,
+        with mock.patch.object(peer_steward.dispatch_batch_obligations,
                                "has_unowned_work", return_value=True), \
-             mock.patch.object(peer_steward, "_ensure_watch_observers") as watches, \
              mock.patch.object(peer_steward.dispatch_batch_obligations,
                                "ensure_observers") as batches, \
              mock.patch.object(peer_steward.peer_obligations, "ensure_normal_runner") as runner:
             self.assertEqual(peer_steward.cmd_ensure_obligations(None), 0)
-        watches.assert_not_called()
         batches.assert_not_called()
         self.assert_runner_request(runner, None)
 
     def test_managed_lifecycle_keeps_the_existing_runner_for_external_duties(self):
         lifecycle_root = self.tmp_root / "managed-release"
-        signature = (("watch-fixture",),), ()
+        signature = ((("batch-fixture",),),)
         with mock.patch.object(peer_steward.peer_obligations,
                                "managed_service_binding", return_value="/fixture/current"), \
              mock.patch.object(peer_steward, "_reconcile_external_obligations"), \
@@ -4086,17 +3919,6 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
             return duty_id
 
         first = create_batch("first")
-        watch_root = peer_steward._watch_root()
-        watch_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        watch_id = "watch-idle-fixture"
-        watch_paths = peer_steward._watch_paths(watch_id, watch_root)
-        peer_steward._write_json_atomic(watch_paths.arm, {
-            "schema_version": peer_steward._WATCH_SCHEMA, "watch_id": watch_id,
-            "target": "fixture-target", "agent": {"harness": "codex",
-                "session_id": "sid-fixture", "pane": "w1:p1"},
-            "watcher": {"pid": 123, "pid_start": "456"},
-        })
-
         store = peer_steward.peer_obligations.ObligationStore()
         lock_path = store.root / peer_steward.peer_obligations.RUNNER_LOCK_NAME
         lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -4112,7 +3934,6 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
             elif len(delays) == 3:
                 batch.update(self.jobs_path, first, state="complete", reason="fixture-settled")
                 batch.update(self.jobs_path, second[0], state="complete", reason="fixture-settled")
-                peer_steward._write_json_atomic(watch_paths.receipt, {"watch_id": watch_id})
 
         try:
             with mock.patch.object(peer_steward, "_reconcile_obligations"), \
@@ -4144,8 +3965,6 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
 
         with (store.root / peer_steward.peer_obligations.RUNNER_LOCK_NAME).open("w") as lock, \
              mock.patch.object(peer_steward, "_resume_message_obligation", side_effect=resume), \
-             mock.patch.object(peer_steward, "_ensure_watch_observers") as watches, \
-             mock.patch.object(peer_steward, "_watch_reconciliation_needed") as watch_probe, \
              mock.patch.object(peer_steward.dispatch_batch_obligations,
                                "ensure_observers") as batches, \
              mock.patch.object(peer_steward.dispatch_batch_obligations,
@@ -4156,8 +3975,7 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
                 SimpleNamespace(state_root=self.tmp_root, lock_fd=lock.fileno())), 0)
         self.assertEqual(ticks, [duty["id"]] * 3)
         self.assertEqual(sleep.call_count, 2)
-        for operation in (watches, watch_probe, batches):
-            self.assertEqual(operation.call_count, 3)
+        self.assertEqual(batches.call_count, 3)
         batch_probe.assert_not_called()
 
     def test_runner_closes_settlement_watcher_when_its_context_retires(self):
@@ -4185,8 +4003,7 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
                                    return_value=((), ())), \
                  mock.patch.object(peer_steward, "_external_obligation_snapshot_unchanged",
                                    return_value=True), \
-                 mock.patch.object(peer_steward, "_reconcile_external_obligations"), \
-                 mock.patch.object(peer_steward, "_publish_watch_readiness"):
+                 mock.patch.object(peer_steward, "_reconcile_external_obligations"):
                 self.assertEqual(peer_steward.cmd_obligation_runner(SimpleNamespace(
                     state_root=self.tmp_root, lock_fd=lock.fileno())), 0)
 
@@ -4251,7 +4068,6 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
                                return_value=True), \
              mock.patch.object(peer_steward, "_reconcile_external_obligations",
                                side_effect=reconcile_external), \
-             mock.patch.object(peer_steward, "_publish_watch_readiness"), \
              mock.patch.object(peer_steward.time, "sleep"):
             fcntl.flock(lock, fcntl.LOCK_EX)
             record.exit = peer_steward.cmd_obligation_runner(SimpleNamespace(
@@ -4482,8 +4298,6 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
         store.root.mkdir(parents=True, exist_ok=True)
         lock_path = store.root / peer_steward.peer_obligations.RUNNER_LOCK_NAME
         lock = lock_path.open("w")
-        watch_root = self.tmp_root / "stable-watch-root"
-        watch_root.mkdir()
         real_flock = fcntl.flock
         created = []
         inside_create = False
@@ -4518,8 +4332,7 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
 
         try:
             real_flock(lock.fileno(), fcntl.LOCK_EX)
-            with patch_split(peer_steward, "_watch_root", return_value=watch_root), \
-                 mock.patch.object(batch, "_jobs_paths", side_effect=lambda jobs=None, strict=True: [
+            with mock.patch.object(batch, "_jobs_paths", side_effect=lambda jobs=None, strict=True: [
                     Path(jobs).resolve(strict=False) if jobs else self.jobs_path.resolve()
                  ]), \
                  patch_split(peer_steward, "_external_obligation_snapshot",
@@ -4545,47 +4358,6 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
                          "the new batch is reread after unlock and the completed row on the next pass")
         self.assertEqual(batch.read(self.jobs_path, created[0])["state"], "complete")
 
-    def test_watch_snapshot_brackets_scan_and_reuses_stable_pair(self):
-        import dispatch_batch_obligations as batch
-
-        root = self.tmp_root / "watch-snapshot-race"
-        root.mkdir()
-        batch_root = batch._root(self.jobs_path)
-        batch_root.mkdir(parents=True)
-        with patch_split(peer_steward, "_watch_root", return_value=root), \
-             mock.patch.object(batch, "_jobs_paths", return_value=[self.jobs_path.resolve()]):
-            stable = peer_steward._external_obligation_snapshot()
-            self.assertTrue(stable["watch_cacheable"])
-            self.assertTrue(stable["batches"]["cacheable"])
-            self.assertTrue(peer_steward._external_obligation_snapshot_unchanged(stable))
-
-            original = peer_steward._watch_entries
-            created = []
-
-            def scan_then_create(scan_root):
-                entries = original(scan_root)
-                if not created:
-                    watch_id = "watch-created-inside-scan"
-                    peer_steward._write_json_atomic(
-                        peer_steward._watch_paths(watch_id, root).arm,
-                        {"schema_version": peer_steward._WATCH_SCHEMA,
-                         "watch_id": watch_id, "target": "synthetic-target",
-                         "agent": {"harness": "codex", "session_id": "synthetic-session",
-                                   "pane": "w1:p1"},
-                         "watcher": {"pid": 1, "pid_start": "1"}},
-                    )
-                    created.append(watch_id)
-                return entries
-
-            with patch_split(peer_steward, "_watch_entries", side_effect=scan_then_create):
-                stale = peer_steward._external_obligation_snapshot()
-                self.assertFalse(stale["watch_cacheable"])
-                self.assertEqual(stale["watches"], ())
-                self.assertFalse(peer_steward._external_obligation_snapshot_unchanged(stale))
-                refreshed = peer_steward._external_obligation_snapshot()
-
-        self.assertIn(created[0], [watch_id for watch_id, _arm in refreshed["watches"]])
-
     def test_batch_created_between_scan_and_stamp_is_reclaimed_by_runner(self):
         import dispatch_batch_obligations as batch
 
@@ -4593,8 +4365,6 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
         store.root.mkdir(parents=True, exist_ok=True)
         lock = (store.root / peer_steward.peer_obligations.RUNNER_LOCK_NAME).open("w")
         fcntl.flock(lock, fcntl.LOCK_EX)
-        watch_root = self.tmp_root / "empty-watch-root"
-        watch_root.mkdir()
         batch_root = batch._root(self.jobs_path)
         batch_root.mkdir(parents=True)
         args = SimpleNamespace(
@@ -4605,28 +4375,11 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
             interval=1.0, timeout=2.0,
         )
         created = []
-        watch_created = []
         producer_results = []
         snapshots = []
         launches = []
-        original_watch_entries = peer_steward._watch_entries
         original_records = batch._read_only_records
         original_snapshot = peer_steward._external_obligation_snapshot
-
-        def scan_watch_then_accept(root):
-            entries = original_watch_entries(root)
-            if not watch_created:
-                watch_id = "watch-accepted-during-read"
-                peer_steward._write_json_atomic(
-                    peer_steward._watch_paths(watch_id, watch_root).arm,
-                    {"schema_version": peer_steward._WATCH_SCHEMA,
-                     "watch_id": watch_id, "target": "synthetic-watch-target",
-                     "agent": {"harness": "codex", "session_id": "synthetic-watch-session",
-                               "pane": "w1:p1"},
-                     "watcher": {}},
-                )
-                watch_created.append(watch_id)
-            return entries
 
         def scan_then_accept(jobs):
             records = original_records(jobs)
@@ -4654,9 +4407,7 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
             if command and Path(str(command[0])).name == "herdr":
                 return Launched()
             if "--resume-obligation" in command:
-                launches.append(("batch", command, batch.read(self.jobs_path, created[0]), kwargs))
-            else:
-                launches.append(("watch", command, None, kwargs))
+                launches.append((command, batch.read(self.jobs_path, created[0])))
             return Launched()
 
         sleeps = []
@@ -4666,21 +4417,13 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
             if len(sleeps) == 2:
                 batch.update(self.jobs_path, created[0], state="complete",
                              reason="synthetic-owner-progress")
-                peer_steward._write_json_atomic(
-                    peer_steward._watch_paths(watch_created[0], watch_root).receipt,
-                    {"watch_id": watch_created[0], "state": "synthetic-complete"})
 
         try:
-            with patch_split(peer_steward, "_watch_root", return_value=watch_root), \
-                 patch_split(peer_steward, "_watch_entries",
-                                   side_effect=scan_watch_then_accept), \
-                 mock.patch.object(batch, "_jobs_paths", return_value=[self.jobs_path.resolve()]), \
+            with mock.patch.object(batch, "_jobs_paths", return_value=[self.jobs_path.resolve()]), \
                  mock.patch.object(batch, "_read_only_records", side_effect=scan_then_accept), \
                  patch_split(peer_steward, "_external_obligation_snapshot",
                                    side_effect=count_snapshot), \
                  mock.patch.object(peer_steward.peer_obligations, "exec_service_runner",
-                                   return_value=False), \
-                 mock.patch.object(peer_steward, "_settle_terminal_watch_if_unobserved",
                                    return_value=False), \
                  patch_split(peer_steward, "_herdr_missing", return_value=False), \
                  mock.patch.object(peer_steward.herdr_observation,
@@ -4699,18 +4442,13 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
 
         self.assertEqual(producer_results, [False],
                          "the producer saw the held runner lock and left responsibility with it")
-        self.assertEqual(len(launches), 2,
-                         "the real runner must reclaim both accepted external obligations")
-        self.assertFalse(snapshots[0]["watch_cacheable"])
-        self.assertEqual(snapshots[0]["watches"], ())
+        self.assertEqual(len(launches), 1,
+                         "the real runner must reclaim the accepted external obligation")
         self.assertFalse(snapshots[0]["batches"]["cacheable"])
         self.assertEqual(snapshots[0]["batches"]["signature"], ())
         self.assertTrue(any(created[0] in [item[1] for item in snapshot["batches"]["signature"]]
                             for snapshot in snapshots[1:]))
-        self.assertTrue(any(watch_created[0] in [watch_id for watch_id, _arm in snapshot["watches"]]
-                            for snapshot in snapshots[1:]))
-        self.assertEqual([kind for kind, _command, _record, _kwargs in launches], ["watch", "batch"])
-        _kind, command, accepted, _kwargs = launches[1]
+        (command, accepted), = launches
         self.assertIn("--resume-obligation", command)
         self.assertIn(created[0], command)
         self.assertEqual(accepted["state"], "delivery-pending")
@@ -4718,7 +4456,6 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(recovered["state"], "complete")
         self.assertEqual(recovered["reason"], "synthetic-owner-progress")
         self.assertEqual(recovered["observer"]["pid"], Launched.pid)
-        self.assertTrue(peer_steward._watch_paths(watch_created[0], watch_root).receipt.is_file())
 
     def test_scan_then_stamp_legacy_order_is_caught_at_real_runner_boundary(self):
         import dispatch_batch_obligations as batch
@@ -4758,19 +4495,11 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
 
         def legacy_external_snapshot():
             try:
-                root = peer_steward._watch_root()
-                watches = tuple(peer_steward._watch_entries(root))
-                stamp = batch._directory_stamp(root)
-                cacheable = True
-            except Exception:
-                root, watches, stamp, cacheable = None, None, None, False
-            try:
                 batches = batch.pending_observer_snapshot()
             except Exception:
                 batches = {"signature": (("batch-state-unavailable",),),
                            "paths_by_jobs": {}}
-            return {"watch_root": root, "watches": watches, "watch_stamp": stamp,
-                    "watch_cacheable": cacheable, "batches": batches}
+            return {"batches": batches}
 
         result = unittest.TestResult()
         regression = ObligationStartupTest(
@@ -4782,11 +4511,11 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
             regression.run(result)
 
         # The focused boundary regression must fail with the old scan→stamp
-        # order; the current-source test in this class passes and proves both
-        # obligations were reclaimed by the coordinator.
+        # order; the current-source test in this class passes and proves the
+        # obligation was reclaimed by the coordinator.
         self.assertEqual(result.errors, [])
         self.assertEqual(len(result.failures), 1)
-        self.assertRegex(result.failures[0][1], "0 != 2|True is not false")
+        self.assertRegex(result.failures[0][1], "0 != 1|True is not false")
 
 
 class SidlessObligationProcessBindingTest(_TmpRootMixin, unittest.TestCase):
@@ -5089,7 +4818,7 @@ class MessageTerminalObligationTest(_TmpRootMixin, unittest.TestCase):
                     "harness": recipient["harness"], "session_id": recipient["session_id"],
                     "census_complete": True, "session_absent": True,
                     "census_endpoint": "default",
-                    "recipient_binding": pm.pending_delivery_binding(notice, include_acked=True)}
+                    "recipient_binding": pm.pending_delivery_binding(notice)}
         rejected = store.cancel_message_delivery(delay["id"],
             expected_revision=delay["revision"], ref=notice["ref"],
             body_digest=notice["body_sha256"], identity=identity,
@@ -5690,8 +5419,6 @@ class CodexPromptGateAndPeerStatusTest(_TmpRootMixin, unittest.TestCase):
     def setUp(self):
         super().setUp()
         self.pm = peer_steward.peer_message
-        self.watch_root = self.tmp_root / "watch"
-        self.watch_root.mkdir()
         self.rpc_calls = []
         self.queue = {}
         self.turn = {}
@@ -5708,8 +5435,6 @@ class CodexPromptGateAndPeerStatusTest(_TmpRootMixin, unittest.TestCase):
                 return {"data": [turn] if turn else []}
             raise AssertionError("status used a write rpc: " + method)
         for patcher in (
-                patch_split(peer_steward, "_watch_root", return_value=self.watch_root),
-                patch_split(peer_steward, "_watch_entries", return_value=[]),
                 mock.patch.object(peer_steward, "_current_session_identity",
                                   return_value=("sender-session", "claude")),
                 mock.patch("codex_queue_dispatch.resolve_queue_socket", return_value="fixture-socket"),
@@ -5741,7 +5466,7 @@ class CodexPromptGateAndPeerStatusTest(_TmpRootMixin, unittest.TestCase):
             rc = peer_steward.cmd_status(args)
         return rc, out.getvalue()
 
-    def test_json_shows_exact_codex_queue_and_turn_facts_without_touching_watches(self):
+    def test_json_shows_exact_codex_queue_and_turn_facts(self):
         ref = self.row("needs a look", receipt="native-queue-accepted", state="queued")
         self.queue["codex-thread"] = [
             {"id": "q1", "clientUserMessageId": "delivery-peer-" + ref},
@@ -5749,7 +5474,7 @@ class CodexPromptGateAndPeerStatusTest(_TmpRootMixin, unittest.TestCase):
         self.turn["codex-thread"] = {"id": "turn-5", "status": "interrupted"}
         rc, out = self.status("--json")
         payload = json.loads(out)
-        self.assertEqual((rc, payload["watches"], payload["peer_messages_omitted"]), (0, [], 0))
+        self.assertEqual((rc, payload["peer_messages_omitted"]), (0, 0))
         entry, = payload["peer_messages"]
         self.assertEqual(entry["ref"], ref)
         self.assertEqual((entry["state"], entry["receipt"], entry["steer"]), ("queued", "native-queue-accepted", True))
@@ -5770,15 +5495,11 @@ class CodexPromptGateAndPeerStatusTest(_TmpRootMixin, unittest.TestCase):
                                    r"age=\d+s steer=yes queue=absent turn=inProgress turn_id=turn-5 "
                                    r"hearting=0 other=0$" % ref)
 
-    def test_only_the_callers_own_rows_and_never_with_watch(self):
+    def test_only_the_callers_own_rows(self):
         mine = self.row("mine")
         self.row("theirs", sender={"harness": "claude", "session_id": "someone-else", "name": "x"})
         payload = json.loads(self.status("--json")[1])
         self.assertEqual([entry["ref"] for entry in payload["peer_messages"]], [mine])
-        rc, out = self.status("--json", watch="abc")
-        self.assertNotIn("peer_messages", json.loads(out))
-        self.assertEqual(self.status(watch="abc")[1], "")
-        self.assertEqual(len(self.rpc_calls), 2)  # only the first, un-filtered call observed Codex
 
     def test_observation_failure_is_unknown_and_never_breaks_status(self):
         self.row("needs a look")
@@ -5798,36 +5519,6 @@ class CodexPromptGateAndPeerStatusTest(_TmpRootMixin, unittest.TestCase):
     def _receipt_entry(self, watch_id):
         return {"watch_id": watch_id, "state": "receipt",
                 "recipient": {"harness": "claude", "session_id": "sender-session"}}
-
-    def test_undelivered_watch_rows_read_nothing_past_the_deadline(self):
-        entries = [(f"w{index}", {"watch_id": f"w{index}"}) for index in range(3)]
-        with mock.patch.object(peer_steward, "_status_entry",
-                               side_effect=AssertionError("read past the deadline")):
-            self.assertEqual(peer_steward.undelivered_watch_rows(
-                entries, self.watch_root, deadline=time.monotonic() - 1), [])
-
-    def test_undelivered_watch_rows_skip_queued_notices_and_hold_unproven_ones(self):
-        entries = [("w1", {"watch_id": "w1"}), ("w2", {"watch_id": "w2"})]
-        queued = [{"refs": ["peer-watch:w2"]}]
-
-        def entry(watch_id, _arm, _root):
-            return self._receipt_entry(watch_id)
-
-        with mock.patch.object(peer_steward, "_status_entry", side_effect=entry), \
-                mock.patch.object(self.pm, "_pending_rows", return_value=iter(queued)):
-            rows = peer_steward.undelivered_watch_rows(entries, self.watch_root)
-        self.assertEqual([row["watch_id"] for row in rows], ["w1"])
-
-        def slow_queue(**_kwargs):
-            time.sleep(0.3)
-            return iter(())
-
-        # The queued-notice read ran out of time: listing w1/w2 now could show a
-        # receipt its own notice also carries, so the prompt shows none of them.
-        with mock.patch.object(peer_steward, "_status_entry", side_effect=entry), \
-                mock.patch.object(self.pm, "_pending_rows", side_effect=slow_queue):
-            self.assertEqual(peer_steward.undelivered_watch_rows(
-                entries, self.watch_root, deadline=time.monotonic() + 0.2), [])
 
     def test_status_reads_but_never_writes_the_native_queue(self):
         for index in range(3):
@@ -5859,142 +5550,6 @@ class CodexPromptGateAndPeerStatusTest(_TmpRootMixin, unittest.TestCase):
         self.assertNotIn("codex", entry)
         self.assertFalse(entry["steer"])
         self.assertEqual(self.rpc_calls, [])
-
-
-class UndeliveredWatchSweepReadsTest(_TmpRootMixin, unittest.TestCase):
-    """HOOK-LATENCY: the prompt sweep reads what can be this session's, not every watch.
-
-    Counted reads, not timing: a seat ledger read once per watch made the sweep
-    cost O(all watches of all sessions), so under load its one-second share
-    ran out and the fallback carrier showed nothing.
-    """
-
-    def setUp(self):
-        super().setUp()
-        import dispatch_seat_handover as handover
-        import session_tidy
-        self.handover, self.tidy = handover, session_tidy
-        self.primary = peer_steward.peer_message.peer_state_root()
-        self.root = peer_steward._watch_root()
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.sessions = session_tidy.state_root() / "sessions"
-        self.sessions.mkdir(parents=True, exist_ok=True)
-        identity = mock.patch.object(peer_steward, "_current_session_identity",
-                                     return_value=("me", "claude"))
-        identity.start()
-        self.addCleanup(identity.stop)
-
-    def _watch(self, watch_id, harness, sid, seat):
-        arm = {"watch_id": watch_id, "target": "target-" + watch_id, "server": "default",
-               "until": [], "agent": {"harness": "codex", "pane": "w1:p" + watch_id},
-               "armed_ts": "then", "deadline": None, "wake": "none",
-               "steward": {"harness": harness, "session_id": sid},
-               "steward_seat": {"kind": "pane", "key": seat},
-               "watcher": {"pid": 0, "pid_start": "0"}}
-        (self.root / f"{watch_id}.json").write_text(json.dumps(arm), encoding="utf-8")
-        (self.root / f"{watch_id}.receipt.json").write_text(json.dumps(
-            {"watch_id": watch_id, "target": arm["target"], "steward": arm["steward"]}),
-            encoding="utf-8")
-        return arm
-
-    def _hand_over(self, seat, arm, successor):
-        relation = self.handover._watch_reference_from_arm(arm["watch_id"], self.primary, arm)
-        relation.update(holder={"harness": "claude", "sid": successor},
-                        lineage=[{"from": arm["steward"]["session_id"], "to": successor,
-                                  "snapshot_id": "fixture-" + arm["watch_id"]}])
-        with (self.sessions / f"{seat}.jsonl").open("a", encoding="utf-8") as ledger:
-            ledger.write(json.dumps({
-                "ts": 1.0, "harness": "claude", "sid": successor, "event": "handover",
-                "from": arm["steward"]["session_id"], "seat_key": seat, "bindings": [],
-                "steward": {"schema": 1, "roles": [], "watches": [relation]}}) + "\n")
-
-    def _unrelated(self, start, count):
-        # Other harnesses, other same-harness sessions on two seats, and the
-        # predecessor's own watches it kept or gave to someone else.
-        for index in range(start, start + count):
-            kind = index % 4
-            if kind == 0:
-                self._watch(f"u{index}", "codex", f"codex-{index}", "seat-codex")
-            elif kind in {1, 2}:
-                self._watch(f"u{index}", "claude", f"other-{index}", f"seat-{kind}")
-            else:
-                arm = self._watch(f"u{index}", "claude", "pred", "seat-pred")
-                if index % 8 == 3:
-                    self._hand_over("seat-pred", arm, "someone-else")
-
-    def _counted_sweep(self):
-        reads = []
-        tidy_read, steward_read = self.tidy.read_bytes, peer_steward._read_json
-
-        def read_bytes(path):
-            reads.append(Path(path))
-            return tidy_read(path)
-
-        def read_json(path):
-            reads.append(Path(path))
-            return steward_read(path)
-
-        with mock.patch.object(self.tidy, "read_bytes", side_effect=read_bytes), \
-                patch_split(peer_steward, "_read_json", side_effect=read_json):
-            rows = peer_steward.undelivered_watch_rows()
-        ledgers = sum(1 for path in reads if path.suffix == ".jsonl")
-        watch_files = sum(1 for path in reads if path.parent == self.root)
-        return sorted(row["watch_id"] for row in rows), ledgers, watch_files
-
-    def test_reads_do_not_grow_with_other_sessions_watches(self):
-        self._watch("mine", "claude", "me", "seat-me")
-        self._hand_over("seat-pred", self._watch("inherited", "claude", "pred", "seat-pred"), "me")
-        self._unrelated(0, 40)
-        learn = self._counted_sweep()  # the first call reads each arm once and keeps its steward
-        forty = self._counted_sweep()
-        self._unrelated(40, 40)
-        new_arms = self._counted_sweep()
-        eighty = self._counted_sweep()
-        for result in (learn, forty, new_arms, eighty):
-            self.assertEqual(result[0], ["inherited", "mine"])
-        # This session's two arms plus their ten status files. Base: every arm
-        # on every call, 52 and 92 watch-file reads.
-        self.assertEqual(forty[1:], eighty[1:], {"40": forty, "80": eighty})
-        self.assertEqual(forty[1:], (4, 12), forty)
-        self.assertEqual(learn[2] - forty[2], 40, learn)
-        self.assertEqual(new_arms[2] - forty[2], 40, new_arms)
-
-    def test_an_unreadable_or_missing_index_reads_the_arms_again(self):
-        self._watch("mine", "claude", "me", "seat-me")
-        self._unrelated(0, 8)
-        index = self.root / ".steward-index.json"
-        for damage in ("missing", "torn", "wrong-schema"):
-            with self.subTest(damage=damage):
-                self._counted_sweep()
-                if damage == "missing":
-                    index.unlink()
-                elif damage == "torn":
-                    index.write_text('{"schema": 1, "watches": {', encoding="utf-8")
-                else:
-                    index.write_text('{"schema": 2, "watches": {}}', encoding="utf-8")
-                rows, _ledgers, reads = self._counted_sweep()
-                self.assertEqual(rows, ["mine"])
-                self.assertEqual(reads - self._counted_sweep()[2], 8)
-                self.assertEqual(json.loads(index.read_text(encoding="utf-8"))["schema"], 1)
-
-    def test_index_keeps_only_the_steward_and_a_new_receipt_is_found(self):
-        self._unrelated(0, 4)
-        self._counted_sweep()
-        # An arm armed earlier whose receipt lands after the index was written.
-        arm = self._watch("late", "claude", "me", "seat-me")
-        receipt = self.root / "late.receipt.json"
-        receipt.unlink()
-        self.assertEqual(self._counted_sweep()[0], [])
-        receipt.write_text(json.dumps({"watch_id": "late", "steward": arm["steward"]}),
-                           encoding="utf-8")
-        self.assertEqual(self._counted_sweep()[0], ["late"])
-        stored = json.loads((self.root / ".steward-index.json").read_text(encoding="utf-8"))
-        self.assertEqual(stored["watches"]["late"], ["claude", "me", "seat-me"])
-        # A receipt whose arm was never written still describes itself.
-        (self.root / "orphan.receipt.json").write_text(json.dumps(
-            {"watch_id": "orphan", "steward": {"harness": "claude", "session_id": "me"}}),
-            encoding="utf-8")
-        self.assertEqual(self._counted_sweep()[0], ["late", "orphan"])
 
 
 class ClearTest(_TmpRootMixin, unittest.TestCase):

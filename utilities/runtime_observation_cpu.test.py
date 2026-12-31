@@ -7,7 +7,6 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
 import contextlib
-import fcntl
 import hashlib
 import importlib.util
 import json
@@ -37,7 +36,6 @@ MANIFEST_BYTES = 1_400_000
 DIAGNOSTIC_PROFILE = os.environ.get("HEARTING_CPU_DIAGNOSTIC") == "profile"
 BASELINE_MODE = os.environ.get("HEARTING_CPU_BASELINE") == "1"
 OBSERVER_COUNT = 1 if DIAGNOSTIC_PROFILE else 8
-WATCHER_COUNT = 1 if DIAGNOSTIC_PROFILE else 11
 RUNNER_COUNT = 1
 IDLE_SECONDS = 3 if DIAGNOSTIC_PROFILE else 20
 BURST_SECONDS = 3 if DIAGNOSTIC_PROFILE else 20
@@ -58,7 +56,7 @@ if "peer-steward.py" in sys.argv[0] and "__obligation-runner" in sys.argv:
 
 
 _HERDR_GUARD = r'''#!/usr/bin/env python3
-# Communication and watch work never reaches Herdr: any call is logged and answered
+# Communication work never reaches Herdr: any call is logged and answered
 # "unavailable", and the fixture reports the count.
 import os, sys
 with open(os.environ["FIXTURE_HERDR_LOG"], "a", encoding="utf-8") as out:
@@ -934,7 +932,7 @@ class RuntimeObservationCpuFixture(unittest.TestCase):
                     "'dispatch-registry.py' in sys.argv[0] or "
                     "'foreground-waiter.py' in sys.argv[0] or "
                     "('peer-steward.py' in sys.argv[0] and "
-                    "('__watch-run' in sys.argv or '__obligation-runner' in sys.argv or '__ensure-obligations' in sys.argv)))\n"
+                    "('__obligation-runner' in sys.argv or '__ensure-obligations' in sys.argv)))\n"
                     "if profile_target:\n"
                     "    profiler = cProfile.Profile()\n"
                     "    profiler.enable()\n"
@@ -974,7 +972,6 @@ class RuntimeObservationCpuFixture(unittest.TestCase):
             os.environ.update(isolated)
 
             runner_process = None
-            watch_processes = []
             worker_processes = []
             foreground_processes = []
             foreground_children = set()
@@ -1063,18 +1060,15 @@ class RuntimeObservationCpuFixture(unittest.TestCase):
                     foreground_children.add(json.loads(ready.read_text())["child_pid"])
                 jobs_size = jobs_path.stat().st_size
 
-                # The one session every watch observes, plus one it never watches: real
-                # native processes with the runtime's own registry records. No Herdr.
+                # Two open windows for the runner's own look: real native processes with
+                # the runtime's own registry records. No Herdr.
                 sys.path.insert(0, str(SOURCE_ROOT / "tools"))
                 fixture_processes = __import__("fixture_processes")
-                watched = fixture_processes.NativeSession(
+                resting = fixture_processes.NativeSession(
                     self, sid="sid-fixture", home=home, pane="w1:p9", name="fixture-target")
                 unrelated = fixture_processes.NativeSession(
                     self, sid="sid-unrelated", home=home, pane="w1:p10", name="fixture-other")
-                native_sessions.extend([watched, unrelated])
-                watched_identity = {
-                    "pid": watched.pid, "pid_start": watched.birth,
-                    "pid_namespace": dispatch_contract.process_namespace_identity()}
+                native_sessions.extend([resting, unrelated])
                 queue_server = FakeQueueEndpoint(temp_root / "queue.sock")
                 binding = peer_obligations.managed_service_binding(source)
                 if binding != str(current):
@@ -1084,49 +1078,6 @@ class RuntimeObservationCpuFixture(unittest.TestCase):
                 for key in ("fixture-seat-a", "fixture-seat-b",
                             "peer-successor-fixture-a", "peer-successor-fixture-b"):
                     open_successor_locks.enter_context(session_tidy.seat_lock(key))
-
-                watch_root = steward._watch_root()
-                watch_root.mkdir(parents=True, exist_ok=True)
-                for index in range(WATCHER_COUNT):
-                    watch_id = f"{index + 1:016x}"
-                    paths = steward._watch_paths(watch_id, watch_root)
-                    arm = {
-                        "schema_version": steward._WATCH_SCHEMA,
-                        "watch_id": watch_id, "target": "fixture-target",
-                        "until": ["idle"], "timeout": 300_000,
-                        "deadline": steward._watch_deadline(300_000),
-                        "server": "default", "steward_server": "default",
-                        "readiness_endpoint": "native:default", "armed_ts": steward._utc_now(),
-                        "agent": {"harness": "claude", "session_id": "sid-fixture",
-                                  "name": "fixture-target", "pane": "w1:p9",
-                                  **watched_identity},
-                        "initial_state": "idle", "wake": "none",
-                        "steward": {"harness": "codex", "session_id": "sid-steward",
-                                    "project": str(source)},
-                        "steward_seat": None,
-                        "observer_protocol": 3, "observer_generation": 1,
-                        "rearm_count": 0, "watcher": {},
-                    }
-                    steward._write_json_atomic(paths.arm, arm)
-                    lock_fd = steward._open_lock(paths.lock)
-                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    argv = [sys.executable, str(source / "utilities" / "peer-steward.py"),
-                            *steward._watch_observer_duty_argv(
-                                watch_id, arm, rearm_generation=1, lock_fd=lock_fd,
-                                service_current=binding)]
-                    log_fd = os.open(paths.log, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
-                    try:
-                        process = subprocess.Popen(
-                            argv, stdin=subprocess.DEVNULL, stdout=log_fd,
-                            stderr=subprocess.STDOUT, close_fds=True, pass_fds=(lock_fd,),
-                            start_new_session=True, cwd=str(watch_root), env=dict(os.environ))
-                    finally:
-                        os.close(log_fd)
-                        os.close(lock_fd)
-                    arm["watcher"] = {"pid": process.pid,
-                                      "pid_start": steward.process_start_ticks(process.pid) or ""}
-                    steward._write_json_atomic(paths.arm, arm)
-                    watch_processes.append((watch_id, process))
 
                 # Create eight real exact-attempt completion duties. The managed
                 # runner below launches their actual --resume-obligation entrypoints.
@@ -1161,6 +1112,7 @@ class RuntimeObservationCpuFixture(unittest.TestCase):
                         "phase": "terminal-owner-recipient-busy" if terminal_owner else "live-child-join",
                         "parent_lifetime": "session-bound" if terminal_owner else "attempt-bound"})
 
+                state_root.mkdir(parents=True, exist_ok=True)
                 if not peer_obligations.ensure_normal_runner(
                         state_root, lifecycle_root=source, reconciliation_required=True):
                     raise AssertionError("managed obligation runner did not start")
@@ -1208,57 +1160,17 @@ class RuntimeObservationCpuFixture(unittest.TestCase):
 
                 _wait_for(reached_busy_recipient,
                           60, "terminal observers to normalize real history and reach the busy recipient")
-                watcher_pids = {process.pid for _watch_id, process in watch_processes}
-                def pending_watch_readiness():
-                    observations = []
-                    for watch_id, process in watch_processes:
-                        path = steward._watch_paths(watch_id, watch_root).observation
-                        if process.poll() is not None or not path.is_file():
-                            return None
-                        observation = json.loads(path.read_text())
-                        if (observation.get("state") != "pending"
-                                or observation.get("reason") != "bound-registered-work-pending"
-                                or (observation.get("native_wait") or {}).get("agent_state") != "idle"):
-                            return None
-                        observations.append(observation)
-                    return observations
-                try:
-                    watch_readiness = _wait_for(pending_watch_readiness, 60,
-                        "all watchers pending on actual registered work after native idle")
-                except AssertionError as exc:
-                    diagnostics = []
-                    for watch_id, process in watch_processes:
-                        paths = steward._watch_paths(watch_id, watch_root)
-                        try:
-                            observation = (json.loads(paths.observation.read_text())
-                                           if paths.observation.exists() else None)
-                        except (OSError, ValueError) as error:
-                            observation = {"read_error": f"{type(error).__name__}: {error}"}
-                        diagnostics.append({
-                            "watch_id": watch_id,
-                            "target": (steward._read_json(paths.arm) or {}).get("target"),
-                            "returncode": process.poll(),
-                            "state": observation.get("state") if isinstance(observation, dict) else None,
-                            "reason": observation.get("reason") if isinstance(observation, dict) else None,
-                            "native_wait": observation.get("native_wait")
-                                if isinstance(observation, dict) else None,
-                            "receipt_exists": paths.receipt.exists(),
-                            "log_tail": paths.log.read_text(errors="replace")[-1200:]
-                                if paths.log.exists() else "",
-                        })
-                    raise AssertionError(
-                        f"{exc}; current watcher readiness diagnostics={diagnostics}") from exc
                 runner_pids = {runner_process.pid}
                 owner_pids = {int(owner["pid"]) for owner in owners}
                 worker_pids = {process.pid for process in worker_processes}
                 foreground_pids = {process.pid for process, _p, _r, _o, _a in foreground_processes}
                 foreground_pids.update(parent.pid for _p, parent, _r, _o, _a in foreground_processes)
                 foreground_pids.update(foreground_children)
-                seed_pids = watcher_pids | runner_pids | owner_pids | worker_pids | foreground_pids
+                seed_pids = runner_pids | owner_pids | worker_pids | foreground_pids
 
                 runner_counts = []
                 def current_seed_pids():
-                    current = set(watcher_pids | runner_pids | worker_pids | foreground_pids)
+                    current = set(runner_pids | worker_pids | foreground_pids)
                     active_runners = _active_runner_processes(state_root, source)
                     runner_counts.append(len(active_runners))
                     current.update(record["pid"] for record in active_runners)
@@ -1288,10 +1200,9 @@ class RuntimeObservationCpuFixture(unittest.TestCase):
                 def publish_events():
                     while not stop_events.is_set():
                         # An unrelated native session changes state every second. Nothing
-                        # is pushed to the runner or any watch (no subscription exists),
-                        # so no watch of the fixture target may react to it.
+                        # is pushed to the runner (no subscription exists).
                         unrelated.set("working" if len(sent_events) % 2 == 0 else "idle")
-                        sent_events.append(WATCHER_COUNT)
+                        sent_events.append(1)
                         stop_events.wait(1)
                 publisher = threading.Thread(target=publish_events, daemon=True)
                 publisher.start()
@@ -1393,14 +1304,6 @@ class RuntimeObservationCpuFixture(unittest.TestCase):
                 if (parent_loss["failure"] != "parent-terminated" or not parent_loss["group_empty"]):
                     raise AssertionError(f"foreground parent death did not stop its child: {parent_loss}")
 
-                if DIAGNOSTIC_PROFILE:
-                    for _watch_id, process in watch_processes:
-                        with contextlib.suppress(ProcessLookupError):
-                            os.killpg(process.pid, signal.SIGTERM)
-                    _wait_for(lambda: all(process.poll() is not None
-                                          for _watch_id, process in watch_processes),
-                              5, "profiled watcher shutdown")
-
                 # Replacing one observer row is an ownership loss. That process
                 # must exit without restoring itself; the managed runner then
                 # retries the same duty with one current owner.
@@ -1426,7 +1329,8 @@ class RuntimeObservationCpuFixture(unittest.TestCase):
                             errors="replace").split("\0")
                         return owner if "--resume-obligation" in argv else None
 
-                    replacement_owner = _wait_for(retry_owner, 15, "automatic same-duty observer retry")
+                    # The runner's longest rest (30 s) and the pass after it.
+                    replacement_owner = _wait_for(retry_owner, 45, "automatic same-duty observer retry")
                     for _ in range(2):
                         batch.ensure_observers(jobs_path, service_current=binding)
                     if retry_owner() != replacement_owner:
@@ -1474,11 +1378,7 @@ class RuntimeObservationCpuFixture(unittest.TestCase):
                     "completed_retire_successor_locks": 2,
                     "completed_retire_retry_seconds": retire_retry_seconds,
                     "successor_lock_wait": successor_wait_window,
-                    "observers": OBSERVER_COUNT, "watchers": WATCHER_COUNT,
-                    "watch_readiness_before_windows": [
-                        {"state": item["state"], "reason": item["reason"],
-                         "native_state": item["native_wait"]["agent_state"]}
-                        for item in watch_readiness],
+                    "observers": OBSERVER_COUNT,
                     "managed_runner": RUNNER_COUNT,
                     "observer_pid_start": [
                         {"pid": int(item["pid"]), "pid_start": item["pid_start"],
@@ -1486,12 +1386,6 @@ class RuntimeObservationCpuFixture(unittest.TestCase):
                         for item in stable_owners],
                     "warm_active_observer_processes": warm_active,
                     "burst_active_observer_processes": burst_active,
-                    "watcher_pid_start": [
-                        {"pid": proc.pid,
-                         "pid_start": (steward._read_json(
-                             steward._watch_paths(watch_id, watch_root).arm) or {}
-                             ).get("watcher", {}).get("pid_start", "")}
-                        for watch_id, proc in watch_processes],
                     "runner_pid_start": {"pid": runner_process.pid,
                                          "pid_start": initial_runner["pid_start"],
                                          "alive_at_end": runner_process.poll() is None},
@@ -1559,8 +1453,7 @@ class RuntimeObservationCpuFixture(unittest.TestCase):
                 # process groups while all state roots and sockets still exist.
                 groups = set()
                 groups.update(foreground_children)
-                for process in [runner_process, *(p for _wid, p in watch_processes),
-                                *worker_processes,
+                for process in [runner_process, *worker_processes,
                                 *(p for p, _parent, _r, _o, _a in foreground_processes),
                                 *(p for _wait, p, _r, _o, _a in foreground_processes)]:
                     if process is not None:
@@ -1620,8 +1513,7 @@ class RuntimeObservationCpuFixture(unittest.TestCase):
                 for pgid in groups:
                     with contextlib.suppress(ProcessLookupError, PermissionError):
                         os.killpg(pgid, signal.SIGKILL)
-                for process in [runner_process, *(p for _wid, p in watch_processes),
-                                *worker_processes,
+                for process in [runner_process, *worker_processes,
                                 *(p for p, _parent, _r, _o, _a in foreground_processes),
                                 *(p for _wait, p, _r, _o, _a in foreground_processes)]:
                     if process is not None:

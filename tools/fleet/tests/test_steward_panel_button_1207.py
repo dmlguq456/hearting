@@ -138,9 +138,9 @@ class Relation:
             def release_steward_target(steward_harness, steward_sid, harness, sid, **_screens):
                 relation.calls.append(("release", "%s:%s" % (harness, sid)))
                 if sid in relation.fail:
-                    return {"status": "failed", "watches": 0, "marker": "absent", "reason": "release-request-failed:OSError"}
+                    return {"status": "failed", "marker": "absent", "reason": "release-request-failed:OSError"}
                 relation.held.discard(sid)
-                return {"status": "released", "watches": 1, "marker": "removed", "reason": None}
+                return {"status": "released", "marker": "removed", "reason": None}
 
         self.module = Steward
 
@@ -517,40 +517,39 @@ run(async()=>{
 """, {"scenes": SCENES, "pictures": pictures, "ko": labels("ko")})
 
     def test_12_f1_a_target_chosen_again_meanwhile_by_its_steward_is_a_cross_and_is_told_nothing(self):
-        """A SAVE takes [B] over from D, while A chose [C] again as it ran (the release kept A's: an entry of A's since, `newer`, or a
-        watch A armed since, `rewatched`): [B] is a ✓ taken over from D; [C] is a ✕ kept by A, and neither [C] nor the steward's own
+        """A SAVE takes [B] over from D, while A chose [C] again as it ran (the release kept A's: an entry of A's
+        since, `newer`): [B] is a ✓ taken over from D; [C] is a ✕ kept by A, and neither [C] nor the steward's own
         notice says this steward supervises [C]."""
-        for kept in ("newer", "rewatched"):
-            relation = Relation(True, set(), [A, B, C, D])
-            release, asked = relation.module.release_steward_target, []
+        relation = Relation(True, set(), [A, B, C, D])
+        release, asked = relation.module.release_steward_target, []
 
-            def released(steward_harness, steward_sid, harness, sid, **options):
-                if options.get("before") is None:
-                    return release(steward_harness, steward_sid, harness, sid, **options)
-                asked.append((steward_sid, sid, options["before"]))
-                return ({"status": "released", "watches": 1, "marker": "removed", "reason": None} if steward_sid == D
-                        else {"status": "none", "watches": 0, "marker": "kept", "reason": kept})
-            relation.module.release_steward_target = staticmethod(released)
+        def released(steward_harness, steward_sid, harness, sid, **options):
+            if options.get("before") is None:
+                return release(steward_harness, steward_sid, harness, sid, **options)
+            asked.append((steward_sid, sid, options["before"]))
+            return ({"status": "released", "marker": "removed", "reason": None} if steward_sid == D
+                    else {"status": "none", "marker": "kept", "reason": "newer"})
+        relation.module.release_steward_target = staticmethod(released)
 
-            def claims(harness, sid, sessions=None, include_native=False, _claims=None, **_reads):   # (Fleet's claim table: D's on B, A's on C)
-                mine = (2.0, ("claude", ME), ("claude", ME), "2026-12-09T00:00:02Z")
-                _claims[("opencode", B)] = [(1.0, ("claude", D), ("claude", D), "2026-12-09T00:00:01Z"), mine]
-                _claims[("codex", C)] = [(1.0, ("claude", A), ("claude", A), "2026-12-09T00:00:01Z"), mine]
-                return []
-            with mock.patch.object(collector, "role_targets", claims), mock.patch("fleet.session_tags.assigned_tag", lambda h, s: s[-2:]):
-                answer = relation.save({"step": "save", "changes": [want(B, True), want(C, True)]})
-            self.assertEqual(asked, [(D, B, "2026-12-09T00:00:02Z"), (A, C, "2026-12-09T00:00:02Z")])
-            self.assertEqual([(r["sid"], r["ok"], r["reason"], r.get("why"), r.get("from")) for r in answer["results"]], [
-                (B, True, "", "took-over", [{"harness": "claude", "sid": D, "tag": D[-2:]}]),
-                (C, False, "newer", "newer", [{"harness": "claude", "sid": A, "tag": A[-2:]}])], kept)
-            # (12-11: the stewards, this one and D, by a Hearting notice; [B] by its steward)
-            told = {target: body for target, body, *_rest in relation.notices + relation.told}
-            self.assertEqual(([target for target, *_rest in relation.notices], sorted(target for target, *_rest in relation.told)),
-                             (["opencode:" + B], sorted(["claude:" + ME, "claude:" + D])), kept)
-            self.assertEqual(sorted(told), sorted(["claude:" + ME, "opencode:" + B, "claude:" + D]), kept)   # nothing to [C]
-            self.assertIn(B, told["claude:" + ME])
-            self.assertNotIn(C, told["claude:" + ME])
-            self.assertIn(B, told["claude:" + D])
+        def claims(harness, sid, sessions=None, include_native=False, _claims=None, **_reads):   # (Fleet's claim table: D's on B, A's on C)
+            mine = (2.0, ("claude", ME), ("claude", ME), "2026-12-09T00:00:02Z")
+            _claims[("opencode", B)] = [(1.0, ("claude", D), ("claude", D), "2026-12-09T00:00:01Z"), mine]
+            _claims[("codex", C)] = [(1.0, ("claude", A), ("claude", A), "2026-12-09T00:00:01Z"), mine]
+            return []
+        with mock.patch.object(collector, "role_targets", claims), mock.patch("fleet.session_tags.assigned_tag", lambda h, s: s[-2:]):
+            answer = relation.save({"step": "save", "changes": [want(B, True), want(C, True)]})
+        self.assertEqual(asked, [(D, B, "2026-12-09T00:00:02Z"), (A, C, "2026-12-09T00:00:02Z")])
+        self.assertEqual([(r["sid"], r["ok"], r["reason"], r.get("why"), r.get("from")) for r in answer["results"]], [
+            (B, True, "", "took-over", [{"harness": "claude", "sid": D, "tag": D[-2:]}]),
+            (C, False, "newer", "newer", [{"harness": "claude", "sid": A, "tag": A[-2:]}])])
+        # (12-11: the stewards, this one and D, by a Hearting notice; [B] by its steward)
+        told = {target: body for target, body, *_rest in relation.notices + relation.told}
+        self.assertEqual(([target for target, *_rest in relation.notices], sorted(target for target, *_rest in relation.told)),
+                         (["opencode:" + B], sorted(["claude:" + ME, "claude:" + D])))
+        self.assertEqual(sorted(told), sorted(["claude:" + ME, "opencode:" + B, "claude:" + D]))   # nothing to [C]
+        self.assertIn(B, told["claude:" + ME])
+        self.assertNotIn(C, told["claude:" + ME])
+        self.assertIn(B, told["claude:" + D])
 
     def test_13_f3_a_notice_not_registered_has_its_own_line_beside_the_roles_reason(self):
         relation = Relation(True, {A, D}, [A, B, D], fail={D})
@@ -618,7 +617,7 @@ run(async()=>{
         # A release the role's state refuses, said once (C4, D5: before the /clear is confirmed; no `steward off` either).
         relation = Relation(True, {A, D}, [A, D])
         relation.module.release_steward_target = staticmethod(
-            lambda *a, **k: {"status": "failed", "watches": 0, "marker": "kept", "reason": "clear-pending"})
+            lambda *a, **k: {"status": "failed", "marker": "kept", "reason": "clear-pending"})
         answer = relation.save({"step": "off"})
         self.assertEqual((relation.calls, answer["note"], [(r["ok"], r.get("why")) for r in answer["results"]]),
                          ([], "clear-pending", [(False, "clear-pending")] * 2))
@@ -627,35 +626,27 @@ run(async()=>{
         for held in ({A, D}, set()):
             relation = Relation(True, held, [A, D])
             relation.module.release_steward_target = staticmethod(
-                lambda *a, **k: {"status": "none", "watches": 0, "marker": "kept", "reason": "handed-over holder=claude:" + new})
+                lambda *a, **k: {"status": "none", "marker": "kept", "reason": "handed-over holder=claude:" + new})
             relation.module.cmd_steward = staticmethod(lambda args: print("handed-over holder=claude:%s\nsteward=handed-over holder=claude:%s"
                                                                           % (new, new)) or 0)
             with mock.patch("fleet.session_tags.assigned_tag", lambda h, s: s[-2:]):
                 answer = relation.save({"step": "off"})
             self.assertEqual((answer["note"], answer["holder"], [(r["ok"], r.get("why")) for r in answer["results"]]),
                              ("handed-over", {"harness": "claude", "sid": new, "tag": "e9"}, [(False, "handed-over")] * len(held)))
-        # C6: a target this steward watched again meanwhile stays (its row says so).
-        relation = Relation(True, {A}, [A])
-        relation.module.release_steward_target = staticmethod(lambda *a, **k: {"status": "none", "watches": 0, "marker": "kept",
-                                                                               "reason": "rewatched"})
-        answer = relation.save({"step": "save", "changes": [want(A, False)]})
-        self.assertEqual(([(r["ok"], r["reason"], r.get("why")) for r in answer["results"]], answer["note"]),
-                         ([(False, "not-released", "rewatched")], ""))
 
     def test_16_the_words_past_the_scenes(self):
         node(r"""
 run(async()=>{
  const S=input.list,c=host({steward:true}),rows=()=>[...c.stewardRows(c.table,40)].map(text),from=tags=>tags.map(tag=>({harness:'claude',tag}));
  c.panelAction('steward');c.answers.shift()({ok:true,steward:true,rows:S});await settle();
- // J1: three stewards or more taken from fold as PEERS does; a target taken or let go whose row is gone; one watched again; the role on.
+ // J1: three stewards or more taken from fold as PEERS does; a target taken or let go whose row is gone; the role on.
  c.stewardPress(c.table,1);c.stewardPress(c.table,3);
  c.answers.shift()({ok:true,steward:true,rows:S,role:'on',results:[
   {harness:'opencode',sid:S[1].sid,tag:'34',want:true,ok:true,reason:'',why:'took-over',from:from(['1b','5d','7a'])},
   {harness:'codex',sid:'x',tag:'77',want:true,ok:true,reason:'',why:'took-over',from:from(['1b','5d'])},
-  {harness:'codex',sid:'y',tag:'78',want:true,ok:true,reason:''},{harness:'claude',sid:'z',tag:'79',want:false,ok:true,reason:''},
-  {harness:'claude',sid:S[0].sid,tag:'21',want:false,ok:false,reason:'not-released',why:'rewatched'}]});await settle();
+  {harness:'codex',sid:'y',tag:'78',want:true,ok:true,reason:''},{harness:'claude',sid:'z',tag:'79',want:false,ok:true,reason:''}]});await settle();
  assert.deepEqual(rows().slice(4),['✓ [34] · taken over from [1b] +2','✓ [77] · taken over from [1b] [5d]','✓ [78] · now supervised',
-  '✓ [79] · let go','✕ [21] · taken again meanwhile','⚑ supervision on'],rows().join('\n'));
+  '✓ [79] · let go','⚑ supervision on'],rows().join('\n'));
  // D2: a SAVE with nothing changed; a limit whose stewards are not named says the limit alone.
  c.stewardPress(c.table,3);c.answers.shift()({ok:true,steward:true,rows:S,results:[]});await settle();
  assert.deepEqual(rows().slice(4),['nothing changed']);
