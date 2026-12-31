@@ -155,13 +155,16 @@ def meets_harness_home(path: Path, real_home: Path | None = None) -> str:
 
 
 def shares_a_file(folder: Path) -> bool:
-    """Whether a file below `folder` also has a name elsewhere (a hard link): writing it here changes it there."""
+    """Whether a file below `folder` also has a name outside it (a hard link): writing it here changes it there.
+    OpenCode links files of its own inside the folder, and a run cut short leaves such a pair behind."""
+    here: dict[tuple[int, int], list[int]] = {}
     for place, _, names in os.walk(folder):
         for name in names:
             with contextlib.suppress(OSError):                # another world may be replacing the login just now
-                if os.lstat(os.path.join(place, name)).st_nlink > 1:
-                    return True
-    return False
+                file = os.lstat(os.path.join(place, name))
+                if file.st_nlink > 1:
+                    here.setdefault((file.st_dev, file.st_ino), []).append(file.st_nlink)
+    return any(len(names) < max(names) for names in here.values())
 
 
 def login_problem(harness: str, real_home: Path | None = None) -> str:

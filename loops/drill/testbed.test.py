@@ -283,6 +283,17 @@ class World(unittest.TestCase):
                     self.assertTrue(testbed.login_problem(harness).startswith(testbed.NO_LOGIN))
                     self.assertEqual(testbed.login_binds(harness, {}), [])
 
+    def test_a_pair_of_names_inside_the_login_leads_nowhere_else(self):
+        """OpenCode links its snapshot's index to a name beside it, and a run cut short leaves both."""
+        self.make_login()
+        data = self.login / "opencode/data/opencode"
+        (data / "snapshot").mkdir()
+        (data / "snapshot/index").write_text("x")
+        os.link(data / "snapshot/index", data / "snapshot/index.opencode-1")
+        self.assertEqual(testbed.login_problem("opencode"), "")
+        os.link(data / "snapshot/index", self.base / "outside")                 # a third name, not below the login
+        self.assertTrue(testbed.login_problem("opencode").startswith(testbed.NO_LOGIN))
+
     def test_an_opencode_login_is_bound_once_at_its_usual_place(self):
         self.assertEqual(testbed.login_binds("opencode", {}), [])
         self.make_login()
