@@ -1075,7 +1075,7 @@ def _progress_signal(progress, samples, metric_root, run, decision_metric, now, 
     run_started = run.get("started_at") if isinstance(run, dict) else None
     run_started = (float(run_started) if isinstance(run_started, (int, float))
                    and not isinstance(run_started, bool) and math.isfinite(float(run_started)) else None)
-    streams, recorded, occurrences = {}, {}, {}
+    streams, recorded, numbers = {}, {}, {}
     for sample in samples if isinstance(samples, list) else []:
         if not isinstance(sample, dict) or type(sample.get("epoch")) is not int \
                 or sample["epoch"] < 0 or not isinstance(sample.get("metrics"), dict):
@@ -1083,6 +1083,10 @@ def _progress_signal(progress, samples, metric_root, run, decision_metric, now, 
         split = str(sample.get("split") or "unknown")
         unit = str(sample.get("unit") or "step")
         fmt = str(sample.get("format") or "unknown")
+        keys = [(fmt, split, unit, metric) for metric in sample["metrics"]
+                if isinstance(metric, str) and (not decision_key or metric == decision_key)]
+        for key in keys:    # also what an earlier attempt of a resumed run wrote: it numbers the same way
+            numbers.setdefault(key, []).append(sample["epoch"])
         source_time = sample.get("source_updated_at")
         if isinstance(source_time, (int, float)) and not isinstance(source_time, bool):
             age = float(now) - float(source_time)
@@ -1091,12 +1095,8 @@ def _progress_signal(progress, samples, metric_root, run, decision_metric, now, 
             # An old sample still counts for this run's stream; one written before the run is not its own.
             if age > PROGRESS_FRESH_SECONDS and run_started is not None and float(source_time) < run_started:
                 continue
-        for metric in sample["metrics"]:
-            if not isinstance(metric, str) or (decision_key and metric != decision_key):
-                continue
-            key = (fmt, split, unit, metric)
+        for key in keys:
             recorded.setdefault(key, set()).add(sample["epoch"])
-            occurrences[key] = occurrences.get(key, 0) + 1
             prior = streams.get(key)
             if prior is None or sample["epoch"] > prior["completed"]:
                 streams[key] = {"completed": sample["epoch"], "total": None,
@@ -1113,12 +1113,17 @@ def _progress_signal(progress, samples, metric_root, run, decision_metric, now, 
     # The stream this run is followed by stays while it is as far: another would start the comparison anew.
     chosen = next((key for key, stream in streams.items() if stream["stream_id"] == followed
                    and stream["completed"] >= streams[chosen]["completed"]), chosen)
-    points = recorded[chosen]
-    is_epoch = (chosen[0] == "tfevents" and chosen[1].lower() in {"valid", "validation", "val"}
-                and chosen[2] == "step" and len(points) >= 2 and occurrences[chosen] == len(points)
-                and min(points) == 1 and max(points) == len(points))
+    def counts_up(key):
+        steps = sorted(numbers[key])
+        return len(steps) >= 2 and steps == list(range(steps[0], steps[0] + len(steps)))
+
+    # Steps are epochs where validation has a value at each whole number, wherever the count began, and
+    # the stream followed counts alike (one ahead while its last epoch is still being validated).
+    is_epoch = chosen[0] == "tfevents" and chosen[2] == "step" and counts_up(chosen) and any(
+        (key[0], key[2]) == (chosen[0], chosen[2]) and key[1].lower() in {"valid", "validation", "val"}
+        and counts_up(key) and max(numbers[chosen]) - max(numbers[key]) in (0, 1) for key in numbers)
     return {**streams[chosen], "unit": "epoch" if is_epoch else streams[chosen]["unit"],
-            "recorded": len(points)}
+            "recorded": len(recorded[chosen])}
 
 
 def _step_seconds(value):
