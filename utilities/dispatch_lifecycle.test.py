@@ -25,6 +25,15 @@ SPEC.loader.exec_module(L)
 
 
 class LifecycleTest(unittest.TestCase):
+    def test_review_cleanup_continues_when_readiness_close_fails(self):
+        from types import SimpleNamespace
+        handle = SimpleNamespace(readiness_fd=123456, control_fd=-1, process=None)
+        with mock.patch("review_watchdog.os.close", side_effect=OSError("already closed")):
+            result = L._review_cleanup(handle, child=None, lease_acquired=False,
+                                       lease_release=None, witness_probe=None)
+        self.assertEqual(handle.readiness_fd, -1)
+        self.assertEqual(result.readiness, "closed-removed")
+
     def test_live_leader_does_not_repeat_the_global_process_group_scan(self):
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(.15)"],
                                  start_new_session=True)

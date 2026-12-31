@@ -6980,6 +6980,11 @@ class FrameTopCapacityTest(unittest.TestCase):
         self.write(meta, status="done", append=True)
         return meta
 
+    def test_rotated_frame_alternative_handles_contract_error(self):
+        meta = self._rotated_alternative()
+        with mock.patch.object(R, "launch_input", side_effect=D.DispatchContractError("bad-input")):
+            self.assertFalse(R._frame_pair_rotation_verified(self.jobs, meta))
+
     def test_rotated_frame_alternative_requires_the_sealed_launch_input_and_pair_model(self):
         meta = self._rotated_alternative()
         self.assertTrue(R._frame_pair_rotation_verified(self.jobs, meta))

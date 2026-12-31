@@ -295,6 +295,7 @@ def _review_cleanup(
             time.sleep(min(_REVIEW_WITNESS_POLL_INTERVAL, remaining))
     readiness_fd = getattr(handle, "readiness_fd", -1)
     if readiness_fd >= 0:
+        from review_watchdog import _close
         _close(readiness_fd)
         handle.readiness_fd = -1
     readiness_state = "closed-removed" if getattr(handle, "readiness_fd", -1) < 0 else "unverified"

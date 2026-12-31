@@ -1062,32 +1062,6 @@ def _interactive_main_identity(jobs: Path, args, harness: str):
                     or str(row.get("sessionId") or "") != sid):
                 return None
             return harness, pid, start, namespace
-        if harness == "codex":
-            from pane_ownership import codex_caller_binding
-            binding = codex_caller_binding(sid)
-            if binding is None:
-                return None
-            pid, start = str(binding["pid"]), str(binding["pid_start"])
-            namespace = process_namespace_identity(int(pid))
-            return (harness, pid, start, namespace) if namespace else None
-        if harness == "opencode":
-            from fleet.process_identity import PROVEN, _proc_stat, process_identity
-            current, seen = os.getpid(), set()
-            for _ in range(128):
-                if current <= 1 or current in seen:
-                    break
-                seen.add(current)
-                found = process_identity(current, "opencode")
-                if (found.confidence == PROVEN and found.session_id == sid
-                        and found.source == "opencode-tui-selection"):
-                    parent, start = _proc_stat(current)
-                    namespace = process_namespace_identity(current)
-                    if parent is not None and start and process_start_ticks(current) == start and namespace:
-                        return harness, str(current), start, namespace
-                parent, _start = _proc_stat(current)
-                if parent is None:
-                    break
-                current = parent
     except Exception:
         return None
     return None

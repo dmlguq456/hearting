@@ -745,7 +745,7 @@ class Expiry(Fixture):
         home = self.add(attempt, harness="opencode")
         identity = DC.process_launch_identity(os.getpid())
         self.rows[attempt][1].update(
-            main_runtime_harness="opencode", main_runtime_pid=str(os.getpid()),
+            main_runtime_harness="claude", main_runtime_pid=str(os.getpid()),
             main_runtime_pid_start=identity["pid_start"], main_runtime_ns=DC.process_namespace_identity())
         self.write_rows()
         database = home / "runtime/data/opencode/opencode.db"
@@ -840,7 +840,7 @@ class Expiry(Fixture):
         claude_home = self.add(claude_attempt)
         opencode_home = self.add(opencode_attempt, harness="opencode")
         self.rows[claude_attempt][1].update(main_runtime_harness="claude", **main)
-        self.rows[opencode_attempt][1].update(main_runtime_harness="opencode", **main)
+        self.rows[opencode_attempt][1].update(main_runtime_harness="claude", **main)
         self.write_rows()
         transcript = claude_home / "projects" / encode_project_dir("/repo") / "session-raw.jsonl"
         transcript.parent.mkdir(parents=True)
