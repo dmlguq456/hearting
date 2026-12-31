@@ -858,9 +858,14 @@ class QuestionScenario(SessionUpgradeScenario):
         return "answer popup open"
 
     def release_state(self, run):
-        # Pick the first option; the answer reaches the session as its next input.
-        run.evidence["upgrade"]["popup_kept"] = popup_open(run)
+        # Nothing is chosen yet: the first Enter only stands on the first option, the popup open and nothing sent (a
+        # sent answer closes it). The second sends it, and the answer reaches the session as its next input.
+        ev = run.evidence["upgrade"]
+        ev["popup_kept"] = popup_open(run)
         run.tui.key("Enter")
+        ev["first_enter_sent"] = bool(wait_for(lambda: host_status(run).get("focused") is False or self.answered(run), 4))
+        if not ev["first_enter_sent"]:
+            run.tui.key("Enter")
         wait_for(lambda: self.answered(run), 30)
         run.wait_idle(5, 60)
 
@@ -873,6 +878,9 @@ class QuestionScenario(SessionUpgradeScenario):
         ev = run.evidence["upgrade"]
         if ev.get("popup_kept") is False:
             run.note("the answer popup the person had open was closed when the new release came")
+            return "fail"
+        if ev.get("first_enter_sent"):
+            run.note("the first Enter, with nothing chosen, already sent an answer")
             return "fail"
         # Codex takes a waiting input with its next submitted prompt (the key check's).
         ev["answer_reached_model"] = "popup_kept" in ev and bool(wait_for(lambda: self.answered(run), 40))

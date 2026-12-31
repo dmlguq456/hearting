@@ -310,13 +310,14 @@ class HeldScreenTest(unittest.TestCase):
 class HeldQuestionTest(unittest.TestCase):
     """The verdict of ``session-upgrade-question``: a popup that closed, or an answer no request brought, is a fail."""
 
-    def verdict(self, popup_kept, inputs, base="pass"):
+    def verdict(self, popup_kept, inputs, base="pass", first_enter_sent=False):
         from types import SimpleNamespace
         scenario = su.QuestionScenario()
         scenario.step_count = 1
         requests = [{"user_inputs": [{"id": None, "text": text}], "last_text": text, "text": text + su.OPTION_A}
                     for text in inputs]
-        run = SimpleNamespace(evidence={"upgrade": {"popup_kept": popup_kept}}, note=lambda _text: None,
+        run = SimpleNamespace(evidence={"upgrade": {"popup_kept": popup_kept, "first_enter_sent": first_enter_sent}},
+                              note=lambda _text: None,
                               main_requests=lambda: requests)
         with unittest.mock.patch.object(su.SessionUpgradeScenario, "drive", return_value=base), \
                 unittest.mock.patch.object(su, "wait_for", side_effect=lambda look, *_: look()):
@@ -328,7 +329,22 @@ class HeldQuestionTest(unittest.TestCase):
         # The choice stands in the question the model itself asked: that is no answer.
         self.assertEqual(self.verdict(True, [asked, "SCENARIO-UPGRADE-KEY"]), ("fail", False))
         self.assertEqual(self.verdict(False, [asked, f"answer: {su.OPTION_A}"])[0], "fail")
+        self.assertEqual(self.verdict(True, [asked, f"answer: {su.OPTION_A}"], first_enter_sent=True)[0], "fail")
         self.assertEqual(self.verdict(True, [asked, f"answer: {su.OPTION_A}"], base="fail")[0], "fail")
+
+    def test_the_second_enter_is_given_only_while_the_popup_still_stands(self):
+        from types import SimpleNamespace
+        for closes_after, presses, sent_early in ((2, 2, False), (1, 1, True)):
+            keys = []
+            scenario = su.QuestionScenario()
+            scenario.step_count = 0
+            run = SimpleNamespace(evidence={"upgrade": {}}, tui=SimpleNamespace(key=keys.append),
+                                  main_requests=lambda: [], wait_idle=lambda *_: None)
+            with unittest.mock.patch.object(su, "host_status", side_effect=lambda _run: {"focused": len(keys) < closes_after}), \
+                    unittest.mock.patch.object(su, "wait_for", side_effect=lambda look, *_: look()):
+                scenario.release_state(run)
+            self.assertEqual((keys, run.evidence["upgrade"]),
+                             (["Enter"] * presses, {"popup_kept": True, "first_enter_sent": sent_early}))
 
 
 class ScriptTest(unittest.TestCase):
