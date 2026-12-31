@@ -114,7 +114,7 @@ def metric_summary(samples, *, decision_metric=None, direction=None, baseline=No
             and not isinstance(baseline, bool) and math.isfinite(float(baseline)) \
             and math.isfinite(latest[1]):
         comparison = float(latest[1]) - float(baseline)
-    latest_metrics, best_metrics = {}, {}
+    latest_metrics, best_metrics, history_metrics = {}, {}, {}
     for candidate in keys:
         points = {}
         for row in rows:
@@ -125,6 +125,15 @@ def metric_summary(samples, *, decision_metric=None, direction=None, baseline=No
         candidate_direction = direction if candidate == key else _metric_direction(candidate)
         latest_metrics[candidate] = _metric_point(ordered[-1]) if ordered else None
         finite_points = [point for point in ordered if math.isfinite(point[1])]
+        # Stable epoch multiples preserve common points between runs of different lengths.
+        interval = 1
+        while len([point for point in finite_points if point[0] % interval == 0]) > 32:
+            magnitude = 10 ** int(math.floor(math.log10(interval)))
+            interval = next(n * magnitude for n in (2, 5, 10) if n * magnitude > interval)
+        kept = [point for point in finite_points if point[0] % interval == 0]
+        if finite_points and finite_points[-1] not in kept:
+            kept.append(finite_points[-1])
+        history_metrics[candidate] = [[epoch, value] for epoch, value, _path in kept]
         best_point = (min(finite_points, key=lambda point: point[1])
                       if finite_points and candidate_direction == "min" else
                       max(finite_points, key=lambda point: point[1])
@@ -132,7 +141,7 @@ def metric_summary(samples, *, decision_metric=None, direction=None, baseline=No
         best_metrics[candidate] = _metric_point(best_point)
     return {"metric": key, "direction": direction, "latest": _metric_point(latest),
             "best": _metric_point(best), "trend": trend, "worsening_transitions": worsening,
-            "latest_metrics": latest_metrics, "best_metrics": best_metrics,
+            "latest_metrics": latest_metrics, "best_metrics": best_metrics, "history_metrics": history_metrics,
             "nonfinite": [{"epoch": epoch, "value": value, "path": path} for epoch, value, path in bad],
             "baseline": float(baseline) if isinstance(baseline, (int, float))
                         and not isinstance(baseline, bool) and math.isfinite(float(baseline)) else None,
@@ -504,6 +513,7 @@ def public_run_record(run, *, status=None, observation=None, metrics=None,
                                for key, value in (summary.get("latest_metrics") or {}).items()},
             "best_metrics": {key: _public_metric_point(value)
                              for key, value in (summary.get("best_metrics") or {}).items()},
+            "history_metrics": summary.get("history_metrics") or {},
             "trend": summary.get("trend"), "baseline_delta": summary.get("baseline_delta"),
             "nonfinite": bool(summary.get("nonfinite")),
         },
@@ -674,6 +684,9 @@ def _public_summary(summary, *, drop_path, max_keys):
         if isinstance(result.get(key), dict):
             names = sorted(result[key], key=lambda name: (name != summary.get("metric"), str(name)))
             result[key] = {name: point(result[key][name]) for name in names[:max_keys]}
+    if isinstance(result.get("history_metrics"), dict):
+        names = sorted(result["history_metrics"], key=lambda name: (name != summary.get("metric"), str(name)))
+        result["history_metrics"] = {name: result["history_metrics"][name] for name in names[:max_keys]}
     if isinstance(result.get("nonfinite"), list):
         result["nonfinite"] = result["nonfinite"][:4]
     return result
@@ -797,6 +810,12 @@ def _compact_public_record(value, existing=None, *, incoming_row_ids=(), check_e
         record["metric_summary"] = _public_summary(record["metric_summary"], drop_path=True, max_keys=3)
         record["rows"] = [_public_row(row, max_keys=3) for row in record["rows"]]
 
+    def drop_histories(record):
+        for summary in [record.get("metric_summary"),
+                        *(row.get("metric_summary") for row in record.get("rows") or [])]:
+            if isinstance(summary, dict):
+                summary.pop("history_metrics", None)
+
     def stage2(record):
         for row in record["rows"]:
             for key in _ROW_DETAIL_KEYS:
@@ -840,10 +859,10 @@ def _compact_public_record(value, existing=None, *, incoming_row_ids=(), check_e
         return record
 
     omitted = 0
-    for level, step in ((0, None), (1, stage1), (2, stage2), (3, stage3), (4, stage4)):
-        if step and "rows" in value:
-            before = len(value["rows"]); step(value)
-            omitted += before - len(value["rows"])
+    for level, step in ((0, None), (0, drop_histories), (1, stage1), (2, stage2), (3, stage3), (4, stage4)):
+        if step and (step is drop_histories or "rows" in value):
+            before = len(value.get("rows") or []); step(value)
+            omitted += before - len(value.get("rows") or [])
         if _encoded_size(finish(value, level, omitted)) <= MAX_PUBLIC_RUN_RECORD_WRITE_BYTES:
             return value
     while any(row["row_id"] not in incoming for row in value.get("rows") or []):
