@@ -698,18 +698,21 @@ Raw experiment data (training checkpoints, per-sample outputs, raw results, arra
 or audio dumps) belongs in `raw_data_dir` (`AGENT_RAW_DATA_DIR`), outside the
 cycle: `<raw_data_root>/<project>/`, from the one top-level line
 `raw_data_root: <absolute path>` in the user's `compute-hosts.yaml`, where
-`<project>` names the directory holding the resolved artifact root. Without a
+`<project>` names the directory holding the resolved artifact root. With that line
+set, `<parent>/assets/raw` is the root for a repository at `<parent>/code/<project>`
+beside a folder `<parent>/assets/`; data not moved there yet is still read from the
+line's path. Without a
 visible, writable root clear of project and source — not home itself or a folder
 holding it; below home, with no dot folder on the way — it is the runtime
 location itself, so checkpoint paths stay unchanged. Below it, checkpoints use
 `experiments/<slug>/runs/<run>/ckpt/` and cycle data `campaigns/<campaign>/<cycle>/<path below artifacts>`; launches create
-and grant only the project folder; one a launch
+(with a missing `assets/raw`) and grant only the project folder; one a launch
 made is removed when that attempt closes, if it holds at most the empty dot
 folders a sandbox leaves and no open attempt of
 the project remains. A route node's declared output stays at its
 declared path. Keep reports, tables, figures, summary numbers, configs and
 provenance in artifacts; records point to raw files with their path below
-`raw_data_root`, SHA256 and byte size: the hash is the identity, the path only
+that root, SHA256 and byte size: the hash is the identity, the path only
 says where they are now. For the cycle's own folder there the first close writes
 this by itself (`raw-data.location.json` and `raw-data.files.tsv` in
 `artifacts/_internal/directory-bundles/`). Use job-scoped cache variables when
