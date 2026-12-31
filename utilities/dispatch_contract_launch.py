@@ -27,7 +27,7 @@ from dispatch_registry_cache import registry_file_lines
 from dispatch_contract_base import (
     AuthoritativeProcessIdentity, canonical_repository_identity, DispatchContractError,
     owner_closure_shape, PARENT_LIVENESS_METADATA_KEYS, ParentAttemptBinding,
-    line_may_hold, parse_registry_metadata, PID_HOST_NAMESPACE_PROOF, ReviewAdmissionCleanup, row_has_attempt,
+    line_may_hold, parse_registry_metadata, PID_HOST_NAMESPACE_PROOF, ReviewAdmissionCleanup, row_attempt_id, row_has_attempt,
 )
 
 from dispatch_contract_roots import (
@@ -429,6 +429,8 @@ def _launch_registry_transaction(jobs: Path):
 def _launch_row(lines, attempt_id, *, reason="attempt-row-not-unique"):
     matches = []
     for index, line in enumerate(lines):
+        if not line_may_hold(line, attempt_id):
+            continue
         fields = line.split("\t")
         if len(fields) == 6 and row_has_attempt(fields[5], attempt_id):
             matches.append((index, fields, parse_registry_metadata(fields[5])))
@@ -634,6 +636,16 @@ def _launch_dependencies(lines, fields, callbacks=(), reads=None, parsed=None):
     return tuple(_launch_row_value(rows[index][0]) for index in sorted(selected))
 
 
+def _launch_inputs_kept(jobs, prepared, fresh, fields, callbacks, reads, parsed) -> bool:
+    """Whether the rows this launch's preparation read are unchanged in the fresh lines.
+
+    Nearly every launch finds the registry as it left it. Equal lines give equal
+    dependencies, so only a registry someone else wrote to is searched, twice."""
+    return prepared == fresh or _dependencies_kept(
+        jobs, _launch_dependencies(prepared, fields, callbacks, reads, parsed),
+        _launch_dependencies(fresh, fields, callbacks, reads, parsed))
+
+
 def _dependencies_kept(jobs, prepared, fresh) -> bool:
     """The rows a launch's preparation pinned are unchanged under the lock.
 
@@ -655,7 +667,12 @@ def _launch_cancellation_routes(jobs, lines, metadata, parsed=None):
 
     def rows_naming(attempt_id):
         # The walk and the owner's route both look rows up by one attempt id (the owner's own row
-        # and its children), so only rows carrying that text are parsed. No id at all reads them all.
+        # and its children), so only rows carrying that text are parsed. No id at all (a parentless
+        # attempt) names the rows that hold none, told by that one key.
+        if not attempt_id:
+            return [entry for entry in parsed.rows(
+                [line for line in lines if row_attempt_id(line.rpartition("\t")[2]) == attempt_id])
+                if entry is not None]
         return [entry for entry in parsed.naming(lines, attempt_id) if entry is not None]
 
     current, seen = metadata, set()

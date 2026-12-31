@@ -1653,6 +1653,16 @@ def row_has_attempt(pipe: str, attempt_id: str) -> bool:
     return metadata.get("attempt_id") == attempt_id
 
 
+def row_attempt_id(pipe: str) -> str | None:
+    """``parse_registry_metadata(pipe).get("attempt_id")`` without parsing the other keys.
+
+    The last ``attempt_id=`` part of the row is the one its metadata keeps."""
+    start = pipe.rfind(",attempt_id=") + 1
+    if not start and not pipe.startswith("attempt_id="):
+        return None
+    return pipe[start + len("attempt_id="):].split(",", 1)[0]
+
+
 def line_may_hold(line: str, value: object) -> bool:
     """Whether a registry line can carry ``value``, so a scan looking for it need not parse the others.
 

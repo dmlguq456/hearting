@@ -3805,6 +3805,9 @@ def answers_launch(event: object) -> bool:
     kind = event.get("type")
     if kind == ANSWER_MARKER_TYPE:
         return True
+    if kind == "system":
+        # Claude counts the thinking tokens it is receiving while its first message is still open.
+        return event.get("subtype") == "thinking_tokens" and bool(event.get("estimated_tokens"))
     if kind == "assistant":
         message = event.get("message")
         return (isinstance(message, dict) and message.get("model") not in (None, "", "<synthetic>")

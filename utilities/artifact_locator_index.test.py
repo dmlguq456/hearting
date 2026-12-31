@@ -787,6 +787,43 @@ class ScanReadsTest(F.ProducerTestBase, IndexEquivalenceMixin):
                 self.assertEqual(out["status"], "unchanged", out)
                 self.assertTrue(together.is_set())
 
+    def test_a_start_s_scan_waits_for_several_folders_at_once_and_refuses_in_folder_order(self):
+        cycles = [self._sealed_cycle(f"start-{i}", "start") for i in range(3)]
+        campaign = Path(cycles[0]["cycle_dir"]).parent
+        plain = loc.scan_campaign(self.root, campaign)
+        import artifact_producer_store as ST
+        import artifact_request
+        with mock.patch.object(ST, "_READERS", 1):
+            self.assertEqual(loc.scan_campaign(self.root, campaign), plain)
+        for owner, name in ((loc, "_cycle_entry_id"), (loc, "read_cycle_record"), (artifact_request, "has_execution_folder")):
+            with self.subTest(read=name):
+                real, under_way, together = getattr(owner, name), [], threading.Event()
+
+                def read(*args):
+                    under_way.append(args)
+                    if len(under_way) > 1:
+                        together.set()
+                    self.assertTrue(together.wait(timeout=20), "read one after another")
+                    return real(*args)
+
+                with mock.patch.object(owner, name, read):
+                    self.assertEqual(loc.scan_campaign(self.root, campaign), plain)
+        # Two damaged folders: the refusal names the first of them, however the reads end.
+        folders = sorted(Path(row["cycle_dir"]) for row in cycles)
+        for folder in folders[1:]:
+            (folder / loc.CYCLE_BINDING).write_text("{", encoding="utf-8")
+        real = loc._cycle_entry_id
+
+        def first_folder_last(root, campaign, campaign_id, path, *rest):
+            if path == folders[1]:
+                time.sleep(.2)
+            return real(root, campaign, campaign_id, path, *rest)
+
+        with mock.patch.object(loc, "_cycle_entry_id", first_folder_last), \
+                self.assertRaisesRegex(loc.LocatorError, "locator-cycle-binding-invalid") as caught:
+            loc.scan_campaign(self.root, campaign)
+        self.assertIn(folders[1].name, str(caught.exception.detail))
+
     def test_a_damaged_marker_stops_a_reconcile_before_anything_is_recorded(self):
         # The campaign's index refuses a damaged marker. A hand-made change beside one, once recorded, would
         # leave the index at the old place for good: the next look finds record and folder in agreement.
