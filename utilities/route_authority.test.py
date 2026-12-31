@@ -2747,6 +2747,19 @@ class U11ArtifactStateTest(unittest.TestCase):
         self.assertTrue(RA.decide_continuation(action="replacement-result",
             facts={"terminal": {"state": "absent"}, "kind": "silent"}).allowed)
 
+    def test_runtime_death_is_settled_by_its_own_error_envelope(self):
+        """A runtime death needs no handoff: its own error envelope, or no result, is the death itself."""
+        for kind, state, failure, allowed in (
+                ("runtime", "invalid", "runtime", True), ("runtime", "invalid", "auth", True),
+                ("runtime", "absent", "", True), ("runtime", "invalid", "contract-violation", False),
+                ("runtime", "valid", "pass", False), ("runtime", "invalid", "capacity", False),
+                ("silent", "invalid", "runtime", False)):
+            with self.subTest(kind=kind, state=state, failure=failure):
+                choice = RA.decide_continuation(action="replacement-result",
+                    facts={"terminal": {"state": state, "failure_class": failure}, "kind": kind})
+                self.assertEqual((choice.allowed, choice.reason),
+                                 (allowed, "" if allowed else "replacement-result-settlement-required"))
+
 
 class U11CompletionStateTest(unittest.TestCase):
     def test_sealed_settled_owner_is_complete(self):
