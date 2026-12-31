@@ -16,6 +16,7 @@ import json
 import math
 import random
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -28,6 +29,8 @@ import prompt_recall_query as recall  # noqa: E402
 RECORD_ID = r"([a-z][a-z0-9-]*_[^\s\"'`;|&)<>]+_[0-9a-f]{6})"
 ID_RE = re.compile(RECORD_ID)
 CANDIDATE_LINE = re.compile(r"^- \[([^/\]]+)/([^\]]+)\] ([^\s:]+): (.*)$")
+# A personal example's line carries its id only as the argument of the command that opens it.
+EXAMPLE_LINE = re.compile(r"^- \[([^/\]]+)/(personal-example)\] (`+)mem show (.+?)\3: (.*)$")
 DONE_HEADLINE = re.compile(r"\W*\[?(이행|해결|완료)")
 SUMMARY_TITLE = "Unified memory (session-start summary)"
 CANDIDATE_TITLE = "# Memory candidates"
@@ -104,6 +107,25 @@ def _rows(path, markers):
                 yield row
 
 
+def candidate_of(line):
+    """``(tier, type, id, headline)`` of one candidate line, else None. A command is read, never run."""
+    match = CANDIDATE_LINE.match(line)
+    if match:
+        return match.groups()
+    match = EXAMPLE_LINE.match(line)
+    if not match:
+        return None
+    tier, rtype, _fence, argument, headline = match.groups()
+    try:
+        rid = shlex.split(argument)[-1]
+    except (ValueError, IndexError):
+        return None
+    # Only the exact argument the renderer writes: one quoted id, after ``--`` when it starts with a dash.
+    if argument != ("-- " if rid.startswith("-") else "") + shlex.quote(rid):
+        return None
+    return tier, rtype, rid, headline
+
+
 def scan_session(path):
     """``(turns, starts, injections, compactions)`` of one main-session transcript.
 
@@ -151,9 +173,9 @@ def scan_session(path):
             if CANDIDATE_TITLE in body and event.startswith("UserPromptSubmit") and current:
                 found = []
                 for line in body[body.index(CANDIDATE_TITLE):].split("\n")[1:]:
-                    match = CANDIDATE_LINE.match(line)
-                    if match:
-                        found.append(match.groups())
+                    candidate = candidate_of(line)
+                    if candidate:
+                        found.append(candidate)
                 if found:
                     current["cands"] += found
                     injections.append({"ts": stamp, "cands": found, "turn": len(turns) - 1, "asked": asked})
