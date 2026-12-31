@@ -453,7 +453,7 @@ class StandsTest(CheckBase):
         # A heading reads as it did, with where it stands added.
         self.assertEqual([{key: value for key, value in goal.items() if key not in ("state", "days", "day")} for goal in goals["mine"]], [
             {"id": G._goal_id(str(path)), "path": str(path), "end": "창고 문이 닫혀 있다.", "said": G.read_goal(path)["said"],
-             "own": {"tag": "74", "key": "hb_other", "me": True}} for path in (paths[5], paths[1])])
+             "own": {"tag": "74", "key": "hb_claude", "me": True}} for path in (paths[5], paths[1])])
         self.assertEqual(self.rows["routes"][0]["goal"], goals["mine"][0]["id"])
         self.assertEqual([(goal["state"], goal["days"]) for goal in goals["mine"]], [("doing", 4), ("doing", 1)])
         still = [("GOAL-REST.md", "resting", 6), ("GOAL-3.md", "stalled", 3), ("GOAL-9.md", "stalled", 9)]      # (no work was ever launched for the last)

@@ -1050,7 +1050,7 @@ def panel_goals(harness, sid, root, panel, *, tag_of=None, sessions=(), jobs=Non
         where[path] = standing(goal_at(path), last[path], entry["running"] or path in at_work, now)
     keys = {str(tag_of(*session)): "hb_" + session[0] for session in sessions}
     known = lambda tag: {"tag": tag, "key": keys.get(tag, "hb_other"), **({"me": True} if tag == me else {})}  # noqa: E731
-    number_of = {holder[1]: tag for tag, holder in holders.items()}
+    number_of = {holder[1]: (tag, "hb_" + holder[0]) for tag, holder in holders.items()}        # (one whose model is not known yet too)
 
     def number(path):
         """The window that has the goal, the same on every panel: the one that set it, the first where two seats have it, or whoever
@@ -1060,7 +1060,8 @@ def panel_goals(harness, sid, root, panel, *, tag_of=None, sessions=(), jobs=Non
             return None
         owner, first = goal_at(path)["owner"], min(work[path])
         who = next(iter(set_by[path]), "") if owner else _now_of(moved, first[1], first[0])
-        return known(number_of[who]) if number_of.get(who) else {"tag": owner, "key": "hb_other"} if owner else None
+        tag, key = number_of.get(who) or (owner, "hb_other")
+        return {**known(tag), "key": key} if tag else None
 
     def worked_on(path, own):
         times = worked.get(path, {})

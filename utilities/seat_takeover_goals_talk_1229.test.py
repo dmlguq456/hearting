@@ -238,11 +238,11 @@ class Goals(goals.CardBase):
         self.assertEqual([end["tag"] for end in self.headings(WORKER)[0]["worked"]], ["c1", "5a"])      # (not again among who worked on it)
         hand(FIRST, LAST, NOON + 4 * HOUR)
         self.assertEqual(self.everywhere(LAST, WORKER, STRANGER), [[{"tag": "a0", "key": "hb_claude"}]] * 3)
-        # That window closed, its number not given again: the number without a color; and once the number is gone, none.
+        # An open window the panel's list of sessions leaves out (its model is not known yet) keeps its color; one that closed has no number.
         with mock.patch.dict(TAGS, clear=False):
             del TAGS[LAST]
             numbers({**TAGS, LAST: "a0"})
-            self.assertEqual(self.everywhere(WORKER, STRANGER), [[{"tag": "a0", "key": "hb_other"}]] * 2)
+            self.assertEqual(self.everywhere(WORKER, STRANGER), [[{"tag": "a0", "key": "hb_claude"}]] * 2)
             numbers(TAGS)
             self.assertEqual(self.everywhere(WORKER, STRANGER), [[{}]] * 2)
 
