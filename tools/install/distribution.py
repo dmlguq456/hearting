@@ -3461,8 +3461,7 @@ def _open_route_artifact_roots(
     return roots, route_files, ""
 
 
-# Mirror of `dispatch_subsession_advance.TERMINAL_STATUSES` /
-# `dispatch_contract.PARENT_EXTINCTION_TERMINAL_STATUSES`. An **allowlist**, not
+# Mirror of `dispatch_contract.PARENT_EXTINCTION_TERMINAL_STATUSES`. An **allowlist**, not
 # the complement of the live states: a status word this reader does not
 # recognise -- a partially written field, a hand-repaired row, a word a future
 # cycle adds the way `killed`/`cancelled` were added before anything wrote them

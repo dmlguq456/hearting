@@ -316,9 +316,6 @@ utility-deferred	dispatch_runtime_support.py
 utility-deferred	dispatch_seat_handover.py
 utility-deferred	dispatch_session_sweep.py
 utility-deferred	dispatch_stage_advance.py
-utility-deferred	dispatch_subsession_advance.py
-utility-deferred	dispatch_subsession_handoff.py
-utility-deferred	dispatch_subsession_resume_record.py
 utility-deferred	dispatch_summary.py
 utility-deferred	dispatch_supervisor_terminal.py
 utility-deferred	dispatch_terminal_commit.py

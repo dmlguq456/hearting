@@ -2762,7 +2762,7 @@ def _quiet_children(jobs: Path, owner: str) -> list[str]:
     for aid, (status, meta) in sorted(rows.items()):
         is_open = status in {"open", "running"}
         if aid == owner or is_open and meta.get("launch_started") != "1" and meta.get("session_chain_id"):
-            continue  # a serial sub-session registered ahead starts from this same wait
+            continue  # a registered slice can still start through its batch
         if is_open and meta.get("launch_started") != "1":
             return []  # a start waiting for its slot, admission or usage limit
         if not is_open and not any(aid in (m.get("replacement_original_attempt_id"), m.get("automatic_retry_of"))

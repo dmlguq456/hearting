@@ -35,11 +35,12 @@ from stage_session_contract import (  # noqa: E402
     ADAPTERS,
     StageSessionError,
     _git_path,
+    chain_manifest_pointer_path,
     load_manifest,
     report_path_from_brief,
     same_repository_worktree,
+    sealed_pointer_bytes,
 )
-from dispatch_subsession_advance import chain_manifest_pointer_path  # noqa: E402
 from dispatch_contract import (  # noqa: E402
     DispatchContractError,
     close_attempt_row,
@@ -117,14 +118,10 @@ def raise_if_parallel_entry_fail_closed(manifest_path: str | Path | None = None)
 
 
 def persist_chain_manifest(jobs: Path, manifest: dict[str, Any]) -> Path:
-    """Seal the admitted manifest at the chain-id-keyed pointer BEFORE any
-    slice starts: `dispatch-node.py` refuses a slice start whose chain has no
-    sealed manifest (`subsession-chain-manifest-unsealed`, defect F3), and the
-    supervisor advance reads the same pointer. Same location and bytes as
-    `stage-session-chain.py`'s serial-path persist."""
+    """Seal the admitted manifest before starting any slice."""
     path = chain_manifest_pointer_path(Path(jobs), manifest["chain_id"])
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(manifest, sort_keys=True, default=str) + "\n", encoding="utf-8")
+    path.write_bytes(sealed_pointer_bytes(manifest))
     return path
 
 
@@ -292,7 +289,7 @@ def admit_batch(
 def dispatch_command(
     manifest: dict[str, Any], session: dict[str, Any], action: str, parent: str, jobs: Path
 ) -> list[str]:
-    """The one slice launch command (`stage-session-chain.py` uses it too).
+    """The slice launch command.
 
     `--subsession-worktree` pins the launch to the sealed manifest worktree. The
     owner's inherited attempt id, when present, rides as a trailing adapter
@@ -325,8 +322,6 @@ def dispatch_command(
         "--expected-round-trips", str(session["expected_round_trips"]),
         "--attempt-id", session["attempt_id"],
     ] + [flag for file in session["fixed_files"] for flag in ("--fixed-file", file)]
-    # Plan slices pin their launch tree; a serial-chain manifest (SD-119) has none
-    # and keeps launching in the route's sealed cwd.
     if manifest.get("worktree"):
         command += ["--subsession-worktree", str(manifest["worktree"])]
     owner_attempt_id = os.environ.get("AGENT_DISPATCH_ATTEMPT_ID", "")
@@ -341,11 +336,9 @@ BATCH_REGISTRATION_INCOMPLETE = "subsession-batch-registration-incomplete"
 def _close_row_as_never_started(jobs: Path, attempt_id: str, note: str, *, require_open: bool = False) -> bool:
     """Close a row whose lock-time state proves it never started, and say so.
 
-    The evidence is the one `close_refused_chain_rows` writes for the serial path
-    (it also closes `running` rows and skips the parent-close and teardown-claim
-    vetoes, so it cannot stand in for these two callers), so a replacement owner
-    reads a parallel row and a serial row the same way. A row that does not pass
-    the strict proof returns False and is left to the caller's wider close."""
+    The existing never-launched classification lets a replacement owner read
+    this evidence the same way as historical rows. A row that fails the strict
+    proof returns False and is left to the caller's wider close."""
     from dispatch_contract import SUBSESSION_CHAIN_REFUSAL_CLASSIFIER, attempt_row_never_started
 
     def proves_never_started(fields: list[str]) -> bool:

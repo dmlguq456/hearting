@@ -16,7 +16,6 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "utilities"))
-import dispatch_subsession_resume_record as RESUME  # noqa: E402
 import stage_session_contract as SSC  # noqa: E402
 
 PATH = Path(__file__).with_name("stage-session-chain.py")
@@ -44,7 +43,7 @@ class StageSessionChainLaunchPhaseTest(unittest.TestCase):
             manifest = {
                 "route_file": str(route_path), "route_node": "execute",
                 "worktree": str(base), "chain_id": "chain-fixture",
-                "mode": "serial", "sessions": [],
+                "mode": "parallel", "sessions": [],
             }
             for action, launch_phase in expected.items():
                 with self.subTest(action=action), \
@@ -53,7 +52,7 @@ class StageSessionChainLaunchPhaseTest(unittest.TestCase):
                          CHAIN.subprocess, "run", return_value=mock.Mock(returncode=64)
                      ) as verify, \
                      mock.patch.object(CHAIN, "resolve_global_registry") as registry, \
-                     mock.patch.object(CHAIN, "run_checked") as dispatch, \
+                     mock.patch.object(CHAIN, "_run_parallel_subdivision") as dispatch, \
                      mock.patch.object(sys, "argv", [
                          "stage-session-chain.py", action,
                          "--manifest", str(envelope), "--parent", "owner",
@@ -81,283 +80,100 @@ class StageSessionChainStartTest(unittest.TestCase):
         }
         manifest = {
             "route_file": "/route.json", "route_node": "execute",
-            "chain_id": "ssc-live", "mode": "serial", "worktree": "/work",
+            "chain_id": "ssc-live", "mode": "parallel", "worktree": "/work",
         }
-        for mode in ("serial", "parallel"):
-            builder = (CHAIN.dispatch_command if mode == "serial"
-                       else CHAIN.SUBDIVISION_ADMISSION.dispatch_command)
-            for adapter in ("claude", "codex", "opencode"):
-                with self.subTest(mode=mode, adapter=adapter):
-                    command = builder({**manifest, "mode": mode},
-                                      {**session, "adapter": adapter},
-                                      "start", "owner", Path("/jobs.log"))
-                    prompt = command[command.index("--prompt-text") + 1]
-                    self.assertIn("Execute sub-session ss-live from phase brief /work/phase.md", prompt)
-                    self.assertIn("within the fixed files. Run the required narrow verify:", prompt)
-                    self.assertIn("Also run any additional checks required by the phase brief.", prompt)
-                    self.assertNotIn("Run only:", prompt)
-                    for flag, expected in (("--phase-brief", session["phase_brief"]),
-                                           ("--narrow-verify", session["narrow_verify"]),
-                                           ("--fixed-file", session["fixed_files"][0]),
-                                           ("--stage-authority", "0")):
-                        self.assertEqual(command[command.index(flag) + 1], expected)
-                    self.assertNotIn("--report-path", command)
+        for adapter in ("claude", "codex", "opencode"):
+            with self.subTest(adapter=adapter):
+                command = CHAIN.SUBDIVISION_ADMISSION.dispatch_command(
+                    manifest, {**session, "adapter": adapter}, "start", "owner", Path("/jobs.log"),
+                )
+                prompt = command[command.index("--prompt-text") + 1]
+                self.assertIn("Execute sub-session ss-live from phase brief /work/phase.md", prompt)
+                self.assertIn("within the fixed files. Run the required narrow verify:", prompt)
+                self.assertIn("Also run any additional checks required by the phase brief.", prompt)
+                self.assertNotIn("Run only:", prompt)
+                for flag, expected in (("--phase-brief", session["phase_brief"]),
+                                       ("--narrow-verify", session["narrow_verify"]),
+                                       ("--fixed-file", session["fixed_files"][0]),
+                                       ("--stage-authority", "0")):
+                    self.assertEqual(command[command.index(flag) + 1], expected)
+                self.assertNotIn("--report-path", command)
 
-    def test_continuation_keeps_brief_report_identity_without_manifest_report_field(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            base = Path(temp_dir)
-            worktree = base / "worktree"
-            worktree.mkdir()
-            brief = base / "phase.md"
-            brief.write_text("phase work\n", encoding="utf-8")
-            route = {
-                "route_id": "rt-fixture", "route_hash": "sha256:fixture",
-                "cwd": str(worktree),
-                "nodes": [{"id": "execute", "unit": "qa/test", "completion_gate": "code-execute",
-                           "write_scope": ["source/**", "evidence/**"]}],
-            }
-            route_path = base / "route.json"
-            route_path.write_text(json.dumps(route), encoding="utf-8")
-            node = route["nodes"][0]
-            manifest_path = base / "chain.json"
-            manifest_path.write_text(json.dumps({
-                "schema_version": 1, "kind": "stage-session-chain",
-                "chain_id": "ssc-original", "mode": "serial",
-                "worktree": str(worktree), "route_file": str(route_path),
-                "route_id": route["route_id"], "route_hash": route["route_hash"],
-                "route_node": "execute", "completion_gate": "code-execute",
-                "sessions": [{
-                    "subsession_id": "ss-original-fix-a",
-                    "attempt_id": "att-original-fix-a", "adapter": "codex",
-                    "slug": "execute-fix-a", "phase_brief": str(brief),
-                    "fixed_files": [str(worktree / "source.py")],
-                    "narrow_verify": "python3 verify.py", "expected_round_trips": 1,
-                }],
-            }), encoding="utf-8")
-            self.assertNotIn("report_path", json.loads(manifest_path.read_text())["sessions"][0])
-            manifest = SSC.load_manifest(manifest_path, route=route, node=node)
-            source_report = manifest["sessions"][0]["report_path"]
-            self.assertEqual(source_report, "evidence/ss-original-fix-a/report.md")
-            continued = SSC.derive_continuation_manifest(
-                manifest, [1], notes={1: ["finished the independent edit"]},
-                brief_dir=base / "continuations",
-            )
-            session = continued["sessions"][0]
-            self.assertNotIn("report_path", session)
-            continued_path = base / "continuation.json"
-            continued_path.write_text(json.dumps(continued), encoding="utf-8")
-            continued_loaded = SSC.load_manifest(continued_path, route=route, node=node)
-            continued_session = continued_loaded["sessions"][0]
-            self.assertEqual(
-                SSC.report_path_from_brief(
-                    Path(continued_session["phase_brief"]).read_text(encoding="utf-8"),
-                    session_id=continued_session["continues"], route_node="execute", node=node,
-                ),
-                source_report,
-            )
-            self.assertEqual(continued_session["report_path"], source_report)
-            import route_plan
-            import worker_bootstrap
-            with mock.patch.object(route_plan, "leg_plan", return_value={"leg": {
-                    "done_when": [{"id": "d1", "text": "the report is verified"}]}}):
-                source_sidecar = worker_bootstrap.qa_primary_items_sidecar(
-                    route, "execute", str(base / source_report))
-                continued_sidecar = worker_bootstrap.qa_primary_items_sidecar(
-                    route, "execute", str(base / continued_session["report_path"]))
-            self.assertEqual(source_sidecar, str(base / source_report) + ".items.json")
-            self.assertEqual(continued_sidecar, source_sidecar)
-
-    def _manifest(self, base: Path, session_count: int = 3) -> dict:
-        sessions = [
-            {
-                "subsession_id": f"ss-{i}", "index": i, "count": session_count,
-                "adapter": "claude", "slug": f"slug-{i}", "phase_brief": f"brief-{i}",
-                "narrow_verify": "true", "expected_round_trips": 1,
-                "attempt_id": f"att-stage-session-{i}", "fixed_files": [],
-            }
-            for i in range(1, session_count + 1)
-        ]
-        return {
-            "route_file": str(base / "route.json"), "route_node": "execute",
-            "route_id": "rt-fixture", "route_hash": "sha256:" + "1" * 64,
-            "worktree": str(base), "chain_id": "chain-fixture", "mode": "serial",
-            "sessions": sessions, "_manifest_path": str(base / "chain.json"),
-            "_manifest_sha256": "deadbeef",
-        }
-
-    def _run_start(self, base: Path, manifest: dict):
-        envelope = base / "chain.json"
-        envelope.write_text(json.dumps({
-            "route_file": manifest["route_file"], "route_node": "execute",
-        }))
+    def _one_session_retry(self, base: Path, action: str, *, failing: str = ""):
         (base / "route.json").write_text(json.dumps({"nodes": [{"id": "execute"}]}))
-        started: list[str] = []
+        envelope = {"mode": "serial", "route_file": str(base / "route.json"),
+                    "route_node": "execute", "sessions": [{}]}
+        (base / "gap.json").write_text(json.dumps(envelope))
+        manifest = {**envelope, "worktree": str(base), "chain_id": "ssc-gap-fixture",
+                    "_manifest_sha256": "deadbeef", "sessions": [{
+                        "subsession_id": "ss-gap", "index": 1, "count": 1, "adapter": "claude",
+                        "slug": "gap", "phase_brief": "brief", "narrow_verify": "true",
+                        "expected_round_trips": 1, "attempt_id": "att-gap", "fixed_files": ["/work/a.py"],
+                        "subsession_purpose": "gap-retry"}]}
+        launched = []
 
-        def launch(command):
-            started.append(command[command.index("--action") + 1] + ":" +
-                            command[command.index("--attempt-id") + 1])
-            attempt_id = command[command.index("--attempt-id") + 1]
-            stdout = (
-                f"check=ok\nattempt_id={attempt_id}\nregistered=1\nstarted=1\n"
-                "duplicate_attempt=0\nchild_spawned=1\n"
-            ) if command[command.index("--action") + 1] == "start" else ""
-            return mock.Mock(returncode=0, stdout=stdout, stderr="")
+        def run(command, **_kwargs):
+            if "--action" not in command:
+                return mock.Mock(returncode=0)  # the route verification
+            launched.append(command)
+            step = command[command.index("--action") + 1]
+            return mock.Mock(returncode=64 if step == failing else 0, stdout="reason=fixture\n", stderr="")
 
         with mock.patch.object(CHAIN, "load_manifest", return_value=manifest), \
-                mock.patch.object(CHAIN.subprocess, "run", return_value=mock.Mock(returncode=0)), \
-                mock.patch.object(CHAIN, "resolve_global_registry") as registry, \
-                mock.patch.object(CHAIN, "probe_owner_supervision", return_value=mock.Mock(state="held", reason="")), \
-                mock.patch.object(CHAIN, "run_checked", side_effect=launch), \
-                mock.patch.dict(os.environ, {"AGENT_DISPATCH_ATTEMPT_ID": "att-owner"}), \
-                mock.patch.object(sys, "argv", [
-                    "stage-session-chain.py", "start",
-                    "--manifest", str(envelope), "--parent", "owner",
-                    "--jobs", str(base / "jobs.log"),
-                ]):
-            registry.return_value = mock.Mock(path=str(base / "jobs.log"))
-            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
-                result = CHAIN.main()
-                printed = out.getvalue()
-        return result, started, printed
+                mock.patch.object(CHAIN.subprocess, "run", side_effect=run), \
+                mock.patch.object(CHAIN, "resolve_global_registry",
+                                  return_value=mock.Mock(path=str(base / "jobs.log"))), \
+                mock.patch("sys.stderr", new_callable=io.StringIO), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+                mock.patch.object(sys, "argv", ["stage-session-chain.py", action,
+                                                "--manifest", str(base / "gap.json"), "--parent", "owner"]):
+            return CHAIN.main(), launched, out.getvalue()
 
-    def test_start_spawns_exactly_one_child_and_prints_eight_evidence_lines(self):
+    def test_retry_of_one_failed_slice_registers_seals_and_starts_one_session(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             base = Path(temp_dir)
-            manifest = self._manifest(base)
-            result, started, printed = self._run_start(base, manifest)
+            result, launched, printed = self._one_session_retry(base, "start")
             self.assertEqual(result, 0)
-            self.assertEqual(
-                started,
-                [
-                    "register:att-stage-session-1", "register:att-stage-session-2",
-                    "register:att-stage-session-3", "start:att-stage-session-1",
-                ],
-            )
-            lines = [line for line in printed.splitlines() if line]
-            self.assertEqual(lines, [
-                "chain_id=chain-fixture",
-                "chain_manifest_sha256=deadbeef",
-                "registered_sessions=3",
-                "registered=1",
-                "started=1",
-                "started_subsession_index=1",
-                "child_spawned=1",
+            self.assertEqual([command[command.index("--action") + 1] for command in launched],
+                             ["register", "start"])
+            for command in launched:
+                self.assertEqual(command[command.index("--subsession-mode") + 1], "serial")
+                self.assertEqual(command[command.index("--subsession-purpose") + 1], "gap-retry")
+            self.assertTrue((base / "session_chains" / "ssc-gap-fixture.json").is_file())
+            self.assertEqual(printed.splitlines(), [
+                "chain_id=ssc-gap-fixture", "chain_manifest_sha256=deadbeef", "registered_sessions=1",
+                "registered=1", "started=1", "started_subsession_index=1", "child_spawned=1",
                 "runtime_wait=registered-children",
             ])
 
-    def test_start_exits_zero_with_no_foreground_wait(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            base = Path(temp_dir)
-            manifest = self._manifest(base)
-            result, _, _ = self._run_start(base, manifest)
-            self.assertEqual(result, 0)
-            self.assertFalse(hasattr(CHAIN, "supervise"))
-            self.assertFalse(hasattr(CHAIN, "readiness"))
+    def test_refused_one_session_retry_never_reports_a_child(self):
+        for failing, expected, steps in (("register", 65, 1), ("start", 64, 2)):
+            with self.subTest(failing=failing), tempfile.TemporaryDirectory() as temp_dir:
+                result, launched, printed = self._one_session_retry(Path(temp_dir), "start", failing=failing)
+                self.assertEqual((result, len(launched)), (expected, steps))
+                self.assertNotIn("child_spawned=1", printed)
 
-    def test_run_action_removed(self):
+    def test_retired_serial_commands_return_the_existing_single_session_fallback(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             base = Path(temp_dir)
-            envelope = base / "chain.json"
-            envelope.write_text(json.dumps({
-                "route_file": str(base / "route.json"), "route_node": "execute",
+            manifest = base / "chain.json"
+            manifest.write_text(json.dumps({
+                "mode": "serial", "route_file": str(base / "route.json"), "route_node": "execute",
+                "sessions": [{}, {}],
             }))
-            with mock.patch.object(sys, "argv", [
-                "stage-session-chain.py", "run",
-                "--manifest", str(envelope), "--parent", "owner",
-            ]), self.assertRaises(SystemExit) as ctx:
-                CHAIN.main()
-            self.assertNotEqual(ctx.exception.code, 0)
-
-    def _main_probe(self, base: Path, probe_state: str, *, initial_receipt=None, unclosed=False):
-        base.mkdir(parents=True, exist_ok=True)
-        manifest = self._manifest(base)
-        envelope = base / "chain.json"
-        envelope.write_text(json.dumps({
-            "route_file": manifest["route_file"], "route_node": "execute",
-        }))
-        (base / "route.json").write_text(json.dumps({"nodes": [{"id": "execute"}]}))
-        jobs = base / "jobs.log"
-        jobs.touch()
-        receipt = initial_receipt or (
-            "check=ok\nattempt_id=att-stage-session-1\nregistered=1\nstarted=1\n"
-            "duplicate_attempt=0\nchild_spawned=1\n"
-        )
-        closed = mock.Mock(
-            cancelled=("att-stage-session-2",), already_closed=(),
-            unclosed=("att-stage-session-1",) if unclosed else (),
-            unclosed_delivery=("poll-fallback",) if unclosed else (),
-        )
-
-        def launch(command):
-            action = command[command.index("--action") + 1]
-            attempt_id = command[command.index("--attempt-id") + 1]
-            if action == "register":
-                stdout = (
-                    f"check=ok\nattempt_id={attempt_id}\nregistered=1\nstarted=0\n"
-                    "duplicate_attempt=0\nchild_spawned=0\n"
-                )
-            else:
-                stdout = receipt
-            return mock.Mock(returncode=0, stdout=stdout, stderr="")
-
-        env = {key: value for key, value in os.environ.items() if key != "AGENT_DISPATCH_ATTEMPT_ID"}
-        if probe_state != "unsupervised":
-            env["AGENT_DISPATCH_ATTEMPT_ID"] = "att-owner"
-        with mock.patch.dict(os.environ, env, clear=True), \
-             mock.patch.object(CHAIN, "load_manifest", return_value=manifest), \
-             mock.patch.object(CHAIN.subprocess, "run", return_value=mock.Mock(returncode=0)), \
-             mock.patch.object(CHAIN, "resolve_global_registry", return_value=mock.Mock(path=jobs)), \
-             mock.patch.object(CHAIN, "probe_owner_supervision", return_value=mock.Mock(state=probe_state, reason="fixture-probe")), \
-             mock.patch.object(CHAIN, "run_checked", side_effect=launch), \
-             mock.patch.object(CHAIN, "close_refused_chain_rows", return_value=closed), \
-             mock.patch.object(sys, "argv", [
-                 "stage-session-chain.py", "start", "--manifest", str(envelope),
-                 "--parent", "owner", "--jobs", str(jobs),
-             ]), \
-             mock.patch("sys.stdout", new_callable=io.StringIO) as out:
-            result = CHAIN.main()
-        return result, out.getvalue()
-
-    def test_unsupervised_and_supervision_unproven_are_strict_main_refusals(self):
-        with tempfile.TemporaryDirectory() as td:
-            for state, reason in (
-                ("unsupervised", "subsession-chain-advance-unsupervised"),
-                ("unproven", "subsession-chain-advance-supervision-unproven"),
-            ):
-                with self.subTest(state=state):
-                    result, printed = self._main_probe(Path(td) / state, state)
-                    self.assertEqual(result, 65)
-                    self.assertIn(f"reason={reason}", printed)
-                    self.assertIn("fallback=single-session-required", printed)
-                    self.assertIn("registered=0", printed)
-
-    def test_invalid_initial_start_receipt_and_unclosed_rows_emit_parent_next(self):
-        with tempfile.TemporaryDirectory() as td:
-            base = Path(td)
-            base.mkdir(exist_ok=True)
-            result, printed = self._main_probe(
-                base, "held",
-                initial_receipt=(
-                    "check=ok\nattempt_id=att-stage-session-1\nregistered=1\nstarted=1\n"
-                    "duplicate_attempt=0\nchild_spawned=0\n"
-                ),
-                unclosed=True,
-            )
-            self.assertEqual(result, 65)
-            self.assertIn("reason=subsession-chain-initial-start-refused", printed)
-            self.assertIn("start_verdict=not-spawned", printed)
-            self.assertIn("unclosed_rows=1", printed)
-            self.assertIn("parent_next=bounded-wait", printed)
-            self.assertIn("parent_next_reason=explicit-poll-fallback", printed)
-            self.assertIn("parent_next_command=", printed)
-
-            invalid_result, invalid_printed = self._main_probe(
-                base / "invalid",
-                "held",
-                initial_receipt="check=ok\nattempt_id=wrong\n",
-            )
-            self.assertEqual(invalid_result, 65)
-            self.assertIn("start_verdict=receipt-field-missing:registered", invalid_printed)
+            for action in ("check", "register", "start", "census"):
+                with self.subTest(action=action), \
+                     mock.patch.object(CHAIN, "resolve_global_registry") as registry, \
+                     mock.patch.object(CHAIN.subprocess, "run") as verify, \
+                     mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+                     mock.patch.object(sys, "argv", ["stage-session-chain.py", action,
+                                                   "--manifest", str(manifest), "--parent", "owner"]):
+                    self.assertEqual(CHAIN.main(), 65)
+                self.assertIn("fallback=single-session-required", out.getvalue())
+                self.assertIn("run the stage as one session:", out.getvalue())
+                self.assertIn("registered=0\nstarted=0\nchild_spawned=0", out.getvalue())
+                registry.assert_not_called()
+                verify.assert_not_called()
 
 
 class PlanSlicesTest(unittest.TestCase):
@@ -721,120 +537,6 @@ class PlanSlicesTest(unittest.TestCase):
                 CHAIN.plan_slices(route_path=route_path, node_id="execute", worktree=foreign,
                                   slices_path=slices_path, output_path=output)
             self.assertFalse(output.exists())
-
-
-class RuntimeJoinsCensusTest(unittest.TestCase):
-    """F-2 (impl-review round 2): `runtime_joins` is derived from the unique
-    owner-resume delivery census and from nothing else -- not from the
-    session count, not from a receipt constant."""
-
-    CHAIN_ID = "chain-census-fixture"
-
-    def _jobs(self, base: Path) -> Path:
-        jobs = base / "jobs.log"
-        jobs.touch()
-        return jobs
-
-    def _record(self, jobs: Path, delivery_id: str) -> None:
-        RESUME.record_resume(
-            jobs.parent,
-            route_id="rt-fixture0000000", route_hash="sha256:" + "1" * 64,
-            route_node="execute", chain_id=self.CHAIN_ID,
-            manifest_sha256="deadbeef", delivery_id=delivery_id,
-        )
-
-    def _advance_record(self, jobs: Path, ordinal: int) -> None:
-        directory = jobs.parent / "subsession_advance"
-        directory.mkdir(parents=True, exist_ok=True)
-        (directory / f"ssadv-{ordinal}.json").write_text(json.dumps({
-            "chain_id": self.CHAIN_ID, "outcome": "advanced",
-        }), encoding="utf-8")
-
-    def test_census_is_zero_before_any_delivery_not_the_session_count(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            jobs = self._jobs(Path(temp_dir))
-            census = CHAIN.chain_census(jobs, self.CHAIN_ID, 3)
-            self.assertEqual(census["runtime_joins"], 0)
-            self.assertEqual(census["subsession_advances"], 0)
-            self.assertEqual(census["expected_subsession_advances"], 2)
-            self.assertEqual(census["runtime_joins_source"], RESUME.EVENT_TYPE)
-
-    def test_three_slice_chain_reports_one_join_and_two_advances(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            jobs = self._jobs(Path(temp_dir))
-            self._advance_record(jobs, 1)
-            self._advance_record(jobs, 2)
-            self._record(jobs, "delivery-aggregate")
-            census = CHAIN.chain_census(jobs, self.CHAIN_ID, 3)
-            self.assertEqual(census["runtime_joins"], 1)
-            self.assertEqual(
-                census["subsession_advances"], census["expected_subsession_advances"]
-            )
-
-    def test_replayed_delivery_does_not_double_count(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            jobs = self._jobs(Path(temp_dir))
-            self._record(jobs, "delivery-aggregate")
-            self._record(jobs, "delivery-aggregate")
-            self.assertEqual(CHAIN.chain_census(jobs, self.CHAIN_ID)["runtime_joins"], 1)
-
-    def test_check_projection_never_declares_runtime_joins(self):
-        # ``check`` is a dry run, so it exposes only its baseline. The
-        # measured runtime value is exercised by the census tests above, and
-        # this structural guard keeps the producer unique.
-        metrics = CHAIN.continuation_metrics(3)
-        self.assertEqual(metrics["baseline_runtime_joins"], 3)
-        self.assertNotIn("runtime_joins", metrics)
-        source = (ROOT / "utilities" / "stage-session-chain.py").read_text(encoding="utf-8")
-        start = source.index("def chain_census(")
-        end = source.index("\ndef ", start + 1)
-        census_body = source[start:end]
-        self.assertIn('"runtime_joins": runtime_joins', census_body)
-        self.assertIn("RESUME_RECORD.unique_delivery_ids", census_body)
-        outside = source[:start] + source[end:]
-        self.assertNotIn('"runtime_joins":', outside)
-        self.assertNotIn("runtime_joins=", outside)
-
-    def test_census_action_prints_measured_values(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            base = Path(temp_dir)
-            jobs = self._jobs(base)
-            manifest = {
-                "route_file": str(base / "route.json"), "route_node": "execute",
-                "worktree": str(base), "chain_id": self.CHAIN_ID, "mode": "serial",
-                "sessions": [{"index": 1}, {"index": 2}], "_manifest_sha256": "deadbeef",
-            }
-            envelope = base / "chain.json"
-            envelope.write_text(json.dumps({
-                "route_file": manifest["route_file"], "route_node": "execute",
-            }))
-            (base / "route.json").write_text(json.dumps({"nodes": [{"id": "execute"}]}))
-            self._record(jobs, "delivery-aggregate")
-            self._advance_record(jobs, 1)
-            with mock.patch.object(CHAIN, "load_manifest", return_value=manifest), \
-                    mock.patch.object(
-                        CHAIN.subprocess, "run", return_value=mock.Mock(returncode=0)
-                    ) as verify, \
-                    mock.patch.object(CHAIN, "resolve_global_registry") as registry, \
-                    mock.patch.object(CHAIN, "run_checked") as dispatch, \
-                    mock.patch.object(sys, "argv", [
-                        "stage-session-chain.py", "census",
-                        "--manifest", str(envelope), "--parent", "owner",
-                        "--jobs", str(jobs),
-                    ]):
-                registry.return_value = mock.Mock(path=str(jobs))
-                with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
-                    result = CHAIN.main()
-                    printed = out.getvalue()
-            self.assertEqual(result, 0)
-            payload = json.loads(printed)
-            self.assertEqual(payload["runtime_joins"], 1)
-            self.assertEqual(payload["subsession_advances"], 1)
-            self.assertEqual(payload["expected_subsession_advances"], 1)
-            # Read-only: a census never registers or starts anything.
-            dispatch.assert_not_called()
-            command = verify.call_args.args[0]
-            self.assertEqual(command[command.index("--launch-phase") + 1], "dry-run")
 
 
 if __name__ == "__main__":

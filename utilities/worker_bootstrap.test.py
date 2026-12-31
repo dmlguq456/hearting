@@ -808,7 +808,6 @@ class WorkerBootstrapTest(unittest.TestCase):
             text=W.render_worker_bootstrap(ROOT,worker_type)
             self.assertNotIn("after at most three",text)
             self.assertNotIn("Native helper support",text)
-            self.assertNotIn("dispatch_subsession_handoff.py",text)
         self.assertIn("No per-tool heartbeat",W.runtime_progress_prompt())
 
     def test_render_appends_unit_persona_body(self):

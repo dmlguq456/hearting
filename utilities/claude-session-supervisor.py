@@ -34,6 +34,7 @@ from dispatch_completion_join import (
     log_delivery_refusal,
     prepare_supervisor_outbox,
     partition_runtime_wait_children,
+    unpassed_slices_notice,
     refresh_supervisor_outbox_actions,
     reconcile_finished_children,
     read_supervisor_phase_state,
@@ -64,7 +65,6 @@ from dispatch_continuation_budget import (
 import dispatch_budget_record as budget_record
 import dispatch_stage_advance as stage_advance
 import session_supervisor_decisions as DECISIONS
-import dispatch_subsession_advance as subsession_advance
 from route_identity import route_hash as canonical_route_hash, route_id_from_hash
 from route_authority import ANSWER_MARKER_TYPE, answers_launch
 from dispatch_supervisor_terminal import (
@@ -1705,14 +1705,7 @@ def main(argv: list[str] | None = None) -> int:
                 [current[attempt] for attempt in new_attempts], new_attempts,
             )
             unstarted = set(partition.unstarted)
-            # Only joinable rows may be parked; serial tails and refusal-
-            # settled rows stay out of the outbox.
             park_attempts = set(partition.joinable)
-            for frontier in partition.frontiers:
-                emit({"type": "dispatch.supervisor.chain-pending", "parent_attempt_id": args.parent_attempt_id,
-                      "chain_id": frontier.chain_id, "frontier_index": frontier.frontier_index,
-                      "frontier_attempt_id": frontier.frontier_attempt_id,
-                      "pending_count": len(frontier.pending_attempt_ids)})
             if completed_delivery and park_attempts and not unstarted:
                 delivery_timing = advance_delivery_timing(
                     delivery_timing, "next_stage_start_ns"
@@ -1763,7 +1756,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
             # A resource never makes an unstarted model leg joinable. Collect
             # actual model children first, and preserve their refusal semantics.
-            if not park_attempts and not unstarted and not partition.chain_pending:
+            if not park_attempts and not unstarted:
                 resource_prompt = RESOURCE_WAIT.wait(args, state_path, control, delivered, emit)
                 if resource_prompt is not None:
                     resource_prompt, continuations = _resource_turn(
@@ -1772,8 +1765,7 @@ def main(argv: list[str] | None = None) -> int:
                     resume = True
                     continue
             empty_wait = (not new_attempts and wait_requested) or (
-                wait_requested and not partition.joinable
-                and not partition.chain_pending and bool(partition.refusal_settled)
+                wait_requested and not partition.joinable and bool(partition.refusal_settled)
             )
             # A refusal-settled-only round has nothing to park. Fold those
             # exact rows into the current aggregate bookkeeping when the owner
@@ -1873,54 +1865,20 @@ def main(argv: list[str] | None = None) -> int:
                         args, state_path, ledger, budget_state_root, ready.prompt, continuations)
                     resume = True
                     continue
-                park_attempts, replaced_attempts = adopt_receipt(Path(args.jobs), set(park_attempts), receipt)
+                new_attempts, replaced_attempts = adopt_receipt(Path(args.jobs), set(park_attempts), receipt)
                 delivered.update(replaced_attempts)
+                if replaced_attempts and terminal_commit_mode:
+                    handoff_claim = budget_record.claim_terminal_handoff(
+                        budget_state_root, owner_attempt_id=args.parent_attempt_id,
+                        route_hash=args.route_hash, child_attempt_ids=sorted(new_attempts),
+                        predecessor_claim_id=handoff_claim["claim_id"],
+                    )
                 joined_rows = current_children(
-                    Path(args.jobs), args.parent_attempt_id, park_attempts
+                    Path(args.jobs), args.parent_attempt_id, new_attempts
                 )
                 joined = {row.attempt_id: row for row in joined_rows}
-                # SD-119: an unfinished serial sub-session chain advances
-                # entirely in-process here -- zero model turns, zero
-                # continuation spend -- until it completes (falls through
-                # below using the LAST child's joined_rows/receipt) or this
-                # round's join carries no chain metadata (no-op, byte-identical).
-                def _advance_claim(attempt_id, carried_siblings=frozenset()):
-                    nonlocal handoff_claim
-                    if terminal_commit_mode:
-                        handoff_claim = budget_record.claim_terminal_handoff(
-                            budget_state_root, owner_attempt_id=args.parent_attempt_id,
-                            route_hash=args.route_hash,
-                            child_attempt_ids=sorted({attempt_id, *carried_siblings}),
-                            predecessor_claim_id=handoff_claim["claim_id"],
-                        )
-                if replaced_attempts:
-                    replacement_first = sorted(park_attempts)[0]
-                    _advance_claim(replacement_first, frozenset(park_attempts - {replacement_first}))
-                try:
-                    drive = subsession_advance.drive_serial_chain(
-                        jobs=Path(args.jobs), parent_attempt_id=args.parent_attempt_id,
-                        attempts=set(park_attempts), receipt=receipt,
-                        refresh=lambda attempts: current_children(Path(args.jobs), args.parent_attempt_id, attempts),
-                        join=lambda attempts: run_join(args, attempts),
-                        reconcile=lambda rows, attempts: runtime_reconcile(args, rows, attempts),
-                        max_reparks=args.max_join_reparks,
-                        quiet_stop=lambda: DECISIONS.quiet_stop(args, state_path, control),
-                        allow_advance=lambda: not control.pending(), on_advance=_advance_claim,
-                        emit=emit,
-                    )
-                except subsession_advance.ChainDriveError as exc:
-                    raise SupervisorError(exc.reason)
-                receipt, joined_rows, new_attempts = drive.receipt, list(drive.joined_rows), set(drive.attempts)
-                joined = {row.attempt_id: row for row in joined_rows}
-                joined_before_chain_advance = drive.joined_before
-                last_advanced_attempt_id = drive.last_advanced_attempt_id
-                delivered.update(drive.traversed)
-                delivered.update(drive.closed)
                 delivered.update(partition.refusal_settled)
-                chain_notice = subsession_advance.chain_delivery_notice(drive, joined_rows, Path(args.jobs))
-                # A-4 (F-2): the aggregate owner-resume delivery this round is
-                # about to receive, recorded exactly once regardless of how
-                # many internal advances the loop above just performed.
+                slices_notice = unpassed_slices_notice(joined_rows)
                 if runtime_reconcile(args, joined, set(new_attempts)):
                     stop = DECISIONS.quiet_stop(args, state_path, control)
                     receipt = wait_for_batch(join=lambda selected: run_join(args, selected),
@@ -2018,12 +1976,6 @@ def main(argv: list[str] | None = None) -> int:
                                 "continuation_saved": True,
                             }
                         )
-                    # F-1: flush strictly AFTER this attempt's own terminal row
-                    # commits, so a legitimate handoff's mtime is never earlier
-                    # than `classify_handoff`'s mtime-inversion stale check.
-                    subsession_advance.flush_own_subsession_handoff(
-                        Path(args.jobs), args.route_id, args.parent_attempt_id,
-                    )
                     delivery_timing = advance_delivery_timing(
                         delivery_timing, "owner_terminal_envelope_ns"
                     )
@@ -2080,9 +2032,6 @@ def main(argv: list[str] | None = None) -> int:
                     # "terminal-handoff" whenever the reserve boundary was
                     # reached, so there is no further cleanup turn to grant.
                     raise SupervisorError("continuation-limit-exceeded")
-                subsession_advance.record_owner_resume_if_chain(
-                    Path(args.jobs), joined_before_chain_advance, last_advanced_attempt_id,
-                )
                 prepared = prepare_supervisor_outbox(
                     state_path,
                     args.parent_attempt_id,
@@ -2092,7 +2041,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 delivered = set(prepared.delivered_attempt_ids)
                 active_outbox = prepared.outbox
-                pending_notice = _apply_notice(chain_notice, notice) if chain_notice else notice
+                pending_notice = _apply_notice(slices_notice, notice) if slices_notice else notice
                 next_prompt = completion_prompt(
                     active_outbox.receipt or {}, active_outbox, jobs=args.jobs,
                     notice=pending_notice,
@@ -2167,10 +2116,6 @@ def main(argv: list[str] | None = None) -> int:
                 )
             if not reconcile(args, terminal):
                 return 70
-            # F-1: same ordering guarantee as the terminal-fast-path site above.
-            subsession_advance.flush_own_subsession_handoff(
-                Path(args.jobs), args.route_id, args.parent_attempt_id,
-            )
             if delivery_timing["join_completed_ns"] is not None:
                 delivery_timing = advance_delivery_timing(
                     delivery_timing, "owner_terminal_envelope_ns"

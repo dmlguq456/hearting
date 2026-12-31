@@ -22,7 +22,7 @@ from dispatch_lifecycle import (
 import review_round_cap as REVIEW_ROUND_CAP
 import route_authority as ROUTE_AUTHORITY
 from dispatch_registry_archive import moved_rows
-import dispatch_subsession_advance as SUBSESSION
+from stage_session_contract import chain_manifest_pointer_path, load_chain_manifest
 
 _route_spec = importlib.util.spec_from_file_location(
     "capability_route", ROOT / "utilities" / "capability-route.py"
@@ -960,18 +960,9 @@ def main():
   # (`complete_subsession_stage` reads the manifest, finds nothing, and the
   # chain stalls with the slice's work already done). Observed in W7G.
   #
-  # Safe for both live start surfaces: `stage-session-chain.py` persists the
-  # manifest AFTER its register loop and BEFORE it starts index 1, and the
-  # supervisor advance of indexes 2..N reads that same sealed pointer much
-  # later.
-  #
-  # PARALLEL SUBDIVISION (SD-103, routing-flex): `subdivision_batch_admission.
-  # start_admitted_batch` seals the manifest at the same pointer after every
-  # slice registered and before the first start, so a parallel slice passes
-  # this gate for the same reason a serial one does. `SubsessionChainSealTest.
-  # test_parallel_admission_persists_before_start` pins that.
-  manifest=SUBSESSION.load_chain_manifest(registry.path,a.session_chain_id)
-  pointer=SUBSESSION.chain_manifest_pointer_path(registry.path,a.session_chain_id)
+  # Batch admission and a one-slice retry both seal the manifest after registration, before any start.
+  manifest=load_chain_manifest(registry.path,a.session_chain_id)
+  pointer=chain_manifest_pointer_path(registry.path,a.session_chain_id)
   sealed=None
   if isinstance(manifest,dict):
    for session in (manifest.get("sessions") or []):
