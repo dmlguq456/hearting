@@ -91,6 +91,13 @@ class ReadTest(Base):
         self.assertEqual((goal["end"], goal["premise"]), ("기억이 닿게", ""))
         self.assertNotIn("전제", G.line(goal, str(self.root), korean()))
 
+    def test_words_written_as_a_markdown_quotation_come_without_its_marks(self):
+        ends = "\n\n## 끝의 모습\n\n창고 문이 닫혀 있다.\n"
+        for words, said in (("> 창고 문이 왜\n> 열려 있지?\n>\n> 불도 켜져 있네", "창고 문이 왜 열려 있지?"),
+                            ("> - 「문 닫아」 하신 말씀", "문 닫아"), ("기온이 > 5도면 열어", "기온이 > 5도면 열어")):
+            path = self.goal(text="# 목표 — 문\n\n## 사용자 말씀\n\n" + words + ends)
+            self.assertEqual(G.read_goal(path)["said"], said)
+
     def test_a_long_line_gives_up_the_premise_first_and_keeps_the_path(self):
         t, shown = korean(), "research/topic/inputs/GOAL-SAY-1224.md"
         goal = {"end": "끝" * 40, "premise": "전" * 90, "date": "12-24", "path": str(self.root / shown)}
