@@ -99,7 +99,9 @@ hypotheses, reproduction conditions, verdict, falsifying experiment).
 Run the smallest pass that exercises the real path and write the attestation with
 `tools/smoke-attestation.py attest`, binding the exact inputs: config and scaffold
 for a setup `smoke`; checkpoint, eval-spec and the config snapshot for an
-`eval-smoke`. A failed or stale attestation is the finding; do not repair it.
+`eval-smoke`. When the check needs another host, attest `compute-hosts run <host> … --
+<command>` itself: under `attest` it stays until that run ends and the run's own exit
+code decides. A failed or stale attestation is the finding; do not repair it.
 
 ### Report
 
