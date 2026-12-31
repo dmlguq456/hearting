@@ -295,6 +295,18 @@ class Popup(Base):
         drawn = popup(self.native(), cols=80, keys=["x", ENTER])
         self.assertEqual(drawn["sent"]["answers"], {"message-response": ["x"]})
 
+    def test_an_off_choice_the_cursor_stands_on_does_not_leave_with_the_note(self):
+        """Up from the note and onto a choice marks none: `[ ]` stood on the screen and its words left with the note."""
+        envelope = self.native()
+        for keys, sent in ((["x", UP, UP], ["x"]), (["x", UP, UP, UP], ["x"]), ([DOWN, "x", UP, UP], ["x"]),
+                           (["x", UP, UP, " "], [LABELS[3], "x"]), (["2", "x", UP, UP], [LABELS[1], "x"])):
+            with self.subTest(keys=keys):
+                drawn = popup(envelope, cols=80, keys=keys)
+                on = [label for label in LABELS if any("[x]" in line and label in line for line in drawn["lines"])]
+                self.assertEqual(on + ["x"], sent)
+                self.assertEqual(popup(envelope, cols=80, keys=[*keys, ENTER])["sent"]["answers"],
+                                 {"message-response": sent})
+
     def test_the_drawing_at_76_and_44_cells_in_korean(self):
         envelope = self.native()
         wide = popup(envelope, cols=80, keys=[" ", "3"], lang="ko")
