@@ -223,7 +223,7 @@ class ReadOnlyLauncherStateTest(LauncherTestCase):
         )
         state.chmod(0o600)
         if lock:
-            # What `tools/install/codex_launcher.py::_LauncherLock` leaves behind.
+            # What an older release's installer left behind.
             lock_file = harness / "codex-launcher.lock"
             lock_file.write_bytes(b"")
             lock_file.chmod(0o600)
@@ -341,7 +341,7 @@ class ReadOnlyLauncherStateTest(LauncherTestCase):
                 self.assertEqual(info.st_mode, after[name].st_mode, name)
 
     def test_the_reader_lock_is_shared_and_still_excludes_an_installer(self) -> None:
-        """`tools/install/codex_launcher.py` takes LOCK_EX for its transaction.
+        """An older release's installer takes LOCK_EX for its transaction.
 
         flock conflicts are per open file description, so a second descriptor in
         this same process is a faithful stand-in for the installer.
@@ -375,7 +375,7 @@ class ReadOnlyLauncherStateTest(LauncherTestCase):
                 launcher.fcntl.flock(installer.fileno(), launcher.fcntl.LOCK_UN)
 
     def test_a_waiting_reader_never_returns_holding_a_discarded_lock(self) -> None:
-        """Restore unlinks the lock it holds (`discard_pathname`) and the next
+        """An older release's restore unlinks the lock it holds and the next
         install creates and holds a new one. A launcher that waited behind the
         restore must wait for the live lock, not return holding the old inode.
         """

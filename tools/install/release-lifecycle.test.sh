@@ -812,10 +812,8 @@ HARNESS_BIN_DIR="$HOME/.local/bin"
 HARNESS_RELEASE_INDEX_URL="file://$INTEGRATION/release.json"
 export HARNESS_BIN_DIR HARNESS_RELEASE_INDEX_URL
 
-# A fake standalone vendor Codex binary on PATH (never inside HARNESS_BIN_DIR)
-# proves the managed-release flow reconciles the protected launcher through
-# the real codex_launcher.py transaction from the built archive, not a
-# duplicated launcher implementation inside distribution.py.
+# A fake standalone vendor Codex binary on PATH (never inside HARNESS_BIN_DIR):
+# the managed-release flow leaves `codex` to it.
 VENDOR_BIN="$INTEGRATION/vendor-bin"
 mkdir -p "$VENDOR_BIN"
 printf '%s\n' '#!/bin/sh' '[ "$*" != "login status" ] || echo "Logged in using ChatGPT"' 'exit 0' > "$VENDOR_BIN/codex"
@@ -900,15 +898,19 @@ set -e
 [ "$OLD_PY_EXIT" -eq 1 ]
 grep -Fq "Python 3.11+ is required, but $OLD_PY_BIN/python3 is Python 3.10.12" "$INTEGRATION/old-python.out"
 
-# Seed the exact legacy owned launcher to exercise retirement/rollback.
-python3 - "$ROOT/tools/install" "$CODEX_HOME" "$HARNESS_BIN_DIR" "$VENDOR_BIN/codex" <<'SEED'
-from pathlib import Path
+# Put back, as files, the `codex` wrapper an older release installed.
+CODEX_WRAPPER="$HARNESS_BIN_DIR/codex"
+CODEX_LAUNCHER_STATE="$CODEX_HOME/.harness/codex-launcher.json"
+wrap_codex() {
+  PYTHONPATH="$ROOT/tools/install/fixtures" python3 - "$HOME" "$CODEX_HOME" "$HARNESS_BIN_DIR" "$VENDOR_BIN/codex" <<'PY'
 import sys
-sys.path.insert(0, sys.argv[1])
-import codex_launcher
-result = codex_launcher.install(codex_home=Path(sys.argv[2]), bin_dir=Path(sys.argv[3]), real_command=Path(sys.argv[4]), allow_legacy_inplace=True)
-assert result["status"] in {"created", "unchanged"}, result
-SEED
+import wrapped_codex
+home, codex_home, bin_dir, real = sys.argv[1:]
+wrapped_codex.wrap("schema2", home=home, codex_home=codex_home, bin_dir=bin_dir, real=real)
+PY
+  test -f "$CODEX_WRAPPER" && test -f "$CODEX_LAUNCHER_STATE"
+}
+wrap_codex
 
 INSTALL_HANDSHAKE="$INTEGRATION/after-capture-install"
 mkdir -p "$INSTALL_HANDSHAKE"
@@ -924,6 +926,7 @@ unset HARNESS_RUNTIME_TEST_AFTER_CAPTURE_DIR HARNESS_RUNTIME_TEST_AFTER_CAPTURE_
 "$HARNESS_BIN_DIR/harness" runtime doctor --runtime all --strict --json > "$INTEGRATION/doctor.json"
 "$HARNESS_BIN_DIR/harness" update --json > "$INTEGRATION/update.json"
 
+test ! -e "$CODEX_WRAPPER" && test ! -e "$CODEX_LAUNCHER_STATE"
 python3 - "$INTEGRATION/install.json" "$INTEGRATION/doctor.json" "$INTEGRATION/update.json" "$HOME" "$VENDOR_BIN/codex" <<'PY'
 import json, os, sys
 installed = json.load(open(sys.argv[1]))
@@ -948,15 +951,10 @@ assert doctor["exit"] == 0
 assert updated["release"]["status"] == "up-to-date"
 
 codex_report = next(r for r in doctor["runtimes"] if r["runtime"] == "codex")
-launcher = codex_report["managed_launcher"]
-assert not launcher["installed"], launcher
 assert codex_report["status"]["executable_ingress"] == {"owner": "vendor", "hearting_ingress": "none"}, codex_report
 assert os.path.realpath(vendor_codex) == os.path.abspath(vendor_codex), (
     "same-version repair must never overwrite the vendor Codex command"
 )
-same_version_launcher = updated["release"]["launcher"]
-assert same_version_launcher is not None
-assert same_version_launcher["status"] in {"not-installed", "restored"}, same_version_launcher
 PY
 echo "ok - managed release retires and keeps retired the owned Codex launcher without touching the vendor command"
 
@@ -975,9 +973,8 @@ fail() {
 }
 
 # Phase 3 residual (checklist rows 66/67): a genuine version update, a
-# launcher-specific fault rollback, and pruning must all preserve the real
-# vendor Codex binding and never move the protected ingress into a release
-# directory. `install.sh` is deliberately version-locked at build time (see
+# failed update, and pruning must all preserve the real vendor Codex binding.
+# `install.sh` is deliberately version-locked at build time (see
 # the "--version"/"--repository" rejection above), so moving versions here
 # means rewriting the same `HARNESS_RELEASE_INDEX_URL` release.json/archive
 # this fixture's managed install already resolves through and calling
@@ -1040,8 +1037,6 @@ checksum.write_text(digest + "  hearting.tar.gz\n")
 PY
 }
 
-CODEX_WRAPPER="$HARNESS_BIN_DIR/codex"
-CODEX_LAUNCHER_STATE="$CODEX_HOME/.harness/codex-launcher.json"
 RELEASES_ROOT="$XDG_DATA_HOME/hearting/releases"
 
 # `publish_integration_release` shells out to `git -C "$ROOT"`, which needs
@@ -1072,37 +1067,25 @@ python3 - "$INTEGRATION/doctor-v2.json" "$VENDOR_BIN/codex" <<'PY'
 import json, os, sys
 row = json.load(open(sys.argv[1]))
 vendor_codex = sys.argv[2]
-codex = row if row.get("runtime") == "codex" else next(r for r in row["runtimes"] if r["runtime"] == "codex")
-launcher = codex["managed_launcher"]
-assert not launcher["installed"], launcher
+assert row["exit"] == 0, row
 assert os.path.isfile(vendor_codex), vendor_codex
 PY
 echo "ok - genuine version update keeps the launcher retired and vendor command intact"
 
-# Seed the exact legacy owned launcher to exercise retirement/rollback.
-python3 - "$ROOT/tools/install" "$CODEX_HOME" "$HARNESS_BIN_DIR" "$VENDOR_BIN/codex" <<'SEED'
-from pathlib import Path
-import sys
-sys.path.insert(0, sys.argv[1])
-import codex_launcher
-result = codex_launcher.install(codex_home=Path(sys.argv[2]), bin_dir=Path(sys.argv[3]), real_command=Path(sys.argv[4]), allow_legacy_inplace=True)
-assert result["status"] in {"created", "unchanged"}, result
-SEED
+wrap_codex
 
-WRAPPER_BEFORE=$(sha256sum "$CODEX_WRAPPER" | cut -d ' ' -f 1)
-STATE_BEFORE=$(sha256sum "$CODEX_LAUNCHER_STATE" | cut -d ' ' -f 1)
 VENDOR_BEFORE=$(sha256sum "$VENDOR_BIN/codex" | cut -d ' ' -f 1)
 CURRENT_BEFORE=$(readlink "$XDG_DATA_HOME/hearting/current")
 
+# The update fails after the activation: the release rolls back, and the
+# wrapper that activation retired stays retired.
 publish_integration_release "v0.0.0-integration-3"
-export HARNESS_INSTALLER_FAIL_AFTER_LAUNCHER=1
 set +e
-"$HARNESS_BIN_DIR/harness" update --version v0.0.0-integration-3 --json \
+HARNESS_TEST_FAIL_STATE_COMMIT=1 "$HARNESS_BIN_DIR/harness" update --version v0.0.0-integration-3 --json \
   > "$INTEGRATION/update-v3-fail.json" 2> "$INTEGRATION/update-v3-fail.err"
 FAIL_EXIT=$?
 set -e
-unset HARNESS_INSTALLER_FAIL_AFTER_LAUNCHER
-[ "$FAIL_EXIT" -ne 0 ] || fail "injected launcher-boundary failure during version update unexpectedly succeeded"
+[ "$FAIL_EXIT" -ne 0 ] || fail "an update whose state commit failed unexpectedly succeeded"
 
 python3 - "$INTEGRATION/update-v3-fail.json" "$XDG_STATE_HOME/hearting/distribution.json" <<'PY'
 import json, sys
@@ -1113,20 +1096,17 @@ assert state["version"] == "v0.0.0-integration-2", (
     "failed version update must leave the prior version current", state
 )
 PY
-WRAPPER_AFTER=$(sha256sum "$CODEX_WRAPPER" | cut -d ' ' -f 1)
-STATE_AFTER=$(sha256sum "$CODEX_LAUNCHER_STATE" | cut -d ' ' -f 1)
 VENDOR_AFTER=$(sha256sum "$VENDOR_BIN/codex" | cut -d ' ' -f 1)
 CURRENT_AFTER=$(readlink "$XDG_DATA_HOME/hearting/current")
-test "$WRAPPER_BEFORE" = "$WRAPPER_AFTER" || fail "launcher wrapper changed after a rolled-back version update"
-test "$STATE_BEFORE" = "$STATE_AFTER" || fail "launcher state changed after a rolled-back version update"
+test ! -e "$CODEX_WRAPPER" && test ! -e "$CODEX_LAUNCHER_STATE" \
+  || fail "a rolled-back version update put the retired codex wrapper back"
 test "$VENDOR_BEFORE" = "$VENDOR_AFTER" || fail "vendor Codex command changed after a rolled-back version update"
 test "$CURRENT_BEFORE" = "$CURRENT_AFTER" || fail "current-pointer rollback left it pointing at the failed release"
 test ! -d "$RELEASES_ROOT/v0.0.0-integration-3" || fail "failed release directory was not cleaned up"
-echo "ok - injected launcher-boundary failure during a genuine version update restores the exact prior launcher, vendor binding, and current pointer"
+echo "ok - a version update that fails after its activation restores the prior release and leaves codex to the vendor"
 
 # Real (non-injected) rotation past the failed attempt, twice more, to push
-# retention past its floor and force a real prune while the launcher keeps
-# working across it.
+# retention past its floor and force a real prune.
 publish_integration_release "v0.0.0-integration-3"
 "$HARNESS_BIN_DIR/harness" update --version v0.0.0-integration-3 --json > "$INTEGRATION/update-v3.json"
 OLD_RELEASE_ROOT=$(readlink -f "$XDG_DATA_HOME/hearting/releases/v0.0.0-integration-2")
@@ -1184,14 +1164,6 @@ assert not os.path.isdir(os.path.join(releases_root, "v0.0.0-integration-2")), (
     "the superseded release should have been pruned by now"
 )
 
-# The managed launcher's own ingress and state are never inside the
-# release tree at all (they live under $CODEX_HOME, entirely outside
-# data_root()/releases), so pruning a release structurally cannot ever
-# repoint or remove them -- assert that invariant directly rather than
-# only inferring it from the launcher still working below.
-assert not wrapper.startswith(releases_root + os.sep), wrapper
-assert not state.startswith(releases_root + os.sep), state
-
 assert not os.path.lexists(wrapper), wrapper
 assert not os.path.lexists(state), state
 assert os.path.isfile(vendor_codex), vendor_codex
@@ -1201,9 +1173,7 @@ python3 - "$INTEGRATION/doctor-v4.json" "$VENDOR_BIN/codex" <<'PY'
 import json, os, sys
 row = json.load(open(sys.argv[1]))
 vendor_codex = sys.argv[2]
-codex = row if row.get("runtime") == "codex" else next(r for r in row["runtimes"] if r["runtime"] == "codex")
-launcher = codex["managed_launcher"]
-assert not launcher["installed"], launcher
+assert row["exit"] == 0, row
 assert os.path.isfile(vendor_codex), vendor_codex
 PY
 echo "ok - pruning older releases preserves native Codex and does not recreate the launcher"

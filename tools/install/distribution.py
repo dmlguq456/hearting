@@ -1628,33 +1628,6 @@ def _activation_failure_detail(stdout: str, stderr: str) -> str:
     return selected[:1000]
 
 
-def _reconcile_codex_launcher() -> dict:
-    """Retire legacy interactive Codex ingress during release reconciliation.
-
-    This deliberately imports the launcher implementation from the active
-    release instead of duplicating its transaction here.  Callers hold the
-    distribution lock, so the launcher lock is acquired second.
-    """
-    try:
-        import codex_launcher
-    except (ImportError, OSError) as exc:
-        return {
-            "action": "managed-launcher",
-            "status": "skipped-unavailable",
-            "detail": f"launcher module unavailable: {exc}",
-        }
-    try:
-        return codex_launcher.uninstall()
-    except codex_launcher.CodexUnavailableError as exc:
-        return {
-            "action": "managed-launcher",
-            "status": "skipped-unavailable",
-            "detail": str(exc),
-        }
-    except codex_launcher.CodexLauncherError as exc:
-        raise DistributionError(f"Codex launcher reconciliation failed: {exc}") from exc
-
-
 def _write_distribution_state(
     value: dict, *, expected: _LeafState | None = None
 ) -> _LeafState:
@@ -6223,7 +6196,6 @@ def _install_or_update(
             state_postimage = previous_state_leaf
             try:
                 repaired = _repair_managed_pointers(previous_state)
-                launcher_result = _reconcile_codex_launcher()
                 adopted, _ = _selected_update_runtimes(previous_state, requested)
                 # A runtime still on an earlier managed release catches up now,
                 # not only when the next version is published.
@@ -6293,7 +6265,6 @@ def _install_or_update(
                 "runtimes": caught_up["runtimes"],
                 "skipped": {},
                 "session_action": caught_up["session_action"],
-                "launcher": launcher_result,
             }
             if caught_up["runtimes"]:
                 result["preserved"], result["report_lines"] = _activation_report_lines(
@@ -6548,11 +6519,6 @@ def _install_or_update(
             "runtimes": activation["runtimes"],
             "skipped": skipped,
             "session_action": activation["session_action"],
-            "launcher": (
-                activation.get("report", {}).get("managed_launcher")
-                if isinstance(activation.get("report"), dict)
-                else None
-            ),
             "preserved": preserved,
             "report_lines": report_lines,
         }

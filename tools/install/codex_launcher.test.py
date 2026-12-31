@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for the reversible Codex CLI launcher installation."""
+"""Retiring the `codex` wrapper an older release installed, from homes that release's own code wrote."""
 
 from __future__ import annotations
 import os, sys  # noqa: E401
@@ -7,901 +7,242 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
 import json
-import os
 from pathlib import Path
-import re
 import stat
-import sys
+import subprocess
 import tempfile
-import threading
-import time
-from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE / "fixtures")]
 import codex_launcher as launcher
 import fixture_env
+import safe_fs
+import wrapped_codex
+
+SHAPES = ("schema1", "schema2", "schema2-profile")
 
 
-class CodexLauncherInstallTest(unittest.TestCase):
+class Cut(BaseException):
+    """The process ends here."""
+
+
+class RetireTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name).resolve()
+
+    def _wrap(self, shape: str, name: str = "") -> None:
+        """A new home in `shape`; the vendor's own `codex` stands later on PATH."""
+        self.root = self.base / (name or shape)
         self.home = self.root / "home"
         self.codex_home = self.home / ".codex"
-        self.bin_dir = self.home / ".local" / "bin"
-        self.real = self.root / "runtime" / "codex-real"
+        self.real = self.root / "vendor" / "codex"
         self.real.parent.mkdir(parents=True)
-        self.real.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        self.real.write_text('#!/bin/sh\necho "vendor $*"\n', encoding="utf-8")
         self.real.chmod(0o755)
-        self.codex_home.mkdir(parents=True)
-        self.codex_home.chmod(0o775)
-        self.bin_dir.mkdir(parents=True)
-        self.target = self.bin_dir / "codex"
-        self.target.symlink_to(self.real)
-        hermetic = fixture_env.build_environment(
-            self.root,
-            Path(__file__).resolve().parents[2],
-            base={"PATH": os.environ.get("PATH", "")},
-        )
-        hermetic.update(
-            {
-                "CODEX_HOME": str(self.codex_home),
-                "HARNESS_BIN_DIR": str(self.bin_dir),
-                "PATH": str(self.bin_dir),
-                "SHELL": "/bin/codex-launcher-test-unsupported-shell",
-            }
-        )
-        fixture_env.prepare_environment(hermetic)
-        self.environment = mock.patch.dict(os.environ, hermetic, clear=True)
-        self.environment.start()
-        self.addCleanup(self.environment.stop)
-
-    # destructive-ok: reason=simulate vendor replacement of one fixture ingress; boundary=self.target inside this test TemporaryDirectory
-    def test_install_repair_and_uninstall_restore_exact_binding(self) -> None:
-        created = launcher.install(codex_home=self.codex_home, bin_dir=self.bin_dir)
-        self.assertEqual(created["status"], "created")
-        self.assertTrue(self.target.is_file())
-        self.assertFalse(self.target.is_symlink())
-        self.assertEqual(self.target.stat().st_mode & 0o777, 0o755)
-        self.assertEqual(self.codex_home.stat().st_mode & 0o777, 0o700)
-
-        state = json.loads(launcher.state_path(self.codex_home).read_text())
-        self.assertEqual(state["phase"], "installed")
-        self.assertEqual(state["previous_wrapper"], {"kind": "symlink", "target": str(self.real)})
-        self.assertEqual(state["previous_codex_home_mode"], 0o775)
-        self.assertEqual(launcher.install(codex_home=self.codex_home, bin_dir=self.bin_dir)["status"], "unchanged")
-
-        self.target.unlink()
-        self.target.symlink_to(self.real)
-        repaired = launcher.install(codex_home=self.codex_home, bin_dir=self.bin_dir)
-        self.assertEqual(repaired["status"], "repaired")
-        repaired_state = json.loads(launcher.state_path(self.codex_home).read_text())
-        self.assertEqual(repaired_state["previous_codex_home_mode"], 0o775)
-
-        restored = launcher.uninstall(codex_home=self.codex_home, bin_dir=self.bin_dir)
-        self.assertEqual(restored["status"], "restored")
-        self.assertTrue(self.target.is_symlink())
-        self.assertEqual(os.readlink(self.target), str(self.real))
-        self.assertEqual(self.codex_home.stat().st_mode & 0o777, 0o775)
-        # Uninstall is an endpoint: no harness-owned file may remain, the lock
-        # pathname included (the post-publish release smoke asserts this).
-        self.assertFalse(launcher.lock_path(self.codex_home).exists())
-
-    def test_new_home_is_private_under_a_group_writable_umask_and_an_existing_one_keeps_its_mode(self) -> None:
-        previous = os.umask(0o002)
-        self.addCleanup(os.umask, previous)
-        self.assertEqual(launcher._validate_home(self.codex_home, create=True), 0o775)
-        self.assertEqual(stat.S_IMODE(self.codex_home.stat().st_mode), 0o775)
-        fresh = self.root / "fresh" / ".codex"
-        self.assertEqual(launcher._validate_home(fresh, create=True), 0o700)
-        self.assertEqual(stat.S_IMODE(fresh.stat().st_mode), 0o700)
-
-    def test_uninstall_on_not_installed_home_leaves_no_lock(self) -> None:
-        result = launcher.uninstall(codex_home=self.codex_home, bin_dir=self.bin_dir)
-        self.assertEqual(result["status"], "not-installed")
-        self.assertFalse(launcher.lock_path(self.codex_home).exists())
-
-    # destructive-ok: reason=inject a replaced lock pathname; boundary=one fixture lock below self.codex_home
-    def test_launcher_lock_never_unlinks_a_successor_inode(self) -> None:
-        path = launcher.lock_path(self.codex_home)
-        lock = launcher._LauncherLock(path)
-        lock.__enter__()
-        path.unlink()
-        path.write_bytes(b"successor")
-        successor = path.stat()
-
-        lock.__exit__(None, None, None)
-
-        self.assertTrue(path.is_file())
-        current = path.stat()
-        self.assertEqual((current.st_dev, current.st_ino), (successor.st_dev, successor.st_ino))
-
-    def test_symlinked_launcher_lock_is_rejected_without_mutating_target(self) -> None:
-        path = launcher.lock_path(self.codex_home)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        foreign = self.root / "foreign-lock"
-        foreign.write_bytes(b"foreign")
-        path.symlink_to(foreign)
-
-        with self.assertRaisesRegex(launcher.CodexLauncherError, "unsafe Codex launcher lock"):
-            launcher.install(codex_home=self.codex_home, bin_dir=self.bin_dir)
-
-        self.assertEqual(foreign.read_bytes(), b"foreign")
-
-    # destructive-ok: reason=construct an orphaned fixture wrapper; boundary=self.target inside this test TemporaryDirectory
-    def test_adopts_byte_exact_orphaned_wrapper(self) -> None:
-        self.target.unlink()
-        self.target.write_bytes(launcher.wrapper_bytes())
-        self.target.chmod(0o755)
-
-        created = launcher.install(
-            codex_home=self.codex_home,
-            bin_dir=self.bin_dir,
-            real_command=str(self.real),
-        )
-
-        self.assertEqual(created["status"], "created")
-        state = json.loads(launcher.state_path(self.codex_home).read_text())
-        self.assertEqual(
-            state["previous_wrapper"],
-            {"kind": "symlink", "target": str(self.real.absolute())},
-        )
-        self.assertEqual(
-            launcher.uninstall(codex_home=self.codex_home, bin_dir=self.bin_dir)["status"],
-            "restored",
-        )
-        self.assertTrue(self.target.is_symlink())
-        self.assertEqual(os.readlink(self.target), str(self.real.absolute()))
-        self.assertFalse(launcher.state_path(self.codex_home).exists())
-
-    def test_upgrade_repairs_previous_managed_wrapper_bytes(self) -> None:
-        launcher.install(codex_home=self.codex_home, bin_dir=self.bin_dir)
-        upgraded = launcher.wrapper_bytes() + b"# upgraded fixture\n"
-
-        with mock.patch.object(launcher, "wrapper_bytes", return_value=upgraded):
-            repaired = launcher.install(codex_home=self.codex_home, bin_dir=self.bin_dir)
-
-        self.assertEqual(repaired["status"], "repaired")
-        self.assertEqual(self.target.read_bytes(), upgraded)
-
-    # destructive-ok: reason=simulate a moved fixture vendor command; boundary=self.real inside this test TemporaryDirectory
-    def test_update_recovers_when_recorded_real_command_moves(self) -> None:
-        launcher.install(codex_home=self.codex_home, bin_dir=self.bin_dir)
-        replacement = self.root / "codex-new"
-        replacement.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        replacement.chmod(0o755)
-        self.real.unlink()
-
-        repaired = launcher.install(
-            codex_home=self.codex_home,
-            bin_dir=self.bin_dir,
-            real_command=str(replacement),
-        )
-
-        self.assertEqual(repaired["status"], "repaired")
-        state = json.loads(launcher.state_path(self.codex_home).read_text())
-        self.assertEqual(state["real_command"], str(replacement))
-        self.assertTrue(launcher.status(codex_home=self.codex_home, bin_dir=self.bin_dir)["healthy"])
-
-    def test_dry_run_does_not_create_runtime_paths(self) -> None:
-        other_home = self.root / "dry-home"
-        other_bin = self.root / "dry-bin"
-        result = launcher.install(
-            codex_home=other_home,
-            bin_dir=other_bin,
-            real_command=str(self.real),
-            dry_run=True,
-        )
-        self.assertEqual(result["status"], "planned")
-        self.assertFalse(other_home.exists())
-        self.assertFalse(other_bin.exists())
-
-    # destructive-ok: reason=construct a foreign fixture ingress; boundary=self.target inside this test TemporaryDirectory
-    def test_foreign_file_is_never_overwritten(self) -> None:
-        self.target.unlink()
-        self.target.write_text("user-owned\n", encoding="utf-8")
-        before = self.target.read_bytes()
-        with self.assertRaises(launcher.CodexLauncherError):
-            launcher.install(
-                codex_home=self.codex_home,
-                bin_dir=self.bin_dir,
-                real_command=str(self.real),
-            )
-        self.assertEqual(self.target.read_bytes(), before)
-        self.assertFalse(launcher.state_path(self.codex_home).exists())
-
-    # destructive-ok: reason=construct a foreign fixture symlink; boundary=self.target inside this test TemporaryDirectory
-    def test_foreign_symlink_is_never_adopted(self) -> None:
-        foreign = self.root / "foreign-vendor"
-        foreign.write_bytes(b"vendor\n")
-        foreign.chmod(0o755)
-        self.target.unlink()
-        self.target.symlink_to(foreign)
-        with self.assertRaises(launcher.CodexLauncherError):
-            launcher.install(codex_home=self.codex_home, bin_dir=self.bin_dir,
-                             real_command=str(self.real))
-        self.assertTrue(self.target.is_symlink())
-        self.assertEqual(self.target.readlink(), foreign)
-        self.assertFalse(launcher.state_path(self.codex_home).exists())
-
-    # destructive-ok: reason=simulate a missing fixture vendor command; boundary=self.target inside this test TemporaryDirectory
-    def test_missing_real_cli_has_a_typed_result(self) -> None:
-        self.target.unlink()
-        with mock.patch.object(launcher.shutil, "which", return_value=None):
-            with self.assertRaises(launcher.CodexUnavailableError):
-                launcher.install(codex_home=self.codex_home, bin_dir=self.bin_dir)
-
-    def test_path_precedence_skips_entries_without_an_executable_codex(self) -> None:
-        empty_bin = self.root / "empty-bin"
-        empty_bin.mkdir()
-        nonexec_bin = self.root / "nonexec-bin"
-        nonexec_bin.mkdir()
-        nonexec = nonexec_bin / "codex"
-        nonexec.write_text("not executable\n", encoding="utf-8")
-        nonexec.chmod(0o644)
-        with mock.patch.dict(
-            os.environ,
-            {"PATH": os.pathsep.join([str(empty_bin), str(nonexec_bin), str(self.bin_dir)])},
-        ):
-            self.assertEqual(launcher._path_precedence(self.target), "first")
-
-    def test_path_precedence_reports_an_earlier_executable_codex(self) -> None:
-        foreign_bin = self.root / "foreign-bin"
-        foreign_bin.mkdir()
-        foreign = foreign_bin / "codex"
-        foreign.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        foreign.chmod(0o755)
-        with mock.patch.dict(
-            os.environ,
-            {"PATH": os.pathsep.join([str(foreign_bin), str(self.bin_dir)])},
-        ):
-            self.assertEqual(launcher._path_precedence(self.target), "shadowed")
-
-    def _write_foreign_wrapper(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(launcher.wrapper_bytes())
-        path.chmod(0o755)
-
-    # destructive-ok: reason=construct a foreign fixture wrapper; boundary=self.target inside this test TemporaryDirectory
-    def test_binding_skips_a_foreign_install_wrapper_on_path(self) -> None:
-        # A second HOME's wrapper earlier on PATH must never become real_command:
-        # binding to it makes the launcher exec itself forever.
-        foreign_bin = self.root / "other-home" / ".local" / "bin"
-        self._write_foreign_wrapper(foreign_bin / "codex")
-        real_bin = self.root / "real-bin"
-        real_bin.mkdir()
-        real_cli = real_bin / "codex"
-        real_cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        real_cli.chmod(0o755)
-        self.target.unlink()
-        with mock.patch.dict(
-            os.environ, {"PATH": os.pathsep.join([str(foreign_bin), str(real_bin)])}
-        ):
-            with mock.patch.object(
-                launcher.shutil, "which", return_value=str(foreign_bin / "codex")
-            ):
-                created = launcher.install(codex_home=self.codex_home, bin_dir=self.bin_dir)
-        self.assertEqual(created["status"], "created")
-        state = json.loads(launcher.state_path(self.codex_home).read_text())
-        self.assertEqual(state["real_command"], str(real_cli))
-
-    # destructive-ok: reason=construct an isolated wrapper-only PATH fixture; boundary=self.target inside this test TemporaryDirectory
-    def test_binding_fails_closed_when_only_wrappers_are_on_path(self) -> None:
-        foreign_bin = self.root / "other-home" / ".local" / "bin"
-        self._write_foreign_wrapper(foreign_bin / "codex")
-        self.target.unlink()
-        with mock.patch.dict(os.environ, {"PATH": str(foreign_bin)}):
-            with mock.patch.object(
-                launcher.shutil, "which", return_value=str(foreign_bin / "codex")
-            ):
-                with self.assertRaises(launcher.CodexUnavailableError):
-                    launcher.install(codex_home=self.codex_home, bin_dir=self.bin_dir)
-
-    # destructive-ok: reason=construct an explicit self-reference fixture; boundary=self.target inside this test TemporaryDirectory
-    def test_explicit_wrapper_real_command_is_rejected(self) -> None:
-        foreign = self.root / "elsewhere" / "codex"
-        self._write_foreign_wrapper(foreign)
-        self.target.unlink()
-        with self.assertRaises(launcher.CodexLauncherError):
-            launcher.install(
-                codex_home=self.codex_home,
-                bin_dir=self.bin_dir,
-                real_command=str(foreign),
-            )
-
-    def test_manage_profile_preserves_foreign_bytes_and_is_idempotent(self) -> None:
-        profile = self.home / ".bashrc"
-        original = b"# foreign\r\nexport PATH=\"/foreign:$PATH\"\r\n"
-        profile.write_bytes(original)
-        profile.chmod(0o600)
-        with mock.patch.dict(os.environ, {"SHELL": "/bin/bash"}):
-            result = launcher.install(
-                codex_home=self.codex_home,
-                bin_dir=self.root / "protected-bin",
-                real_command=str(self.real),
-                profile_policy="manage",
-            )
-            self.assertTrue(result["profile"]["managed"])
-            after = profile.read_bytes()
-            self.assertTrue(after.startswith(original))
-            self.assertIn(str(self.root / "protected-bin").encode(), after)
-            again = launcher.install(
-                codex_home=self.codex_home,
-                bin_dir=self.root / "protected-bin",
-                real_command=str(self.real),
-                profile_policy="manage",
-            )
-        self.assertEqual(again["status"], "unchanged")
-        self.assertEqual(profile.read_bytes(), after)
-
-    def test_existing_deny_install_can_be_promoted_to_managed_profile(self) -> None:
-        protected = self.root / "protected-bin"
-        profile = self.home / ".bashrc"
-        with mock.patch.dict(os.environ, {"SHELL": "/bin/bash"}):
-            launcher.install(
-                codex_home=self.codex_home,
-                bin_dir=protected,
-                real_command=str(self.real),
-                profile_policy="deny",
-            )
-            self.assertFalse(profile.exists())
-            repaired = launcher.install(
-                codex_home=self.codex_home,
-                bin_dir=protected,
-                real_command=str(self.real),
-                profile_policy="manage",
-            )
-            unchanged = launcher.install(
-                codex_home=self.codex_home,
-                bin_dir=protected,
-                real_command=str(self.real),
-                profile_policy="manage",
-            )
-        self.assertEqual(repaired["status"], "repaired")
-        self.assertEqual(unchanged["status"], "unchanged")
-        state = json.loads(launcher.state_path(self.codex_home).read_text())
-        self.assertEqual(state["profile"]["policy"], "manage")
-        self.assertTrue(state["profile"]["restore"]["owned"])
-        self.assertNotIn("payload", state["profile"]["restore"])
-
-    def test_uninstall_removes_owned_profile_block_and_preserves_later_user_bytes(self) -> None:
-        protected = self.root / "protected-bin"
-        profile = self.home / ".bashrc"
-        original = b"# foreign\r\nexport KEEP=1\r\n"
-        suffix = b"# added after install\n"
-        profile.write_bytes(original)
-        profile.chmod(0o600)
-        with mock.patch.dict(os.environ, {"SHELL": "/bin/bash"}):
-            launcher.install(
-                codex_home=self.codex_home,
-                bin_dir=protected,
-                real_command=str(self.real),
-                profile_policy="manage",
-            )
-            profile.write_bytes(profile.read_bytes() + suffix)
-            result = launcher.uninstall(codex_home=self.codex_home, bin_dir=protected)
-        self.assertEqual(result["profile"]["status"], "removed")
-        self.assertEqual(profile.read_bytes(), original + suffix)
-        self.assertFalse((protected / "codex").exists())
-
-    def test_wrapper_refresh_preserves_managed_profile_restore_evidence(self) -> None:
-        protected = self.root / "protected-bin"
-        profile = self.home / ".bashrc"
-        profile.write_bytes(b"foreign\n")
-        profile.chmod(0o600)
-        with mock.patch.dict(os.environ, {"SHELL": "/bin/bash"}):
-            launcher.install(
-                codex_home=self.codex_home,
-                bin_dir=protected,
-                real_command=str(self.real),
-                profile_policy="manage",
-            )
-            before = json.loads(launcher.state_path(self.codex_home).read_text())["profile"]
-            with mock.patch.object(
-                launcher,
-                "wrapper_bytes",
-                return_value=launcher.wrapper_bytes() + b"# next runtime\n",
-            ):
-                launcher.install(
-                    codex_home=self.codex_home,
-                    bin_dir=protected,
-                    real_command=str(self.real),
-                    profile_policy="deny",
-                )
-            after = json.loads(launcher.state_path(self.codex_home).read_text())["profile"]
-            launcher.uninstall(codex_home=self.codex_home, bin_dir=protected)
-        self.assertEqual(after, before)
-        self.assertEqual(profile.read_bytes(), b"foreign\n")
-
-    def test_uninstall_leaves_a_preexisting_exact_profile_block(self) -> None:
-        protected = self.root / "protected-bin"
-        profile = self.home / ".bashrc"
-        block = launcher._profile_block(protected)
-        profile.write_bytes(block)
-        profile.chmod(0o600)
-        with mock.patch.dict(os.environ, {"SHELL": "/bin/bash"}):
-            launcher.install(
-                codex_home=self.codex_home,
-                bin_dir=protected,
-                real_command=str(self.real),
-                profile_policy="manage",
-            )
-            state = json.loads(launcher.state_path(self.codex_home).read_text())
-            result = launcher.uninstall(codex_home=self.codex_home, bin_dir=protected)
-        self.assertFalse(state["profile"]["restore"]["owned"])
-        self.assertEqual(result["profile"]["status"], "not-owned")
-        self.assertEqual(profile.read_bytes(), block)
-
-    def test_uninstall_fails_closed_on_ambiguous_managed_profile(self) -> None:
-        protected = self.root / "protected-bin"
-        profile = self.home / ".bashrc"
-        with mock.patch.dict(os.environ, {"SHELL": "/bin/bash"}):
-            launcher.install(
-                codex_home=self.codex_home,
-                bin_dir=protected,
-                real_command=str(self.real),
-                profile_policy="manage",
-            )
-            profile.write_bytes(profile.read_bytes() + launcher._profile_block(protected))
-            with self.assertRaisesRegex(
-                launcher.CodexLauncherError,
-                "managed shell profile block is ambiguous",
-            ):
-                launcher.uninstall(codex_home=self.codex_home, bin_dir=protected)
-        self.assertTrue((protected / "codex").is_file())
-        self.assertTrue(launcher.state_path(self.codex_home).is_file())
-
-    @unittest.skipUnless(
-        os.name == "posix" and Path("/var/tmp").is_dir() and os.access("/var/tmp", os.W_OK),
-        "requires a writable POSIX sticky-temp hierarchy",
-    )
-    def test_profile_validation_allows_immutable_system_ancestors(self) -> None:
-        # The full-suite runner deliberately places isolated homes below
-        # /var/tmp.  /var is root-owned and non-writable, which is a safe
-        # immutable ancestor rather than a reason to reject the user-owned
-        # profile subtree below the sticky shared-temp boundary.
-        with tempfile.TemporaryDirectory(dir="/var/tmp") as temporary:
-            profile = Path(temporary) / "home" / ".bashrc"
-            profile.parent.mkdir()
-            launcher._validate_profile_path(profile)
-
-    def test_profile_validation_rejects_foreign_writable_ancestor(self) -> None:
-        foreign = self.root / "foreign-writable"
-        owned = foreign / "owned"
-        owned.mkdir(parents=True)
-        foreign.chmod(0o777)
-        profile = owned / ".bashrc"
-        real_stat = Path.stat
-
-        def stat_with_foreign_owner(candidate: Path, *args, **kwargs):
-            info = real_stat(candidate, *args, **kwargs)
-            if candidate == foreign:
-                return SimpleNamespace(st_mode=info.st_mode, st_uid=os.geteuid() + 1)
-            return info
-
-        with mock.patch.object(Path, "stat", new=stat_with_foreign_owner):
-            with self.assertRaisesRegex(
-                launcher.CodexLauncherError,
-                "shell profile parent is not owner-writable",
-            ):
-                launcher._validate_profile_path(profile)
-
-    def test_deny_profile_never_mutates_profile(self) -> None:
-        profile = self.home / ".bashrc"
-        original = b"foreign\n"
-        profile.write_bytes(original)
-        with mock.patch.dict(os.environ, {"SHELL": "/bin/bash"}):
-            result = launcher.install(
-                codex_home=self.codex_home,
-                bin_dir=self.root / "protected-bin",
-                real_command=str(self.real),
-                profile_policy="deny",
-            )
-        self.assertEqual(profile.read_bytes(), original)
-        self.assertEqual(result["profile"]["reason"], "profile-authorization-required")
-
-    def test_unknown_shell_never_mutates_and_reports_unsupported(self) -> None:
-        # No .bashrc/.zshrc/fish conf.d exists anywhere under home for an
-        # unrecognized shell; managing must fail closed without writing.
-        before = set(self.home.iterdir())
-        with mock.patch.dict(os.environ, {"SHELL": "/bin/tcsh"}):
-            with self.assertRaises(launcher.CodexLauncherError):
-                launcher.install(
-                    codex_home=self.codex_home,
-                    bin_dir=self.root / "protected-bin",
-                    real_command=str(self.real),
-                    profile_policy="manage",
-                )
-        self.assertEqual(set(self.home.iterdir()), before)
-
-    def test_zsh_profile_uses_zdotdir(self) -> None:
-        zdotdir = self.root / "zdot"
-        zdotdir.mkdir()
-        with mock.patch.dict(os.environ, {"SHELL": "/bin/zsh", "ZDOTDIR": str(zdotdir)}):
-            result = launcher.install(
-                codex_home=self.codex_home,
-                bin_dir=self.root / "protected-bin",
-                real_command=str(self.real),
-                profile_policy="manage",
-            )
-        self.assertEqual(result["profile"]["path"], str(zdotdir / ".zshrc"))
-        self.assertTrue((zdotdir / ".zshrc").exists())
-        self.assertFalse((self.home / ".zshrc").exists())
-
-    def test_fish_profile_uses_xdg_config_conf_d(self) -> None:
-        xdg = self.root / "xdgcfg"
-        with mock.patch.dict(os.environ, {"SHELL": "/usr/bin/fish", "XDG_CONFIG_HOME": str(xdg)}):
-            result = launcher.install(
-                codex_home=self.codex_home,
-                bin_dir=self.root / "protected-bin",
-                real_command=str(self.real),
-                profile_policy="manage",
-            )
-        expected = xdg / "fish" / "conf.d" / "hearting-codex.fish"
-        self.assertEqual(result["profile"]["path"], str(expected))
-        self.assertTrue(expected.exists())
-
-    def test_duplicate_marker_blocks_are_ambiguous_and_never_mutated(self) -> None:
-        profile = self.home / ".bashrc"
-        block = launcher._profile_block(self.root / "protected-bin")
-        profile.write_bytes(block + block)
-        before = profile.read_bytes()
-        with mock.patch.dict(os.environ, {"SHELL": "/bin/bash"}):
-            with self.assertRaises(launcher.CodexLauncherError):
-                launcher.install(
-                    codex_home=self.codex_home,
-                    bin_dir=self.root / "protected-bin",
-                    real_command=str(self.real),
-                    profile_policy="manage",
-                )
-        self.assertEqual(profile.read_bytes(), before)
-
-    def test_nested_and_partial_marker_boundaries_are_never_mutated(self) -> None:
-        profile = self.home / ".bashrc"
-        block = launcher._profile_block(self.root / "protected-bin")
-        cases = (
-            block.replace(launcher.PROFILE_END, b"nested\n" + launcher.PROFILE_END),
-            block[:-len(launcher.PROFILE_END)] + b"partial\n",
-            launcher.PROFILE_START + b"foreign\n" + launcher.PROFILE_END,
-        )
-        for payload in cases:
-            with self.subTest(payload=payload):
-                profile.write_bytes(payload)
-                with mock.patch.dict(os.environ, {"SHELL": "/bin/bash"}):
-                    with self.assertRaises(launcher.CodexLauncherError):
-                        launcher.install(codex_home=self.codex_home,
-                                         bin_dir=self.root / "protected-bin",
-                                         real_command=str(self.real),
-                                         profile_policy="manage")
-                self.assertEqual(profile.read_bytes(), payload)
-
-    def test_symlinked_profile_is_unsafe_and_never_mutated(self) -> None:
-        real_profile = self.root / "elsewhere-rc"
-        real_profile.write_bytes(b"foreign\n")
-        real_profile.chmod(0o644)  # refused for being linked, whatever the umask
-        profile = self.home / ".bashrc"
-        profile.symlink_to(real_profile)
-        with mock.patch.dict(os.environ, {"SHELL": "/bin/bash"}):
-            with self.assertRaisesRegex(launcher.CodexLauncherError,
-                                        rf"is a link to {re.escape(str(real_profile.resolve()))}.*run this again"):
-                launcher.install(
-                    codex_home=self.codex_home,
-                    bin_dir=self.root / "protected-bin",
-                    real_command=str(self.real),
-                    profile_policy="manage",
-                )
-        self.assertTrue(profile.is_symlink())
-        self.assertEqual(real_profile.read_bytes(), b"foreign\n")
-
-    def test_a_profile_others_can_write_is_refused_with_the_command_that_settles_it(self) -> None:
-        profile = self.home / ".bashrc"
-        profile.write_bytes(b"foreign\n")
-        profile.chmod(0o664)
-        with mock.patch.dict(os.environ, {"SHELL": "/bin/bash"}):
-            with self.assertRaisesRegex(launcher.CodexLauncherError, rf"run chmod go-w {re.escape(str(profile))}"):
-                launcher.install(codex_home=self.codex_home, bin_dir=self.root / "protected-bin",
-                                 real_command=str(self.real), profile_policy="manage")
-        self.assertEqual(profile.read_bytes(), b"foreign\n")
-
-    def test_default_install_never_touches_vendor_bin_dir(self) -> None:
-        # With no explicit bin_dir/HARNESS_BIN_DIR, install must land under
-        # $CODEX_HOME/.harness/bin, never at the vendor's own ~/.local/bin.
-        with mock.patch.dict(os.environ, {}, clear=False):
-            del_key = "HARNESS_BIN_DIR"
-            saved = os.environ.pop(del_key, None)
-            try:
-                created = launcher.install(codex_home=self.codex_home, real_command=str(self.real))
-            finally:
-                if saved is not None:
-                    os.environ[del_key] = saved
-        self.assertEqual(created["mode"], "protected-path-v1")
-        protected_target = self.codex_home / ".harness" / "bin" / "codex"
-        self.assertTrue(protected_target.exists())
-        # The pre-seeded vendor symlink at self.bin_dir/codex is untouched.
-        self.assertTrue(self.target.is_symlink())
-        self.assertEqual(os.readlink(self.target), str(self.real))
-
-    def test_implicit_legacy_inplace_requires_explicit_authorization_flag(self) -> None:
-        # With no explicit bin_dir/HARNESS_BIN_DIR and no compatibility flag,
-        # the vendor bin dir is never chosen implicitly.
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("HARNESS_BIN_DIR", None)
-            created = launcher.install(
-                codex_home=self.codex_home,
-                real_command=str(self.real),
-                allow_legacy_inplace=False,
-            )
-        self.assertEqual(created["mode"], "protected-path-v1")
-        self.assertFalse((self.bin_dir / "codex").exists() and not self.target.is_symlink())
-
-    # destructive-ok: reason=construct a legacy in-place fixture binding; boundary=self.target inside this test TemporaryDirectory
-    def test_allow_legacy_inplace_opts_into_vendor_bin_dir_implicitly(self) -> None:
-        self.target.unlink()
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("HARNESS_BIN_DIR", None)
-            created = launcher.install(
-                codex_home=self.codex_home,
-                real_command=str(self.real),
-                allow_legacy_inplace=True,
-            )
-        self.assertEqual(created["mode"], "legacy-inplace-v1")
-        self.assertTrue(self.target.exists())
-
-    def test_activation_snapshot_excludes_profile_and_vendor_paths(self) -> None:
-        profile = self.home / ".bashrc"
-        profile.write_bytes(b"# user bytes\r\n")
-        profile.chmod(0o600)
-        with mock.patch.dict(os.environ, {"SHELL": "/bin/bash"}):
-            snapshot = launcher.capture_snapshot(
-                codex_home=self.codex_home,
-                bin_dir=self.root / "protected-bin",
-                operation="activation",
-            )
-            self.assertNotIn("profile", snapshot["paths"])
-            self.assertNotIn("vendor_binding", snapshot["paths"])
-            profile.write_bytes(b"# transaction block\n")
-            successor = self.root / "successor"
-            successor.write_bytes(b"updater successor\n")
-            successor.chmod(0o755)
-            launcher.seal_snapshot(snapshot)
-            launcher.restore_snapshot(snapshot, codex_home=self.codex_home,
-                                      bin_dir=self.root / "protected-bin")
-        self.assertEqual(profile.read_bytes(), b"# transaction block\n")
-        self.assertEqual(successor.read_bytes(), b"updater successor\n")
-
-    def test_absent_or_unsealed_snapshot_fails_closed(self) -> None:
-        with self.assertRaisesRegex(
-            launcher.CodexLauncherError, "ownership-unproved"
-        ):
-            launcher.restore_snapshot(
-                {
-                    "codex_home": str(self.codex_home),
-                    "ingress": str(self.target),
-                }
-            )
-        snapshot = launcher.capture_snapshot(
-            codex_home=self.codex_home,
-            bin_dir=self.bin_dir,
-            operation="activation",
-        )
-        try:
-            with self.assertRaisesRegex(
-                launcher.CodexLauncherError, "postimage is not sealed"
-            ):
-                launcher.restore_snapshot(snapshot)
-        finally:
-            launcher.discard_snapshot(snapshot)
-
-    # destructive-ok: reason=construct one schema-1 launcher fixture; boundary=self.target inside this test TemporaryDirectory
-    def _write_schema1_state(self) -> None:
-        self.target.unlink(missing_ok=True)
-        self.target.write_bytes(launcher.wrapper_bytes())
-        self.target.chmod(0o755)
-        launcher.state_path(self.codex_home).parent.mkdir(parents=True, exist_ok=True)
-        launcher.state_path(self.codex_home).write_text(json.dumps({
-            "schema": 1,
-            "phase": "installed",
-            "wrapper_path": str(self.target),
-            "wrapper_sha256": launcher._digest(launcher.wrapper_bytes()),
-            "real_command": str(self.real),
-            "previous_wrapper": {"kind": "symlink", "target": str(self.real)},
-            "previous_codex_home_mode": 0o775,
-        }))
-
-    def test_schema1_before_updater_migrates_and_restores_preimage(self) -> None:
-        self._write_schema1_state()
-        protected = self.codex_home / ".harness" / "bin"
-        with mock.patch.dict(os.environ, {"HARNESS_BIN_DIR": ""}, clear=False):
-            os.environ.pop("HARNESS_BIN_DIR", None)
-            result = launcher.install(codex_home=self.codex_home, real_command=str(self.real))
-        self.assertEqual(result["status"], "repaired")
-        self.assertTrue((protected / "codex").exists())
-        self.assertTrue(self.target.is_symlink())
-        self.assertEqual(os.readlink(self.target), str(self.real))
-        state = json.loads(launcher.state_path(self.codex_home).read_text())
-        self.assertEqual(state["migration"]["status"], "migrated")
-        self.assertEqual(state["migration"]["schema1_preimage"]["target"], str(self.real))
-        launcher.uninstall(codex_home=self.codex_home)
-        self.assertTrue(self.target.is_symlink())
-        self.assertEqual(os.readlink(self.target), str(self.real))
-
-    # destructive-ok: reason=simulate updater replacement of a fixture ingress; boundary=self.target inside this test TemporaryDirectory
-    def test_schema1_after_updater_preserves_successor_on_migration_and_uninstall(self) -> None:
-        self._write_schema1_state()
-        successor = self.root / "vendor" / "current" / "bin" / "codex"
-        successor.parent.mkdir(parents=True)
-        successor.write_bytes(b"updater successor\n")
-        successor.chmod(0o755)
-        self.target.unlink()
-        self.target.symlink_to(successor)
-        before = self.target.readlink()
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("HARNESS_BIN_DIR", None)
-            result = launcher.install(codex_home=self.codex_home, real_command=str(successor))
-        self.assertEqual(result["status"], "repaired")
-        self.assertEqual(self.target.readlink(), before)
-        self.assertEqual(self.target.read_bytes(), b"updater successor\n")
-        state = json.loads(launcher.state_path(self.codex_home).read_text())
-        self.assertEqual(state["migration"]["validated_successor"]["path"], str(self.target))
-        launcher.uninstall(codex_home=self.codex_home)
-        self.assertTrue(self.target.is_symlink())
-        self.assertEqual(self.target.readlink(), before)
-        self.assertEqual(successor.read_bytes(), b"updater successor\n")
-
-    # destructive-ok: reason=construct a future-schema fixture ingress; boundary=self.target inside this test TemporaryDirectory
-    def test_future_schema_state_is_rejected_without_mutation(self) -> None:
-        self.target.unlink(missing_ok=True)
-        self.target.write_bytes(launcher.wrapper_bytes())
-        self.target.chmod(0o755)
-        state_file = launcher.state_path(self.codex_home)
-        state_file.parent.mkdir(parents=True, exist_ok=True)
-        state_file.write_text(json.dumps({"schema": 99, "phase": "installed"}))
-        before = state_file.read_text()
-        with self.assertRaises(launcher.CodexLauncherError):
-            launcher.install(codex_home=self.codex_home, bin_dir=self.bin_dir)
-        self.assertEqual(state_file.read_text(), before)
-
-    # destructive-ok: reason=construct a crash-repair fixture preimage; boundary=self.target inside this test TemporaryDirectory
-    def test_injected_crash_during_repair_restores_exact_preimage(self) -> None:
-        launcher.install(codex_home=self.codex_home, bin_dir=self.bin_dir)
-        original_state = launcher.state_path(self.codex_home).read_text()
-        self.target.unlink()
-        self.target.symlink_to(self.real)
-
-        real_atomic_bytes = launcher._atomic_bytes
-
-        def crash(path: Path, payload: bytes, mode: int, **kwargs) -> None:
-            if Path(path) == self.target:
-                raise OSError("simulated crash")
-            return real_atomic_bytes(path, payload, mode, **kwargs)
-
-        with mock.patch.object(launcher, "_atomic_bytes", side_effect=crash):
-            with self.assertRaises(OSError):
-                launcher.install(codex_home=self.codex_home, bin_dir=self.bin_dir)
-
-        self.assertTrue(self.target.is_symlink())
-        self.assertEqual(os.readlink(self.target), str(self.real))
-        self.assertEqual(launcher.state_path(self.codex_home).read_text(), original_state)
-
-    def test_profile_install_failure_restores_profile_before_state_exists(self) -> None:
-        profile = self.home / ".bashrc"
-        profile.write_bytes(b"user prefix\n")
-        profile.chmod(0o640)
-        before = profile.read_bytes()
-        protected = self.root / "protected-profile-failure"
-        with (
-            mock.patch.dict(os.environ, {"SHELL": "/bin/bash"}),
-            mock.patch.object(
-                launcher, "_atomic_json", side_effect=OSError("state commit failed")
-            ),
-        ):
-            with self.assertRaisesRegex(OSError, "state commit failed"):
-                launcher.install(
-                    codex_home=self.codex_home,
-                    bin_dir=protected,
-                    real_command=str(self.real),
-                    profile_policy="manage",
-                )
-        self.assertEqual(profile.read_bytes(), before)
-        self.assertFalse((protected / "codex").exists())
-        self.assertFalse(launcher.state_path(self.codex_home).exists())
-
-    def test_direct_uninstall_failure_rolls_back_profile_wrapper_and_state(self) -> None:
-        profile = self.home / ".bashrc"
-        profile.write_bytes(b"user prefix\n")
-        profile.chmod(0o640)
-        protected = self.root / "protected-uninstall-failure"
-        with mock.patch.dict(os.environ, {"SHELL": "/bin/bash"}):
-            launcher.install(
-                codex_home=self.codex_home,
-                bin_dir=protected,
-                real_command=str(self.real),
-                profile_policy="manage",
-            )
-            profile_before = profile.read_bytes()
-            wrapper_before = (protected / "codex").read_bytes()
-            state_before = launcher.state_path(self.codex_home).read_bytes()
-            with mock.patch.object(
-                launcher,
-                "_restore_wrapper",
-                side_effect=OSError("wrapper restore failed"),
-            ):
-                with self.assertRaisesRegex(OSError, "wrapper restore failed"):
-                    launcher.uninstall(
-                        codex_home=self.codex_home, bin_dir=protected
-                    )
-        self.assertEqual(profile.read_bytes(), profile_before)
-        self.assertEqual((protected / "codex").read_bytes(), wrapper_before)
-        self.assertEqual(
-            launcher.state_path(self.codex_home).read_bytes(), state_before
-        )
-
-    def test_schema1_migration_crash_recovery_restores_exact_start_state(self) -> None:
-        self._write_schema1_state()
-        original_state = json.loads(launcher.state_path(self.codex_home).read_text())
-        original_legacy_bytes = self.target.read_bytes()
-        protected_target = self.codex_home / ".harness" / "bin" / "codex"
-
-        real_atomic_bytes = launcher._atomic_bytes
-
-        def crash(path: Path, payload: bytes, mode: int, **kwargs) -> None:
-            if Path(path) == protected_target:
-                raise OSError("simulated crash")
-            return real_atomic_bytes(path, payload, mode, **kwargs)
-
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("HARNESS_BIN_DIR", None)
-            with mock.patch.object(launcher, "_atomic_bytes", side_effect=crash):
-                with self.assertRaises(OSError):
-                    launcher.install(codex_home=self.codex_home, real_command=str(self.real))
-
-        self.assertFalse(protected_target.exists())
-        self.assertFalse(self.target.is_symlink())
-        self.assertEqual(self.target.read_bytes(), original_legacy_bytes)
-        restored_state = json.loads(launcher.state_path(self.codex_home).read_text())
-        self.assertEqual(restored_state, original_state)
-
-    def test_concurrent_installs_are_idempotent(self) -> None:
-        created = launcher.install(codex_home=self.codex_home, bin_dir=self.bin_dir)
-        self.assertEqual(created["status"], "created")
-
-        results: list[dict] = []
-        errors: list[Exception] = []
-
-        def worker() -> None:
-            try:
-                results.append(launcher.install(codex_home=self.codex_home, bin_dir=self.bin_dir))
-            except Exception as exc:  # noqa: BLE001 - captured for assertion
-                errors.append(exc)
-
-        threads = [threading.Thread(target=worker) for _ in range(8)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-
-        self.assertEqual(errors, [])
-        self.assertEqual(len(results), 8)
-        self.assertTrue(all(result["status"] == "unchanged" for result in results))
-        state = json.loads(launcher.state_path(self.codex_home).read_text())
-        self.assertEqual(state["phase"], "installed")
-        self.assertTrue(self.target.is_file())
-        self.assertFalse(self.target.is_symlink())
-        self.assertTrue(launcher.lock_path(self.codex_home).is_file())
-
-    def test_hundred_invocation_reconciliation_smoke(self) -> None:
-        created = launcher.install(codex_home=self.codex_home, bin_dir=self.bin_dir)
-        self.assertEqual(created["status"], "created")
-        start = time.monotonic()
-        for _ in range(100):
-            result = launcher.install(codex_home=self.codex_home, bin_dir=self.bin_dir)
-            self.assertEqual(result["status"], "unchanged")
-        duration = time.monotonic() - start
-        self.assertLess(duration, 5.0)
+        self.bin = self.home / ".local/bin" if shape == "schema1" else self.codex_home / ".harness/bin"
+        environment = fixture_env.build_environment(
+            self.root, HERE.parents[1], base={"PATH": os.environ["PATH"]})
+        environment.update(HOME=str(self.home), CODEX_HOME=str(self.codex_home),
+                           PATH=f"{self.bin}:{self.real.parent}:/usr/bin:/bin")
+        patched = mock.patch.dict(os.environ, environment, clear=True)
+        patched.start()
+        self.addCleanup(patched.stop)
+        self.wrapper, self.record = wrapped_codex.wrap(
+            shape, home=self.home, codex_home=self.codex_home, bin_dir=self.bin, real=self.real)
+        self.profile = self.home / ".bashrc"
+
+    def _tree(self) -> dict:
+        return {str(path): (path.lstat().st_ino, path.lstat().st_mtime_ns, path.lstat().st_mode,
+                            os.readlink(path) if path.is_symlink() else path.read_bytes() if path.is_file() else None)
+                for path in [self.root, *self.root.rglob("*")]}
+
+    def _codex(self) -> str:
+        return subprocess.run(["codex", "--version"], text=True, capture_output=True).stdout
+
+    def _edit_record(self, **changes) -> None:
+        self.record.write_text(json.dumps({**json.loads(self.record.read_text()), **changes}), encoding="utf-8")
+
+    def _assert_retired(self, shape: str) -> None:
+        self.assertEqual(self._codex(), "vendor --version\n")
+        self.assertEqual([path.name for path in self.record.parent.iterdir() if path.name != "bin"], [])
+        self.assertEqual(stat.S_IMODE(self.codex_home.stat().st_mode), 0o755)
+        if shape == "schema1":
+            self.assertEqual(os.readlink(self.wrapper), str(self.real))
+        else:
+            self.assertFalse(os.path.lexists(self.wrapper))
+        if shape == "schema2-profile":
+            self.assertEqual(self.profile.read_bytes(), b"export KEEP=1")
+        else:
+            self.assertFalse(self.profile.exists())
+
+    def test_every_recorded_shape_ends_with_the_vendors_own_command(self) -> None:
+        for shape in SHAPES:
+            with self.subTest(shape):
+                self._wrap(shape)
+                self.assertEqual(self._codex(), "")  # the wrapper, whose projection is not here
+                before = self._tree()
+                self.assertEqual(launcher.uninstall(dry_run=True)["status"], "planned-restore")
+                self.assertEqual(self._tree(), before)
+                self.assertEqual(launcher.uninstall(), {
+                    "action": "managed-launcher", "status": "restored", "target": str(self.wrapper)})
+                self._assert_retired(shape)
+                after = self._tree()
+                self.assertEqual(launcher.uninstall()["status"], "not-installed")
+                self.assertEqual(self._tree(), after)
+
+    def test_a_run_cut_short_at_any_step_is_finished_by_the_next(self) -> None:
+        writes = ((safe_fs, "remove_exact"), (safe_fs, "atomic_write_symlink"),
+                  (safe_fs, "atomic_write_bytes"), (os, "chmod"))
+        for shape in SHAPES:
+            for done_first in (False, True):
+                cut_at, finished = 0, False
+                while not finished:
+                    cut_at += 1
+                    self._wrap(shape, f"{shape}-{done_first}-{cut_at}")
+                    steps = []
+
+                    def cutting(write):
+                        def run(*args, **options):
+                            steps.append(write)
+                            if len(steps) == cut_at and not done_first:
+                                raise Cut
+                            result = write(*args, **options)
+                            if len(steps) == cut_at:
+                                raise Cut
+                            return result
+                        return run
+
+                    patches = [mock.patch.object(where, name, cutting(getattr(where, name))) for where, name in writes]
+                    try:
+                        for patch in patches:
+                            patch.start()
+                        launcher.uninstall()
+                        finished = True
+                    except Cut:
+                        pass
+                    finally:
+                        for patch in patches:
+                            patch.stop()
+                    with self.subTest(shape=shape, done_first=done_first, cut_at=cut_at):
+                        launcher.uninstall()
+                        self._assert_retired(shape)
+                self.assertEqual(cut_at, 5 if shape == "schema2-profile" else 4)  # every write was cut once
+
+    # destructive-ok: reason=replace one fixture file by a link; boundary=this test's TemporaryDirectory
+    def test_what_a_person_changed_stays_as_it_is_and_the_reason_names_it(self) -> None:
+        def rewrite(path, change):
+            path.write_bytes(change(path.read_bytes()))
+
+        def relink(path, target):
+            path.unlink()
+            path.symlink_to(target)
+
+        def link_profile():
+            self.profile.rename(self.home / "dotfiles-bashrc")
+            self.profile.symlink_to(self.home / "dotfiles-bashrc")
+
+        cases = {
+            "an edited wrapper": (lambda: rewrite(self.wrapper, lambda old: old + b"# mine\n"), "refusing to overwrite.*/codex"),
+            "another link": (lambda: relink(self.wrapper, "/bin/sh"), "refusing to overwrite.*/codex"),
+            "a link to nothing": (lambda: relink(self.wrapper, self.root / "gone"), "refusing to overwrite.*/codex"),
+            "an edited block": (lambda: rewrite(self.profile, lambda old: old.replace(b":$PATH", b":/mine:$PATH")), "block was changed.*bashrc"),
+            "two blocks": (lambda: rewrite(self.profile, lambda old: old + old), "block was changed.*bashrc"),
+            "half a block": (lambda: rewrite(self.profile, lambda old: old.replace(launcher.PROFILE_END, b"")), "block was changed.*bashrc"),
+            "text after the end mark": (lambda: rewrite(self.profile, lambda old: old[:-1] + b" mine\n"), "block was changed.*bashrc"),
+            "a linked profile": (link_profile, "is a link to"),
+            "a profile others can write": (lambda: self.profile.chmod(0o666), "run chmod go-w"),
+            "no profile path": (lambda: self._edit_record(profile={"policy": "manage"}), "lacks its recorded path"),
+            "a record of another place": (lambda: self._edit_record(wrapper_path="bin/codex"), "different place"),
+            "no record of what was there": (lambda: self._edit_record(previous_wrapper=None), "lacks restoration"),
+            "a file whose bytes were never kept": (lambda: self._edit_record(previous_wrapper={"kind": "file"}), "lacks restoration"),
+            "a later schema": (lambda: self._edit_record(schema=3), "unsupported"),
+            "a record that is not JSON": (lambda: self.record.write_text("{"), "invalid"),
+            "a linked record": (lambda: relink(self.record, "/dev/null"), "invalid"),
+        }
+        for number, (name, (change, reason)) in enumerate(cases.items()):
+            with self.subTest(name):
+                self._wrap("schema2-profile", str(number))
+                change()
+                before = self._tree()
+                with self.assertRaisesRegex(launcher.CodexLauncherError, reason):
+                    launcher.uninstall()
+                self.assertEqual(self._tree(), before)
+
+    def test_a_record_in_a_home_of_another_user_or_behind_a_link_is_not_followed(self) -> None:
+        self._wrap("schema2")
+        before = self._tree()
+        with mock.patch.object(safe_fs, "TargetLock"), \
+             mock.patch.object(launcher.os, "geteuid", return_value=os.geteuid() + 1), \
+             self.assertRaisesRegex(launcher.CodexLauncherError, "not a real directory of the current user"):
+            launcher.uninstall()
+        self.assertEqual(self._tree(), before)
+        linked = self.base / "linked"
+        linked.symlink_to(self.codex_home)
+        with self.assertRaisesRegex(launcher.CodexLauncherError, "symlink"):
+            launcher.uninstall(codex_home=linked)
+        self.assertEqual(self._tree(), before)
+
+    # destructive-ok: reason=remove the fixture wrapper as a person would; boundary=this test's TemporaryDirectory
+    def test_a_block_or_wrapper_already_removed_by_hand_does_not_hold_the_rest(self) -> None:
+        self._wrap("schema2-profile")
+        self.profile.write_bytes(b"export KEEP=1")
+        launcher.uninstall()
+        self._assert_retired("schema2-profile")
+        self._wrap("schema1")
+        self.wrapper.unlink()
+        launcher.uninstall()
+        self._assert_retired("schema1")
+
+    def test_lines_written_after_the_block_stay_lines_of_their_own(self) -> None:
+        self._wrap("schema2-profile")
+        self.profile.write_bytes(self.profile.read_bytes() + b"export LATER=1\n")
+        launcher.uninstall()
+        self.assertEqual(self.profile.read_bytes(), b"export KEEP=1\nexport LATER=1\n")
+
+    def test_a_startup_file_that_was_only_ours_goes_and_a_block_that_was_not_ours_stays(self) -> None:
+        only_ours = {"schema": 1, "owned": True, "before_kind": "missing", "before_length": 0, "separator_hex": ""}
+        for name, restore in (("ours", only_ours), ("not ours", {"schema": 1, "owned": False}), ("not said", None)):
+            with self.subTest(name):
+                self._wrap("schema2-profile", name)
+                block = self.profile.read_bytes().removeprefix(b"export KEEP=1\n")
+                self.profile.write_bytes(block)
+                profile = json.loads(self.record.read_text())["profile"]
+                self._edit_record(profile={**profile, "restore": restore})
+                launcher.uninstall()
+                self.assertEqual(self.profile.read_bytes() if self.profile.exists() else None, None if restore is only_ours else block)
+                self.assertFalse(self.record.exists())
+
+    # destructive-ok: reason=make the fixture home one never wrapped; boundary=this test's TemporaryDirectory
+    def test_a_home_that_was_never_wrapped_gets_no_file_and_no_lock(self) -> None:
+        self._wrap("schema2")
+        for path in (self.wrapper, self.record, self.record.with_suffix(".lock")):
+            path.unlink()
+        before = self._tree()
+        with mock.patch.object(safe_fs, "_lock_root", side_effect=AssertionError("a lock was made")):
+            self.assertEqual(launcher.uninstall()["status"], "not-installed")
+            self.assertEqual(launcher.uninstall(codex_home=self.root / "no-home")["status"], "not-installed")
+        self.assertEqual(self._tree(), before)
+
+    def test_runs_at_once_all_succeed_and_one_retires(self) -> None:
+        self._wrap("schema2-profile")
+        command = [sys.executable, str(HERE / "codex_launcher.py"), "--codex-home", str(self.codex_home)]
+        runs = [subprocess.Popen(command, text=True, stdout=subprocess.PIPE) for _ in range(4)]
+        said = [json.loads(run.communicate(timeout=60)[0])["status"] for run in runs]
+        self.assertEqual([run.returncode for run in runs], [0] * 4)
+        self.assertEqual(sorted(said), ["not-installed"] * 3 + ["restored"])
+        self._assert_retired("schema2-profile")
+
+    def test_the_command_line_says_why_it_was_refused(self) -> None:
+        self._wrap("schema2")
+        self.wrapper.write_text("mine\n", encoding="utf-8")
+        run = subprocess.run([sys.executable, str(HERE / "codex_launcher.py")], text=True, capture_output=True)
+        said = json.loads(run.stdout)
+        self.assertEqual((run.returncode, said["status"]), (3, "blocked"))
+        self.assertIn(str(self.record), said["detail"])
 
 
 if __name__ == "__main__":

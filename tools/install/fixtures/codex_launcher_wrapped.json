@@ -1,0 +1,102 @@
+{
+ "wrapper": "#!/bin/sh\nset -eu\ncodex_runtime_home=${CODEX_HOME:-$HOME/.codex}\nlauncher=$codex_runtime_home/hearting/utilities/codex-launcher.py\nif [ ! -f \"$launcher\" ]; then\n  launcher=$HOME/.codex/hearting/utilities/codex-launcher.py\nfi\nif [ ! -f \"$launcher\" ]; then\n  echo \"hearting: Codex launcher projection is missing from runtime and default homes\" >&2\n  exit 69\nfi\nexec python3 \"$launcher\" \"$@\"\n",
+ "schema1": {
+  "state": {
+   "phase": "installed",
+   "previous_codex_home_mode": 493,
+   "previous_wrapper": {
+    "kind": "symlink",
+    "target": "@REAL@"
+   },
+   "real_command": "@REAL@",
+   "schema": 1,
+   "wrapper_path": "@BIN@/codex",
+   "wrapper_sha256": "67a964ae52678fb6316a0552281960b603bad8cd6f09189b9e4020fdec251528"
+  }
+ },
+ "schema2": {
+  "state": {
+   "ingress_path": "@BIN@/codex",
+   "ingress_sha256": "67a964ae52678fb6316a0552281960b603bad8cd6f09189b9e4020fdec251528",
+   "installed_at": 1798684771.1216276,
+   "migration": {
+    "from_schema": null,
+    "status": "none",
+    "transaction_id": "3263828-1798684771121624434"
+   },
+   "mode": "protected-path-v1",
+   "phase": "installed",
+   "previous_codex_home_mode": 493,
+   "previous_wrapper": {
+    "kind": "missing"
+   },
+   "profile": {
+    "current_terminal": true,
+    "health": "not-checked",
+    "managed": false,
+    "path": "@HOME@/.bashrc",
+    "policy": "deny",
+    "reason": "profile-authorization-required"
+   },
+   "real_command": "@REAL@",
+   "schema": 2,
+   "state_home": "@CODEX_HOME@",
+   "updated_at": 1798684771.121628,
+   "vendor_binding": {
+    "command_path": "@REAL@",
+    "kind": "file",
+    "observed_at": 1798684771.1216686,
+    "resolved_path": "@REAL@"
+   },
+   "wrapper_path": "@BIN@/codex",
+   "wrapper_sha256": "67a964ae52678fb6316a0552281960b603bad8cd6f09189b9e4020fdec251528"
+  }
+ },
+ "schema2-profile": {
+  "bashrc": "export KEEP=1\n# >>> hearting-codex protected ingress >>>\nexport PATH=\"@BIN@:$PATH\"\n# <<< hearting-codex protected ingress <<<\n",
+  "state": {
+   "ingress_path": "@BIN@/codex",
+   "ingress_sha256": "67a964ae52678fb6316a0552281960b603bad8cd6f09189b9e4020fdec251528",
+   "installed_at": 1798684771.136154,
+   "migration": {
+    "from_schema": null,
+    "status": "none",
+    "transaction_id": "3263828-1798684771136150958"
+   },
+   "mode": "protected-path-v1",
+   "phase": "installed",
+   "previous_codex_home_mode": 493,
+   "previous_wrapper": {
+    "kind": "missing"
+   },
+   "profile": {
+    "current_terminal": false,
+    "health": "exact",
+    "managed": true,
+    "path": "@HOME@/.bashrc",
+    "policy": "manage",
+    "restore": {
+     "before_kind": "file",
+     "before_length": 13,
+     "before_mode": 420,
+     "before_sha256": "dc4dac5fb8a07c0e47a2e6de2a6951590fc8cf48ab98deed1b754a5c5ed88555",
+     "owned": true,
+     "schema": 1,
+     "separator_hex": "0a"
+    }
+   },
+   "real_command": "@REAL@",
+   "schema": 2,
+   "state_home": "@CODEX_HOME@",
+   "updated_at": 1798684771.1361542,
+   "vendor_binding": {
+    "command_path": "@REAL@",
+    "kind": "file",
+    "observed_at": 1798684771.136189,
+    "resolved_path": "@REAL@"
+   },
+   "wrapper_path": "@BIN@/codex",
+   "wrapper_sha256": "67a964ae52678fb6316a0552281960b603bad8cd6f09189b9e4020fdec251528"
+  }
+ }
+}

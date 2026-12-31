@@ -529,8 +529,7 @@ def _ensure_session_shell(lines, *, dry_run=False, default_enabled=False, timeou
         notices = _session_shell_notices(result)
         lines.extend(notices)
         return notices
-    except (OSError, ValueError, subprocess.SubprocessError, safe_fs.SafetyError,
-            codex_launcher.CodexLauncherError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError, safe_fs.SafetyError) as exc:
         lines.append("session shell: native fallback (" + str(exc) + ")")
         return []
 
@@ -1179,38 +1178,19 @@ def cmd_uninstall(args):
         }
 
     for rt in runtimes:
-        launcher_snapshot = None
-        if rt == "codex" and not args.dry_run:
-            launcher_snapshot = codex_launcher.capture_snapshot(
-                operation="uninstall"
-            )
         try:
             if rt == "codex":
                 try:
-                    launcher_result = codex_launcher.uninstall(
-                        dry_run=args.dry_run,
-                        transaction_snapshot=launcher_snapshot,
-                    )
-                    lines.append(
-                        "uninstall: codex — managed launcher "
-                        + launcher_result["status"]
-                    )
+                    launcher_status = codex_launcher.uninstall(dry_run=args.dry_run)["status"]
+                    lines.append("uninstall: codex — managed launcher " + launcher_status)
                     checks.append(
-                        {
-                            "id": "codex.managed-launcher",
-                            "ok": True,
-                            "detail": launcher_result["status"],
-                        }
+                        {"id": "codex.managed-launcher", "ok": True, "detail": launcher_status}
                     )
                 except codex_launcher.CodexLauncherError as exc:
                     lines.append(f"uninstall: codex — managed launcher blocked: {exc}")
                     checks.append(
                         {"id": "codex.managed-launcher", "ok": False, "detail": str(exc)}
                     )
-                    if launcher_snapshot is not None:
-                        if "postimages" not in launcher_snapshot:
-                            codex_launcher.seal_snapshot(launcher_snapshot)
-                        codex_launcher.restore_snapshot(launcher_snapshot)
                     return {
                         "runtime": runtimes,
                         "channel": "dev",
@@ -1219,19 +1199,6 @@ def cmd_uninstall(args):
                         "exit": EXIT_BLOCKED,
                         "lines": lines,
                     }
-                if (
-                    not args.dry_run
-                    and os.environ.get("HARNESS_INSTALLER_FAIL_AFTER_UNINSTALL_LAUNCHER") == "1"
-                ):
-                    # Private-fixture fault injection only: proves a failure
-                    # immediately after the managed launcher's uninstall commit
-                    # boundary — before any remaining uninstall step for this
-                    # runtime runs — restores the launcher to its exact
-                    # pre-uninstall bytes/state instead of leaving a partial
-                    # uninstall with the protected ingress already removed.
-                    raise RuntimeError(
-                        "injected failure after uninstall launcher commit boundary"
-                    )
             try:
                 deactivated = runtime_activation.deactivate(
                     rt, scope=args.scope, dry_run=args.dry_run
@@ -1265,8 +1232,6 @@ def cmd_uninstall(args):
             if manifest_data is None:
                 lines.append(f"uninstall: {rt} — no manifest; nothing to remove")
                 checks.append({"id": f"{rt}.uninstall", "ok": True, "detail": "no manifest, nothing to uninstall"})
-                if launcher_snapshot is not None:
-                    codex_launcher.discard_snapshot(launcher_snapshot)
                 continue
 
             runtime_home = paths.runtime_home(rt, args.scope)
@@ -1420,14 +1385,7 @@ def cmd_uninstall(args):
                 }
             )
         except Exception as exc:
-            if launcher_snapshot is not None:
-                if "postimages" not in launcher_snapshot:
-                    codex_launcher.seal_snapshot(launcher_snapshot)
-                codex_launcher.restore_snapshot(launcher_snapshot)
-            lines.append(
-                f"uninstall: {rt} — blocked after managed-launcher commit; "
-                f"launcher restored to its exact pre-uninstall state: {exc}"
-            )
+            lines.append(f"uninstall: {rt} — blocked: {exc}")
             checks.append({"id": f"{rt}.uninstall", "ok": False, "detail": str(exc)})
             return {
                 "runtime": runtimes,
@@ -1438,8 +1396,6 @@ def cmd_uninstall(args):
                 "lines": lines,
                 "preserved": preserved,
             }
-        if launcher_snapshot is not None:
-            codex_launcher.discard_snapshot(launcher_snapshot)
 
     full = (
         args.scope == "global"
@@ -1536,7 +1492,6 @@ def cmd_runtime(args):
     exit_code = EXIT_OK
     snapshots = []
     snapshots_by_runtime = {}
-    launcher_snapshot = None
     runtime_activation.MODEL_FOLLOW_LINES.clear()
 
     try:
@@ -1552,16 +1507,23 @@ def cmd_runtime(args):
             )
         if args.runtime_command in {"activate", "refresh"}:
             source = args.source if args.runtime_command == "activate" else None
-            if "codex" in targets:
-                launcher_snapshot = codex_launcher.capture_snapshot(
-                    operation="uninstall"
-                )
             for runtime in targets:
                 snapshot = runtime_activation.capture_runtime_state(
                     runtime, source, args.scope
                 )
                 snapshots.append(snapshot)
                 snapshots_by_runtime[runtime] = snapshot
+            if "codex" in targets:
+                # First, so a refusal costs no activation. A later failure never puts
+                # the wrapper back: the vendor's own command is the right end.
+                try:
+                    launcher = codex_launcher.uninstall()
+                except codex_launcher.CodexLauncherError as exc:
+                    raise runtime_activation.ActivationError(
+                        f"Codex managed launcher retirement failed: {exc}"
+                    ) from exc
+                if launcher["status"] == "restored":
+                    lines.append(f"codex: managed launcher retired: {launcher['target']}")
         for runtime in targets:
             if args.runtime_command == "status":
                 report = runtime_activation.status(runtime, args.scope)
@@ -1594,13 +1556,6 @@ def cmd_runtime(args):
                 runtime_activation.seal_runtime_state(
                     snapshots_by_runtime[runtime]
                 )
-            if runtime == "codex" and args.runtime_command in {"status", "doctor"}:
-                launcher_report = codex_launcher.status()
-                report["managed_launcher"] = launcher_report
-                if args.runtime_command == "doctor" and launcher_report.get("installed"):
-                    report["ok"] = False
-                    exit_code = EXIT_VERIFY_FAIL
-                    report["next_action"] = "harness runtime refresh --runtime codex to retire the managed launcher"
             reports.append(report)
             for message in report.get("report_lines", []):
                 lines.append(f"{runtime}: {message}")
@@ -1663,39 +1618,6 @@ def cmd_runtime(args):
             if shutil.which("herdr") is None:
                 # Optional, never a failure: one line names what is off without herdr.
                 lines.append("optional: " + host_probes.probe_herdr()["detail"])
-        if args.runtime_command in {"activate", "refresh"} and "codex" in targets:
-            try:
-                launcher_result = codex_launcher.uninstall(
-                    transaction_snapshot=launcher_snapshot
-                )
-            except codex_launcher.CodexUnavailableError as exc:
-                launcher_result = {
-                    "action": "managed-launcher",
-                    "status": "already-retired",
-                    "target": str(codex_launcher.wrapper_path(codex_launcher.default_bin_dir())),
-                    "detail": str(exc),
-                }
-                if launcher_snapshot is not None:
-                    codex_launcher.seal_snapshot(launcher_snapshot)
-            except codex_launcher.CodexLauncherError as exc:
-                raise runtime_activation.ActivationError(
-                    f"Codex managed launcher installation failed: {exc}"
-                ) from exc
-            if os.environ.get("HARNESS_INSTALLER_FAIL_AFTER_LAUNCHER") == "1":
-                # Private-fixture fault injection only: proves rollback restores
-                # both the just-committed launcher transaction and every runtime
-                # snapshot when a failure lands immediately after the launcher
-                # commit boundary, the narrowest possible post-commit window.
-                raise runtime_activation.ActivationError(
-                    "injected failure after launcher commit boundary"
-                )
-            lines.append(
-                "codex: managed-launcher "
-                f"status={launcher_result['status']} target={launcher_result.get('target', '-') }"
-            )
-            for report in reports:
-                if report.get("runtime") == "codex":
-                    report["managed_launcher"] = launcher_result
         if args.runtime_command in {"activate", "refresh"}:
             shared_launchers = bootstrap.install_launchers(dry_run=True)
             history_key = _ensure_herdr_history_key(shared_launchers)
@@ -1738,13 +1660,6 @@ def cmd_runtime(args):
                 runtime_activation.restore_runtime_state(snapshot)
             except Exception as rollback_exc:
                 rollback_errors.append(str(rollback_exc))
-        if launcher_snapshot is not None:
-            try:
-                if "postimages" not in launcher_snapshot:
-                    codex_launcher.seal_snapshot(launcher_snapshot)
-                codex_launcher.restore_snapshot(launcher_snapshot)
-            except Exception as rollback_exc:
-                rollback_errors.append(f"launcher: {rollback_exc}")
         for report in reports:
             report["rolled_back"] = True
         if snapshots:
@@ -1757,8 +1672,6 @@ def cmd_runtime(args):
         lines.append(f"runtime {args.runtime_command}: blocked: {exc}")
         for snapshot in snapshots:
             runtime_activation.discard_runtime_state(snapshot)
-        if launcher_snapshot is not None:
-            codex_launcher.discard_snapshot(launcher_snapshot)
         if not isinstance(exc, runtime_activation.ActivationError) and not rollback_errors:
             raise
         return _runtime_emit_shape(
@@ -1770,8 +1683,6 @@ def cmd_runtime(args):
 
     for snapshot in snapshots:
         runtime_activation.discard_runtime_state(snapshot)
-    if launcher_snapshot is not None:
-        codex_launcher.discard_snapshot(launcher_snapshot)
 
     if args.runtime_command in {"activate", "refresh"}:
         activated_roots = {report.get("active_root") for report in reports
