@@ -493,19 +493,22 @@ def spawn_claimed_attempt(
     pre_release: Callable[[dict[str, str]], dict[str, str] | None] | None = None,
     post_claim: Callable[[dict[str, str]], dict[str, str] | PostClaimAdmission | None] | None = None,
     respawn_of: tuple[str, str] | None = None,
+    launch_locked: bool = False,
 ) -> tuple[subprocess.Popen, dict[str, str]]:
     """Prepare externally, publish an exact fenced identity, then release once.
 
     Source/route/process observers and all callbacks run with neither global
     jobs nor legacy global launch lock held. Per-attempt serialization spans
-    preparation and cleanup. Fresh registry transactions arbitrate against both
-    current and legacy launchers, cancellation and parent/lineage mutations.
+    preparation and cleanup; with `launch_locked` the caller already holds it.
+    Fresh registry transactions arbitrate against both current and legacy
+    launchers, cancellation and parent/lineage mutations.
     """
     if not attempt_id:
         raise DispatchContractError("attempt-id-required")
     ensure_global_registry_writable(jobs)
     with ExitStack() as locked:
-        timed_start_call("attempt-launch-lock", locked.enter_context, _launch_serialization_lock(jobs, attempt_id))
+        if not launch_locked:
+            timed_start_call("attempt-launch-lock", locked.enter_context, _launch_serialization_lock(jobs, attempt_id))
         initial = timed_start_call("attempt-registry", _prepare_attempt_launch, jobs, attempt_id,
                                    parent_binding=parent_binding, respawn_of=respawn_of, preclaim=preclaim)
         gate_read, gate_write = os.pipe()

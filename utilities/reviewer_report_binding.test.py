@@ -649,7 +649,7 @@ class ReviewAdapterWiringParityTest(unittest.TestCase):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         launch_nodes = [
             node for node in tree.body
-            if isinstance(node, ast.FunctionDef) and node.name == "launch_claimed_attempt"
+            if isinstance(node, ast.FunctionDef) and node.name == "_launch_claimed_attempt"
         ]
         self.assertEqual(len(launch_nodes), 1)
         spawn_nodes = [
