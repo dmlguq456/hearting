@@ -211,7 +211,11 @@ main/orchestrator chooses per job and the wrapper only reflects that choice:
   evidence: every terminal receipt, success or attention, exits two — Claude
   Code wakes an idle session for an `asyncRewake` hook only on exit code 2 and
   holds exit-0 output until the next user interaction (success
-  still carries its structured notification on stdout). The
+  still carries its structured notification on stdout). The person sees none of that text, only
+  one line fixed in the hook's registration: `rewakeSummary` (Claude Code's own internal field,
+  not in its hooks reference; without it the line is `Stop hook feedback`). It cannot say which
+  work, or whether it ended. An install writes it in the declared language (`notice.rewake.work` in
+  `tools/i18n/messages.json`), and the next `hearting update` follows a changed one. The
   `PostToolUse` carries no completion; the turn's `Stop` carries any the transcript
   does not show received, and the SessionStart/UserPromptSubmit sweep re-delivers any
   SD-111 pending record at the next prompt as the durable backstop (the one way a turn

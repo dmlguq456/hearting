@@ -22,7 +22,7 @@
     The same five prompts on a 1,000,000-token model reporting 1,000, 520,000,
     520,000, 720,000, 720,000.  The shared 500K/700K work-preservation notice
     (``utilities/context_alert.py``, absolute input tokens) is due at the third
-    prompt (``약 520K``) and the fifth (``약 720K``), once each.  Pass: exactly
+    prompt (520K) and the fifth (720K), once each.  Pass: exactly
     that sequence in the model requests.
 
 Synthetic data: the fixture HOME's model settings only; no registry rows.
@@ -44,7 +44,9 @@ USAGE = (1_000, 150_000, 150_000, 175_000, 175_000)
 EXPECTED = (None, None, "tight", None, "critical")
 WINDOW = 200_000
 DIRECTIVE = re.compile(r"TOKEN_BUDGET=(tight|critical)")
-ALERT = re.compile(r"입력 문맥 약 (\d+)K")
+# The Korean and English lines, and the one stored runs from before 12-31 hold.
+ALERT = re.compile(r"(?:대화가 (?:아주 )?길어졌음\(입력 약 |This conversation has grown (?:very )?long \(about |"
+                   r"입력 문맥 약 )(\d+)K[^\n\"\\]*")
 
 
 def directives(text: str, pattern=DIRECTIVE) -> list[str]:

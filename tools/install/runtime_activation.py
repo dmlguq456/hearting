@@ -2024,6 +2024,9 @@ def _merge_claude_settings_once(
     source_hooks = source.get("hooks")
     if not isinstance(source_hooks, dict) or not source_hooks:
         raise ActivationError("Claude hook source has no hooks object")
+    import claude_settings_config
+    rewake_lines = claude_settings_config.rewake_lines()
+    source_hooks = claude_settings_config.hooks_in_user_language(source_hooks, rewake_lines)
     desired_values = _claude_managed_values(source)
     if context_window is not None:
         desired_values["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(context_window)
@@ -2081,14 +2084,15 @@ def _merge_claude_settings_once(
                 if drop:
                     stale_hook_events.append(event)
                 else:
+                    # An untouched registration takes the release's; one the user tuned
+                    # only has Hearting's own line follow the declared language.
                     replacement = desired_by_key.get(equivalent)
-                    if (isinstance(command, str) and identity in recorded
-                            and hook == previous_by_key.get(identity)
-                            and replacement is not None and hook != replacement):
-                        stale_hook_events.append(event)
-                        kept.append(dict(replacement))
-                    else:
-                        kept.append(hook)
+                    renewed = hook
+                    if isinstance(command, str) and replacement is not None:
+                        renewed = (dict(replacement) if hook == previous_by_key.get(identity)
+                                   else claude_settings_config.in_user_language(hook, rewake_lines))
+                    changed = changed or renewed != hook
+                    kept.append(renewed)
             if kept == group["hooks"]:
                 remaining.append(group)
             elif kept:
@@ -2267,7 +2271,6 @@ def _merge_claude_settings_once(
         report_lines = []
         if config_path is None:
             # Claude reads this key only from its global config file, not settings.json.
-            import claude_settings_config
             owned, notice = claude_settings_config.apply_left_arrow_default(
                 _claude_global_config_path(),
                 owned=previous_values.get(claude_settings_config.LEFT_ARROW_KEY) is False)

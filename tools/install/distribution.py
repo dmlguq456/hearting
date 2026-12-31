@@ -1362,6 +1362,18 @@ def _activation_source(runtime: str) -> Optional[Path]:
     return Path(value).resolve(strict=False) if value else None
 
 
+def _claude_words_outdated() -> bool:
+    """The hook lines this install recorded are not in the declared language."""
+    try:
+        import claude_settings_config
+    except ImportError:  # the standalone copy in install.sh; the next `hearting update` follows it
+        return False
+    managed = (_activation_state("claude") or {}).get("managed_config")
+    hooks = managed.get("claude_hooks") if isinstance(managed, dict) else None
+    return isinstance(hooks, dict) and hooks != claude_settings_config.hooks_in_user_language(
+        hooks, claude_settings_config.rewake_lines())
+
+
 def _version_key(value) -> Optional[tuple]:
     if not isinstance(value, str):
         return None
@@ -6234,7 +6246,12 @@ def _install_or_update(
                 behind = []
                 for runtime in adopted:
                     source = _activation_source(runtime)
-                    if source is None or source == current_root.resolve(strict=False):
+                    if source is not None and source == current_root.resolve(strict=False):
+                        # Current, but the words it wrote are in a language no longer declared.
+                        if runtime == "claude" and _claude_words_outdated():
+                            behind.append(runtime)
+                        continue
+                    if source is None:
                         continue
                     source_version = _managed_release_version(source, releases)
                     if (source_version is not None and current_version is not None

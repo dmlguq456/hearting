@@ -677,7 +677,8 @@ stamp path in `core/HOOKS.md`.
   (`delivery_first_line`), in the words of the short line a window with a display form shows. The
   text under it is what the agent is told and does not change with it, so a reader that recognizes
   a sent text looks under the line (`notice_text.under_first_line`) and still knows a text sent
-  without one; a line that cannot be made, or has no room, is left out.
+  without one; a line that cannot be made, or has no room, is left out. The follow-through of
+  §7.4 opens the same way, naming what is still open.
   A routine notice its producer called quiet (`, quiet` subject: a normal end under
   `QUIET_RUN_SECONDS`, or a normal checkpoint or end with no metric) never has a line of its
   own, and when it is addressed to the session supervising the run's owner (`attempt-parent`)

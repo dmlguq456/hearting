@@ -1254,6 +1254,18 @@
    "en": "The dispatch settings could not be read: {reason}",
    "ko": "배분 설정을 읽지 못했습니다: {reason}"
   },
+  "context.compaction_near": {
+   "en": " · automatic compaction looks close",
+   "ko": " · 자동 압축이 곧 시작될 것으로 보임"
+  },
+  "context.long": {
+   "en": "This conversation has grown long (about {size}K of input) — it is best to save the work state with /session-tidy",
+   "ko": "대화가 길어졌음(입력 약 {size}K) — /session-tidy로 작업 상태를 저장해 두는 것이 좋음"
+  },
+  "context.very_long": {
+   "en": "This conversation has grown very long (about {size}K of input) — finish the piece of work at hand, then run /session-tidy for a default tidy (its ‘정리만’ option does not make the conversation shorter)",
+   "ko": "대화가 아주 길어졌음(입력 약 {size}K) — 하던 일 하나를 넘긴 뒤 /session-tidy로 기본 정리를 하는 것이 좋음(‘정리만’은 대화를 줄이지 않음)"
+  },
   "conversation.cannot_read": {
    "en": "cannot be read",
    "ko": "읽을 수 없습니다"
@@ -6518,6 +6530,26 @@
    "en": "Needs attention ({count}), shown first:",
    "ko": "확인 필요({count}건), 먼저 표시:"
   },
+  "notice.open_work.completion": {
+   "en": "the result of work this window gave out",
+   "ko": "맡긴 일의 결과"
+  },
+  "notice.open_work.line": {
+   "en": "Work that reached this turn is still open: {what}",
+   "ko": "이 차례에 온 일이 아직 남아 있음: {what}"
+  },
+  "notice.open_work.notice": {
+   "en": "a notice that asks for something to be done",
+   "ko": "할 일이 적힌 알림"
+  },
+  "notice.open_work.peer": {
+   "en": "work another window sent",
+   "ko": "다른 창이 보낸 일"
+  },
+  "notice.open_work.request": {
+   "en": "a request from another window",
+   "ko": "다른 창의 요청"
+  },
   "notice.other": {
    "en": "Other notices:",
    "ko": "그 밖의 알림:"
@@ -6641,6 +6673,10 @@
   "notice.retire.result": {
    "en": "The window ‘{name}’ was closed.",
    "ko": "「{name}」 창을 닫았습니다."
+  },
+  "notice.rewake.work": {
+   "en": "Hearting notice — there is news of work this window gave out",
+   "ko": "Hearting 알림 — 맡긴 일에 소식이 있음"
   },
   "notice.routine.ended": {
    "en": "{count} ended normally",
