@@ -575,7 +575,9 @@ def _codex_display_thread(pane, pid, birth, info, *, socket_path, server=None):
                 or ownership._registered_worker(pid)):
             return ""
         env = procscan.read_environ(pid)
-        if (env.get("HERDR_PANE_ID") != pane or
+        # The environment keeps the pane number the TUI started with; the foreground
+        # ancestry below places it in this pane now.
+        if (not env.get("HERDR_PANE_ID") or
                 not ownership._same_socket_endpoint(env.get("HERDR_SOCKET_PATH", ""), socket_path, server)):
             return ""
         owner_pid = int((info or {}).get("foreground_process_group_id") or 0)
@@ -656,14 +658,21 @@ def codex_pane_sessions(sessions, panes=None, runner=subprocess.run, *, force_cu
         pane_bindings = {}
         evidence = pane_evidence(selected, runner=runner, bindings=pane_bindings,
                                  observation=observation)
-        _shells, _foreground, _metadata = evidence
+        pane_infos = dict(getattr(evidence, "pane_infos", {}))
+        # A moved window keeps its first number in the environment, so no window above
+        # may hold it: look at the other Codex windows before giving it up.
+        others = [p for p in panes or [] if p.get("agent") == "codex" and p not in selected]
+        if others and any(hint and not pane_bindings.get(pid) and not _panes_holding(pid, pane_infos)
+                          for pid, hint in pane_hints.items()):
+            pane_infos.update(getattr(pane_evidence(
+                others, runner=runner, bindings=pane_bindings, observation=observation),
+                "pane_infos", {}))
         utilities = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "utilities"))
         if utilities not in sys.path:
             sys.path.insert(0, utilities)
         try:
             from pane_ownership import current_codex_thread
             found = {}
-            pane_infos = getattr(evidence, "pane_infos", {})
             for pid, session in targets.items():
                 if procscan.read_proc_start(pid) != session.proc_start:
                     continue
@@ -671,11 +680,12 @@ def codex_pane_sessions(sessions, panes=None, runner=subprocess.run, *, force_cu
                 hinted = not bound_panes
                 if hinted:
                     hint = pane_hints.get(pid)
-                    # An inner native PID is not an outer foreground PID. Keep
-                    # the observed pane candidate, then reuse the same proof;
+                    # An inner native PID is not an outer foreground PID. The pane whose
+                    # foreground it descends from is where it sits now; the start number
+                    # is only the fallback. Either is a candidate for the same proof;
                     # never synthesize foreground membership or a native SID.
-                    if hint and hint in pane_infos:
-                        bound_panes = {hint}
+                    bound_panes = (_panes_holding(pid, pane_infos)
+                                   or ({hint} if hint in pane_infos else set()))
                 if len(bound_panes) != 1:
                     continue
                 pane_id = next(iter(bound_panes))
@@ -956,13 +966,16 @@ def _inner_process_panes(session, pids):
     if (not birth or not getattr(pids, "complete", False)
             or procscan.read_proc_start(session.pid) != birth):
         return set()
-    matches = set()
-    for pane, info in getattr(pids, "pane_infos", {}).items():
-        foreground = {row["pid"] for row in info.get("foreground_processes") or ()
-                      if isinstance(row, dict) and type(row.get("pid")) is int}
-        if pid_in_panes(session.pid, set(), foreground):
-            matches.add(pane)
+    matches = _panes_holding(session.pid, getattr(pids, "pane_infos", {}))
     return matches if procscan.read_proc_start(session.pid) == birth else set()
+
+
+def _panes_holding(pid, pane_infos):
+    """The panes whose current foreground ``pid`` is or descends from."""
+    return {pane for pane, info in pane_infos.items()
+            if pid_in_panes(pid, set(), {
+                row["pid"] for row in info.get("foreground_processes") or ()
+                if isinstance(row, dict) and type(row.get("pid")) is int})}
 
 
 def enrich(sessions, agents=None, lineage=None, panes=None, pids=None, pane_bindings=None,

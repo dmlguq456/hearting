@@ -477,7 +477,10 @@ def _native_session(pid, harness, *, codex_observation=None):
     return ""
 
 
-def _pane_process_info(pane, *, executable, server=None, socket_path=None, tmux=None):
+def _pane_process_info(pane, *, executable, server=None, socket_path=None, tmux=None,
+                       moved=False):
+    """``pane``'s process info. ``moved``: ``pane`` is the number a process started with, and
+    Herdr answers for the pane that number names now, under its new ``pane_id``."""
     surface = _tmux_surface(pane, tmux)
     if surface is not None:
         return surface.process_info(str(pane))
@@ -492,7 +495,7 @@ def _pane_process_info(pane, *, executable, server=None, socket_path=None, tmux=
     if done.returncode:
         return None
     info = (json.loads(done.stdout).get("result") or {}).get("process_info") or {}
-    return info if info.get("pane_id") == pane else None
+    return info if info.get("pane_id") == pane or moved and info.get("pane_id") else None
 
 
 def _footer_proves_current_thread(pane, session_id, pid, process_record, group, *,
@@ -661,7 +664,7 @@ def _wrapped_native_session(pane, harness, pid=None, session_id=None, *, executa
             native_pane, native_tmux = caller_tmux_pane(env)
             if not native_tmux or native_tmux != tmux or not same_tmux_pane(native_pane, pane):
                 return ""
-        elif (env.get("HERDR_PANE_ID") != pane
+        elif (not env.get("HERDR_PANE_ID")     # the number it started with; the join above places it now
                 or not _same_socket_endpoint(env.get("HERDR_SOCKET_PATH", ""), socket_path, server)):
             return ""
         latest = _pane_process_info(pane, executable=executable, server=server,
@@ -750,7 +753,7 @@ def current_codex_thread_for_caller(pane, *, executable=None, server=None, socke
 
 def _loader_verified_pane(pane, session_id, owner_pid, owner_start, *,
                           executable, server=None, socket_path=None, codex_observation=None,
-                          tmux=None):
+                          tmux=None, info=None):
     """Confirm a caller-selected thread's exact loader PID in a Herdr or tmux pane."""
     if not _THREAD_ID_RE.fullmatch(session_id or "") or _registered_worker(owner_pid):
         return ""
@@ -760,8 +763,9 @@ def _loader_verified_pane(pane, session_id, owner_pid, owner_start, *,
             or record[2] != record[4] or str(record[5]) != str(owner_start)):
         return ""
     try:
-        info = _pane_process_info(pane, executable=executable, server=server,
-                                  socket_path=socket_path, tmux=tmux)
+        if info is None:
+            info = _pane_process_info(pane, executable=executable, server=server,
+                                      socket_path=socket_path, tmux=tmux)
         group = int((info or {}).get("foreground_process_group_id") or 0)
         foreground_pids = {int(item.get("pid"))
                            for item in (info or {}).get("foreground_processes") or []
@@ -790,7 +794,7 @@ def codex_tui_process_bindings(session_id, *, pane_hint=None, executable=None,
     if not _THREAD_ID_RE.fullmatch(session_id or ""):
         return []
     from fleet.collectors import procscan
-    from terminal_surface import caller_tmux_pane, same_tmux_pane
+    from terminal_surface import caller_tmux_pane, is_tmux_pane, same_tmux_pane
 
     executable = executable or shutil.which("herdr")
     tmux_found = shutil.which("tmux")
@@ -801,7 +805,17 @@ def codex_tui_process_bindings(session_id, *, pane_hint=None, executable=None,
         return []
     candidates = {}
     from fleet.collectors import codex as codex_collector
+    from fleet.collectors.herdr import pid_in_panes
     codex_observation = _codex_identity_observation(codex_collector, codex_observation)
+    looked = {}
+
+    def herdr_info(address, socket_path):
+        """The pane ``address`` names now, read once per look: several TUIs may ask for it."""
+        if (address, socket_path) not in looked:
+            looked[address, socket_path] = _pane_process_info(
+                address, executable=executable, socket_path=socket_path, moved=True)
+        return looked[address, socket_path]
+
     for owner_pid in process_ids:
         try:
             kind, service = _runtime(owner_pid)
@@ -821,17 +835,31 @@ def codex_tui_process_bindings(session_id, *, pane_hint=None, executable=None,
                     continue
             elif not executable:
                 continue
-            if not pane or pane_hint and pane != pane_hint and not (
-                    tmux and same_tmux_pane(pane, pane_hint)):
+            if not pane or tmux and pane_hint and pane != pane_hint and not same_tmux_pane(
+                    pane, pane_hint):
                 continue
             # The endpoint travels with the pane. An empty value is an explicit
             # default-endpoint binding, never permission to inherit another socket.
             socket_path = "" if tmux else str(owner_env.get("HERDR_SOCKET_PATH") or "")
             if not tmux and owner_env.get("AGENT_HERDR_SESSION") and not socket_path:
                 continue  # a named server without its socket path cannot be carried safely
+            info = None
+            if not tmux:
+                # HERDR_PANE_ID stays what it was when the TUI started; a moved TUI sits
+                # elsewhere. Another window's TUI is looked at only if the hinted pane holds it.
+                other = bool(pane_hint) and pane != pane_hint
+                if other and is_tmux_pane(pane_hint):
+                    continue
+                info = herdr_info(pane_hint if other else pane, socket_path)
+                if not info or other and (info["pane_id"] != pane_hint or not pid_in_panes(
+                        owner_pid, set(), {row.get("pid") for row in info.get("foreground_processes") or ()
+                                           if isinstance(row, dict)})):
+                    continue
+                pane = info["pane_id"]
             if _loader_verified_pane(
                     pane, session_id, owner_pid, record[5], executable=executable or "tmux",
-                    socket_path=socket_path, codex_observation=codex_observation, tmux=tmux):
+                    socket_path=socket_path, codex_observation=codex_observation, tmux=tmux,
+                    info=info):
                 binding = (owner_pid, str(record[5]), pane, socket_path)
                 candidates[binding] = {
                     "pid": owner_pid, "pid_start": str(record[5]),
@@ -992,6 +1020,9 @@ def verified_pane(pane, harness, sid=None, *, pid=None, executable=None, server=
                 executable=executable, codex_observation=codex_observation)
             if not pair or not _same_socket_endpoint(pair[1], socket_path, server):
                 return ""
+            from terminal_surface import is_tmux_pane
+            if pane and not is_tmux_pane(pane) and pair[0] != str(pane).strip():
+                return ""  # a moved window's first number is not an address to answer with
             return pair[0]
         except Exception:
             return ""

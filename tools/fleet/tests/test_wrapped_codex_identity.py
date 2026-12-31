@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 from types import SimpleNamespace
 import unittest
@@ -17,6 +18,7 @@ sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'utilities')]
 from fleet.collectors import codex, herdr, procscan
 from fleet.model import Session
 import pane_ownership
+import session_shell
 import session_tidy
 
 spec = importlib.util.spec_from_file_location('wrapped_fleet_fixture',
@@ -53,6 +55,55 @@ class WrappedFleetIdentityTest(unittest.TestCase):
         self.assertEqual(self.collect(), {self.row.pid: self.sid})
         self.assertNotIn(self.row.pid, [p['pid'] for p in self.info['foreground_processes']])
         self.assertEqual(self.info, original)
+
+    def window(self, sid):
+        """One more wrapped window: an owner of its own with a host and a native TUI."""
+        start = ('import sys,subprocess as s;k=[s.Popen([sys.executable,"-c","import sys;sys.stdin.read()"],'
+                 'stdin=s.PIPE) for _ in "hn"];print(*[c.pid for c in k],flush=True);sys.stdin.read();'
+                 '[c.communicate() for c in k]')
+        owner = subprocess.Popen([sys.executable, '-c', start], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, text=True)
+        self.addCleanup(owner.communicate)
+        host, native = [session_shell.process(int(pid)) for pid in owner.stdout.readline().split()]
+        broker = session_shell.process(owner.pid)
+        self.publish('codex', sid=sid, host_pid=host['pid'], host_start=host['start'],
+                     native_pid=native['pid'], native_start=native['start'],
+                     broker_pid=broker['pid'], broker_start=broker['start'])
+        info = {'foreground_process_group_id': broker['pid'],
+                'foreground_processes': [{'pid': broker['pid']}]}
+        return broker, native, info
+
+    def test_two_windows_started_at_one_pane_number_each_keep_their_own(self):
+        # A moved window keeps its first pane number; another window now sits at that
+        # number and carries it too. Each is placed by the owner it runs under now.
+        sids = ['01000000-0000-7000-8000-00000000000%d' % n for n in (3, 4)]
+        (broker_a, moved, info_a), (broker_b, stayed, info_b) = [self.window(sid) for sid in sids]
+        infos = {'private:p2': {**info_a, 'pane_id': 'private:p2'},
+                 self.pane: {**info_b, 'pane_id': self.pane}}
+        self.panes.append({'pane_id': 'private:p2', 'agent': 'codex', 'cwd': '/outer/project'})
+        natives = {moved['pid']: sids[0], stayed['pid']: sids[1]}
+        rows = [Session(harness='codex', pid=row['pid'], proc_start=row['start'], cwd='/inner/project')
+                for row in (moved, stayed)]
+        starts = {row['pid']: row['start'] for row in (moved, stayed)}
+        records = {native['pid']: (native['pid'], broker['pid'], native['pid'], 123,
+                                   native['pid'], native['start'])
+                   for broker, native in ((broker_a, moved), (broker_b, stayed))}
+
+        def runner(argv, **kwargs):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(
+                {'result': {'process_info': infos[argv[-1]]}}))
+
+        with mock.patch.object(procscan, 'read_proc_start', side_effect=starts.get), \
+             mock.patch.object(pane_ownership, '_process', side_effect=records.get), \
+             mock.patch.object(pane_ownership, '_runtime', side_effect=lambda pid:
+                               ('codex', False) if pid in natives else (None, False)), \
+             mock.patch.object(pane_ownership, '_pane_process_info',
+                               side_effect=lambda pane, **kwargs: infos[pane]), \
+             mock.patch('fleet.collectors.codex.session_id_of_process',
+                        side_effect=lambda pid, *a, **kw: natives.get(pid)):
+            found = herdr.codex_pane_sessions(rows, panes=self.panes, runner=runner,
+                                              observation=self.observation, force_current=True)
+        self.assertEqual(found, natives)
 
     def test_bare_current_native_proof_still_works(self):
         self.panes[0]['cwd'] = self.row.cwd
