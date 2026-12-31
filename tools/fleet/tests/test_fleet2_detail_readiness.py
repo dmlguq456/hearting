@@ -10,8 +10,7 @@ from unittest import mock
 from tools.fleet import details, projection, route_chain
 from tools.fleet.collectors import _usage_cache_observation
 from tools.fleet.model import DispatchJob, Session, WorkProjection
-from tools.fleet import refresh
-from tools.fleet.projection import _required_details_read, required_projection_details_complete
+from tools.fleet.projection import required_projection_details_complete, unread_projection_details
 from tools.fleet.refresh import (
     LiveSnapshot,
     required_details_all_new,
@@ -248,41 +247,33 @@ class Fleet2DetailReadinessTests(unittest.TestCase):
         self.assertEqual(failed["state"], "failed")
         self.assertTrue(failed["attempted"])
 
-    def test_a_row_that_keeps_failing_holds_the_screen_once(self):
-        def row(name, **fields):
-            entity = DispatchJob(key="execute", slug=name, attempt_id=name, route_id="route-" + name)
-            entity.work_projection = WorkProjection(
-                route_id="route-" + name, route_hash="h",
-                _route_view={"record": {"route_id": "route-" + name, "route_hash": "h"}})
-            for field, value in fields.items():
-                setattr(entity, field, value)
-            return entity
-
-        gone = WorkProjection(route_id="route-old", ambiguity="route-record-mismatch")
-        with mock.patch.dict(refresh._LAST_FAILED, clear=True):
-            # The first pass has no screen to protect: an old route whose record is gone does not hold it.
-            self.assertTrue(required_projection_details_complete([row("a"), row("old", work_projection=gone)]))
-            self.assertTrue(required_projection_details_complete([row("a"), row("old", work_projection=gone)]))
-            # A row that was read and now is not holds one pass, and only one.
-            rows = [row("a", _required_detail_error=True), row("old", work_projection=gone)]
-            self.assertFalse(required_projection_details_complete(rows))
-            self.assertTrue(required_projection_details_complete(rows))
-            # A row no pass has tried is not a failed read, however often it is seen.
-            for _ in range(3):
-                self.assertFalse(required_projection_details_complete([row("a", _details_pending=True)]))
-
     def test_required_projection_rejects_missing_route_proof_and_required_read_errors(self):
         row = DispatchJob(key="execute", slug="worker", route_id="route-1")
         row.work_projection = WorkProjection(
             route_id="route-1", route_hash="sha256:route",
             _route_view={"record": {"route_id": "route-1", "route_hash": "sha256:route"}})
-        self.assertTrue(_required_details_read(row))
+        self.assertTrue(required_projection_details_complete([row]))
 
         row._required_detail_error = True
-        self.assertFalse(_required_details_read(row))
+        self.assertFalse(required_projection_details_complete([row]))
         row._required_detail_error = False
         row.work_projection = WorkProjection(route_id="route-1", ambiguity="route-record-mismatch")
-        self.assertFalse(_required_details_read(row))
+        self.assertFalse(required_projection_details_complete([row]))
+
+    def test_only_rows_a_pass_tried_are_named_unread(self):
+        good = DispatchJob(key="execute", slug="good", attempt_id="good")
+        old = DispatchJob(key="execute", slug="old", attempt_id="old", route_id="route-old")
+        old.work_projection = WorkProjection(route_id="route-old", ambiguity="route-record-mismatch")
+        failed = DispatchJob(key="execute", slug="failed", attempt_id="failed")
+        failed._required_detail_error = True
+        self.assertEqual(unread_projection_details([good]), [])
+        self.assertEqual(unread_projection_details([good, old, failed]), ["failed/-/-/-", "old/-/route-old/-"])
+        # Rows of an earlier run stand here: a failed read beside them waits for the pass that reads all.
+        good._continuation_validated = True
+        self.assertEqual(unread_projection_details([good, old]), ["old/-/route-old/-"])
+        self.assertEqual(unread_projection_details([good, old, failed]), [])
+        good._details_pending = True
+        self.assertEqual(unread_projection_details([good, old]), [])
 
     def test_validated_continuation_needs_matching_route_binding(self):
         row = DispatchJob(key="execute", slug="worker", route_id="route-2",

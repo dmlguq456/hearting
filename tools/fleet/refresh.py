@@ -75,20 +75,6 @@ _BASIC_COMPLETE_STATES = frozenset(("ok", "complete", "success"))
 _DETAIL_COMPLETE_STATES = _BASIC_COMPLETE_STATES | {"continued"}
 
 
-_LAST_FAILED = {}
-
-
-def failures_settled(source, failed):
-    """Whether the items one pass could not read may stop holding the screen back.
-
-    An item that fails for the first time waits one pass, so a short read error does not blink a row out.
-    One that failed in the last pass too would hold every later screen, and Fleet would show an old one for
-    good. The first pass has no screen of its own to protect.
-    """
-    last, _LAST_FAILED[source] = _LAST_FAILED.get(source), frozenset(failed)
-    return last is None or _LAST_FAILED[source] <= last
-
-
 def _observation_identity(item):
     if not isinstance(item, dict):
         return None
@@ -122,8 +108,10 @@ def required_details_all_new(observations):
 
 
 def set_required_details(snapshot, state, *, reason=None, all_new=None, observed_at=None,
-                         continuation_validated=None):
-    """Record required-detail completion without mutating an already published observation."""
+                         continuation_validated=None, unread=()):
+    """Record required-detail completion without mutating an already published observation.
+
+    ``unread``: where only single rows failed, which; the screen decides how long they hold it."""
     observations = dict(getattr(snapshot, "observations", None) or {})
     basic = observations.get("basic")
     identity = _observation_identity(basic)
@@ -138,6 +126,8 @@ def set_required_details(snapshot, state, *, reason=None, all_new=None, observed
         item["all_new"] = bool(all_new)
     if continuation_validated is not None:
         item["continuation_validated"] = bool(continuation_validated)
+    if unread:
+        item["unread"] = list(unread)
     observations["required-details"] = item
     snapshot.observations = observations
     return snapshot

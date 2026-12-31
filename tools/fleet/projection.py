@@ -28,7 +28,6 @@ from .model import (
     Session,
     WorkProjection,
 )
-from .refresh import failures_settled
 from .token_budget import policy_band
 
 
@@ -1884,7 +1883,7 @@ attach_work_projections = attach_projections
 
 def _required_details_read(entity):
     """Whether one first-screen row has its details and, when route-bound, the exact current route record."""
-    if getattr(entity, "_required_detail_error", False):
+    if getattr(entity, "_details_pending", False) or getattr(entity, "_required_detail_error", False):
         return False
     if not (_field(entity, "route_id") or _field(entity, "owner_route_id")):
         return True
@@ -1903,18 +1902,19 @@ def _required_details_read(entity):
 
 
 def required_projection_details_complete(entities):
-    """Every first-screen row was tried, and no row failed that the last pass could read."""
-    entities = list(entities)
+    return all(map(_required_details_read, entities))
+
+
+def unread_projection_details(entities):
+    """Keys of the rows a pass tried and could not read; none where the next pass is the one to tell: a row was not
+    tried yet, or a read failed beside rows carried over from an earlier run."""
     unread = [entity for entity in entities if not _required_details_read(entity)]
-    if any(getattr(entity, "_details_pending", False) for entity in entities):
-        return False                                    # not tried yet
-    if any(getattr(entity, "_continuation_validated", False) for entity in entities) and any(
-            getattr(entity, "_continuation_validated", False) or getattr(entity, "_required_detail_error", False)
-            for entity in unread):
-        return False                                    # rows of an earlier run are here: the next pass reads all
-    return failures_settled("required-details", {
-        tuple(_field(entity, name) for name in ("attempt_id", "session_id", "route_id", "owner_route_id"))
-        for entity in unread})
+    carried = any(getattr(entity, "_continuation_validated", False) for entity in entities)
+    if any(getattr(entity, "_details_pending", False) or getattr(entity, "_continuation_validated", False)
+           or carried and getattr(entity, "_required_detail_error", False) for entity in unread):
+        return []
+    return sorted({"/".join(str(_field(entity, name) or "-") for name in (
+        "attempt_id", "session_id", "route_id", "owner_route_id")) for entity in unread})
 
 
 def _verified_route_summary_item(item):

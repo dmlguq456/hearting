@@ -1351,23 +1351,24 @@ def _collect_all(harness_filter=None, jobs_path=None, usage="cache-only", fast_f
     resource_skipped = (getattr(resource_collector.collect, "last_skipped", 0)
                         if route_sessions is not None and resource_collector is not None else 0)
     resource_skipped = resource_skipped if isinstance(resource_skipped, int) else 0
-    from ..refresh import failures_settled
-    unread = [item for item in resource_diagnostics if not (
+    unread_runs = [item for item in resource_diagnostics if not (
         isinstance(item, dict) and item.get("kind") == "missing-registry"
         and item.get("reason") == "registered-path-absent" and item.get("blocking") is False)]
+    resource_source_failed = resource_collection_error is not None or bool(unread_runs)
     # The list of runs itself, against one record on it.
-    resource_source_failed = resource_collection_error is not None or any(
+    run_list_failed = resource_collection_error is not None or any(
         not isinstance(item, dict) or item.get("kind") in (None, "resource-collector", "malformed-index")
-        for item in unread) or not failures_settled("resource-runs", {
-            tuple(str(item.get(name)) for name in ("kind", "path", "run_id", "entry")) for item in unread})
+        for item in unread_runs)
     observations["resource-runs"] = {
         "state": ("failed" if resource_source_failed else
-                  "ok" if resource_jobs or resource_skipped or unread else "absent"),
+                  "ok" if resource_jobs or resource_skipped else "absent"),
         "attempted": True,
-        "all_new": not resource_source_failed,
+        "all_new": not run_list_failed,
         "generation_identity": basic_identity,
         "observed_at": basic_observed_at,
         **({"reason": "resource-census-incomplete"} if resource_source_failed else {}),
+        **({"unread": sorted("/".join(str(item.get(name) or "-") for name in ("kind", "path", "run_id", "entry"))
+                             for item in unread_runs)} if unread_runs and not run_list_failed else {}),
     }
     observations["basic"] = {
         "state": "ok" if job_error is None else "failed",
@@ -1404,17 +1405,17 @@ def _collect_all(harness_filter=None, jobs_path=None, usage="cache-only", fast_f
         snapshot.route_entities = terminal_route_entities(
             node_evidence, degradations,
             include_report_verification=include_report_verification)
-    from ..projection import required_projection_details_complete
+    from ..projection import required_projection_details_complete, unread_projection_details
     from ..refresh import set_required_details
-    details_ready = (not fast_first and route_chain_ready and projection_ready
-                     and job_error is None
-                     and required_projection_details_complete(
-                         sessions + jobs + snapshot.route_entities))
+    first_rows = sessions + jobs + snapshot.route_entities
+    passed = not fast_first and route_chain_ready and projection_ready and job_error is None
+    details_ready = passed and required_projection_details_complete(first_rows)
+    unread_rows = unread_projection_details(first_rows) if passed and not details_ready else []
     set_required_details(
         snapshot, "pending" if fast_first else ("ok" if details_ready else "partial"),
         reason=(None if details_ready else
                 "required-detail-pass-not-run" if fast_first else "required-detail-source-incomplete"),
-        all_new=details_ready, observed_at=_time.time())
+        all_new=details_ready or bool(unread_rows), observed_at=_time.time(), unread=unread_rows)
     if job_error is None and route_sessions is None:
         # Cache projected rows, not a reference later mutated by another reader.
         _JOB_OBSERVATIONS[job_key] = _copy_job_observation_fallback(

@@ -16,7 +16,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from fleet import collectors, details, herdr_projection, projection, refresh, render, session_tags
+from fleet import collectors, details, herdr_projection, projection, render, session_tags
 from fleet.collectors import dispatch, herdr, procscan, resource_runs, usage_cache
 from fleet.model import DispatchJob, ResourceJob, Session
 from fleet.refresh import LiveSnapshot
@@ -282,7 +282,10 @@ class JobFailures(unittest.TestCase):
         self.assertEqual(recovered.jobs, [])
         self.assertEqual(recovered.observations["jobs"]["state"], "idle")
 
-    def test_one_unreadable_run_record_holds_the_screen_once_and_the_whole_list_always(self):
+    def test_one_unreadable_item_holds_the_screen_once_and_the_whole_list_always(self):
+        from fleet.explorer.runtime import ExplorerRuntime
+        from fleet.explorer.view_model import ExplorerViewModel
+
         def record(name):
             return {"kind": "malformed-registry", "path": name, "error": "registry-link-unverifiable:/moved"}
 
@@ -290,19 +293,33 @@ class JobFailures(unittest.TestCase):
         gone = {"kind": "missing-registry", "path": "x", "reason": "registered-path-absent", "blocking": False}
         with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
             _quiet_sources(stack)
-            stack.enter_context(mock.patch.dict(refresh._LAST_FAILED, clear=True))
             reader = stack.enter_context(mock.patch.object(resource_runs, "collect", return_value=[]))
+            runtime = ExplorerRuntime(Path(td) / "state", strict_readiness=True)
+            runtime.configure_persistence({"codex"}, strict_readiness=True)
+            vm = ExplorerViewModel.from_mapping({"identity": "unread-test", "clock": 100.0})
 
-            def state(*diagnostics):
+            def shown(diagnostics=(), rows=()):
+                """(on the screen, kept as the saved one) of one pass; asked twice, as a redraw asks."""
                 reader.last_diagnostics = list(diagnostics)
-                return collectors.collect_all(
-                    harness_filter={"codex"}, jobs_path=str(Path(td) / "jobs.log"),
-                    fast_first=True).observations["resource-runs"]["state"]
+                snapshot = collectors.collect_all(
+                    harness_filter={"codex"}, jobs_path=str(Path(td) / "jobs.log"), fast_first=True)
+                snapshot.observations.update({
+                    "required-details": {
+                        "state": "partial" if rows else "ok", "all_new": True, "unread": list(rows),
+                        "generation_identity": snapshot.observations["basic"]["generation_identity"]},
+                    "usage:codex": {"state": "absent", "attempted": True, "all_new": True},
+                    "remote-host": {"state": "absent", "attempted": True},
+                })
+                answers = {(ready["ready"], ready["all_new"]) for ready in (
+                    runtime.prepare(snapshot, None, vm=vm, generation=1, now=101.0)[1] for _ in range(2))}
+                self.assertEqual(len(answers), 1)
+                return answers.pop()
 
-            self.assertEqual([state(gone, record("a")), state(gone, record("a")),
-                              state(record("a"), record("b")), state(record("a"), record("b")),
-                              state(gone), state(whole), state(whole)],
-                             ["ok", "ok", "failed", "ok", "absent", "failed", "failed"])
+            yes, no = (True, True), (False, False)
+            self.assertEqual([shown([gone, record("a")], ["old"]), shown([gone, record("a")], ["old"])], [yes, yes])
+            self.assertEqual([shown([record("a"), record("b")]), shown([record("a"), record("b")])], [no, yes])
+            self.assertEqual([shown(rows=["old"]), shown(rows=["old"]), shown(rows=["new"])], [no, yes, no])
+            self.assertEqual([shown([whole]), shown([whole]), shown()], [no, no, yes])
 
     def test_resource_census_failure_blocks_cache_and_recovers_without_dropping_rows(self):
         from fleet.explorer.runtime import ExplorerRuntime
