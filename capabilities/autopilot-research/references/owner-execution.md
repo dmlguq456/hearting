@@ -4,7 +4,7 @@ Read only this file for owner procedure. Run only the runtime commands your Rout
 
 Run shared upfront research across academic, technology, and market domains through a `search → analyze → report` pipeline, then route the result to downstream work such as `autopilot-draft` or `autopilot-code`. Keep only routing and stage contracts here; load the references below for detailed orchestration and report templates.
 
-The standalone default is `<artifact-root>/research/<topic>/`. Routed stages use declared node outputs and write scope. Follow the three-tier output convention for standalone layout; resolve the artifact root using the workspace assumption (`<agent-home>/core/CONVENTIONS.md#51-workspace-assumption`).
+The standalone default is `$AGENT_ARTIFACT_OUTPUT_DIR/research/<topic>/`. Routed stages use declared node outputs and write scope. Follow the three-tier output convention for standalone layout; resolve the artifact root using the workspace assumption (`<agent-home>/core/CONVENTIONS.md#51-workspace-assumption`).
 
 ## Invocation
 
@@ -93,12 +93,12 @@ $ARGUMENTS
 
 ## Artifact Producer Lifecycle (W7C)
 
-Owner-executed, same at every intensity (`direct` inline; `quick`/`standard+`
-by the dispatch-depth-1 owner). Full contract: `capabilities/autopilot-research.md`
+Owner-executed (`direct` inline, with a cycle only when it delivers a requested
+result; `quick`/`standard+` by the dispatch-depth-1 owner). Full contract: `capabilities/autopilot-research.md`
 §Artifact Producer Lifecycle and `producer_lifecycle` in
 `capabilities/topologies.json`.
 
-1. The launcher prepares the route's cycle and carries its exact context.
+1. The launcher prepares the route's cycle and carries its exact context (`direct`: `compose --start` itself).
 2. Write routed outputs using the selected node's declarations; never write
    directly under `shared/`.
 3. The runtime carries the same producer context through stage dispatch.

@@ -35,6 +35,8 @@ Artifact root: `core/CONVENTIONS.md §5.1`.
 
 The standalone default is `$AGENT_ARTIFACT_OUTPUT_DIR/research/<topic>/`. Routed
 stages use their declared outputs; the cycle output directory is only the base.
+A `direct` route has that directory only when it delivers a requested result;
+other direct research records in the daily journal.
 
 Required public artifacts:
 
@@ -60,9 +62,12 @@ work applies. See `core/CORE.md` §3.
 
 W7C write-cutover contract (`utilities/artifact_producer.py`, registry table
 `producer_lifecycle` in `capabilities/topologies.json`). The same lifecycle
-binds `direct`, `quick`, and `standard+`; only the acting owner differs.
+binds `quick`, `standard+`, and a `direct` route that delivers a requested result
+(`delivers: deliverable`); any other `direct` research opens no cycle
+(`core/CONVENTIONS.md` “Small-work daily journal”).
 
-1. The launcher prepares the route's cycle and carries its exact context.
+1. The launcher prepares the route's cycle and carries its exact context. A
+   `direct` route has no separate launcher: its own `compose --start` does this.
 2. Routed stages write to their declared outputs and write scope under the
    supplied cycle output directory; the producer owns cycle paths.
 3. The runtime carries the same producer context through stage dispatch.
@@ -112,7 +117,7 @@ Additional research-entry gates:
 ## Portable Procedure
 
 1. Parse query, mode, depth, intensity, QA override, optional `--from`, and skip flags.
-2. Compile and bind the selected route; routed stages use their declared outputs. Standalone work keeps the `$AGENT_ARTIFACT_OUTPUT_DIR/research/<topic>/` default.
+2. Compile and bind the selected route; routed stages use their declared outputs. Standalone work keeps the `$AGENT_ARTIFACT_OUTPUT_DIR/research/<topic>/` default; a `direct` report goes under the output directory its start printed.
 3. Infer mode when omitted and ask scope clarification when required.
 4. Build search queries, including 2-3 synonym or alternate-phrase expansions.
 5. Search mode-appropriate sources and write raw metadata under `_internal/`.
