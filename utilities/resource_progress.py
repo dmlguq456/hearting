@@ -3338,7 +3338,8 @@ def _apply_declared_metric_keys(run, samples, sources):
         metrics = {key: value for key, value in row.get("metrics", {}).items() if key in allowed}
         if metrics:
             filtered.append({**row, "metrics": metrics})
-    return filtered, [{**source, "keys": sorted(set(source.get("keys", [])) & allowed)}
+    named = __import__("resource_metric_sources")._tag_split            # `Loss/valid` is the file's name of an allowed `Loss`
+    return filtered, [{**source, "keys": [key for key in source.get("keys", []) if key in allowed or named(key)[1] in allowed]}
                       for source in sources]
 
 
