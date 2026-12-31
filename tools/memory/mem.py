@@ -4432,6 +4432,26 @@ def _put_aside(con, ids):
 # One of the ids a head holds; bind them as a JSON array to its one ``?``.
 _WITHIN_SQL = "r.id IN (SELECT value FROM json_each(?))"
 
+# A recall line that no search word made: the record's title where it has one.
+_LINE_SELECT = ("SELECT r.id,r.tier,r.scope,r.type,r.cwd_origin,"
+                "COALESCE(NULLIF(r.headline,''),substr(r.body,1,160)),r.strength,0.0,r.delivery_state "
+                "FROM records r")
+
+
+def _said_first(con, where, params, take):
+    """The first lines of a search under a field (memory-system D-108): of the records ``where`` keeps, the ``take``
+    the user said directly and latest. What is never shown as their rule (``reach.fence_sql``, another
+    repository's ``repo:``) is left to its usual place."""
+    import reach
+    ids = [rid for (rid,) in con.execute(
+        f"SELECT r.id FROM records r WHERE {where} AND instr(COALESCE(r.tags,''), ?)",
+        [*params, _BOOTSTRAP_ORIGIN_TAG + "direct"])]
+    rows = reach._rows(_this_module(), con, project_key(Path.cwd()),
+                       "id IN (SELECT value FROM json_each(?))", (json.dumps(ids),))
+    said = reach._latest_said(_this_module(), [row for row in rows if _bootstrap_origin(row[0].get("tags")) == "direct"])
+    by_id = {row[0]: row for row in con.execute(f"{_LINE_SELECT} WHERE {_WITHIN_SQL}", (json.dumps(ids),))}
+    return [by_id[meta["id"]] for meta, _body in said[:take]]
+
 
 def _read_first(rid, flags=""):
     """What ends the line of a waiting delivery, which shows only its title: what to do first, and how."""
@@ -4467,7 +4487,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
     ``head``: find only the records under it (memory-system D-107); ``NoSuchHead`` or, with
     ``include_superseded``, ``HeadWithSuperseded``, with nothing printed. Without a store no head is read.
     With ``head`` and search words, what the words matched comes first and the head's other records fill
-    ``limit`` after it (D-108)."""
+    ``limit`` after it; under a field the user's two latest direct words lead them (D-108)."""
     if head is not None and include_superseded:
         raise HeadWithSuperseded("recall: --include-superseded goes without --head")
     limit = max(1, min(int(limit), 100))
@@ -4671,9 +4691,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                 # No query: the records of the topic or head, newest first, under the same fences and cap.
                 where_t, params_t = build_where()
                 rows_final = con.execute(
-                    "SELECT r.id,r.tier,r.scope,r.type,r.cwd_origin,"
-                    "COALESCE(NULLIF(r.headline,''),substr(r.body,1,160)),r.strength,0.0,r.delivery_state "
-                    f"FROM records r WHERE {where_t} ORDER BY r.updated DESC, "
+                    f"{_LINE_SELECT} WHERE {where_t} ORDER BY r.updated DESC, "
                     f"{'' if within is None else 'r.created DESC, '}r.id LIMIT ?",     # a head's order in `mem topics --heads`
                     params_t + [limit]).fetchall()
             inferred_only = set()
@@ -4683,13 +4701,21 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                     f"WHERE {topic_clause}", topic_params)}
                 inferred_only = set(inferred_topic_ids) - authored_hits
 
+            matched_ids = {row[0] for row in rows_final}   # past the limit too: a neighbor may still be one
+            # Under a field the user's latest direct words lead, whatever the search words (memory-system D-108).
+            said_rows = []
+            if within is not None and not listing and any(name.startswith("field:") for name in under[0]):
+                said_rows = _said_first(con, *build_where(), min(2, limit // 2))
+            said_ids = {row[0] for row in said_rows}
+            matched_rows = [row for row in rows_final if row[0] not in said_ids][:limit - len(said_rows)]
+
             # Opt-in embedding neighbors trail the FTS results (never displace
             # them), read on this same connection. Read-only recall
             # (--no-touch) gets none: no model call, no download, no writes.
             neighbor_rows = []
             if touch and _embedding_enabled() and not listing:
                 neighbor_rows = _embedding_neighbors(
-                    query, {row[0] for row in rows_final[:limit]}, con,
+                    query, {row[0] for row in (*said_rows, *matched_rows)}, con,
                     tier=tier, scope=scope, cwd=encc, within=within,
                     include_superseded=include_superseded, topic=topic)
             # A head is already the work's own: what no word matched follows what did, so a search under a head
@@ -4698,20 +4724,18 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
             rest_rows, unshown = [], 0
             if within is not None and not listing:
                 where_r, params_r = build_where()
-                taken = [row[0] for row in (*rows_final[:limit], *neighbor_rows)]
+                taken = [row[0] for row in (*said_rows, *matched_rows, *neighbor_rows)]
                 others = con.execute(
-                    "SELECT r.id,r.tier,r.scope,r.type,r.cwd_origin,"
-                    "COALESCE(NULLIF(r.headline,''),substr(r.body,1,160)),r.strength,0.0,r.delivery_state "
-                    f"FROM records r WHERE {where_r} AND r.id NOT IN (SELECT value FROM json_each(?)) "
+                    f"{_LINE_SELECT} WHERE {where_r} AND r.id NOT IN (SELECT value FROM json_each(?)) "
                     f"ORDER BY CASE WHEN {BOOTSTRAP_TYPE_FENCE} THEN 0 ELSE 1 END, "
                     "COALESCE(r.strength,1) DESC, r.updated DESC, r.created DESC, r.id",
                     [*params_r, json.dumps(taken)]).fetchall()
-                rest_rows = others[:max(0, limit - len(rows_final[:limit]))]
+                rest_rows = others[:max(0, limit - len(said_rows) - len(matched_rows))]
                 unshown = len(others) - len(rest_rows)
             # A record put aside is found only here; its line says why (memory-system D-97).
-            put_aside = _put_aside(con, [row[0] for row in (*rows_final[:limit], *rest_rows)])
+            put_aside = _put_aside(con, [row[0] for row in (*matched_rows, *rest_rows)])
             answered = {} if json_output or full else _decision_list_lines(
-                con, [row[0] for row in (*rows_final[:limit], *neighbor_rows, *rest_rows)])
+                con, [row[0] for row in (*said_rows, *matched_rows, *neighbor_rows, *rest_rows)])
 
             # A separate related section after the results (memory-system D-94); never a result, and none
             # beside a topic or a head, which it would leave.
@@ -4719,7 +4743,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                     and str(query or "").strip() and rows_final):
                 try:
                     import structure
-                    shown_ids = [row[0] for row in rows_final[:limit]]
+                    shown_ids = [row[0] for row in matched_rows]
                     related_info = structure.related(
                         _this_module(), con, encc, shown_ids,
                         exclude=[*shown_ids, *(row[0] for row in neighbor_rows)], tier=tier)
@@ -4731,10 +4755,9 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
             if touch:
                 con.close()
 
-        display_rows = rows_final[:limit] + neighbor_rows + rest_rows
+        display_rows = said_rows + matched_rows + neighbor_rows + rest_rows
         neighbor_ids = {row[0] for row in neighbor_rows}
         rest_ids = {row[0] for row in rest_rows}
-        matched_ids = {row[0] for row in rows_final}   # past the limit too: a neighbor may still be one
 
         full_bodies = {}
         if full and display_rows:
@@ -4805,6 +4828,7 @@ def recall(query, tier=None, scope=None, cwd=None, sessions=False, limit=20,
                     identifier += " (임베딩 이웃)"
                 mark = " · inferred" if rid in inferred_only else ""
                 mark += f" · search only: {put_aside[rid]}" if rid in put_aside else ""
+                mark += " · the user's rule for this field" if rid in said_ids else ""
                 if full:
                     print(f"  [{rt}/{rs}/{rtype}] {identifier}{mark}:\n{snip}")
                 else:

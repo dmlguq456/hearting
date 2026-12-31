@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """``mem recall --head`` stays under one head of the memory index, the session start says when to use it, and a waiting
 delivery a search finds says how to read it (memory-system D-107). Under a head, what no word matched follows what did
-(D-108).
+(D-108), and under a field the user's two latest direct words lead.
 
 Every command runs in ``tidy_isolation`` on synthetic records only.
 """
@@ -12,6 +12,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
 import contextlib
+import datetime
 import io
 import json
 from pathlib import Path
@@ -25,9 +26,16 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parents[1] / "memory"))
 
 from test_mem_heads import HeadsCase, PLACED  # noqa: E402
-from test_mem_reach import ELSEWHERE  # noqa: E402
+from test_mem_reach import ELSEWHERE, day  # noqa: E402
 
 LINE = re.compile(r"^  \[\w+/\w+/[^\]]+\] (?:\[pending:)?([^\]:\s]+)", re.M)
+MARK = " · the user's rule for this field"
+
+
+def said(days):
+    """The tags of something the user said directly, ``days`` ago."""
+    moment = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
+    return ["preference-origin:direct", "preference-said:" + moment.strftime("%Y-%m-%dT%H:%M:%S.000Z")]
 
 
 class HeadRecallCase(HeadsCase):
@@ -207,6 +215,83 @@ class UnderAHeadTest(HeadRecallCase):
         long = self.put(body, scope="global", topics=["field:docs"], headline="glaze for the docs", back=1)
         self.ok("index")
         self.assertIn(f"{long}:\n{body}", self.ok("recall", "glaze", "--head", "docs", "--full").stdout)
+
+
+class SaidFirstTest(HeadRecallCase):
+    def lab(self, body, *, labels=(), scope="global", **columns):
+        return self.put(body, scope=scope, topics=["field:lab", *labels], **columns)
+
+    def marked(self, *args):
+        """Of a text search, the ids of the lines that say why they lead."""
+        return [LINE.match(line).group(1) for line in self.ok("recall", *args).stdout.splitlines()
+                if line.endswith(MARK)]
+
+    def test_the_two_latest_direct_words_lead_a_field(self):
+        self.set_list(PLACED, "--scope", "global")
+        notes = [self.lab(f"report layout note {n}", rtype="lesson") for n in range(25)]
+        older = self.lab("draw before writing", tags=said(10), back=1)          # stored last, said first
+        latest = self.lab("figures before prose", tags=said(1), back=9)
+        second = self.lab("say it in plain terms", tags=said(2), back=5)
+        self.ok("index")
+        words = "report layout"
+        plain = [rid for rid in self.found(words, "--limit", "100") if rid in notes]
+        self.assertEqual(len(plain), 25)
+        for limit, first in ((1, []), (2, [latest]), (3, [latest]), (4, [latest, second]), (20, [latest, second])):
+            with self.subTest(limit=limit):
+                args = (words, "--head", "lab", "--limit", str(limit))
+                rows = self.results(*args)
+                self.assertEqual([row["id"] for row in rows], first + plain[:limit - len(first)])
+                self.assertEqual([row["word_match"] for row in rows],
+                                 [False] * len(first) + [True] * (limit - len(first)))
+                self.assertEqual(LINE.findall(self.ok("recall", *args).stdout), [row["id"] for row in rows])
+                self.assertEqual(self.marked(*args), first)
+        text = self.ok("recall", "zeppelin", "--head", "lab").stdout.splitlines()   # nothing matches: still first
+        self.assertEqual(LINE.findall("\n".join(text[1:3])), [latest, second])
+        self.assertTrue(text[3].startswith("## the rest of field:lab"), text[:4])
+        self.assertIn(older, LINE.findall("\n".join(text[4:])))
+        matching = self.lab("a report layout opens with a figure", tags=said(0))  # words and origin: once, in front
+        self.ok("index")
+        plain = [rid for rid in self.found(words, "--limit", "100") if rid in notes]
+        rows = self.results(words, "--head", "lab")
+        self.assertEqual([row["id"] for row in rows], [matching, latest, *plain[:18]])
+        self.assertEqual([row["word_match"] for row in rows[:2]], [True, False])
+        self.assertEqual(self.marked(words, "--head", "lab"), [matching, latest])
+
+    def test_only_what_stands_as_the_users_rule_here_leads(self):
+        self.set_list(PLACED, "--scope", "global")
+        shared = self.lab("write for the reader", tags=said(9))
+        ours = self.lab("keep the tables short", tags=said(8), scope="project")
+        coded = self.lab("name the unit of a number", tags=said(7), labels=["field:code"])
+        self.lab("said in another project", tags=said(1), scope="project", project=ELSEWHERE)
+        self.lab("said and replaced", tags=said(1), status="superseded")
+        self.lab("said and flagged", tags=said(1), injection_flag=1)
+        self.lab("said and expired", tags=said(1), expires=day(3))
+        self.lab("said for another repository", tags=said(1), labels=["repo:elsewhere"])
+        aside = self.lab("said and put aside", tags=[*said(1), "reach:search-only:finished"])
+        self.lab("seen in the work", tags=["preference-origin:observed"])
+        self.ok("index")
+        for flags, expected in (((), [coded, ours]), (("--all",), [coded, ours]),
+                                (("--scope", "global"), [coded, shared]), (("--scope", "project"), [ours]),
+                                (("--topic", "field:code"), [coded]), (("--tier", "working"), [])):
+            with self.subTest(flags=flags):
+                self.assertEqual(self.marked("zeppelin", "--head", "lab", *flags), expected)
+        self.assertIn(f"{aside}: said and put aside · search only: finished\n",     # in its usual place
+                      self.ok("recall", "zeppelin", "--head", "lab").stdout)
+
+    def test_other_searches_print_what_they_printed(self):
+        self.fill()
+        for rid in (self.docs, self.both, self.slide, self.poster, self.habit, self.letter, self.here, self.kiln):
+            self.sql("UPDATE records SET tags=? WHERE id=?", (json.dumps(said(1)), rid))
+        searches = [("glaze",), ("rule",), ("--head", "docs"), ("  ", "--head", "docs"),
+                    *((("rule", "--head", name)) for name in
+                      ("Slides", "manners", "around the desk", "Kiln", "editorial/write"))]
+        def printed():
+            return [self.ok("recall", *args, *form, "--no-touch").stdout
+                    for args in searches for form in ((), ("--json",))]
+        with_origins, leading = printed(), self.marked("rule", "--head", "docs")
+        self.sql("UPDATE records SET tags='[]' WHERE instr(tags, 'preference-origin')>0")
+        self.assertEqual(printed(), with_origins)
+        self.assertEqual((len(leading), self.marked("rule", "--head", "docs")), (2, []))
 
 
 class FunctionTest(HeadRecallCase):
