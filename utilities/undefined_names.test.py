@@ -1,9 +1,10 @@
 """Catch names absent from an entire product module after code is moved or removed."""
-import ast, builtins
+import os, sys  # noqa: E401
+if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
+    os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import ast, builtins, unittest
 from concurrent.futures import ProcessPoolExecutor
-import os
 from pathlib import Path
-import unittest
 ROOT = Path(__file__).resolve().parents[1]
 BASE = set(dir(builtins)) | {'__file__', '__name__', '__doc__', '__spec__', '__package__', '__path__', '__builtins__', '__loader__', 'WindowsError'}
 def missing(path):
@@ -23,9 +24,8 @@ def missing(path):
             if isinstance(node.ctx, (ast.Store, ast.Del)): known.add(node.id)
             elif isinstance(node.ctx, ast.Load): loads.append(node)
         elif isinstance(node, ast.arg): known.add(node.arg)
-        elif isinstance(node, ast.ExceptHandler) and node.name: known.add(node.name)
         elif isinstance(node, (ast.Global, ast.Nonlocal)): known.update(node.names)
-        elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name: known.add(node.name)
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name: known.add(node.name)
         elif isinstance(node, ast.MatchMapping) and node.rest: known.add(node.rest)
     return [f'{path.relative_to(ROOT)}:{n.lineno}: {n.id}' for n in loads if n.id not in known and id(n) not in notes]
 class UndefinedNames(unittest.TestCase):
