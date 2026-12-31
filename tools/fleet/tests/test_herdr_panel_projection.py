@@ -163,5 +163,42 @@ class HerdrPanelProjectionTest(unittest.TestCase):
             self.assertEqual(send.call_count, 2)
 
 
+    def test_the_title_follows_the_wait_without_a_word_in_the_window(self):
+        peer = SimpleNamespace(_pane_shell_binding_result=mock.Mock(return_value=(self.binding, None)))
+        def waits(*sids):
+            return {"items": [{"id": "q-" + sid} for sid in sids],
+                    "by_session": {("claude", sid): ["q-" + sid] for sid in sids}}
+        exits, sent = [], []
+        def send(command, observed):
+            sent.append(command[command.index("--title") + 1])
+            observed["metadata_report"] = exits.pop(0) if exits else "exit0"
+        binding = {**self.binding, "harness": "claude", "sid": "window"}
+        def drawn(view, held="window"):
+            sent.clear()
+            projection.follow_wait(binding, view, held=held, pane_id="private:p1")
+            return list(sent)
+        with mock.patch.dict(sys.modules, {"_hearting_panel_peer_steward": peer}), \
+                mock.patch.object(projection, "_TITLE_LAST", None), \
+                mock.patch.object(projection, "is_worker", return_value=False), \
+                mock.patch.object(projection.shutil, "which", return_value="herdr"), \
+                mock.patch.object(projection, "is_steward", return_value=False), \
+                mock.patch.object(projection, "resolve_tag", return_value="ab"), \
+                mock.patch.object(projection, "session_title", side_effect=lambda _harness, sid: "about " + sid), \
+                mock.patch.object(projection, "_formatter_overrides", return_value=(None, None)), \
+                mock.patch.object(projection, "_human_waits", return_value=SimpleNamespace(
+                    ui_translator=lambda: lambda _key: "WAIT")), \
+                mock.patch.object(projection, "_send_projection", side_effect=send):
+            plain, marked = "[ab] claude about window", "[ab] claude WAIT about window"
+            self.assertEqual([drawn(waits()), drawn(waits())], [[plain], []])            # the panel is new; nothing changed
+            self.assertEqual([drawn(waits("window")), drawn(waits("window"))], [[marked], []])
+            self.assertEqual(drawn({}), [])                                             # a view that tells no wait
+            exits[:] = ["timeout"]
+            self.assertEqual([drawn(waits()), drawn(waits()), drawn(waits())], [[plain], [plain], []])
+            # A window that shows a conversation sent to the background keeps that one's title, whichever of them waits.
+            self.assertEqual(drawn(waits(), "behind"), ["[ab] claude about behind"])
+            self.assertEqual(drawn(waits("behind"), "behind"), ["[ab] claude WAIT about behind"])
+            self.assertEqual(drawn(waits(), "behind"), ["[ab] claude about behind"])
+
+
 if __name__ == "__main__":
     unittest.main()
