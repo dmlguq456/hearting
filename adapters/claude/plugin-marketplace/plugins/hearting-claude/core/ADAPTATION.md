@@ -520,9 +520,12 @@ application.
 - A supervision notice closed as resolved (`supervision-resolved`) may still wait
   in that queue. Whoever closes it removes, once and best-effort, only the item
   the queue accepted for that record, and only while its text is still the text
-  that was sent; the thread's queue is listed to see it. A consumed, edited,
-  unidentified, or undeletable item stays, the closure stands, and nothing
-  retries. Gate and ordinary notices and completions are not touched by this.
+  that was sent; the thread's queue is listed, no further than the page that
+  holds the item, to see it. A consumed, edited, unidentified, or undeletable
+  item stays, the closure stands, and nothing retries. The queue has no
+  conditional delete, so an edit saved between that read and the delete is lost
+  with the item. Gate and ordinary notices and completions are not touched by
+  this.
 - An interrupted parent is restarted with `thread/queue/start` only for one
   unambiguous pending Hearting item. Human-only queues are untouched. A refusal
   remains pending and visible for recovery; the sidecar never calls

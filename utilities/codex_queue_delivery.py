@@ -434,7 +434,9 @@ def _rpc_timeout(timeout: float, deadline: float | None) -> float:
 
 def list_queue(path: Path, thread_id: str, *, timeout: float = 5.0,
                session: DeliverySession | None = None,
-               deadline: float | None = None) -> list[dict[str, Any]]:
+               deadline: float | None = None,
+               stop_at: str | None = None) -> list[dict[str, Any]]:
+    """The thread's waiting items; with ``stop_at``, no page is read after the one that holds that item."""
     if not thread_id:
         raise QueueDeliveryError("queue-thread-id-missing")
     cursor = None
@@ -451,7 +453,7 @@ def list_queue(path: Path, thread_id: str, *, timeout: float = 5.0,
             raise QueueDeliveryError("queue-list-response-invalid")
         values.extend(item for item in page if isinstance(item, dict))
         cursor = response.get("nextCursor")
-        if not cursor:
+        if not cursor or stop_at and any(item.get("id") == stop_at for item in values):
             return values
     raise QueueDeliveryError("queue-list-page-limit-exceeded")
 
@@ -657,7 +659,8 @@ def retire_resolved_notice(root: Path, storage_key: str, delivery_id: str, *, pa
 
     Only the one item the queue accepted for this record goes, and only while its text is still the
     text that was sent. Anything else -- read already, edited, unnamed, an RPC that fails -- stays as
-    it is. One try, no retry.
+    it is. One try, no retry. The queue deletes by item ID alone, so an edit saved between the read
+    and the delete goes with the item.
     """
     import dispatch_pending_delivery as pending
 
@@ -678,9 +681,9 @@ def retire_resolved_notice(root: Path, storage_key: str, delivery_id: str, *, pa
             path = resolve_queue_socket()
         end = time.monotonic() + 1.5
         with DeliverySession(path, timeout=1.0, deadline=end) as session:
-            # The queue has no single-item read: this one thread's queue is listed to see that item.
-            items = [item for item in list_queue(path, thread_id, timeout=1.0, session=session, deadline=end)
-                     if item.get("id") == item_id]
+            # The queue has no single-item read: this one thread's queue is listed until that item shows.
+            items = [item for item in list_queue(path, thread_id, timeout=1.0, session=session, deadline=end,
+                                                 stop_at=item_id) if item.get("id") == item_id]
             if len(items) != 1 or items[0].get("clientUserMessageId") != delivery_id:
                 return False
             content = items[0].get("input")

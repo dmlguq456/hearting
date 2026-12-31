@@ -4365,9 +4365,10 @@ class NoticeWatcherIdentityTest(unittest.TestCase):
                 def rpc(_path, method, params, **_kwargs):
                     self.assertEqual(params["threadId"], target)
                     if method == "thread/queue/list":
-                        if state == "unreadable-queue" and closed:
+                        if closed and (state == "unreadable-queue" or params.get("cursor")):
                             raise codex_queue_delivery.QueueDeliveryError("queue-endpoint-unavailable")
-                        return {"data": list(queue)}
+                        # Once closing, a further page exists: nothing is read past the notice's own.
+                        return {"data": list(queue), "nextCursor": "further" if closed else None}
                     if method == "thread/queue/add":
                         item = {"id": "item-notice", "clientUserMessageId": params["clientUserMessageId"],
                                 "input": params["input"]}

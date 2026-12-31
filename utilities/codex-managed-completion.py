@@ -592,7 +592,8 @@ class NoticeWatcher:
                             self.root, storage_key, claimed["delivery_id"],
                             source="codex-native-queue-notice-accepted",
                             event_id=(codex_queue_delivery.queued_text_evidence(target, item_id, body)
-                                      if item_id else claimed["delivery_id"]),
+                                      if item_id and receipt.get("kind") == "supervision"
+                                      else str(item_id or claimed["delivery_id"])),
                             expected_identity=original_identity)
                     except (pending_delivery.PendingDeliveryError, OSError):
                         pass  # Timing is evidence, never delivery or execution authority.
