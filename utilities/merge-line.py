@@ -53,7 +53,7 @@ _TRANSIENT_GITHUB_FAILURE = re.compile(
     r"|tls handshake"
     r"|dial tcp|no such host|temporary failure in name resolution|server misbehaving"
     r"|network is unreachable|no route to host"
-    r"|broken pipe|unexpected eof"
+    r"|broken pipe|unexpected eof|unexpected end of json input"
     r"|rate limit|abuse detection|please wait a few minutes"
     r"|(?:http|status(?: code)?)[^\d]{0,15}(?:408|425|429|5\d\d)\b"
     r"|\b(?:408|425|429|5\d\d)\s+(?:Request Timeout|Too Many Requests|"
