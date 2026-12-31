@@ -92,6 +92,14 @@ class EventReducerTest(unittest.TestCase):
         self.assertFalse(self.state.complete)
         self.assertEqual(self.state.terminal, {})
 
+    def test_a_moved_pane_asks_for_a_new_snapshot(self):
+        # The pane has another number now; the old row must not stand for it.
+        self.assertTrue(self.state.apply_event("named", {
+            "event": "pane_moved", "data": {"type": "pane_moved", "previous_pane_id": "w1:p9",
+                                            "pane": {"pane_id": "w2:p1"}}}))
+        self.assertFalse(self.state.complete)
+        self.assertEqual(self.state.panes, {})
+
     def test_reconnect_invalidates_census_and_cross_endpoint_events(self):
         self.state.reconnect()
         self.assertFalse(self.state.confirms_absence("w1:p9"))
@@ -122,7 +130,7 @@ class EventReducerTest(unittest.TestCase):
 
 _PROTOCOL22_GLOBAL_PANE_SUBSCRIPTIONS = {
     "pane.created", "pane.updated", "pane.closed", "pane.exited",
-    "pane.agent_detected",
+    "pane.agent_detected", "pane.moved",
 }
 
 

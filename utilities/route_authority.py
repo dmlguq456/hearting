@@ -3381,9 +3381,13 @@ def declared_subsession(args) -> bool:
     return True
 
 
-def new_owner_request(previous_row, *, jobs=None, task=None):
-    """A changed sealed assignment after a settled attempt, without rewriting it."""
-    if (jobs is None or not isinstance(task, str) or not task.strip()
+def new_owner_request(previous_row, *, jobs=None, task=None, after_result=False):
+    """A changed sealed assignment after a settled attempt, without rewriting it.
+
+    With `after_result`, the same words (or none) after the worker's own FAIL or BLOCKED are one too.
+    """
+    judged = after_result and bool(readable_result(previous_row))
+    if (jobs is None or not judged and (not isinstance(task, str) or not task.strip())
             or previous_row.get("_status") not in {"done", "closed"}
             or committed_outcome(previous_row["_status"], previous_row) not in {"failed", "succeeded"}):
         return False
@@ -3394,7 +3398,7 @@ def new_owner_request(previous_row, *, jobs=None, task=None):
     try:
         previous = launch_input(jobs, previous_row["attempt_id"], previous_row)["task"]
         return (isinstance(previous, str) and bool(previous.strip())
-                and " ".join(previous.split()) != " ".join(task.split())
+                and (judged or " ".join(previous.split()) != " ".join(task.split()))
                 and not terminal_conflict_pending(previous_row)
                 and attempt_process_quiescence(
                     previous_row, terminal_receipt=True).state == "quiescent")

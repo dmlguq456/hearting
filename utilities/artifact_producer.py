@@ -1346,6 +1346,10 @@ def _begin_cycle_record_once(
         and (not parent_cycle_id or route.get("route_plan")) and not workflow_group_id
         and not (route.get("capability") == "autopilot-refine" and route.get("entry_scope_contract_version"))
         and node_id is None and not (owner_attempt_id or os.environ.get("AGENT_DISPATCH_ATTEMPT_ID")))
+    # A requested result gets its own cycle; a route an earlier release already journals keeps its journal.
+    import artifact_journal
+    own_cycle = journal_requested and route.get("delivers") == "deliverable" and not artifact_journal.target(root, route["route_id"])
+    journal_requested = journal_requested and not own_cycle
     node = _route_node(route, node_id)
     if route_is_closed(root, route):
         raise ProducerError("route-already-closed", route["route_id"])
@@ -1367,7 +1371,14 @@ def _begin_cycle_record_once(
         # :547 -- activate() acquires the same lock and would self-deadlock.
         open_empty_root(root, alloc, now=now)
     elif klass["state"] == "inactive-with-legacy":
-        if not journal_requested:
+        if own_cycle:  # open it as delegated work does (D-73); a root that may not open keeps its journal
+            try:
+                _open_root_with_records(root, route["route_id"], legacy_fallback_state(root, now=now, classification=klass), alloc, now)
+            except ProducerError as exc:
+                if exc.code != "cutover-inactive":
+                    raise
+                journal_requested, own_cycle = True, False
+        if not journal_requested and not own_cycle:
             fallback = legacy_fallback_state(root, now=now, classification=klass)
             if _fallback_blocks(fallback):
                 raise ProducerError("cutover-inactive-fallback-denied",

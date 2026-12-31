@@ -1390,6 +1390,21 @@ class WorkStartTest(unittest.TestCase):
         self.assertNotIn("temporary", line)
         self.assertNotEqual(result.get("required_action"), "resume-later")
 
+    def test_non_git_advice_tracks_the_repository_refusal(self):
+        import dispatch_contract_base as contract
+        with mock.patch.object(contract, "SOURCE_MUTATING_ROUTE", "would edit the checkout"), \
+                mock.patch.object(contract, "diagnose_repository_start", return_value={"state": "non-git"}), \
+                mock.patch.object(contract, "_route_module") as routes:
+            routes.return_value.verify_route.return_value = {"source_commit": "unversioned"}
+            routes.return_value._isolates_worktree.return_value = True
+            with self.assertRaises(contract.DispatchContractError) as caught:
+                contract.launch_repository_identity(self.tmp.name, self.path)
+            error = caught.exception
+            self.assertEqual(error.detail, contract.SOURCE_MUTATING_ROUTE)
+            result = self._refused(f"reason={error.reason}", f"detail={error.detail}")
+        self.assertEqual(result["required_action"], "inspect-preparation")
+        self.assertIn("--shape direct", result["next_step"])
+
     def test_owner_launch_refusal_carries_the_launcher_detail_and_hint(self):
         result = self._refused("reason=opencode-model-unavailable",
                                "detail=provider=opencode-go reason=credential-expired", exit_code=64)

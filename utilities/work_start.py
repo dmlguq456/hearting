@@ -3205,8 +3205,9 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
                     "next_step": "The owner did not start: the artifact admission lock stayed busy. Nothing ran; "
                         "run resume_command again later (after about a minute) and it starts the owner again."}
         receipt_text = launch.get("receipt") or ""
+        from dispatch_contract_base import SOURCE_MUTATING_ROUTE
         if ("reason=non-git-route-invalid" in receipt_text
-                and "detail=source-mutating route" in receipt_text):
+                and f"detail={SOURCE_MUTATING_ROUTE}" in receipt_text):
             return {**result, "state": "needs-attention", "reason": "owner-launch-not-admitted",
                     "required_action": "inspect-preparation", "launch_reason": launch_reason,
                     "next_step": (f"git 저장소 아님: {route.get('cwd', '')}: source-mutating worker route; "

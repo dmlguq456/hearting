@@ -40,6 +40,8 @@ _PANE_SUBSCRIPTIONS = (
     {"type": "pane.created"}, {"type": "pane.updated"},
     {"type": "pane.closed"}, {"type": "pane.exited"},
     {"type": "pane.agent_detected"},
+    # A move gives the pane another number and no other pane event.
+    {"type": "pane.moved"},
 )
 
 
@@ -223,7 +225,7 @@ class ObservationSnapshot:
                 return False
         elif event not in {
                 "pane_closed", "pane.closed", "pane_exited", "pane.exited",
-                "pane_agent_detected", "pane.agent_detected"}:
+                "pane_agent_detected", "pane.agent_detected", "pane_moved", "pane.moved"}:
             self.reconnect()
             return False
         self.reconnect()

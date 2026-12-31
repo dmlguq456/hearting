@@ -467,7 +467,8 @@ def _receipts(path) -> list[dict]:
 
 def _full(text: str) -> str:
     """The whole report when the sealed answer was cut (the runtime's notice names the report)."""
-    cut = re.search(r"read the rest in (\S+/report\.md)\]", text)
+    from unit_ephemeral import READ_REST
+    cut = re.search(re.escape(READ_REST) + r"([^\n]+/report\.md)\]$", text)
     if cut:
         try:
             return Path(cut.group(1)).read_text(encoding="utf-8")

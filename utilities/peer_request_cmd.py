@@ -831,7 +831,7 @@ def _route_lines(route, mine):
     lines += ["[의도] " + intent["intent"][:160]] if intent.get("intent") else []
     lines += ['사용자 원문: "%s"' % intent["original"][:160]] if intent.get("original") else []
     path = terminal_slot(Path(doc["artifact_root"]), route, meta["attempt_id"]) / work_intent.SUMMARY_NAME
-    artifact = next((item.split(":", 1)[1].strip() for item in text.splitlines() if item.startswith(("산출물:", "Artifact:"))), "-")
+    artifact = work_intent.summary_artifact(text)[1] or "-"
     return lines + ["마지막 완료 요약: %s · 산출물: %s" % (path, artifact) if text else "마지막 완료 요약: 없음"]
 
 

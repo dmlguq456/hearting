@@ -79,6 +79,37 @@ class WrappedTidyTest(unittest.TestCase):
         self.assertEqual(self.current(self.host['pid']), '')
         self.assertEqual(self.current(2147483000), '')
 
+    def test_a_moved_window_is_proved_at_the_pane_that_holds_it_now(self):
+        # HERDR_PANE_ID keeps the number the window started with; Herdr answers for
+        # that number with the pane it names now.
+        first = 'private:p0'
+        elsewhere = {'foreground_process_group_id': 1, 'foreground_processes': []}
+
+        def info(pane, *, moved=False, **kwargs):
+            if pane == self.pane or pane == first and moved:
+                return self.info
+            return None if pane == first else {**elsewhere, 'pane_id': pane}
+
+        def bindings(hint=None):
+            found = po.codex_tui_process_bindings(self.sid, pane_hint=hint,
+                executable='/fixture/herdr', pids=[self.native['pid']])
+            return [row['pane'] for row in found]
+
+        with mock.patch('fleet.collectors.procscan.read_environ', return_value={
+                'HERDR_PANE_ID': first, 'HERDR_SOCKET_PATH': self.socket}), \
+             mock.patch.object(po, '_pane_process_info', side_effect=info):
+            self.assertEqual(self.current(), self.sid)
+            for hint in (None, first, self.pane):
+                with self.subTest(hint=hint):
+                    self.assertEqual(bindings(hint), [self.pane])
+            # Another window's pane is never answered with this TUI, and the old number
+            # is not an address any more.
+            self.assertEqual(bindings('private:p9'), [])
+            self.assertEqual(po.current_codex_thread(first, executable='/fixture/herdr',
+                                                     socket_path=self.socket), '')
+            self.assertEqual(po.verified_pane(first, 'codex', self.sid,
+                executable='/fixture/herdr', socket_path=self.socket), '')
+
     def test_native_current_root_unknown_multiple_or_other_sid_withholds_physical_authority(self):
         self.assertEqual(self.loader(), self.pane)
         self.assertTrue(self.roots.call_args_list)

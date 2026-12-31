@@ -765,7 +765,9 @@ not a cycle. The same common reader (`utilities/artifact_journal.py`) supplies
 entry identity, immutable revision, anchor, status, coverage and result/record
 links to the read entrance, Fleet and session-tidy. Routes and versioned finish
 intents remain in `.runtime/`; journal receipts contain no fictitious cycle,
-producer or manifest. Existing cycle receipts remain readable. An old cycle
+producer or manifest. A direct route that delivers a requested result
+(`delivers: deliverable`) opens a cycle instead (CONVENTIONS “Small-work daily
+journal”). Existing cycle receipts remain readable. An old cycle
 consolidated by the explicit journal tool resolves through its verified backup;
 its IDs and receipt/manifest bytes remain unchanged.
 
@@ -781,6 +783,7 @@ route/attempt identities stay exact, including across retries and compatible
 D-120 continuations. Existing admitted manifests remain readable after parent
 input changes or a request rename. Unverified legacy/manual associations keep
 ordinary independent storage and their reason, without another execution gate.
-Small planned direct work uses a journal entry linked to the request and predecessor;
+Small planned direct work uses a journal entry linked to the request and predecessor,
+unless it delivers a requested result and so takes a logical cycle here;
 the existing spec transaction can promote material authoring to a logical
 cycle. Existing separate folders stay in place.

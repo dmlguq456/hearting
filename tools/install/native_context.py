@@ -20,6 +20,7 @@ class NativeContextError(ValueError):
     pass
 
 
+CONTEXT_PREFIX = "context window:"
 _CONTEXT_KEY = "model_context_window"
 _ROOT_KEY = re.compile(r"""[ \t]*(?:model_context_window|"model_context_window"|'model_context_window')[ \t]*=[ \t]*""")
 _INTEGER = re.compile(r"[+-]?(?:0x[0-9A-Fa-f_]+|0o[0-7_]+|0b[01_]+|[0-9_]+)")
@@ -282,7 +283,7 @@ def project_context_window(adapter: str, *, runtime, source_root, previous=None,
         return {"kind": "context-window-projected", "runtime": adapter,
                 "path": None, "previous": None, "desired": desired,
                 "changed": False, "source": receipt.source,
-                "report_lines": [f"context window: OpenCode reads {desired} at runtime startup"]}
+                "report_lines": [f"{CONTEXT_PREFIX} OpenCode reads {desired} at runtime startup"]}
     if adapter == "claude":
         if claude_merge is None:
             raise NativeContextError("Claude context projection requires the existing settings merger")
@@ -353,7 +354,7 @@ def project_context_window(adapter: str, *, runtime, source_root, previous=None,
                        owner="native-context:codex-root-window",
                        already_locked=native_locked)
     lines = [] if old == desired and not changed else [
-        f"context window: codex {old or 'unset'} -> {desired} tokens", f"config: {path}"]
+        f"{CONTEXT_PREFIX} codex {old or 'unset'} -> {desired} tokens", f"config: {path}"]
     # A profile-level override wins at runtime; expose it without changing it.
     parsed = tomllib.loads(candidate.decode("utf-8"))
     profile = parsed.get("profile")

@@ -756,7 +756,7 @@ reuses one `v{N}` directory for every changed file in the same artifact.
 
 #### §5.4.1. Research
 
-The standalone default `$AGENT_ARTIFACT_OUTPUT_DIR/research/<topic>/` contains T1 `pipeline_summary.md`, `pipeline_state.yaml`, `00_briefing.md`, and numerically ordered report chapters; T2 `analysis_summary.md`, `cards/`, `code_resources/`, and `figures/`; and T3 search results, batches, access classification, chaining, code search, prefetch, reviews, and versions under `_internal/`. A routed invocation follows its node's declared outputs.
+The standalone default `$AGENT_ARTIFACT_OUTPUT_DIR/research/<topic>/` contains T1 `pipeline_summary.md`, `pipeline_state.yaml`, `00_briefing.md`, and numerically ordered report chapters; T2 `analysis_summary.md`, `cards/`, `code_resources/`, and `figures/`; and T3 search results, batches, access classification, chaining, code search, prefetch, reviews, and versions under `_internal/`. A routed invocation follows its node's declared outputs. A `direct` route has this output directory only when it delivers a requested result (`delivers: deliverable`), and its start prints it; other direct research records in the daily journal and opens no cycle.
 
 The report is the deliverable when research was the request; the route's optional
 `delivers` (`deliverable` or `reference`) states the purpose first: compose
@@ -1065,7 +1065,12 @@ Lab full-run entry requires a current hash-bound smoke attestation. Reports with
 ### Small-work daily journal
 
 A new direct inline route and automatic turn records use the campaign's
-`journals/YYYY-MM-DD.md`, without a cycle or a finish-evidence directory.
+`journals/YYYY-MM-DD.md`, without a cycle or a finish-evidence directory. The
+exception is a direct route that delivers a requested result (`delivers:
+deliverable`): it opens its own cycle, writes the report under that cycle's
+`artifacts/`, and `finish` seals the cycle without a journal entry. A root not
+yet opened is opened as delegated work opens it; a root that may not open keeps
+the journal, and so does a route already journaling.
 Existing cycle bindings retain their v1 lifecycle. Planned work, shared-spec
 transactions, parent-cycle/workflow-group handoffs, scoped refine previews and dispatched work retain cycles. Journals can coexist with legacy payloads without activating or migrating their cycle cutover. A journal entry is an artifact
 with opaque artifact/revision IDs; its immutable revision digest, rather than

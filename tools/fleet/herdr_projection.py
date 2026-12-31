@@ -683,8 +683,10 @@ def _await_reopened(session_id: str) -> None:
             from fleet.collectors import procscan
             from fleet.process_identity import native_resume_wire_argv
             pane, socket_path = endpoint
+            # A moved window's environment still names its first pane; one seat needs no match.
             argv = next((procscan._read_argv(pid) for pid in only["pids"]
-                         if procscan.read_environ(pid).get("HERDR_PANE_ID") == pane), None)
+                         if len(only["pids"]) == 1
+                         or procscan.read_environ(pid).get("HERDR_PANE_ID") == pane), None)
             with _herdr_endpoint(socket_path):
                 _report("codex", session_id, pane, True, reopened=True, display_relations=True,
                         resume_argv=native_resume_wire_argv(argv, "codex", session_id),
