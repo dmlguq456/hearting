@@ -967,6 +967,39 @@ class OneSidedCachedReceiptPathTest(unittest.TestCase):
                 self.assertEqual(delivered_child["required_action"], "advance-completed")
                 self.assertEqual(delivered_child["harness"], "codex")
 
+                # A hook of the running turn shows it first: the waiting copy goes with that receipt, although the
+                # writer's record says less than this message. One a person wrote into stays.
+                import dispatch_session_sweep as sweep
+                queue, sent = module.codex_queue_delivery, send.call_args.kwargs
+                said = sent["message"].split("\n", 2)
+                edited = [sent["message"] + "\nand do Y instead"] + [
+                    "\n".join((said[0], json.dumps({**delivered, **words}, sort_keys=True, separators=(",", ":")), said[2]))
+                    for words in ({"note": "do Y instead"}, {"state": "do Y instead"},
+                                  {"children": [{**delivered_child, "reason": "do Y instead"}]},
+                                  {"children": [{**delivered_child, "note": "do Y instead"}]},
+                                  {"delivery_timing": {**delivered["delivery_timing"], "same_thread_resume_ns": "do Y instead"}})]
+                for text in edited:
+                    self.assertFalse(queue.wholly_ours(
+                        base, session_id, sent["client_message_id"], [{"type": "text", "text": text}]), text)
+                queued = [{"id": "item-copy", "clientUserMessageId": sent["client_message_id"],
+                           "input": [{"type": "text", "text": sent["message"]}]}]
+
+                def queue_rpc(_path, method, _params, **_kwargs):
+                    if method == "thread/queue/delete":
+                        queued.clear()
+                        return {"deleted": True}
+                    return {"data": list(queued)}
+                late = time.time_ns() + 3600 * 1_000_000_000        # the courier's own backoff is over
+                with mock.patch.object(module.pending_delivery.time, "time_ns", return_value=late):
+                    shown = module.pending_delivery.claim(base, session_id, record_path.stem, claim_owner="hook",
+                                                          lease_seconds=30, require_generation_proof=False, jobs=jobs)
+                with mock.patch("codex_queue_dispatch.resolve_queue_socket", return_value=args.queue_socket), \
+                     mock.patch.object(queue, "_rpc", side_effect=queue_rpc):
+                    self.assertEqual(sweep.ack_delivered(base, session_id, [shown],
+                                                         acked_by="codex-native-prompt:" + session_id), 1)
+                self.assertEqual(json.loads(record_path.read_text(encoding="utf-8"))["state"], "acked")
+                self.assertEqual(queued, [])
+
 
 class NormalizeReceiptStageAdvanceNegotiationTest(unittest.TestCase):
     """SD-110 A-18: an un-negotiated (default) call to `normalize_receipt`

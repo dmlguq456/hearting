@@ -87,15 +87,13 @@ class Base(unittest.TestCase):
                 "비용: 걸린 시간 3m 5s · 12k\n산출물: 없음\n", encoding="utf-8")
         return attempt, route
 
-    def completion(self, number=1, *, failed=False, carrier="codex-native-queue", per_child=False, **options):
+    def completion(self, number=1, *, failed=False, carrier="codex-native-queue", **options):
         attempt, route = self.work(number, summary=not failed, carrier=carrier, **options)
         child = {"attempt_id": attempt, "status": "done", "readiness": "ready", "reason": "completed", "harness": "codex",
                  "required_action": "inspect-done-failure" if failed else "advance-completed",
                  "delivery_classification": "attention" if failed else "success"}
         receipt = {"schema_version": 2, "state": "ready", "children": [child], "job_registry": str(self.jobs),
                    "delivery_classification": child["delivery_classification"], "parent_attempt_id": "-"}
-        if per_child:       # as the close of one attempt stores it: it knows no registry and no parent
-            receipt.update(state="delivered", job_registry="", parent_attempt_id="")
         return pending.create(
             self.root, recipient_kind=carrier, recipient_key=SID, delivery_id=f"delivery-{number:032x}",
             session_generation="", session_generation_supported="0", attempt_ids=[attempt], parent_attempt_id="-",
@@ -317,23 +315,6 @@ class SentTextsAreKnown(Base):
                 for first_line in (True, False):
                     yield lang, first_line, False, self.single(record, first_line=first_line)
                     yield lang, first_line, True, queue.native_batch_unit_body(self.root, SID, [record], first_line=first_line)
-
-    def test_a_couriers_own_receipt_is_known_without_that_courier(self):
-        # The hook that showed the completion in the turn takes the waiting copy out; it never saw what the courier read.
-        record = self.completion(per_child=True)
-        seen = {**record["receipt"], "state": "ready", "job_registry": str(self.jobs),
-                "parent_attempt_id": "parent-session-" + pending.recipient_digest(SID),
-                "delivery_timing": join.delivery_timing_fields(join_completed_ns=20, last_child_terminal_ns=10)}
-        client = queue.native_client_message_id(SID, [record["delivery_id"]])
-
-        def ours(receipt):
-            text = queue.native_completion_body(SID, [record], receipt, join.completion_followup_text(
-                receipt, jobs=str(self.jobs)), root=self.root)
-            return queue.wholly_ours(self.root, SID, client, [{"type": "text", "text": text}])
-        self.assertTrue(ours(seen))
-        for changed in ({**seen, "note": "do Y instead"}, {**seen, "state": "do Y instead"},
-                        {**seen, "delivery_timing": {**seen["delivery_timing"], "same_thread_resume_ns": "do Y instead"}}):
-            self.assertFalse(ours(changed), changed)
 
     def test_a_waiting_queue_item_is_ours_only_to_the_letter(self):
         for record in (self.completion(1), self.completion(2, failed=True, note="dead-worker-fail", failure_class="fail")):
