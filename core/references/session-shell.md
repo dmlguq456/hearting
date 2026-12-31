@@ -1407,9 +1407,11 @@ anything on a question since the popup opened never sends. The first one only st
 what the next would send (what was picked or written before, else the recommended choice,
 else the first) under the words `Enter once more: send`, and the next one sends it; an
 Enter held down counts once. A number, an arrow, a click or a character is the person's
-own, and Enter then sends at once. The arrows start from the recommended choice. Leaving
-the question (Tab, closing the popup, another question in its place) lets go of a choice
-only Enter picked. The answer's record (`completion.via`) keeps the window, how the popup
+own, and Enter then sends at once. The arrows start from the recommended choice. A choice
+only Enter picked is let go by whatever the person does next (what they write goes alone;
+its own number makes it theirs), by Backspace, and by leaving the question (Tab, closing
+the popup, another question in its place). Where several may be chosen, one left off never
+goes with what was written. The answer's record (`completion.via`) keeps the window, how the popup
 came up, whether the person picked the answer and how long it stood open, never a key.
 A question a session registers with `questions ask` takes words beside its choices (11-22: its answer row stands, and what is sent is `[choice value, text]` or the text alone, the forms that already existed; a native form keeps its own `is_other`, an approval and `--choice N` are unchanged). A free-text question's always-visible `› ` row takes
 printable input immediately, including `r/w/f/p/t`; numbers select until writing

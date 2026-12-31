@@ -124,14 +124,15 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     return Number.isInteger(recommended)&&recommended>=0&&recommended<count?recommended:0;
   }
   const fresh=row=>!Number.isInteger(state(row.item).cursor[row.question.id])&&cursorOf(row)<0;
-  // The person chose or wrote on this question themselves.
-  function engage(row){own.add(seatOf(row));delete state(row.item).default[row.question.id];if(again?.seat===seatOf(row))again=null;}
-  // A choice only a first Enter picked is let go when that question is left before the second.
-  function takeBack(){
-    if(!again)return;
-    const {row,picked}=again,local=state(row.item),id=row.question.id;again=null;
-    if(picked){delete local.cursor[id];delete local.default[id];local.answers[id]=[];}
+  // A choice only Enter picked (`default`) is not the person's: nothing they do themselves goes with it.
+  function letGo(row){
+    const local=state(row.item),id=row.question.id;
+    if(local.default[id]){delete local.cursor[id];delete local.default[id];local.answers[id]=[];}
   }
+  // The person chooses or writes on this question themselves.
+  function engage(row){letGo(row);own.add(seatOf(row));if(again?.seat===seatOf(row))again=null;}
+  // The first Enter's choice is let go when its question is left before the second.
+  function takeBack(){if(again){const {row,picked}=again;again=null;if(picked)letGo(row);}}
   // Whether this Enter only stands on what the next one sends.
   function asksAgain(row){
     const here=seatOf(row),local=state(row.item),id=row.question.id,now=Date.now();
@@ -140,9 +141,9 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
       if(now-again.at<heldEnter){again.at=now;return true;}
       again=null;own.add(here);return false;
     }
-    const at=offered(row),picked=fresh(row)&&!(local.drafts[id]||'').trim()&&at>=0;
+    const at=cursorOf(row)>=0?cursorOf(row):offered(row),picked=!formValues(row)[id]&&at>=0;
     if(picked){local.cursor[id]=at;local.answers[id]=[value(choices(row)[at])];local.default[id]=true;local.typing[id]=false;}
-    else if(!formValues(row)[id])return false;
+    else if(!formValues(row)[id])return false;                       // a decision has no choice to stand on
     again={seat:here,row,picked,at:now};local.notice='';follow=true;return true;
   }
   // ↑↓ choose only while this question takes a choice; otherwise they scroll as before.
@@ -391,7 +392,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
       const editing=active(row)&&writable(row);
       // What an Enter does here now, where the key row says it sends.
       const sends=text('send','Enter send'),enters=!active(row)||own.has(seatOf(row))||again?.seat===seatOf(row)?sends
-        :formValues(row)[id]?text('enter_twice','Enter twice: send'):!fresh(row)||offered(row)<0?sends
+        :formValues(row)[id]||cursorOf(row)>=0?text('enter_twice','Enter twice: send'):offered(row)<0?sends
         :row.question.recommended===undefined||row.question.recommended===null?text('enter_first','Enter pick the first'):text('enter_pick','Enter pick the recommended');
       const navigate=text(editing?'navigate_write':'navigate','Tab next · Esc/Ctrl+] back');
       const close=String(navigate).split(' · ').at(-1);
@@ -681,10 +682,10 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
       if(at>0&&chars[at-1]==='\\'){engage(row);chars[at-1]='\n';local.drafts[id]=chars.join('');local.caret[id]=at;return;}
     }
     if(asksAgain(row)){changed();return;}
-    // 12-11: several may be chosen: Enter sends those turned on; with none on, the cursor's one as below, sent only
-    // (a refused answer leaves what is on as it was; with no choice marked nothing is sent, as below).
+    // 12-11: several may be chosen: Enter sends those turned on; with none on and nothing written, the cursor's one as
+    // below, sent only (a refused answer leaves what is on as it was; with no choice marked nothing is sent, as below).
     if(active(row)&&several(row)){
-      const instead=!(local.answers[id]||[]).length&&cursorOf(row)>=0?{[id]:value(choices(row)[cursorOf(row)])}:{};
+      const instead=!formValues(row)[id]&&cursorOf(row)>=0?{[id]:value(choices(row)[cursorOf(row)])}:{};
       local.notice='';
       if(!complete(row,formValues(row,instead))&&(row.item.questions||[]).length>1){move(1);return;}
       submit(instead);return;
@@ -738,6 +739,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     if(c==='\x17'||c==='\x15'||c==='\x0b'){if(placing(row)){if(c==='\x17')cutWord(row,-1);else cutLine(row,c==='\x15'?-1:1);}return;}
     if(c==='\x7f'||c==='\b'){
       const chars=[...(local.drafts[id]||'')],at=caretAt(local,id),from=before(chars,at);
+      if(!at){takeBack();return;}                                   // nothing to delete: the first Enter's choice goes
       engage(row);chars.splice(from,at-from);local.drafts[id]=chars.join('');local.caret[id]=from;return;
     }
     if(local.typing[id]){if(c>=' ')append(row,c);return;}

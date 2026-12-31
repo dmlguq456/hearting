@@ -243,6 +243,82 @@ class NothingChosenYetTest(WindowCase):
         window.send("\r")
         self.assertEqual([(one["answers"]["q"], one["via"]["picked"]) for one in window.answers()[count:]],
                          [([CHOICES[1]], True)])
+        # Words after it go alone, and the choice it stood on is no longer marked while they are written.
+        count = window.ask()
+        window.press("장면 질문")
+        opened()
+        first_enter()
+        window.send("기다려")
+        window.until(lambda rows: any("› 기다려" in line for line in rows), "the words written")
+        self.assertNotIn("▶", row(CHOICES[0]))
+        window.send("\r")
+        self.assertEqual([(one["answers"]["q"], one["via"]["picked"]) for one in window.answers()[count:]],
+                         [(["기다려"], True)])
+
+
+class OnlyWhatThePersonGaveTest(unittest.TestCase):
+    """Review of #3319: the choice a first Enter stands on is not the person's. What they do next never sends it along,
+    and choosing it themselves then counts as choosing it. The popup's own code, one read per key."""
+    A, B, C = CHOICES
+    WROTE = "기다려"
+    CLOSED = ["\x1d", "open"]
+    PASTE = "\x1b[200~" + WROTE + "\r\x1b[201~"
+    ONE, SEVERAL = {}, {"multi": True}
+
+    CODE = """
+    const create=require(process.argv[1]),runs=JSON.parse(process.argv[2]);
+    console.log(JSON.stringify(runs.map(([question,keys])=>{
+      const sent=[],popup=create({changed(){},action(){},heldEnter:-1,answer:async x=>(sent.push([x.answers.q,x.via.picked]),{state:'submitted'})});
+      popup.update([{id:'sample',revision:'a',answerable:true,questions:[{id:'q',question:'시작할까요?',free_text:true,recommended:0,...question}]}],'',{});
+      popup.enter('','key');
+      for(const key of keys){const [name,at]=key.split(' ');
+        if(name==='open')popup.enter('','key');else if(name==='click')popup.choose(Number(at));
+        else if(name==='write')popup.write();else if(name==='wheel')popup.wheel(1);else popup.input(Buffer.from(key));}
+      return sent;})));
+    """
+
+    def check(self, rows):
+        """Each row: the question, the keys, and what was sent with whether the person picked it (None: nothing)."""
+        runs = [[dict(question, choices=CHOICES), keys] for question, keys, _want in rows]
+        out = subprocess.run(["node", "-e", self.CODE, str(SHELL / "block-input.cjs"), json.dumps(runs)],
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        for (question, keys, want), sent in zip(rows, json.loads(out.stdout), strict=True):
+            with self.subTest(question=question, keys=keys):
+                self.assertEqual(sent, [] if want is None else [list(want)])
+
+    def test_the_three_the_review_found(self):
+        self.check([(self.ONE, ["\r", self.WROTE, "\r"], ([self.WROTE], True)),
+                    (self.ONE, ["\r", "1", "\r"], ([self.A], True)),
+                    (self.SEVERAL, ["\x1b[B", *self.CLOSED, "\r"], None)])
+
+    def test_every_key_that_can_follow_the_first_enter(self):
+        A, B, C, wrote, up, down = self.A, self.B, self.C, self.WROTE, "\x1b[A", "\x1b[B"
+        both = [([], ([A], False)), (["1"], ([A], True)), (["1", "1"], None), (["2"], ([B], True)),
+                ([down], ([B], True)), ([up], ([A], True)), ([wrote], ([wrote], True)),
+                ([self.PASTE], ([wrote + "\n"], True)), (["\x1b\r"], None), (["\x7f"], None),
+                (["\t"], None), (["\t", "\x1b[Z"], None), (self.CLOSED, None),
+                (["click 0"], ([A], True)), (["click 1"], ([B], True)), (["write"], None),
+                (["write", wrote], ([wrote], True)), (["wheel"], ([A], False)), (["\x1b[6~"], ([A], False)),
+                (["\x1b[C"], ([A], False))]
+        # Space turns the cursor's one on where several may be chosen; elsewhere it starts a (blank) note.
+        for question, more in ((self.ONE, [([" "], None)]), (self.SEVERAL, [([" "], ([A], True))])):
+            self.check([(question, ["\r", *keys, "\r"], want) for keys, want in both + more])
+            # The recommended one last: the next ↓ is onto the answer row.
+            last = dict(question, recommended=2)
+            self.check([(last, ["\r", down, "\r"], None), (last, ["\r", down, wrote, "\r"], ([wrote], True)),
+                        (last, ["\r", wrote, "\r"], ([wrote], True)), (last, ["\r", "3", "\r"], ([C], True))])
+
+    def test_opened_again_a_place_or_an_answer_left_there_waits_for_the_second_enter(self):
+        down, wrote = "\x1b[B", self.WROTE
+        self.check([(self.SEVERAL, [down, *self.CLOSED, "\r", "\r"], ([self.B], False)),
+                    (self.SEVERAL, [down, *self.CLOSED, "\r", wrote, "\r"], ([wrote], True)),
+                    (self.ONE, ["2", *self.CLOSED, "\r"], None), (self.ONE, ["2", *self.CLOSED, "\r", "\r"], ([self.B], True)),
+                    (self.ONE, [wrote, *self.CLOSED, "\r"], None), (self.ONE, [wrote, *self.CLOSED, "\r", "\r"], ([wrote], True))])
+
+    def test_a_choice_left_off_does_not_go_with_what_was_written(self):
+        self.check([(self.SEVERAL, [self.WROTE, "\x1b[A", "\x1b[A", "\r"], ([self.WROTE], True)),
+                    (self.SEVERAL, [self.WROTE, "\x1b[A", "\x1b[A", " ", "\r"], ([self.C, self.WROTE], True))])
 
 
 if __name__ == "__main__":
