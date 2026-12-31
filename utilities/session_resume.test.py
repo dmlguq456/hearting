@@ -185,6 +185,7 @@ class ResumeFactsTest(_ResumeFixture):
             path.write_text(''.join(json.dumps(row)+'\n' for row in rows))
             count=self.notices.call_count
             with self.subTest(name), mock.patch('tidy_transcripts.locate_transcript',return_value=path), \
+                 mock.patch('session_resume.open_work',return_value=True), \
                  mock.patch('codex_queue_delivery._latest_turn_status',return_value='interrupted'):
                 self.assertEqual(resume.codex_turn_runs(sid),runs)
                 if name!='cut-before-it-opened':
