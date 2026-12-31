@@ -332,7 +332,10 @@ class Draft:
             raise StaysError("unmerged-index")
         added = {path for meta, path in index if not meta.startswith("120000 ")} - {path for _meta, path in base}
         _require_plain_names({"path": path} for path in sorted(added))
-        self.paths = sorted({path for _meta, path in members}.union(tracked, untracked))
+        # A tracked file git calls unchanged though it is not there lies outside a sparse checkout.
+        changed = {*tracked, *untracked}
+        self.paths = sorted(changed.union(
+            path for path in {path for _meta, path in members} - changed if os.path.lexists(worktree / path)))
         # Where git does not look at the executable bit, only a new file's copy keeps it.
         modes = self.git(worktree, "config", "--type=bool", "--default=true", "--get", "core.fileMode").stdout
         self.modes = set(untracked if modes.strip() == "false" else self.paths)

@@ -278,6 +278,23 @@ class Goes(Case):
         self.assertEqual(self.restored(path), (status, index, contents))
         self.assertTrue((path / "drafts" / "tool").stat().st_mode & 0o100)
 
+    def test_a_sparse_checkout_goes_and_its_changes_come_back(self):
+        path = self.dirty_tree()
+        git = lambda *args: run(["git", "-C", str(path), *args])
+        (path / "far").mkdir()
+        (path / "far" / "note").write_text("committed\n")
+        git("add", "far")
+        git("commit", "-qm", "a folder left out", "--", "far")
+        git("sparse-checkout", "set", "--no-cone", "/*", "!/far/")
+        self.assertFalse((path / "far").exists())
+        before = self.draft_state(path)
+        self.age(path, 15)
+        out = self.sweep()
+        self.assertFalse(path.exists(), out)
+        status, index, contents = self.restored(path)
+        self.assertEqual(contents.pop("far/note")[1], b"committed\n")  # the folder is made again whole
+        self.assertEqual((status, index, contents), before)
+
     def test_a_secret_looking_file_that_was_only_staged_holds_a_folder(self):
         staged, linked, committed = (self.dirty_tree(name) for name in ("staged-env", "linked-env", "committed-env"))
         git = lambda path, *args: run(["git", "-C", str(path), *args])
