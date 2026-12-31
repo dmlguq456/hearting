@@ -244,7 +244,7 @@ REASON_CODES = (
     # the paths around it
     "light-even", "named", "frame-other-harness", "retry-without-refused", "fallback-outside-set",
     "closure-reviewer", "unsandboxed-checks", "stage-affinity", "quality-peer", "review-other-model",
-    "next-after-start-failure",
+    "next-after-start-failure", "same-as-last-turn",
 )
 # The codes a rule around the shared selection writes, each with when it is true; the place
 # that writes it checks that condition. The selection's own codes are checked on its values,
@@ -261,6 +261,7 @@ RULE_CODES = {
     "quality-peer": "only a harness that keeps the review tier was kept ahead",
     "review-other-model": "the review moved to a harness whose model differs from the producer's",
     "next-after-start-failure": "the harness picked first could not start; this later one did",
+    "same-as-last-turn": "a later turn stayed on the harness that ran the turn before it, which another would have replaced",
 }
 REASON_NONE = "none"
 # Codes about a reset time: the line shows how long until that side resets.

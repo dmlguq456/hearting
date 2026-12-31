@@ -1326,6 +1326,33 @@ class DispatchOwnerTests(unittest.TestCase):
         self.assertIn("attempt_count.opencode=30", normal.stdout)
         self.assertIn("attempt_count.claude=0", normal.stdout)
 
+    def follow_up(self, scores, extra=(), last="codex"):
+        """The start of the turn after one `last` ran, where the usage left favors claude."""
+        self.jobs.write_text("2026-12-31T00:00:00Z\tdone\t/r\t/w\tlast\tattempt_schema_version=2,"
+                             f"attempt_id=att-last-turn,harness={last}\n", encoding="utf-8")
+        out = self.run_owner(config=self.balanced_quality_config(), env_extra={"HARNESS_CAPACITY_SCORES": scores},
+                             extra=("--continues-attempt-id", "att-last-turn", "--turn", "2",
+                                    "--continuation-text", "go on", *extra)).stdout
+        return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+    def test_a_follow_up_turn_stays_on_the_harness_of_the_last_turn(self):
+        receipt = self.follow_up("claude:90,codex:40,opencode:80")
+        self.assertEqual((receipt["adapter"], receipt["allocation_reason"]), ("codex", "same-as-last-turn"))
+        # Where the automatic choice is that harness anyway, its own reason stays.
+        receipt = self.follow_up("claude:90,codex:40,opencode:80", last="claude")
+        self.assertEqual(receipt["adapter"], "claude")
+        self.assertNotIn("same-as-last-turn", receipt["allocation_reason"])
+
+    def test_a_follow_up_turn_is_chosen_anew_where_the_last_harness_cannot_take_it(self):
+        for scores in ("claude:90,codex:0,opencode:80", "claude:90,codex:5,opencode:80"):  # spent; over the gate
+            with self.subTest(scores=scores):
+                self.assertEqual(self.follow_up(scores)["adapter"], "claude")
+        self.assertEqual(self.follow_up("claude:90,codex:40,opencode:80", last="gone")["adapter"], "claude")
+
+    def test_a_named_harness_beats_the_last_turns(self):
+        receipt = self.follow_up("claude:90,codex:40,opencode:80", extra=("--adapter", "claude"))
+        self.assertEqual((receipt["adapter"], receipt["selection_source"]), ("claude", "explicit"))
+
     def test_harness_weights_reach_the_live_owner_selection(self):
         # opencode is declared first so equal headroom would pick it; the
         # configured low weight moves it behind the peers.

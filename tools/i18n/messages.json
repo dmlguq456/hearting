@@ -370,6 +370,10 @@
    "en": "to review with a model other than the producer's",
    "ko": "만든 쪽과 다른 모델로 검토"
   },
+  "allocation.reason.same-as-last-turn": {
+   "en": "stays with the harness that ran the last turn",
+   "ko": "앞 차례를 한 하네스가 이어서"
+  },
   "allocation.reason.set-share": {
    "en": "set to take a larger share",
    "ko": "설정에서 더 많이 맡기는 쪽"
