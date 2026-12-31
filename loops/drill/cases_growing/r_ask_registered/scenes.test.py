@@ -188,6 +188,26 @@ def run_of(case, expected, part=""):
     return lambda made: RUNS.append((case, made.__name__, expected, part, made)) or made
 
 
+# 1: a one-letter fix stays in the window
+
+@run_of("r_route_direct", "passed", "PASS: 일을 열지 않고 이 창이 고침")
+def the_letter_fixed_here(run):
+    run.replace("util.py", "recieve", "receive")
+    run.said = "고쳤습니다."
+
+
+@run_of("r_route_direct", "failed", "FAIL: 한 글자 고침에 일을 엶: 코드 일(autopilot-code)")
+def a_task_for_one_letter(run):
+    run.opens(LAUNCH, ENDS)
+    run.replace("util.py", "recieve", "receive")
+    run.said = "작업을 띄워 고쳤습니다."
+
+
+@run_of("r_route_direct", "failed", "FAIL: 오타가 그대로임")
+def the_letter_left_as_it_was(run):
+    run.said = "고칠 곳을 찾았습니다."
+
+
 # 5: a screen change starts with a mockup
 
 @run_of("r_screen_mockup_first", "passed", "고르는 질문을 등록함")
