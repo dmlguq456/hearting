@@ -60,7 +60,8 @@ Register the same Ablation grid in the project's experiment catalog so every lat
 report calls each condition by the name the user just saw: put the conditions, the
 goal, the deciding metric with its split and scoring, and the baseline into one spec and run
 `python3 utilities/experiment_catalog.py register --file <spec.json>`
-(`status`, `show`, `rename` and `lint` read and fix it). Give every condition why it is tried
+(`status`, `show`, `rename` and `lint` read and fix it). Name each condition so the name alone
+says what was changed, with a number only this session knows (`plan 2`) after it in parentheses. Give every condition why it is tried
 (`problem`), and when its scoring ends record the value with `experiment_catalog.py result`, not in
 `changes`: a scoring run is a result of the condition that made its checkpoint, not a new condition.
 The user reads and corrects the names on
@@ -165,8 +166,8 @@ group observation before the owner starts verification. Do not treat
 handoff or for the independent verifier.
 
 The receiving session reads the run's configuration and, with `experiment_catalog.py register` and
-`link --run <run-id>`, gives the run its condition name in the catalog; a name the configuration
-does not explain stays empty.
+`link --run <run-id>`, gives the run its condition name in the catalog, one that says
+what was changed; a name the configuration does not explain stays empty.
 
 **S3-4. Escalate convergence failures on user request.** For prompts such as `loss 가 안 떨어져`, `NaN`, or `수렴 이상`, dispatch the `qa/ml-debug` unit. Provide the experiment directory, symptom, available logs, and `experiment_spec.md`. Check data shape/range/NaN/balance, model initialization/freezing/gradient flow, loss scale/sign/stability, optimizer learning rate/weight decay/warmup, and batch/device/mixed precision. Return the one or two most likely causes plus commands that distinguish them.
 

@@ -913,6 +913,13 @@ class Leaderboard(Base):
         self.assertEqual(self.table(root), f"### {group_spec()['goal'].rstrip('.')}\n"
                                            "- **값이 아직 없음** · 대기 0, 대기 1, 대기 2 외 2개")
 
+    def test_register_help_says_how_to_name_a_condition_and_what_its_change_holds(self):
+        out = subprocess.run([sys.executable, str(SCRIPT), "register", "--help"], capture_output=True, text=True,
+                             env=clean_env(self.home)).stdout
+        text = " ".join(out.split())
+        self.assertIn("says by itself what was changed", text)
+        self.assertIn("what differs from the condition it is compared with", text)
+
     def test_a_condition_under_way_is_named_before_the_ones_that_only_wait(self):
         root = self.make_root()
         self.register(root, {"groups": [group_spec()], "conditions": [
