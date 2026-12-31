@@ -106,6 +106,16 @@ class Case(unittest.TestCase):
 
 
 class OneWriteTest(Case):
+    def test_list_shows_only_open_jobs_and_leaves_the_document_alone(self):
+        self.file.parent.mkdir(exist_ok=True)
+        raw = "## Mine\n- First job\n  state: ready\n- Second job\n  state: waiting\n- Third job\n- Sent\n  installed: 2026-01-01 done\n"
+        self.file.write_text(raw)
+        done = subprocess.run(["sh", str(ROOT / "tools/install/harness.sh"), "run", "backlog", "list"],
+                              cwd=self.project, env=env(), text=True, capture_output=True, check=True)
+        self.assertEqual([s.split(maxsplit=1) for s in done.stdout.splitlines()],
+                         [["ready", "First job"], ["waiting", "Second job"], ["—", "Third job"]])
+        self.assertEqual(self.file.read_text(), raw)
+
     def test_1_a_project_without_the_file_gets_the_rule_head_and_one_job(self):
         done = add(self.project, "First job", "--kind", "task")
         text = self.file.read_text(encoding="utf-8")

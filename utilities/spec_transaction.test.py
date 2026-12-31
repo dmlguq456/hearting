@@ -1192,6 +1192,11 @@ class CycleLayoutTest(unittest.TestCase):
  def test_cycle_spec_is_seeded_and_snapshot_comes_from_the_tool(self):
   self._shared_v1()
   _r,_f,begun=self._cycle("spec-edit"); cycle_dir=Path(begun["cycle_dir"]); events=Path(self._tmp.name)/"ev.jsonl"
+  denied=self._run(cycle_dir,"pass",events,selector=("--spec-root",str(self.artifact/"spec")))
+  self.assertEqual(denied.returncode,65)
+  refusal=json.loads(denied.stdout)
+  self.assertEqual(refusal["reason"],"spec-root-outside-artifact")
+  self.assertIn(str(cycle_dir/"artifacts/spec"),refusal["hint"])
   code="import os; from pathlib import Path; Path(os.environ['AGENT_SPEC_ROOT'],'prd.md').write_text('v2\\n')"
   result=self._run(cycle_dir,code,events)
   self.assertEqual(result.returncode,0,result.stdout+result.stderr)

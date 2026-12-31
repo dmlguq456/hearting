@@ -4532,7 +4532,7 @@ def cmd_status(args):
     rows, omitted, error = [], 0, None
     try:
         sid, harness = _current_session_identity()
-        rows, omitted = _peer_status_rows(sid, harness)
+        rows, omitted = _peer_status_rows(sid, harness, getattr(args, "target", None))
     except Exception as exc:  # noqa: BLE001 - told in the output, never a traceback
         error = type(exc).__name__
     if args.json:
@@ -10565,7 +10565,8 @@ def cmd_steward(args):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(prog="peer-steward")
+    from command_names import CommandParser
+    parser = CommandParser(prog="hearting run peer-steward")
     parser.add_argument("--herdr-session", default=None,
                         help="herdr session holding the target pane "
                              "(default: AGENT_HERDR_SESSION, else herdr's default session)")
@@ -10628,6 +10629,7 @@ def build_parser():
     p_watch.set_defaults(func=cmd_watch)
 
     p_status = sub.add_parser("status", help="your peer messages still on their way")
+    p_status.add_argument("target", nargs="?", help="recipient name, pane, session id or harness:id")
     p_status.add_argument("--json", action="store_true")
     p_status.set_defaults(func=cmd_status)
 
@@ -10670,7 +10672,7 @@ def build_parser():
     p_report.add_argument("--rev", type=int, default=None)
     p_report.set_defaults(func=cmd_report)
 
-    p_show = sub.add_parser("show", help="open a request's sealed body; no id lists open requests")
+    p_show = sub.add_parser("show", aliases=["list", "requests"], help="open a request's sealed body; no id lists open requests")
     p_show.add_argument("rq", nargs="?", default=None)
     p_show.add_argument("--rev", type=int, default=None)
     p_show.add_argument("--report", type=int, default=None)

@@ -1999,7 +1999,8 @@ def _held_elsewhere(route_id, jobs):
 @compose_command_snapshot
 def main():
     from dispatch_parent_completion import default_parent_harness
-    p=argparse.ArgumentParser(allow_abbrev=False)
+    from command_names import CommandParser
+    p=CommandParser(allow_abbrev=False)
     sub=p.add_subparsers(dest="command",required=True,
                          parser_class=functools.partial(argparse.ArgumentParser, allow_abbrev=False))
     c=sub.add_parser("compile"); c.add_argument("--capability",required=True); c.add_argument("--capability-mode",default="default")
