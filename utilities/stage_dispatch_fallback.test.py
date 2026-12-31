@@ -3423,10 +3423,9 @@ class FallbackTest(unittest.TestCase):
  def test_stage_receipt_names_where_each_capacity_reading_came_from(self):
   # The owner receipt prints `capacity_source.<harness>`; the stage receipt used to print the
   # number alone, so a Codex read through a refused login could not say so.
-  now=1_800_000_000
   node=self._depth_affinity_node(2)
   route=self._depth_affinity_route(["claude","codex","opencode"],affinity=False)
-  cache=SimpleNamespace(read=lambda harness,**_: {
+  cache=SimpleNamespace(read=lambda harness,*,now,**_: {
     "payload":{"windows":[["5h",100,now+600]]} if harness=="codex" else {},"observed_at":now-1},
     record_attempt=lambda *a,**k: True)
   with mock.patch.dict(os.environ,{"HARNESS_CAPACITY_SCORES":"claude:80,opencode:80",
