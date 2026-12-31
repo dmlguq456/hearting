@@ -99,12 +99,67 @@ class StageSessionChainStartTest(unittest.TestCase):
                     self.assertEqual(command[command.index(flag) + 1], expected)
                 self.assertNotIn("--report-path", command)
 
+    def _one_session_retry(self, base: Path, action: str, *, failing: str = ""):
+        (base / "route.json").write_text(json.dumps({"nodes": [{"id": "execute"}]}))
+        envelope = {"mode": "serial", "route_file": str(base / "route.json"),
+                    "route_node": "execute", "sessions": [{}]}
+        (base / "gap.json").write_text(json.dumps(envelope))
+        manifest = {**envelope, "worktree": str(base), "chain_id": "ssc-gap-fixture",
+                    "_manifest_sha256": "deadbeef", "sessions": [{
+                        "subsession_id": "ss-gap", "index": 1, "count": 1, "adapter": "claude",
+                        "slug": "gap", "phase_brief": "brief", "narrow_verify": "true",
+                        "expected_round_trips": 1, "attempt_id": "att-gap", "fixed_files": ["/work/a.py"],
+                        "subsession_purpose": "gap-retry"}]}
+        launched = []
+
+        def run(command, **_kwargs):
+            if "--action" not in command:
+                return mock.Mock(returncode=0)  # the route verification
+            launched.append(command)
+            step = command[command.index("--action") + 1]
+            return mock.Mock(returncode=64 if step == failing else 0, stdout="reason=fixture\n", stderr="")
+
+        with mock.patch.object(CHAIN, "load_manifest", return_value=manifest), \
+                mock.patch.object(CHAIN.subprocess, "run", side_effect=run), \
+                mock.patch.object(CHAIN, "resolve_global_registry",
+                                  return_value=mock.Mock(path=str(base / "jobs.log"))), \
+                mock.patch("sys.stderr", new_callable=io.StringIO), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+                mock.patch.object(sys, "argv", ["stage-session-chain.py", action,
+                                                "--manifest", str(base / "gap.json"), "--parent", "owner"]):
+            return CHAIN.main(), launched, out.getvalue()
+
+    def test_retry_of_one_failed_slice_registers_seals_and_starts_one_session(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base = Path(temp_dir)
+            result, launched, printed = self._one_session_retry(base, "start")
+            self.assertEqual(result, 0)
+            self.assertEqual([command[command.index("--action") + 1] for command in launched],
+                             ["register", "start"])
+            for command in launched:
+                self.assertEqual(command[command.index("--subsession-mode") + 1], "serial")
+                self.assertEqual(command[command.index("--subsession-purpose") + 1], "gap-retry")
+            self.assertTrue((base / "session_chains" / "ssc-gap-fixture.json").is_file())
+            self.assertEqual(printed.splitlines(), [
+                "chain_id=ssc-gap-fixture", "chain_manifest_sha256=deadbeef", "registered_sessions=1",
+                "registered=1", "started=1", "started_subsession_index=1", "child_spawned=1",
+                "runtime_wait=registered-children",
+            ])
+
+    def test_refused_one_session_retry_never_reports_a_child(self):
+        for failing, expected, steps in (("register", 65, 1), ("start", 64, 2)):
+            with self.subTest(failing=failing), tempfile.TemporaryDirectory() as temp_dir:
+                result, launched, printed = self._one_session_retry(Path(temp_dir), "start", failing=failing)
+                self.assertEqual((result, len(launched)), (expected, steps))
+                self.assertNotIn("child_spawned=1", printed)
+
     def test_retired_serial_commands_return_the_existing_single_session_fallback(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             base = Path(temp_dir)
             manifest = base / "chain.json"
             manifest.write_text(json.dumps({
                 "mode": "serial", "route_file": str(base / "route.json"), "route_node": "execute",
+                "sessions": [{}, {}],
             }))
             for action in ("check", "register", "start", "census"):
                 with self.subTest(action=action), \

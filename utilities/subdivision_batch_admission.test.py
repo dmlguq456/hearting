@@ -786,7 +786,8 @@ class SliceCommandTest(unittest.TestCase):
         self.assertNotIn("--parent-attempt-id", command)
 
     def test_dispatch_command_forwards_the_declared_purpose(self):
-        # The declared purpose must reach the launcher.
+        # A derived gap-retry chain (`derive_gap_retry_manifest`) used to launch
+        # as `planned` because the purpose axis never left the manifest.
         for declared, expected in ((None, "planned"), ("planned", "planned"), ("gap-retry", "gap-retry")):
             session = dict(self.SESSION, **({} if declared is None else {"subsession_purpose": declared}))
             with self.subTest(declared=declared):

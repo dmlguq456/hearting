@@ -33,7 +33,7 @@ def _artifact_fence(args, worktree: Path) -> tuple[list[str], list[str]] | None:
 
     An artifact-only node's list is the brief's and the declared artifact outputs. A node that
     also has source scope keeps its declared fixed files and adds the brief's artifact outputs
-    that fall in its artifact scope (a serial or gap-retry session); a parallel slice keeps its
+    that fall in its artifact scope (a one-session gap retry); a parallel slice keeps its
     declared list, so slices stay disjoint. Write authority is the node's `write_scope` and the
     write oracle, not this list.
     """
@@ -223,7 +223,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--subsession-id")
     parser.add_argument("--subsession-index", type=int)
     parser.add_argument("--subsession-count", type=int)
-    parser.add_argument("--subsession-mode", choices=("parallel",))
+    parser.add_argument("--subsession-mode", choices=("serial", "parallel"))
     parser.add_argument("--subsession-purpose", choices=("planned", "gap-retry"), default="planned")
     parser.add_argument("--session-chain-id")
     parser.add_argument("--phase-brief")

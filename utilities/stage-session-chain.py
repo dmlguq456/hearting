@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plan, check or launch parallel slices beneath a route stage."""
+"""Plan, check or launch parallel slices, or the retry of one failed slice, beneath a route stage."""
 
 from __future__ import annotations
 
@@ -113,6 +113,43 @@ def _run_parallel_subdivision(
 
 
 
+def _run_one_session_retry(manifest: dict, args: argparse.Namespace) -> int:
+    """Register, seal and start the single session of a one-slice gap retry."""
+
+    session = manifest["sessions"][0]
+
+    def dispatch(action: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            SUBDIVISION_ADMISSION.dispatch_command(manifest, session, action, args.parent, args.jobs),
+            cwd=ROOT, text=True, capture_output=True, check=False,
+        )
+
+    result = dispatch("register")
+    if result.returncode:
+        print(json.dumps({
+            "schema_version": 1, "state": "subdivision-batch-refused",
+            "chain_id": manifest["chain_id"],
+            "reason": SUBDIVISION_ADMISSION.BATCH_REGISTRATION_INCOMPLETE,
+            "admitted_rows": 0, "admitted_models": 0, "cancelled_rows": 0,
+        }, sort_keys=True))
+        print(result.stdout, end="", file=sys.stderr)
+        print(result.stderr, end="", file=sys.stderr)
+        return 65
+    SUBDIVISION_ADMISSION.persist_chain_manifest(Path(args.jobs), manifest)
+    if args.action == "register":
+        print(f"chain_id={manifest['chain_id']}\nregistered_sessions=1")
+        return 0
+    result = dispatch("start")
+    if result.returncode:
+        print(result.stdout, end="")
+        print(result.stderr, end="", file=sys.stderr)
+        return result.returncode
+    print(f"chain_id={manifest['chain_id']}\nchain_manifest_sha256={manifest['_manifest_sha256']}")
+    print("registered_sessions=1\nregistered=1\nstarted=1\nstarted_subsession_index=1\nchild_spawned=1")
+    print("runtime_wait=registered-children")
+    return 0
+
+
 # SD-103 cheap path: `plan_slices` lives in `subdivision_batch_admission` (both
 # entry points share it); re-exported here for the CLI and its tests.
 plan_slices = SUBDIVISION_ADMISSION.plan_slices
@@ -162,7 +199,8 @@ def main() -> int:
         p.error(f"{args.action} requires --manifest and --parent")
     try:
         envelope = json.loads(Path(args.manifest).resolve().read_text(encoding="utf-8"))
-        if envelope.get("mode") == "serial" or args.action == "census":
+        one_session = envelope.get("mode") == "serial" and len(envelope.get("sessions") or []) == 1
+        if args.action == "census" or (envelope.get("mode") == "serial" and not one_session):
             print("check=failed\nreason=plan-declared-no-slices\nfallback=single-session-required")
             print("registered=0\nstarted=0\nchild_spawned=0")
             node_id = envelope.get("route_node") or args.node
@@ -196,6 +234,8 @@ def main() -> int:
             }, sort_keys=True))
             return 0
         args.jobs = resolve_global_registry(ROOT, args.jobs, 2, args.action).path
+        if one_session:
+            return _run_one_session_retry(manifest, args)
         return _run_parallel_subdivision(route_record, node, args, jobs=Path(args.jobs))
     except (OSError, ValueError, StageSessionError, DispatchContractError) as exc:
         print(f"stage-session-chain: {exc}", file=sys.stderr)

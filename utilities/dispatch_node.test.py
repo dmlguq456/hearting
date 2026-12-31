@@ -1122,7 +1122,7 @@ class ReviewRoundCapTest(unittest.TestCase):
                     "--adapter", "claude", "--slug", "slug-gap", "--action", "dry-run",
                     "--prompt-text", "Close the remaining items.",
                     "--subsession-id", "ss-gap-1", "--subsession-index", "1",
-                    "--subsession-count", "2", "--subsession-mode", "parallel",
+                    "--subsession-count", "1", "--subsession-mode", "serial",
                     "--subsession-purpose", "gap-retry",
                     "--session-chain-id", "chain-gap", "--phase-brief", "brief",
                     "--narrow-verify", "true", "--expected-round-trips", "1",
