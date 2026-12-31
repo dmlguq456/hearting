@@ -2456,6 +2456,26 @@ class ComputeHostsTest(unittest.TestCase):
                 self.assertEqual(module._run_end(run_dir, sleep=lambda seconds: None), end)
                 self.assertEqual("ended without an exit code" in said.getvalue(), kept_there is None)
 
+    def test_a_code_kept_under_the_hosts_own_path_is_read_there(self):
+        # A host whose runs see the shared folder at another path (`path_namespace`) keeps it at the source path.
+        seen, there = self.root / "seen", self.root / "there"
+        self.config.write_text(
+            f"schema_version: 1\nrun_root: {seen}/runs\nhosts:\n  far:\n    ssh_host: 203.0.113.7\n"
+            f"    path_namespace:\n      {seen}: {there}\n", encoding="utf-8")
+        run_dir = seen / "runs/one"
+        for folder in (run_dir, there / "runs/one"):
+            folder.mkdir(parents=True)
+        (run_dir / "meta.json").write_text(json.dumps({"host": "far", "run_id": "one"}), encoding="utf-8")
+        (there / "runs/one/exit_code").write_text("0\n", encoding="utf-8")
+        module = load_module()
+
+        def on_host(host, script, **options):
+            return subprocess.run(["bash", "-c", script], text=True, capture_output=True)
+        with mock.patch.dict(os.environ, {"COMPUTE_HOSTS_CONFIG": str(self.config)}), \
+                mock.patch.object(module, "remote", side_effect=on_host), \
+                mock.patch.object(module, "_run_session_alive", return_value=False):
+            self.assertEqual(module._run_end(run_dir, sleep=lambda seconds: None), 0)
+
     def test_a_fixture_run_from_an_agent_session_neither_attributes_nor_notifies(self):
         # C-W7: run from an agent pane, this fixture used to attribute its run to
         # that session's real route and leave a runner notifying the real pane.
