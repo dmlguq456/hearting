@@ -5310,8 +5310,7 @@ class ClosedParentNativeHandoverTest(_TmpRootMixin, unittest.TestCase):
                 new_transfer["text"], new_transfer["to"]), 0)
             self.assertEqual(pending.read(self.jobs_path.parent, self.PARENT,
                                          metadata["delivery_id"])["state"], "acked")
-            with mock.patch.object(peer_steward, "_resume_native_receiving_turn", return_value=True), \
-                 mock.patch.object(peer_steward, "cmd_prompt") as no_replay:
+            with mock.patch.object(peer_steward, "cmd_prompt") as no_replay:
                 peer_steward._resume_registered_obligation(self.store.get(duty["id"]), self.store)
                 no_replay.assert_not_called()
             self.assertFalse(peer_steward.peer_obligations.acknowledge_registered_delivery(
@@ -5394,9 +5393,8 @@ class ClosedParentNativeHandoverTest(_TmpRootMixin, unittest.TestCase):
                                                                  already_received), acked_by="fixture-exact")
             records[already_received] = pending.read(jobs.parent, storage, already_received)
             already_index = list(records).index(already_received)
-            with mock.patch.object(peer_steward, "_resume_native_receiving_turn", return_value=False):
-                peer_steward._resume_registered_obligation(
-                    self.store.get(duties[already_index]["id"]), self.store)
+            peer_steward._resume_registered_obligation(
+                self.store.get(duties[already_index]["id"]), self.store)
             self.assertEqual(len(sends), 1)
             self.assertEqual(records[already_received]["state"], "acked")
 
@@ -6199,12 +6197,29 @@ class NativeReceivingTurnRecoveryTest(_TmpRootMixin, unittest.TestCase):
         duty = store.update(duty_id, observation={"native_receiving_turn": binding})
         return store, duty, aid, sid
 
+    def test_a_completion_its_window_has_received_is_not_told_again(self):
+        # A Codex window opened with its own profile runs outside the shared service, which calls every turn it does not
+        # run itself "interrupted", the one now running too. Thirty times in two hours one window was asked to go on with
+        # a turn that had ended well (2026-12-31).
+        import codex_queue_delivery
+        store, duty, _aid, sid = self._duty()
+        running = {"id": "turn-exact", "status": "interrupted", "items": []}
+        with mock.patch("dispatch_seat_handover.effective_parent", return_value=sid), \
+             mock.patch("codex_queue_dispatch.resolve_queue_socket", return_value=Path("/no/service")), \
+             mock.patch.object(codex_queue_delivery, "read_exact_turn", return_value=running), \
+             mock.patch.object(codex_queue_delivery, "_latest_turn", return_value=running), \
+             mock.patch("peer_steward_native._turn_stopped", return_value=False), \
+             mock.patch.object(codex_queue_delivery, "send_at_least_once", return_value={"status": "queued"}) as send:
+            peer_steward._resume_registered_obligation(duty, store)
+        send.assert_not_called()
+        settled = store.get(duty["id"])
+        self.assertEqual((settled["state"], settled["delivery"]), ("complete", "acked"))
+
     def test_present_registered_record_does_not_rematerialize(self):
         import dispatch_completion_join as join
         store, duty, _aid, sid = self._duty()
         with mock.patch.object(join, "materialize_after_terminal_close") as materialize, \
-             mock.patch("dispatch_seat_handover.effective_parent", return_value=sid), \
-             mock.patch.object(peer_steward, "_resume_native_receiving_turn", return_value=False):
+             mock.patch("dispatch_seat_handover.effective_parent", return_value=sid):
             peer_steward._resume_registered_obligation(duty, store)
         materialize.assert_not_called()
         self.assertEqual(store.get(duty["id"])["state"], "complete")
@@ -6240,8 +6255,7 @@ class NativeReceivingTurnRecoveryTest(_TmpRootMixin, unittest.TestCase):
 
         with mock.patch.object(join, "materialize_after_terminal_close",
                                side_effect=recover_once) as materialize, \
-             mock.patch("dispatch_seat_handover.effective_parent", return_value=sid), \
-             mock.patch.object(peer_steward, "_resume_native_receiving_turn", return_value=False):
+             mock.patch("dispatch_seat_handover.effective_parent", return_value=sid):
             peer_steward._resume_registered_obligation(store.get(duty["id"]), store)
             self.assertEqual(store.get(duty["id"])["state"], "unknown")
             peer_steward._RETAINED_RECORD_MEMO.clear()  # the creator's backoff has elapsed
@@ -6266,8 +6280,7 @@ class NativeReceivingTurnRecoveryTest(_TmpRootMixin, unittest.TestCase):
 
         with mock.patch.object(join, "materialize_after_terminal_close",
                                side_effect=not_approved_yet), \
-             mock.patch("dispatch_seat_handover.effective_parent", return_value=sid), \
-             mock.patch.object(peer_steward, "_resume_native_receiving_turn", return_value=False):
+             mock.patch("dispatch_seat_handover.effective_parent", return_value=sid):
             for _ in range(3):
                 peer_steward._resume_registered_obligation(store.get(duty["id"]), store)
         self.assertEqual(asked, [aid], "later passes inside the backoff do not ask again")
@@ -6298,11 +6311,9 @@ class NativeReceivingTurnRecoveryTest(_TmpRootMixin, unittest.TestCase):
 
             with mock.patch.object(join, "materialize_after_terminal_close", side_effect=refuse), \
                  mock.patch("dispatch_seat_handover.effective_parent", return_value=sid), \
-                 mock.patch.object(pending, "claim_ready_batch") as deliver, \
-                 mock.patch.object(peer_steward, "_resume_native_receiving_turn") as receive:
+                 mock.patch.object(pending, "claim_ready_batch") as deliver:
                 peer_steward._resume_registered_obligation(store.get(duty["id"]), store)
             deliver.assert_not_called()
-            receive.assert_not_called()
             current = store.get(duty["id"])
             self.assertEqual((current["state"], current.get("delivery")), expected)
         self.assertEqual(pending.read(self.tmp_root, sid, "delivery-native-crash")["expiry_detail"],
@@ -6348,12 +6359,10 @@ class NativeReceivingTurnRecoveryTest(_TmpRootMixin, unittest.TestCase):
                                     return_value=(sid, "codex")), \
                          mock.patch.object(pending, "read",
                                            side_effect=read_missing_then_materialized), \
-                         mock.patch.object(pending, "claim_ready_batch") as deliver, \
-                         mock.patch.object(peer_steward, "_resume_native_receiving_turn") as receive:
+                         mock.patch.object(pending, "claim_ready_batch") as deliver:
                         peer_steward._resume_registered_obligation(store.get(duty["id"]), store)
                     materialize.assert_called_once()
                     deliver.assert_not_called()
-                    receive.assert_not_called()
                     self.assertEqual(store.get(duty["id"])["observation"]["reason"],
                                      "completion-delivery-record-unavailable")
         self.tmp_root, self.jobs_path = original_root, original_jobs
@@ -6370,9 +6379,7 @@ class NativeReceivingTurnRecoveryTest(_TmpRootMixin, unittest.TestCase):
             attempt_id=row.attempt_id, status=row.status, raw=row.raw, metadata=metadata)
         with mock.patch.object(join, "current_attempt_row",
                                return_value=row_without_delivery_metadata), \
-             mock.patch("dispatch_seat_handover._effective", return_value=(sid, "codex")), \
-             mock.patch.object(peer_steward, "_resume_native_receiving_turn",
-                               return_value=False):
+             mock.patch("dispatch_seat_handover._effective", return_value=(sid, "codex")):
             peer_steward._resume_registered_obligation(duty, store)
 
         settled = store.get(duty["id"])
@@ -6549,47 +6556,6 @@ class NativeReceivingTurnRecoveryTest(_TmpRootMixin, unittest.TestCase):
         self.assertEqual(peer_steward._native_user_message_sources({
             "id": "turn-exact", "status": "interrupted", "items": [],
             "itemsView": "full"}), [])
-
-    def test_queued_continuation_keeps_same_duty_and_does_not_resend(self):
-        import codex_queue_delivery
-        import codex_queue_dispatch
-        import dispatch_completion_join as join
-        store, duty, aid, sid = self._duty()
-        duty = store.update(duty["id"], observation={**duty["observation"],
-            "continuation_id": "delivery-stable", "continuation_source_turn": "turn-exact"})
-        with mock.patch.object(join, "materialize_after_terminal_close", return_value=None), \
-             mock.patch.object(join, "pending_record_identity", return_value=("rt-native", "execute", "att-owner")), \
-             mock.patch("dispatch_seat_handover.effective_parent", return_value=sid), \
-             mock.patch.object(codex_queue_dispatch, "resolve_queue_socket", return_value=Path("/tmp/fixture.sock")), \
-             mock.patch.object(codex_queue_delivery, "read_exact_turn", return_value={"id": "turn-exact", "status": "interrupted"}), \
-             mock.patch.object(codex_queue_delivery, "find_turn_by_client_message_id", return_value=None), \
-             mock.patch.object(codex_queue_delivery, "list_queue", return_value=[{"clientUserMessageId": "delivery-stable"}]), \
-             mock.patch.object(codex_queue_delivery, "send_at_least_once") as send:
-            peer_steward._reconcile_obligations(store, [duty])
-        send.assert_not_called()
-        self.assertEqual(store.get(duty["id"])["state"], "pending")
-        self.assertEqual(store.get(duty["id"])["observation"]["continuation_id"], "delivery-stable")
-
-    def test_live_or_unknown_turn_never_starts_a_competing_continuation(self):
-        import codex_queue_delivery
-        import codex_queue_dispatch
-        import dispatch_completion_join as join
-        store, duty, _aid, sid = self._duty()
-        with mock.patch.object(join, "materialize_after_terminal_close", return_value=None), \
-             mock.patch.object(join, "pending_record_identity",
-                               return_value=("rt-native", "execute", "att-owner")), \
-             mock.patch("dispatch_seat_handover.effective_parent", return_value=sid), \
-             mock.patch.object(codex_queue_dispatch, "resolve_queue_socket",
-                               return_value=Path("/tmp/fixture.sock")), \
-             mock.patch.object(codex_queue_delivery, "read_exact_turn", side_effect=[
-                 {"id": "turn-exact", "status": "inProgress"},
-                 {"id": "turn-exact", "status": "unknown"}]), \
-             mock.patch.object(codex_queue_delivery, "send_at_least_once") as send:
-            peer_steward._reconcile_obligations(store, [duty])
-            peer_steward._reconcile_obligations(store, [store.get(duty["id"])])
-        send.assert_not_called()
-        self.assertNotEqual(store.get(duty["id"])["state"], "complete")
-
 
 class NativeReceivingTurnSettlementTests(unittest.TestCase):
     """A native turn settles only its delivery duty; it does not mutate route work."""
