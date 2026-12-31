@@ -28,7 +28,10 @@ class ContextAlertTest(unittest.TestCase):
         self.temp = Path(temporary.name)
         self.state = self.temp / "state"
         self.env = {"PATH": os.environ["PATH"], "HOME": str(self.temp),
-                    "XDG_STATE_HOME": str(self.state), "AGENT_HOME": str(ROOT)}
+                    "XDG_STATE_HOME": str(self.state), "AGENT_HOME": str(ROOT), "FLEET_NOW_LANG": "ko"}
+        language = patch.dict(os.environ, {"FLEET_NOW_LANG": "ko"})
+        language.start()
+        self.addCleanup(language.stop)
 
     def notice(self, count, sid="sid", harness="claude", env=None):
         return alert.notice(harness, sid, count, state_dir=self.state, env=env or {})
@@ -40,13 +43,29 @@ class ContextAlertTest(unittest.TestCase):
                       "cache_read_input_tokens": count - 30, "output_tokens": 900000}}}) + "\n")
         return path
 
-    URGENT = ("입력 문맥 약 703K — 하던 일 하나를 넘긴 뒤 /session-tidy 기본 정리"
-              "('정리만'은 문맥을 줄이지 않음) · 자동 압축 여유 보장 아님")
+    LONG = "대화가 길어졌음(입력 약 512K) — /session-tidy로 작업 상태를 저장해 두는 것이 좋음"
+    URGENT = ("대화가 아주 길어졌음(입력 약 703K) — 하던 일 하나를 넘긴 뒤 /session-tidy로 기본 정리를 하는 것이 좋음"
+              "(‘정리만’은 대화를 줄이지 않음)")
+
+    def test_the_line_says_in_plain_words_what_happened_in_both_languages(self):
+        from harness_behavior_cases_context_rearm import alerts
+        self.assertEqual((self.notice(512000), self.notice(703000)), (self.LONG, self.URGENT))
+        with patch.dict(os.environ, {"FLEET_NOW_LANG": "en"}):
+            english = self.notice(512000, sid="en"), self.notice(703000, sid="en")
+        self.assertEqual(english, (
+            "This conversation has grown long (about 512K of input) — it is best to save the work state with "
+            "/session-tidy",
+            "This conversation has grown very long (about 703K of input) — finish the piece of work at hand, then run "
+            "/session-tidy for a default tidy (its ‘정리만’ option does not make the conversation shorter)"))
+        before = ("입력 문맥 약 512K — /session-tidy로 작업 상태 저장 권장 · 자동 압축 여유 보장 아님",
+                  "입력 문맥 약 703K — 하던 일 하나를 넘긴 뒤 /session-tidy 기본 정리('정리만'은 문맥을 줄이지 않음)")
+        for lines in ((self.LONG, self.URGENT), english, before):    # what the behavior runs read, stored ones too
+            self.assertEqual([dict(alerts(line)) for line in lines], [{"512K:recommend": 1}, {"703K:urgent": 1}])
 
     def test_strict_boundaries_and_once_while_the_session_stays_above(self):
         for count in (499999, 500000):
             self.assertEqual(self.notice(count), "")
-        self.assertIn("작업 상태 저장 권장", self.notice(500001))
+        self.assertIn("작업 상태를 저장", self.notice(500001))
         self.assertEqual(self.notice(600000), "")
         self.assertEqual(self.notice(699999), "")
         self.assertEqual(self.notice(700000), "")
@@ -56,21 +75,21 @@ class ContextAlertTest(unittest.TestCase):
             self.assertEqual(self.notice(count), "")
 
     def test_a_small_dip_under_500k_is_not_a_compaction(self):
-        self.assertIn("작업 상태 저장 권장", self.notice(505000))
+        self.assertIn("작업 상태를 저장", self.notice(505000))
         record = next(self.state.glob("*.json"))
         for count in (496000, 503000, 400001, 503000):
             self.assertEqual(self.notice(count), "")
             self.assertEqual(json.loads(record.read_text()), [500000])
         self.assertEqual(self.notice(400000), "")       # this small: compacted
         self.assertFalse(record.exists())
-        self.assertIn("작업 상태 저장 권장", self.notice(503000))
+        self.assertIn("작업 상태를 저장", self.notice(503000))
 
     def test_compaction_well_below_500k_lets_each_threshold_speak_once_more(self):
         self.assertEqual(self.notice(703000), self.URGENT)
         self.assertEqual(self.notice(720000), "")
         self.assertEqual(self.notice(400000), "")       # the session's own compaction
         self.assertEqual(self.notice(30000), "")
-        self.assertIn("작업 상태 저장 권장", self.notice(512000))
+        self.assertIn("작업 상태를 저장", self.notice(512000))
         self.assertEqual(self.notice(530000), "")
         self.assertEqual(self.notice(703000), self.URGENT)
         self.assertEqual(self.notice(710000), "")
@@ -96,7 +115,7 @@ class ContextAlertTest(unittest.TestCase):
         self.assertEqual(self.notice(703000), self.URGENT)
         self.assertEqual(self.notice(512000), "")
         self.assertEqual(self.notice(512000, sid="after-clear"),
-                         "입력 문맥 약 512K — /session-tidy로 작업 상태 저장 권장 · 자동 압축 여유 보장 아님")
+                         self.LONG)
         self.assertTrue(self.notice(512000, harness="opencode"))
 
     def test_workers_owners_and_auxiliary_calls_do_not_consume_state(self):
@@ -175,8 +194,7 @@ class ContextAlertTest(unittest.TestCase):
             payload={'hook_event_name':'UserPromptSubmit','session_id':'codex-session-id',
                      'transcript_path':str(path)}
             line=alert.codex_notice(payload)
-            self.assertIn('자동 압축 여유 보장 아님',line)
-            self.assertIn('자동 압축 임박(native 추정)',line)
+            self.assertTrue(line.endswith(' · 자동 압축이 곧 시작될 것으로 보임'),line)
             self.assertNotIn('700K 전에',line)
             self.assertEqual(alert.codex_notice(payload),'')
             self.assertEqual(read.call_count,1)
@@ -233,7 +251,7 @@ class ContextAlertTest(unittest.TestCase):
             payload["session_id"] = "new-codex-session"
             self.assertEqual(alert.codex_notice(payload), "")
             payload["transcript_path"] = str(self.codex_rollout("new-codex-session", 500001))
-            self.assertIn("작업 상태 저장 권장", alert.codex_notice(payload))
+            self.assertIn("작업 상태를 저장", alert.codex_notice(payload))
             self.assertEqual(alert.codex_notice({**payload, "hook_event_name": "SessionStart"}), "")
             self.assertEqual(alert.codex_notice({**payload, "session_id": ""}), "")
         with patch.dict(os.environ, {**self.env, "HOME": str(self.temp),
@@ -346,7 +364,7 @@ class ContextAlertTest(unittest.TestCase):
         append(usage(30000))
         self.assertEqual(run(), "")
         append(usage(512000))
-        self.assertIn("작업 상태 저장 권장", run())
+        self.assertIn("작업 상태를 저장", run())
         append(usage(703000))
         self.assertIn("기본 정리", run())
         self.assertEqual(run(), "")
@@ -373,7 +391,7 @@ class ContextAlertTest(unittest.TestCase):
             append(count(30000))
             self.assertEqual(alert.codex_notice(payload), "")
             append(count(512000))
-            self.assertIn("작업 상태 저장 권장", alert.codex_notice(payload))
+            self.assertIn("작업 상태를 저장", alert.codex_notice(payload))
             append(count(720000))
             self.assertIn("기본 정리", alert.codex_notice(payload))
             self.assertEqual(alert.codex_notice(payload), "")
@@ -398,8 +416,11 @@ class ContextAlertTest(unittest.TestCase):
         preflight.write_text("#!/bin/sh\nexit 0\n")
         preflight.chmod(0o755)
         (fixture / "utilities").mkdir()
-        for name in ("context_alert.py", "session_tidy.py", "session_card_format.py"):
+        for name in ("context_alert.py", "session_tidy.py", "session_card_format.py", "notice_text.py"):
             shutil.copy(ROOT / "utilities" / name, fixture / "utilities" / name)
+        for name in ("i18n/ui_text.py", "i18n/messages.json", "fleet/config.py"):   # the person's words
+            (fixture / "tools" / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(ROOT / "tools" / name, fixture / "tools" / name)
         (fixture / "capabilities").mkdir()
         shutil.copy(ROOT / "capabilities/session-tidy.md", fixture / "capabilities/session-tidy.md")
         plugin_path = ROOT / "adapters/opencode/plugins/hearting-guards.js"
@@ -432,12 +453,12 @@ async function prompt(sid="ses_main") {
     {message: {sessionID:sid, agent: "build"}, parts:[{type:"text", text:"ok", synthetic}]})
   const output = {system:[]}
   await plugin["experimental.chat.system.transform"]({sessionID:sid, model:{}}, output)
-  return output.system.filter(text => text.startsWith("입력 문맥 약"))
+  return output.system.filter(text => text.startsWith("대화가 "))
 }
 for (count of [499999,500000]) assert.deepEqual(await prompt(), [])
 count=512000
 let lines=await prompt()
-assert.deepEqual(lines, ["입력 문맥 약 512K — /session-tidy로 작업 상태 저장 권장 · 자동 압축 여유 보장 아님"])
+assert.deepEqual(lines, ["대화가 길어졌음(입력 약 512K) — /session-tidy로 작업 상태를 저장해 두는 것이 좋음"])
 assert.equal(toasts.length, 1); assert.equal(toasts[0].message, lines[0]); assert.equal(toasts[0].variant,"warning")
 let continued={system:[]}
 await plugin["experimental.chat.system.transform"]({sessionID:"ses_main",model:{}},continued)
@@ -450,8 +471,8 @@ assert.deepEqual(await prompt(),[])
 // The session's own compaction brings its latest request back under 500K: both speak once more.
 count=30000; assert.deepEqual(await prompt(),[])
 count=512000; lines=await prompt()
-assert.deepEqual(lines, ["입력 문맥 약 512K — /session-tidy로 작업 상태 저장 권장 · 자동 압축 여유 보장 아님"])
-count=703000; lines=await prompt(); assert.equal(lines.length,1); assert.match(lines[0],/'정리만'은 문맥을 줄이지 않음/)
+assert.deepEqual(lines, ["대화가 길어졌음(입력 약 512K) — /session-tidy로 작업 상태를 저장해 두는 것이 좋음"])
+count=703000; lines=await prompt(); assert.equal(lines.length,1); assert.match(lines[0],/‘정리만’은 대화를 줄이지 않음/)
 assert.deepEqual(await prompt(),[]); assert.equal(toasts.length,4)
 count=512000; assert.equal((await prompt("ses_after_clear")).length,1)
 child=true; const before=calls; assert.deepEqual(await prompt("ses_child"),[]); assert.equal(calls,before)

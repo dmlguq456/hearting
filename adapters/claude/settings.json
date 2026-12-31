@@ -170,6 +170,7 @@
             "type": "command",
             "command": "sh \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/run-hook.sh\" python3 dispatch-owner-rewake.py",
             "asyncRewake": true,
+            "rewakeSummary": "Hearting notice — there is news of work this window gave out",
             "timeout": 21600
           }
         ]
@@ -181,6 +182,7 @@
             "type": "command",
             "command": "sh \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/run-hook.sh\" python3 peer-steward-rewake.py",
             "asyncRewake": true,
+            "rewakeSummary": "Hearting notice — there is news from another window this one watches",
             "timeout": 21600
           }
         ]
@@ -268,6 +270,7 @@
             "type": "command",
             "command": "sh \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/run-hook.sh\" python3 dispatch-owner-rewake.py",
             "asyncRewake": true,
+            "rewakeSummary": "Hearting notice — there is news of work this window gave out",
             "timeout": 21600
           }
         ]
@@ -319,6 +322,7 @@
             "type": "command",
             "command": "sh \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/run-hook.sh\" python3 dispatch-owner-rewake.py",
             "asyncRewake": true,
+            "rewakeSummary": "Hearting notice — there is news of work this window gave out",
             "timeout": 21600
           }
         ]

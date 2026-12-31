@@ -634,6 +634,114 @@ class ClaudeManagedSettingsTests(unittest.TestCase):
         self.assertEqual(result, user)
 
 
+class RewakeLineTests(unittest.TestCase):
+    """The one line a Claude window shows for a wake, in the settings an install merges."""
+
+    REPO = HERE.parents[1]
+    WORK = {"ko": "Hearting 알림 — 맡긴 일에 소식이 있음",
+            "en": "Hearting notice — there is news of work this window gave out"}
+    WATCH = {"ko": "Hearting 알림 — 지켜보던 다른 창에서 소식이 있음",
+             "en": "Hearting notice — there is news from another window this one watches"}
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name) / "claude-home"
+        self.home.mkdir()
+        self.path = self.home / "settings.json"
+        self.shipped = json.loads((self.REPO / "adapters/claude/settings.json").read_text(encoding="utf-8"))
+        environment = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.home)})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def merge(self, language, previous=None):
+        with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": language}):
+            result = runtime_activation._merge_claude_settings(self.REPO, previous)
+        return result, {"managed_config": {"claude_hooks": result["managed_hooks"],
+                                           "claude_values": result["managed_values"]}}
+
+    def settings(self):
+        return json.loads(self.path.read_text(encoding="utf-8"))
+
+    @staticmethod
+    def rewakes(hooks):
+        return [(event, hook["command"].rsplit(" ", 1)[-1], hook.get("rewakeSummary"))
+                for event, groups in hooks.items() for group in groups for hook in group["hooks"]
+                if hook.get("asyncRewake")]
+
+    def expected(self, language):
+        owner, watch = "dispatch-owner-rewake.py", "peer-steward-rewake.py"
+        return [("PostToolUse", owner, self.WORK[language]), ("PostToolUse", watch, self.WATCH[language]),
+                ("SessionStart", owner, self.WORK[language]), ("Stop", owner, self.WORK[language])]
+
+    def before(self):
+        """The shipped hooks of a release that had no line yet."""
+        hooks = json.loads(json.dumps(self.shipped["hooks"]))
+        for groups in hooks.values():
+            for group in groups:
+                for hook in group["hooks"]:
+                    hook.pop("rewakeSummary", None)
+        return hooks
+
+    def test_the_shipped_settings_carry_the_catalog_english(self):
+        self.assertEqual(self.rewakes(self.shipped["hooks"]), self.expected("en"))
+        with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "en"}):
+            lines = claude_settings_config.rewake_lines()
+        self.assertEqual(set(lines), {*self.WORK.values(), *self.WATCH.values()})
+
+    def test_an_installed_user_gets_the_lines_once_and_keeps_their_own_hooks(self):
+        old = self.before()
+        mine = {"matcher": "*", "hooks": [
+            {"type": "command", "command": "my-own-wake", "asyncRewake": True, "rewakeSummary": "mine"},
+            {"type": "command", "command": "my-plain-hook"}]}
+        installed = json.loads(json.dumps(old))
+        installed["Stop"].insert(1, mine)
+        self.path.write_text(json.dumps({**self.shipped, "hooks": installed}), encoding="utf-8")
+        result, previous = self.merge("ko", {"managed_config": {"claude_hooks": old}})
+        got = self.settings()["hooks"]
+        self.assertEqual(got["Stop"].pop(1), mine)
+        self.assertEqual(self.rewakes(got), self.expected("ko"))
+        self.assertEqual({event: len(groups) for event, groups in got.items()},
+                         {event: len(groups) for event, groups in old.items()})
+        # Nothing was retired, so nothing says it was and no spare copy is left.
+        self.assertEqual((result["added"], result["stale_hooks_removed"]), (0, []))
+        self.assertEqual(sorted(path.name for path in self.home.iterdir()), ["settings.json"])
+        settled = self.path.read_bytes()
+        for _ in range(2):
+            _, previous = self.merge("ko", previous)
+            self.assertEqual(self.path.read_bytes(), settled)
+
+    def test_the_lines_follow_a_changed_language_and_neither_reads_as_broken(self):
+        _, previous = self.merge("ko")
+        for language in ("en", "ko"):
+            with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": language}), \
+                    mock.patch.object(runtime_activation.paths, "runtime_home", return_value=self.home), \
+                    mock.patch.object(runtime_activation, "_hook_command_files_present", return_value=True):
+                (self.home / "statusline.sh").write_text("#!/bin/sh\n")
+                (self.home / "statusline.sh").chmod(0o755)
+                self.assertEqual(runtime_activation._claude_settings_health(self.REPO), (False, []))
+            _, previous = self.merge(language, previous)
+            self.assertEqual(self.rewakes(self.settings()["hooks"]), self.expected(language))
+
+    def test_a_first_copy_and_a_tuned_hook_follow_the_language_but_a_changed_line_stays(self):
+        settings = json.loads(json.dumps(self.shipped))        # copied whole before anything is recorded
+        settings["hooks"]["Stop"][1]["hooks"][0]["timeout"] = 99
+        settings["hooks"]["SessionStart"][1]["hooks"][0]["rewakeSummary"] = "my words"
+        self.path.write_text(json.dumps(settings), encoding="utf-8")
+        self.merge("ko")
+        got = self.settings()["hooks"]
+        expected = self.expected("ko")
+        expected[2] = (*expected[2][:2], "my words")
+        self.assertEqual(self.rewakes(got), expected)
+        self.assertEqual(got["Stop"][1]["hooks"][0]["timeout"], 99)
+
+    def test_an_unreadable_catalog_leaves_the_shipped_words(self):
+        # An empty line would make Claude drop the hook, and with it every completion.
+        with mock.patch.object(claude_settings_config, "rewake_lines", return_value={}):
+            self.merge("ko")
+        self.assertEqual(self.rewakes(self.settings()["hooks"]), self.expected("en"))
+
+
 class LeftArrowDefaultTests(unittest.TestCase):
     """`leftArrowOpensAgents=false` lives in Claude's global config file, not settings.json."""
 

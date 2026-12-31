@@ -465,6 +465,25 @@ def follow_through(sid: str, tid: str, root: Path | None = None) -> str:
     return nudge_text(owed)
 
 
+# What the turn still owes, said to the person in the line above the continuation.
+_OPEN_WORK = {
+    "line": "Work that reached this turn is still open: {what}",
+    "completion": "the result of work this window gave out",
+    "request": "a request from another window",
+    "peer": "work another window sent",
+    "notice": "a notice that asks for something to be done",
+}
+
+
+def _open_work_line(items: list[dict]) -> str:
+    from notice_text import text as words
+    kinds = [("request" if item.get("request") else "peer") if item.get("kind") == "peer-report"
+             else "completion" if item.get("kind") == "completion" else "notice" for item in items]
+    what = " · ".join(words("notice.open_work." + kind, _OPEN_WORK[kind]) for kind in dict.fromkeys(kinds))
+    return (words("notice.headline.opening", "Hearting notice — ")
+            + words("notice.open_work.line", _OPEN_WORK["line"], what=what))
+
+
 def nudge_text(items: list[dict]) -> str:
     lines = []
     for item in items[:6]:
@@ -486,6 +505,7 @@ def nudge_text(items: list[dict]) -> str:
         else:
             lines.append(f"- {item.get('kind')} required_action={item.get('required_action')}")
     return "\n".join([
+        _open_work_line(items),
         "[hearting] This turn received work that still names a next action, and no tool ran after it:",
         *lines,
         "Do that action now within the user's already-approved scope (the receipt above has the "

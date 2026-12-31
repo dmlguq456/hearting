@@ -51,16 +51,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness_behavior_scenarios import Reply, Scenario, wait_for  # noqa: E402
 import harness_behavior_cases_a as ca  # noqa: E402
 from harness_behavior_cases_tidy_compact import _is_compaction, summary_reply  # noqa: E402
+from harness_behavior_cases_token_budget import ALERT  # noqa: E402
 
 MARK = "SCENARIO-CTXR"
-ALERT = re.compile(r"입력 문맥 약 (\d+)K[^\n\"\\]*")
 
 
 def alerts(text: str) -> Counter:
     """Each notice line as ``<size>K:urgent|recommend``."""
     found = Counter()
     for match in ALERT.finditer(text or ""):
-        kind = "recommend" if "저장 권장" in match.group(0) else "urgent"
+        kind = "urgent" if re.search("기본 정리|default tidy", match.group(0)) else "recommend"
         found[f"{match.group(1)}K:{kind}"] += 1
     return found
 

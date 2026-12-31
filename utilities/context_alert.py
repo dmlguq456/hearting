@@ -26,7 +26,14 @@ THRESHOLDS = (500_000, 700_000)
 REARM_BELOW = THRESHOLDS[0] * 4 // 5
 # The 700K line says what the 2026-10-07 decision asks for: a default tidy at the
 # next work boundary, and that 정리만 does not shrink the context.
-URGENT = "하던 일 하나를 넘긴 뒤 /session-tidy 기본 정리('정리만'은 문맥을 줄이지 않음)"
+LINES = {
+    500_000: ("context.long", "This conversation has grown long (about {size}K of input) — it is best to save "
+              "the work state with /session-tidy"),
+    700_000: ("context.very_long", "This conversation has grown very long (about {size}K of input) — finish the "
+              "piece of work at hand, then run /session-tidy for a default tidy (its ‘정리만’ option does not make "
+              "the conversation shorter)"),
+}
+COMPACTION_NEAR = " · automatic compaction looks close"
 
 
 def main_session(env=None) -> bool:
@@ -161,7 +168,8 @@ def codex_notice(payload: dict) -> str:
         line = tail_codex_token_count(Path(transcript))
         pressure = codex_compaction_pressure(sid, transcript, line)
         if compaction_imminent(pressure):
-            text += " · 자동 압축 임박(native 추정)"
+            from notice_text import text as words
+            text += words("context.compaction_near", COMPACTION_NEAR)
     except Exception:
         pass  # Missing diagnostic evidence never changes prompt admission.
     return text
@@ -207,9 +215,9 @@ def notice(harness: str, session_id: str, tokens: int | None, *, state_dir=None,
                 json.dump(sorted(set(seen + crossed)), handle)
             os.replace(temporary, target)
             temporary = None
-        suffix = (URGENT if max(fresh) == THRESHOLDS[1]
-                  else "/session-tidy로 작업 상태 저장 권장")
-        return f"입력 문맥 약 {tokens / 1000:.0f}K — {suffix} · 자동 압축 여유 보장 아님"
+        from notice_text import text as words
+        key, english = LINES[max(fresh)]
+        return words(key, english, size=f"{tokens / 1000:.0f}")
     except (OSError, ValueError, TypeError):
         return ""
     finally:
