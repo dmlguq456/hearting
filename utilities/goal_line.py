@@ -583,7 +583,8 @@ _LAUNCH = re.compile(r"(?:^|,)(parent_sid|route_file|artifact_root|main_runtime_
 _launches: dict[tuple, dict] = {}
 # ("route", file) -> the goal documents its request points at; ("goal", path) ->
 # (its stat, what `read_goal` gave); ("real", root) -> its real path; ("root", folder) -> its artifact root;
-# ("project", root, registry) -> `_project_goals`.
+# ("project", root, registry) -> `_project_goals`; ("launched", "", registry) -> `_launched_for`; ("own work", root, registry) ->
+# `_own_work`; ("written", route file) -> when its outcome was; ("ended", route file) -> what the outcome of one done directly says.
 # Each with the time it is due to be looked at again.
 _reads: dict[tuple, tuple] = {}
 _asked: deque = deque()
@@ -624,12 +625,17 @@ def week_launches(jobs=None, now=None, *, whole=False) -> dict[str, dict]:
     launch, and in ``by`` when each session that launched it did so first. The registry is read back only as far as the newest row
     known, and not at all while it stands unchanged. ``whole``: all it holds, not the last seven days alone."""
     jobs, now = _jobs_file(jobs), time.time() if now is None else now
-    known = _launches.setdefault((jobs, whole), {"sign": None, "newest": "", "rows": {}})
+    known = _launches.setdefault((jobs, whole), {"sign": None, "newest": "", "rows": {}, "lock": threading.Lock()})
+    with known["lock"]:                                                    # (several readers ask for the whole: one half read is not it)
+        return _catch_up(known, jobs, "" if whole else _stamp(now - WINDOW_SECONDS))
+
+
+def _catch_up(known: dict, jobs, since: str) -> dict[str, dict]:
     try:
         info = os.stat(jobs)
     except OSError:
         return known["rows"]
-    sign, since = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns), "" if whole else _stamp(now - WINDOW_SECONDS)
+    sign = info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
     if sign != known["sign"]:
         # (rows stand in the order they were added, give or take the hour a slow writer holds one)
         newest = known["newest"]
@@ -663,8 +669,24 @@ def _read_route(route_file: str) -> tuple[str, ...]:
     if "GOAL-" not in text:                                                # (most of them, and all of a project's are read once)
         return ()
     route = json.loads(text)
-    paths = goal_paths(work_intent.original_work_request(route["work_request"]["text"]), route.get("artifact_root"))
-    return tuple(map(os.path.realpath, paths))
+    request, root = work_intent.original_work_request(route["work_request"]["text"]), (route.get("artifact_root") or "").rstrip("/")
+    home, under, _name = route_file.rpartition("/.runtime/routes/")
+    if under and root and root != home:                                     # (another server's name of the folder this file stands in)
+        request, root = request.replace(root, home), home
+    return tuple(map(os.path.realpath, goal_paths(request, root)))
+
+
+def _read_ended(route_file: str) -> tuple[str, bool] | None:
+    """``(when it ended, whether it passed)`` of a route its window did directly, None for any other."""
+    with open(_outcome(route_file), encoding="utf-8") as handle:
+        outcome = json.load(handle)
+    if outcome.get("effective_intensity") != "direct":
+        return None
+    return outcome["closed_at"][:19], outcome.get("terminal_gate_proven") is not False
+
+
+def _outcome(route_file: str) -> str:
+    return route_file[:-len(".json")] + ".outcome.json"
 
 
 def _look(path: str) -> tuple:
@@ -693,6 +715,14 @@ def _load(key: tuple) -> tuple:
         return (os.path.realpath(root) if root else ""), time.time() + _RETRY_SECONDS
     if kind == "project":
         return _project_goals(name, key[2]), time.time() + _RETRY_SECONDS
+    if kind == "launched":
+        return _launched_for(key[2]), time.time() + _RETRY_SECONDS
+    if kind == "own work":
+        return _own_work(name, _stamp(time.time() - WINDOW_SECONDS), dict(week_launches(key[2], whole=True))), time.time() + _LOOK_SECONDS
+    if kind == "written":
+        return _stamp(os.stat(_outcome(name)).st_mtime), never
+    if kind == "ended":
+        return _read_ended(name), never
     paths = _read_route(name)
     for path in paths[:1]:                                                 # (its document with it, so that a drawing has both)
         if ("goal", path) not in _reads:
@@ -705,7 +735,7 @@ def _read(key: tuple) -> None:
     try:
         _reads[key] = _load(key)
     except Exception:  # noqa: BLE001 -- what cannot be read is no goal, and is asked again after a while
-        nothing = {"goal": (None, None), "route": (), "project": None}.get(key[0], "")
+        nothing = {"goal": (None, None), "route": (), "project": None, "launched": ("", None), "own work": {}}.get(key[0], "")
         _reads[key] = (_held(key, nothing), time.time() + _RETRY_SECONDS)
 
 
@@ -719,6 +749,19 @@ def _reader(asked: deque = _asked) -> None:
             _read(key)
         finally:
             _asking.discard(key)
+
+
+def _read_all(keys, wait=None) -> None:
+    """Read, before going on (``wait`` seconds at most, where given), those of these that were never read or not readable a while ago:
+    eight at a time, apart from what a drawing asks for. (A thousand files the drive has to fetch took one reader twenty seconds and
+    more, eight of them three to five.)"""
+    now = time.time()
+    unread = deque(key for key in keys if _reads.get(key, (None, 0))[1] <= now)
+    readers = [threading.Thread(target=_reader, args=(unread,), daemon=True) for _ in range(min(8, len(unread)))]
+    for reader in readers:
+        reader.start()
+    for reader in readers:
+        reader.join(None if wait is None else max(0.0, now + wait - time.time()))
 
 
 def _held(key: tuple, default):
@@ -772,15 +815,7 @@ def _project_goals(root: str, jobs, own=()) -> dict[str, dict]:
     _learn([("real", name) for name in others], _FIRST_READ_SECONDS)           # (another project's may stand on a drive that hangs)
     names = [name for name, row in launched.items()
              if root in (row["root"], _held(("real", row["root"]), "")) or not row["by"].keys().isdisjoint(own)]
-    # Never read, or not readable a while ago: eight at a time, apart from what a drawing asks for. (A thousand files the drive has to
-    # fetch took one reader twenty seconds and more, eight of them three to five.)
-    now = time.time()
-    unread = deque(("route", name) for name in names if _reads.get(("route", name), (None, 0))[1] <= now)
-    readers = [threading.Thread(target=_reader, args=(unread,), daemon=True) for _ in range(min(8, len(unread)))]
-    for reader in readers:
-        reader.start()
-    for reader in readers:
-        reader.join()
+    _read_all(("route", name) for name in names)
     running = _running(jobs)
     for name in names:
         for at, path in enumerate(_held(("route", name), ())):
@@ -788,7 +823,46 @@ def _project_goals(root: str, jobs, own=()) -> dict[str, dict]:
                 entry["last"] = max(entry["last"], launched[name]["at"])
                 entry["running"] |= name in running
                 entry["rows"] += [launched[name]] if at == 0 else []
+    # (work a window did itself moves a goal too: what ended after a goal last moved; and the popup's week with it, so that it opens at once)
+    since = min([_stamp(time.time() - WINDOW_SECONDS), *(max(entry["last"], _stamp(entry["goal"]["changed"]))
+                                                         for entry in found.values() if entry["goal"]["state"] not in ENDED)])
+    for name, (ended, _passed) in _own_work(root, since, launched).items():
+        for path in _held(("route", name), ()):
+            if entry := found.get(path):
+                entry["last"] = max(entry["last"], ended)
     return found
+
+
+def _own_work(root: str, since: str, launched) -> dict[str, tuple[str, bool]]:
+    """``{route file: (when it ended, whether it passed)}`` of the work the windows of the project ``root`` did directly and that ended
+    since then. No registry row tells of it (``launched``: those that have one); its outcome beside the route file does. A folder
+    holds thousands: each outcome is looked at once, and read only where it was written since then."""
+    folder, known = os.path.join(root, ".runtime", "routes"), {os.path.basename(name) for name in launched}
+    try:
+        names = [name[:-len(".outcome.json")] + ".json" for name in os.listdir(folder)
+                 if name.endswith(".outcome.json") and name.count(".") == 2]            # (not one a later end took the place of)
+    except OSError:
+        return {}
+    names = [os.path.join(folder, name) for name in names if name not in known]
+    _read_all(("written", name) for name in names)
+    names = [name for name in names if _held(("written", name), "") >= since]
+    _read_all(("ended", name) for name in names)
+    found = {name: ended for name in names if (ended := _held(("ended", name), None)) and ended[0] >= since}
+    _read_all(("route", name) for name in found)
+    return found
+
+
+def _launched_for(jobs) -> tuple[str, dict[str, list[tuple[str, str]]]]:
+    """``(the newest launch it holds, {goal: [(time, session id)]})`` of all work ever launched for each goal, whichever project's
+    folder it was launched from: what says whose a goal is, so that every window says the same."""
+    launched = dict(week_launches(jobs, whole=True))
+    _read_all({("real", row["root"]) for row in launched.values() if row["root"]}, _POPUP_READ_SECONDS)    # (a drive that hangs is left out)
+    names, found = [name for name, row in launched.items() if not row["root"] or ("real", row["root"]) in _reads], {}
+    _read_all(("route", name) for name in names)
+    for name in names:
+        for path in _held(("route", name), ())[:1]:
+            found.setdefault(path, []).extend(_launches_of([launched[name]]))
+    return max((row["at"] for row in launched.values()), default=""), found
 
 
 def _running(jobs) -> set[str]:
@@ -807,10 +881,15 @@ def _running(jobs) -> set[str]:
     return found
 
 
-def _work_for(entry: dict) -> list[tuple[str, str]]:
-    """The ``(time, session id)`` known of work for a goal of the project, for :func:`_set_by`. Where no work was ever launched the
-    document's last change stands for it, so that a number given anew after it brings nobody the goal."""
-    return [(at, who) for row in entry["rows"] for who, at in row["by"].items()] or [(_stamp(entry["goal"]["changed"]), "")]
+def _launches_of(rows) -> list[tuple[str, str]]:
+    """The ``(time, session id)`` of the launches in these rows of the registry (:func:`week_launches`)."""
+    return [(at, who) for row in rows for who, at in row["by"].items()]
+
+
+def _work_for(goal: dict, launches) -> list[tuple[str, str]]:
+    """``launches`` for a goal, for :func:`_set_by`. Where no work was ever launched the document's last change stands for it, so that a
+    number given anew after it brings nobody the goal."""
+    return list(launches) or [(_stamp(goal["changed"]), "")]
 
 
 def open_goals(session_ids, root, *, jobs=None, now=None) -> list[tuple[dict, dict, bool, bool]]:
@@ -831,7 +910,7 @@ def open_goals(session_ids, root, *, jobs=None, now=None) -> list[tuple[dict, di
         if stands["state"] in ENDED:
             continue
         if goal["owner"]:
-            whose = lately = set(_set_by(goal["owner"], _work_for(entry), holders, moved))
+            whose = lately = set(_set_by(goal["owner"], _work_for(goal, _launches_of(entry["rows"])), holders, moved))
         else:
             launched = [(row["at"], _now_of(moved, row["sid"], row["at"])) for row in entry["rows"]]
             whose, lately = {who for _at, who in launched}, {who for at, who in launched if at >= since}
@@ -876,8 +955,9 @@ def panel_goals(harness, sid, root, panel, *, tag_of=None, sessions=(), jobs=Non
     left out (its number stands on the heading). ``tag_of(harness, sid)`` is a session's number.
 
     A window that took a seat on is the window before it (12-29): what that one launched until then is its own, the goal its number
-    set too (:func:`_set_by`), and the heading's number is the one the window has now. ``seats``: ``seats_moved``'s, none where nothing
-    was handed on; ``holders``: who holds each number and since when (``session_tags.tag_holders``), else this window alone its own."""
+    set too (:func:`_set_by`), and the heading's number is the one the window has now. That number and its color are the same on every
+    panel: they are judged by all the work ever launched for the goal (:func:`_launched_for`), and left out until that was read.
+    ``seats``: ``seats_moved``'s, none where nothing was handed on; ``holders``: who holds each number and since when (``session_tags.tag_holders``), else this window alone its own."""
     now, jobs = time.time() if now is None else now, _jobs_file(jobs)
     launched = week_launches(jobs, now)
     # (this window's own folder first and alone: another project's may stand on a drive that hangs)
@@ -902,8 +982,11 @@ def panel_goals(harness, sid, root, panel, *, tag_of=None, sessions=(), jobs=Non
     elif window not in _complete:
         return None                 # the first reading is under way: the tab stands as it does without goals
 
-    if root:
-        _learn([("project", root, jobs)], _LOOK_WAIT)
+    whose = ("launched", "", jobs)
+    if whose in _reads and _held(whose, None)[0] < max((row["at"] for row in launched.values()), default=""):
+        _reads[whose] = _held(whose, None), 0                                              # (work was launched since: due again)
+    _learn([*([("project", root, jobs)] if root else ()), whose], _LOOK_WAIT)
+    everyone = _held(whose, ("", None))[1]                                                 # (None until it was read)
     project = root and _held(("project", root, jobs), None) or {}
     paths = {path for key in names for path in _held(key, ())[:1]}.union(project)
     _learn([("goal", path) for path in paths], _FIRST_READ_SECONDS)
@@ -917,14 +1000,14 @@ def panel_goals(harness, sid, root, panel, *, tag_of=None, sessions=(), jobs=Non
     marks = [(row, goal_of(file_of(row["id"]))) for row in [*routes, *checks]]
     stamp, day = _stamp(now), _stamp(now - WORKED_SECONDS)
     listed = {path for _row, path in marks if path}
-    used, here, worked, launches, pointed = dict.fromkeys(listed, stamp), set(listed), {}, {}, {}
+    used, here, worked, rows, pointed = dict.fromkeys(listed, stamp), set(listed), {}, {}, {}
     for name, row in near.items():
         for path in _held(("route", name), ()):
             pointed[path] = max(pointed.get(path, ""), row["at"])
         if path := goal_of(name):
             used[path] = max(used.get(path, ""), row["at"])
             here |= {path} if now_of[name] == sid else set()
-            launches.setdefault(path, []).extend((at, who) for who, at in row["by"].items())
+            rows.setdefault(path, []).append(row)
             if row["at"] >= day:
                 times = worked.setdefault(path, {})
                 times[now_of[name]] = max(times.get(now_of[name], ""), row["at"])
@@ -932,16 +1015,16 @@ def panel_goals(harness, sid, root, panel, *, tag_of=None, sessions=(), jobs=Non
     me = str(tag_of(harness, sid) or "")
 
     holders = {me: (harness, sid, None)} if holders is None else holders
-    harness_of = {holder[1]: holder[0] for holder, _left in moved.values()}
-    set_by = {path: _set_by(goal_at(path)["owner"], launches.get(path, ()), holders, moved) for path in used if goal_at(path)["owner"]}
+    # (until the whole registry was read, what is at hand tells whether a goal stands here, and no heading says a number)
+    work = {path: _work_for(goal_at(path), [*(everyone or {}).get(path, ()), *_launches_of(
+        [*rows.get(path, ()), *project.get(path, {"rows": ()})["rows"]])]) for path in {*used, *project} if goal_at(path)}
+    set_by = {path: _set_by(goal_at(path)["owner"], known, holders, moved) for path, known in work.items() if goal_at(path)["owner"]}
     set_here = lambda path: sid in set_by[path] if path in set_by else path in here  # noqa: E731
     mine = {path: at for path, at in used.items() if path in listed or sid in worked.get(path, ()) or set_here(path)}
     for path, entry in project.items():
         goal = goal_at(path)
         if path in mine or not goal:
             continue
-        if goal["owner"]:
-            set_by[path] = _set_by(goal["owner"], _work_for(entry), holders, moved)
         if sid in (set_by[path] if goal["owner"] else {_now_of(moved, row["sid"], row["at"]) for row in entry["rows"]}):
             mine[path] = ""
     yesterday = (date.fromtimestamp(now) - timedelta(days=1)).isoformat()
@@ -967,25 +1050,31 @@ def panel_goals(harness, sid, root, panel, *, tag_of=None, sessions=(), jobs=Non
         where[path] = standing(goal_at(path), last[path], entry["running"] or path in at_work, now)
     keys = {str(tag_of(*session)): "hb_" + session[0] for session in sessions}
     known = lambda tag: {"tag": tag, "key": keys.get(tag, "hb_other"), **({"me": True} if tag == me else {})}  # noqa: E731
+    number_of = {holder[1]: (tag, "hb_" + holder[0]) for tag, holder in holders.items()}        # (one whose model is not known yet too)
 
     def number(path):
-        """The number of the window that has the goal as its own, "" where its title names none."""
-        owner, own_to = goal_at(path)["owner"], set_by.get(path, ())
-        who = sid if sid in own_to else next(iter(own_to), "")
-        return str(tag_of(harness_of[who], who) or owner) if who in harness_of else owner
+        """The window that has the goal, the same on every panel: the one that set it, the first where two seats have it, or whoever
+        launched work for it first where the title names no number. The title's number alone, with no color, where that window
+        is gone (another may have the number by now); None where nobody is known to have it."""
+        if everyone is None:
+            return None
+        owner, first = goal_at(path)["owner"], min(work[path])
+        who = next(iter(set_by[path]), "") if owner else _now_of(moved, first[1], first[0])
+        tag, key = number_of.get(who) or (owner, "hb_other")
+        return {**known(tag), "key": key} if tag else None
 
-    def worked_on(path):
-        owner, times = number(path), worked.get(path, {})
+    def worked_on(path, own):
+        times = worked.get(path, {})
         found = sorted((session for session in dict.fromkeys(sessions) if session[1] in times),
                        key=lambda session: times[session[1]], reverse=True)
         tags = dict.fromkeys(str(tag_of(*session) or "") for session in found)
-        ends = [known(tag) for tag in tags if tag and tag != owner]
+        ends = [known(tag) for tag in tags if tag and tag != (own or {}).get("tag")]
         return {"worked": ends} if ends else {}
 
     def heading(path):
-        goal = goal_at(path)
+        goal, own = goal_at(path), number(path)
         return {"id": _goal_id(path), "path": path, "end": goal["end"][:400], "said": goal["said"][:400],
-                **({"own": known(number(path))} if goal["owner"] else {}), **worked_on(path), **where[path]}
+                **({"own": own} if own else {}), **worked_on(path, own), **where[path]}
     # The ones with something running first, then the ones used last (one no recent work points at: when it moved last). Of the
     # still ones the ones at rest, then the ones that stopped, the latest first, then the ended.
     used_at = lambda path: mine[path] or max(last[path], _stamp(goal_at(path)["changed"]))  # noqa: E731
@@ -1008,8 +1097,9 @@ def _asked_for(route_file: str) -> str:
 
 
 def popup_rows(path, width, *, jobs=None, most=12):
-    """``(text, key)`` rows of the popup a heading opens: the document's path, the finished work launched for it in the last
-    seven days (the newest ``most``), then the document whole. None for a path that is no goal document or cannot be read."""
+    """``(text, key)`` rows of the popup a heading opens: the document's path, the work for it that finished in the last seven days,
+    launched or done by a window itself (the newest ``most``), then the document whole. None for a path that is no goal document or
+    cannot be read."""
     from fleet.config import ui_text
     from fleet.explorer import transcript
     if not re.fullmatch(r"GOAL-[^/]*\.md", os.path.basename(path or "")):
@@ -1033,15 +1123,20 @@ def popup_rows(path, width, *, jobs=None, most=12):
                 continue
             seen.add(name)
             if fields[1] == "done":
-                passed = "failure_class=pass" in fields[5]
-                when = datetime.fromisoformat(fields[0][:19] + "+00:00").astimezone().strftime("%m-%d %H:%M")
-                done.append((passed, name, fields[4], when))
+                done.append((fields[0][:19], "failure_class=pass" in fields[5], name, fields[4]))
     except (OSError, ValueError):
         pass
+    if home := next((folder for folder in Path(path).parents if (folder / ".runtime/routes").is_dir()), None):     # (its artifact folder)
+        own = ("own work", str(home), jobs)
+        _learn([own], _POPUP_READ_SECONDS)
+        done += [(at, passed, name, os.path.basename(name)[:-len(".json")]) for name, (at, passed) in _held(own, {}).items()
+                 if _held(("route", name), ())[:1] == (path,)]
+        done.sort(key=lambda row: row[0], reverse=True)
     rows = [*transcript.wrap_spans([(path, "dim")], width), []]
     if done:
         rows.append([(ui_text("fleet.session_panel.goal_finished", n=len(done)), "loc_repo")])
-        for passed, name, slug, when in done[:most]:
+        for at, passed, name, slug in done[:most]:
+            when = datetime.fromtimestamp(_seconds(at)).strftime("%m-%d %H:%M")
             room = max(8, width - len(when) - 4)
             title = transcript._cut([(transcript.clean(_asked_for(name) or slug), "")], room)
             rows.append([("✓ " if passed else "✕ ", "lvl_g" if passed else "g_dead"), *title, ("  " + when, "dim")])
