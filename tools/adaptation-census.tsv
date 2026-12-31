@@ -232,8 +232,6 @@ utility-deferred	codex-app-server-supervisor.py
 utility-deferred	codex-jsonl-writer.py
 utility-deferred	codex-launcher.py
 utility-deferred	codex-managed-completion.py
-utility-deferred	codex-managed-entry.py
-utility-deferred	codex-managed-gateway.py
 utility-deferred	codex_app_server_supervisor.test.py
 utility-deferred	codex_capacity_resume.py
 utility-deferred	codex_dispatch_terminal.py
@@ -369,7 +367,7 @@ utility-deferred	peer_steward_base.py
 utility-deferred	peer_steward_duties.py
 utility-deferred	peer_steward_native.py
 utility-deferred	peer_steward_status.py
-utility-deferred	peer_steward_watch.py
+utility-deferred	peer_steward_seat.py
 utility-deferred	peer_obligations.py
 utility-deferred	peer_read_context.py
 utility-deferred	peer_request.py

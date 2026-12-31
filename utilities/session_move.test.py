@@ -1138,10 +1138,9 @@ class SessionMoveTest(unittest.TestCase):
     # --- who supervises whom ---
 
     STATE = ".local/state/hearting/dispatch"
-    WATCH = "5a" * 8
 
-    def supervise(self, steward=ANN, targets=(BEN,), watched=BEN):
-        """``steward`` (Claude) has these on its list, and watches one of them, which was last seen at rest."""
+    def supervise(self, steward=ANN, targets=(BEN,)):
+        """``steward`` (Claude) has these on its list."""
         def entry(sid, harness="claude"):
             return {"harness": harness, "session_id": sid, "name": sid[:8], "kind": "watch", "source": "watch",
                     "ts": "2026-12-30T00:00:00Z", "pane": "w1:p4", "server": "default"}
@@ -1152,17 +1151,6 @@ class SessionMoveTest(unittest.TestCase):
             "schema_version": 2, "harness": "claude", "session_id": steward, "since": "2026-12-30T00:00:00Z",
             "generation": "0" * 32, "seat_key": "ab" * 8, "repository": "/lab/.git", "updated": "2026-12-30T00:00:00Z",
             "targets": {sid: entry(sid, "opencode" if sid.startswith("ses_") else "claude") for sid in targets}}))
-        if watched:
-            watches = self.here / self.STATE / "peer-watches"
-            watches.mkdir(parents=True, exist_ok=True)
-            (watches / (self.WATCH + ".json")).write_text(json.dumps({
-                "schema_version": 1, "watch_id": self.WATCH, "target": "claude:" + watched, "server": "default",
-                "armed_ts": "2026-12-30T00:00:00Z", "refs": [], "until": ["idle"], "timeout": None, "wake": "none",
-                "wake_requested": "none", "steward": {"harness": "claude", "session_id": steward, "project": "lab"},
-                "steward_seat": {"kind": "pane", "key": "ab" * 8, "pane": "w1:p3"},
-                "agent": {"harness": "claude", "session_id": watched, "name": watched[:8], "pane": "w1:p4"}}))
-            (watches / (self.WATCH + ".observation.json")).write_text(json.dumps(
-                {"watch_id": self.WATCH, "state": "armed", "observed_status": "idle"}))
 
     def marker(self, home, sid):
         return home / self.STATE / "peer-steward/claude" / (sid + ".json")
@@ -1172,20 +1160,9 @@ class SessionMoveTest(unittest.TestCase):
         path = self.marker(home, sid)
         return sorted(json.loads(path.read_text())["targets"]) if path.exists() else None
 
-    def watches(self, home):
-        """``{watch: (its steward, its target, why it ended)}`` on this server."""
-        found = {}
-        for path in (home / self.STATE / "peer-watches").glob("*.json"):
-            if path.name.count(".") == 1 and not path.name.startswith("."):
-                arm, receipt = json.loads(path.read_text()), path.with_name(path.stem + ".receipt.json")
-                found[path.stem] = (arm["steward"]["session_id"], arm["agent"]["session_id"],
-                                    json.loads(receipt.read_text())["reason"] if receipt.exists() else None)
-        return found
-
     def assert_carried(self):
-        """[74]'s list and its watch of [b2] are there, once, and none of it is left here."""
+        """[74]'s list is there, once, and none of it is left here."""
         self.assertEqual((self.supervised(self.there), self.supervised(self.here)), ([BEN], None))
-        self.assertEqual((self.watches(self.there), self.watches(self.here)), ({self.WATCH: (ANN, BEN, "steward-exited")}, {}))
         marker = json.loads(self.marker(self.there, ANN).read_text())
         entry = marker["targets"][BEN]
         self.assertEqual((entry["ts"], entry["source"], marker["repository"]), ("2026-12-30T00:00:00Z", "watch", "/lab/.git"))
@@ -1221,7 +1198,7 @@ class SessionMoveTest(unittest.TestCase):
         rows = json.loads(tags.read_text())
         rows["assignments"].append({**rows["assignments"][0], "harness": "opencode", "session_id": other, "tag": "0c"})
         tags.write_text(json.dumps(rows))
-        line = "함께 가지 않는 감독 관계: [0c] — 요청과 보고는 서버를 넘어 오가고, 차례 끝 지켜보기는 두 창이 다시 같은 서버에 있게 되면 이어집니다.\n"
+        line = "함께 가지 않는 감독 관계: [0c] — 요청과 보고는 서버를 넘어 오가고, 두 창이 다시 같은 서버에 있게 되면 이어집니다.\n"
         for extra in (("--dry-run",), ()):
             done = self.move("74", "b2", *extra, lang="ko")
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
@@ -1238,8 +1215,7 @@ class SessionMoveTest(unittest.TestCase):
                 test.assertEqual(done.returncode, 0, done.stdout + done.stderr)
                 test.assertEqual(done.stdout.count("\n함께 가지 않는 감독 관계: [%s] — " % shown), 1, done.stdout)
                 test.assertEqual(test.marker(test.here, ANN).read_bytes(), before)
-                test.assertEqual(list(test.watches(test.here)), [test.WATCH])
-            test.assertEqual((test.supervised(test.there), test.watches(test.there)), (None, {}))
+            test.assertIsNone(test.supervised(test.there))
             # The other one follows: now both are there, and so is what is between them.
             test.world(test.here, alive=[])
             done = test.move({"74": "b2", "b2": "74"}[moved], lang="ko")
@@ -1262,13 +1238,12 @@ class SessionMoveTest(unittest.TestCase):
                         "    assert tidy._record_tidy_clear_succession_locked(seat, 'claude', new, time.time())\n"
                         "assert handover.chain_end('claude', old) == (new, 'successor')", str(HERE), BEN, AWAY, str(self.work)], check=True, timeout=60,
                        env={"HOME": str(self.here), "PATH": "/usr/bin:/bin", "HEARTING_TEST_ISOLATED": "1", "LANG": "C.UTF-8"})
-        self.supervise(targets=(AWAY,), watched=AWAY)
+        self.supervise(targets=(AWAY,))
         self.world(self.here, alive=[AWAY])
         done = self.move("74", "b2", lang="ko")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertEqual(done.stdout.count("\n함께 가지 않는 감독 관계: [5f] — "), 1, done.stdout)
-        self.assertEqual((self.supervised(self.here), self.watches(self.here)), ([AWAY], {self.WATCH: (ANN, AWAY, None)}))
-        self.assertEqual((self.supervised(self.there), self.watches(self.there)), (None, {}))
+        self.assertEqual((self.supervised(self.here), self.supervised(self.there)), ([AWAY], None))
 
     def test_a_relation_comes_back_with_its_windows(self):
         def check(test, away, back):
@@ -1279,11 +1254,6 @@ class SessionMoveTest(unittest.TestCase):
             test.from_there()
             test.assertEqual(test.move(*back).returncode, 0)
             test.assertEqual((test.supervised(test.there), test.supervised(test.here)), (sorted((BEN, AWAY)), None))
-            (watch, (steward, target, why)), = test.watches(test.there).items()
-            test.assertEqual((watch, steward, target), (test.WATCH, ANN, BEN))
-            test.assertIn(why, ("steward-exited", None))  # (None: this stand-in's windows end no watch themselves)
-            test.assertFalse((test.there / test.STATE / "peer-watches" / (test.WATCH + ".ack.json")).exists())
-            test.assertEqual(test.watches(test.here), {})
 
         both = "claude:" + ANN, "claude:" + BEN
         self.each(check, [(both, both), (both[:1], both[:1]), (both[1:], both[1:]), (both, both[::-1])])
@@ -1293,7 +1263,7 @@ class SessionMoveTest(unittest.TestCase):
             test.supervise()
             test.assertEqual(test.move("74", "b2", cut=cut).returncode, -signal.SIGKILL)
             if cut not in ("_carry_roles:1:after", "_start:1:after"):  # not known to be there: it is all here still
-                test.assertEqual((test.supervised(test.here), list(test.watches(test.here))), ([BEN], [test.WATCH]))
+                test.assertEqual(test.supervised(test.here), [BEN])
             test.assertEqual(test.move("74", "b2").returncode, 0)
             test.assert_carried()
             test.assert_there((ANN, BEN))
@@ -1332,8 +1302,7 @@ class SessionMoveTest(unittest.TestCase):
             test.assertEqual(test.move(*command).returncode, 0)
             test.assert_carried()
 
-        self.each(check, [(name, how, first) for name in ("peer-watches/%s.json" % self.WATCH, "peer-steward/claude/%s.json" % ANN)
-                          for how in ("fail", "kill") for first in ("", "b2")])
+        self.each(check, [("peer-steward/claude/%s.json" % ANN, how, first) for how in ("fail", "kill") for first in ("", "b2")])
 
     def test_a_release_there_that_takes_no_relation_is_named(self):
         self.supervise()
@@ -1372,11 +1341,11 @@ class SessionMoveTest(unittest.TestCase):
         self.assertEqual(next_words("claude", ANN), "\n")
         self.assertFalse((self.there / "letters").exists())                    # no turn was opened for it
 
-    def test_a_steward_closes_before_the_windows_it_watches(self):
-        self.supervise(steward=BEN, targets=(ANN, COD), watched=None)
+    def test_a_steward_closes_before_the_windows_it_supervises(self):
+        self.supervise(steward=BEN, targets=(ANN, COD))
         self.assertEqual(self.move("w1:t2").returncode, 0)
         closed = [line.split()[-1] for line in (self.here / "log").read_text().splitlines() if " retire " in line]
-        self.assertEqual(closed, ["w1:p4", "w1:p3", "w1:p5"])      # [b2] first: the end of [74] would have woken it
+        self.assertEqual(closed, ["w1:p4", "w1:p3", "w1:p5"])      # [b2] first: it would have been told of the end of [74]
 
 
 class WordsTest(unittest.TestCase):

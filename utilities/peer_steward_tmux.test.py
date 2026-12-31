@@ -528,24 +528,22 @@ class TmuxPeerStewardTest(unittest.TestCase):
     def panes(self):
         return self.tmux("list-panes", "-t", "p1", "-F", "#{pane_id}").stdout.split()
 
-    def test_a_watch_on_a_tmux_pane_ends_when_its_turn_does(self):
-        """`watch` reads the runtime's own turn record, so a tmux pane is watched without Herdr."""
-        pid = self.start_claude(status="busy")
-        registry = Path(os.environ["HOME"]) / ".claude" / "sessions" / f"{pid}.json"
-        receipts = []
-        for target in (self.pane, self.address):
-            rc, line = self.steward("watch", target, "--until", "idle", "--wake", "none", "--timeout", "60000")
-            self.assertEqual(rc, 0, line)
-            watch_id = line.split(" join ")[1].split()[0]
-            receipts.append(peer_steward._watch_paths(watch_id).receipt)
-        self.assertFalse(any(path.exists() for path in receipts))
-        registry.write_text(json.dumps({**json.loads(registry.read_text()), "status": "idle"}))
-        deadline = time.monotonic() + 30
-        while not all(path.exists() for path in receipts) and time.monotonic() < deadline:
-            time.sleep(.05)
-        for path in receipts:
-            receipt = json.loads(path.read_text())
-            self.assertEqual((receipt["state"], receipt["agent"]["session_id"]), ("idle", OLD))
+    def test_a_watch_lists_a_tmux_pane(self):
+        """`watch` finds the session by the runtime's own record, so a tmux pane is listed without Herdr."""
+        self.start_claude(status="busy")
+        self.assertEqual(self.steward("watch", self.pane), (1, "steward-target=unchanged reason=no-session-identity"))
+        steward = mock.patch.object(peer_steward, "_current_session_identity", return_value=("steward-sid", "codex"))
+        steward.start()
+        self.addCleanup(steward.stop)
+        runner = mock.patch.object(peer_steward, "_ensure_steward_runner")
+        runner.start()
+        self.addCleanup(runner.stop)
+        for target, state in ((self.pane, "listed"), (self.address, "already-listed")):
+            with self.subTest(target=target):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(peer_steward.main(["watch", target]), 0, out.getvalue())
+                self.assertIn(f"state={state} agent=claude session_id={OLD}", out.getvalue())
         self.assertEqual(self.typed(), b"")
 
     def test_start_opens_beside_the_reference_pane_and_types_the_launch_once(self):

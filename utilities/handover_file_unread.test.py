@@ -144,7 +144,7 @@ class UnreadHandoverFileTest(unittest.TestCase):
             with self.subTest(way=way):
                 damage()
                 self.assertEqual(self.answers("A", "B"), {"A": "", "B": "B"})
-                for question in ("job-holder", "seat-successor", "watch-target", "cross-harness-successor"):
+                for question in ("job-holder", "seat-successor", "steward-target", "cross-harness-successor"):
                     answer = handover.resolve_recipient(question, metadata=self.meta("A"), jobs=self.jobs)
                     self.assertEqual((answer.state, answer.reason), (
                         "unreadable", "handover-unreadable:handover-file-unreadable:handover/seat.json"), question)

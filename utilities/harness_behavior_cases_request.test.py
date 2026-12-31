@@ -929,17 +929,17 @@ class RunExecuteOrderTest(unittest.TestCase):
         script = scenario.script(run)  # must not touch run.home or target_address
         run.home = SimpleNamespace(workspace=Path(tmp.name), env={})
 
-        def fake_watch_prepare(self_, run_):  # WatchWakeScenario.prepare without a real TUI
+        def fake_prepare(self_, run_):  # SecondWindowScenario.prepare without a real TUI
             startup_probe.append(script(record("SCENARIO-WATCH-TARGET INIT", "SCENARIO-WATCH-TARGET INIT"), []))
             self_.target_tui = SimpleNamespace(screen=lambda: "")
             self_.target_address = self.ADDRESS
 
-        original = cases.WatchWakeScenario.prepare
-        cases.WatchWakeScenario.prepare = fake_watch_prepare
+        original = cases.SecondWindowScenario.prepare
+        cases.SecondWindowScenario.prepare = fake_prepare
         try:
             scenario.prepare(run)
         finally:
-            cases.WatchWakeScenario.prepare = original
+            cases.SecondWindowScenario.prepare = original
         return script, Path(tmp.name)
 
     def test_every_request_scenario_follows_the_execute_order(self):

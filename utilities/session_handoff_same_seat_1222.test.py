@@ -411,71 +411,41 @@ class OneCommandTest(OwnSeatBase):
 
 
 class WatchBase(OwnSeatBase):
-    """The real ``watch``, ``handoff`` and ``handoff accept``; only the look at the watched window and
-    the detached observer process are stand-ins."""
+    """The real ``watch``, ``handoff`` and ``handoff accept``; only the look at the watched window is a stand-in."""
 
     def setUp(self):
         super().setUp()
-        s, self.child = self.steward, {"status": "working", "mark": "t1", "seen": True, "ended": False}
-        real_popen, real_ended = s.subprocess.Popen, s._session_ended
+        s, real_ended = self.steward, self.steward._session_ended
         self.over = set()
 
         def resolve(target, **_kwargs):
-            return ({"harness": "codex", "session_id": "child", "pane": "%9"}, None) if self.child["seen"] else (
-                None, "target-observation-unavailable")
+            return {"harness": "codex", "session_id": "child", "pane": "%9"}, None
 
         def agent(harness, sid, **_kwargs):
             return {"result": {"agent": {
                 "agent": harness, "agent_session": {"value": sid}, "pane_id": "%9", "name": "child",
-                "agent_status": self.child["status"], "turn_mark": self.child["mark"], "pid": 999999,
-                "pid_start": "1", "pid_namespace": "pid:[1]", "cwd": str(self.tmp_root)}}} if self.child["seen"] else None
-
-        def popen(argv, *args, **kwargs):
-            return (SimpleNamespace(pid=os.getpid()) if "__watch-run" in argv else real_popen(argv, *args, **kwargs))
-
-        def lifetime(harness, sid, **_kwargs):
-            return "ended" if self.child["ended"] and sid == "child" else "live"
+                "agent_status": "working", "turn_mark": "t1", "pid": 999999,
+                "pid_start": "1", "pid_namespace": "pid:[1]", "cwd": str(self.tmp_root)}}}
         check = mock.patch.object(peer_message, "_steward_check")
         self.check = check.start(); self.addCleanup(check.stop)
         import peer_steward_native
         for patch in (mock.patch.object(s, "_resolve_address_name", resolve), mock.patch.object(s, "native_agent", agent),
-                      mock.patch.object(s.subprocess, "Popen", popen), mock.patch.object(s, "end_with_test", lambda p: None),
-                      mock.patch.object(peer_steward_native, "native_lifetime", lifetime),
+                      mock.patch.object(peer_steward_native, "native_lifetime", lambda *_a, **_k: "live"),
+                      mock.patch.object(s, "_ensure_steward_runner"),
                       base.patch_split(s, "_pid_identity_ok", side_effect=lambda pid, start: isinstance(pid, int)),
-                      mock.patch.object(s, "_wake_watch_observer", return_value=True),  # it would signal this process
                       mock.patch.object(s, "_session_ended", lambda h, sid: sid in self.over or real_ended(h, sid)),
                       mock.patch.object(peer_message, "_check_on", return_value=True)):
             patch.start(); self.addCleanup(patch.stop)
 
-    def watch(self, *argv, role=True):
+    def watch(self):
         seat = self.tidy._pane_seat_of("w1:p1").as_dict()
-        full = mock.patch.object(peer_message, "grant_steward", return_value={
-            "status": "limited", "written": False, "repository": "r", "holders": [], "limit": 1, "reason": None})
-        with mock.patch.object(self.steward, "_steward_seat", return_value=seat), contextlib.ExitStack() as stack:
-            if not role:  # every supervisor place of the repository is taken: the watch stands without one
-                stack.enter_context(full)
-            with contextlib.redirect_stdout(io.StringIO()) as out:
-                self.assertEqual(self.steward.main(["watch", *argv]), 0, out.getvalue())
+        with mock.patch.object(self.steward, "_steward_seat", return_value=seat), \
+             contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(self.steward.main(["watch", "codex:child"]), 0, out.getvalue())
 
-    def arms(self):
-        root = self.steward._watch_root()
-        return [json.loads(path.read_text()) for path in sorted(root.glob("*.json"))
-                if not path.name.startswith(".") and path.name.count(".") == 1]
-
-    def watches(self):
-        rows = []
-        for arm in self.arms():
-            receipt = self.steward._watch_paths(arm["watch_id"]).receipt
-            rows.append((arm["steward"]["session_id"], json.loads(receipt.read_text())["state"] if receipt.exists() else "-",
-                         arm.get("initial_state"), arm.get("initial_turn")))
-        return sorted(rows)
-
-    def told(self):
-        """Who a watch notice still goes to, one entry each."""
-        rows = [peer_message._read_pending(path.stem) for path in peer_message._pending_dir().glob("*.json")]
-        found = [peer_message.pending_delivery_recipient(row) for row in rows
-                 if any(str(ref).startswith("peer-watch:") for ref in row.get("refs") or ()) and row["state"] != "received"]
-        return sorted(who["session_id"] for who in found if who)
+    def supervised(self, harness, sid):
+        return sorted(entry["session_id"] for row in self.handover.resolved_steward_relations(harness, sid)
+                      for entry in row["targets"])
 
     def hand_off_to_a_second(self):
         """``handoff`` again once the first new window is closed: it opens ``second`` in w1:p3."""
@@ -494,97 +464,16 @@ class WatchBase(OwnSeatBase):
             code, lines, err = self._run(["handoff", "--text", "진행 중: 다시 넘기는 카드"])
         self.assertEqual((code, len(self.start_calls)), (0, 2), (lines, err))
 
-    def runner_pass(self):
-        """The runner's look at every armed target: which watches get a result to tell."""
-        root = self.steward._watch_root()
-        entries = [(arm["watch_id"], arm) for arm in self.arms()]
-        self.steward._publish_watch_readiness(self.store, {"watch_root": root, "watches": entries},
-                                              read_context=None, incarnation="test")
-        found = []
-        for watch_id, arm in entries:
-            seen = self.steward._read_json(self.steward._watch_paths(watch_id).observation) or {}
-            if (seen.get("native_wait") or {}).get("state") == "result":
-                found.append((arm["steward"]["session_id"], seen["native_wait"]["agent_state"]))
-        return found
-
-
-class WatchGoesOnTest(WatchBase):
-
-    def test_a_target_that_cannot_be_seen_at_the_acceptance_loses_no_watch(self):
-        self.seat("claude", "claude")
-        self.watch("codex:child", "--until", "idle")
-        self.assertEqual(self.hand_off()[0], 0)
-        self.child["seen"] = False
-        self.accept()
-        self.assertEqual(self.watches(), [("predecessor", "released", "working", "t1"), ("successor", "-", "working", "t1")])
-
-    def test_a_watch_that_cannot_be_written_stays_with_the_predecessor_until_a_replay(self):
-        self.seat("claude", "claude")
-        self.watch("codex:child", "--until", "idle")
-        self.assertEqual(self.hand_off()[0], 0)
-        write = self.steward._write_json_atomic
-
-        def full(path, value):
-            if (value.get("steward") or {}).get("session_id") == "successor":
-                raise OSError("no space")
-            return write(path, value)
-        with mock.patch.object(self.steward, "_write_json_atomic", side_effect=full), \
-             self.assertRaisesRegex(ValueError, "handoff-role-unsettled"):
-            self.accept()
-        self.assertEqual(self.watches(), [("predecessor", "-", "working", "t1")])
-        row, = self._pending_handoffs()
-        for _ in range(2):
-            self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
-            self.assertEqual(self.watches(), [("predecessor", "released", "working", "t1"), ("successor", "-", "working", "t1")])
-
-    def test_a_watch_of_a_session_without_a_role_goes_on_too(self):
-        self.seat("claude", "claude")
-        self.watch("codex:child", "--until", "idle", role=False)
-        self.assertEqual(self.hand_off()[0], 0)
-        self.accept()
-        self.assertEqual([row[:2] for row in self.watches()], [("predecessor", "released"), ("successor", "-")])
-        self.assertEqual(self.handover.resolved_steward_relations("claude", "successor"), [])
-
-    def test_a_target_confirmed_over_is_told_to_the_successor_once(self):
-        self.seat("claude", "claude")
-        self.watch("codex:child", "--until", "idle")
-        self.assertEqual(self.hand_off()[0], 0)
-        self.child.update(seen=False, ended=True)
-        _line, row = self.accept()
-        self.assertEqual([r[:2] for r in self.watches()], [("predecessor", "released"), ("successor", "session-ended")])
-        self.assertEqual(self.told(), ["successor"])
-        self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
-        self.assertEqual((len(self.watches()), self.told()), (2, ["successor"]))
-
-    def test_a_turn_that_ended_just_before_the_acceptance_is_still_told(self):
-        self.seat("claude", "claude")
-        self.watch("codex:child")
-        self.assertEqual(self.hand_off()[0], 0)
-        self.child.update(status="idle", mark="t2")  # the runner has not looked yet
-        self.accept()
-        self.assertEqual(self.runner_pass(), [("successor", "idle")])
-
-    def test_a_result_the_predecessor_has_not_read_goes_to_the_successor_alone(self):
-        self.seat("claude", "claude")
-        self.watch("codex:child", "--until", "idle")
-        self.assertEqual(self.hand_off()[0], 0)
-        self.child.update(status="idle", mark="t2")
-        arm, = self.arms()
-        receipt = {"watch_id": arm["watch_id"], "state": "idle", "agent": arm["agent"], "steward": arm["steward"]}
-        self.steward._write_json_atomic(self.steward._watch_paths(arm["watch_id"]).receipt, receipt)
-        self.steward._prepare_watch_notice(arm["watch_id"], arm, receipt)
-        self.assertEqual(self.told(), ["predecessor"])
-        self.accept()
-        self.assertEqual((self.told(), self.runner_pass()), ([], [("successor", "idle")]))
+class LaterTargetTest(WatchBase):
 
     def test_what_a_predecessor_takes_up_after_the_acceptance_stays_its_own(self):
         self.assertEqual(self.hand_off()[0], 0)
         self._advance(1)
         line, row = self.accept()
         self.assertIn("reason=handoff-context-new-input", line)
-        self.watch("codex:child", "--until", "idle")
+        self.watch()
         self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
-        self.assertEqual([r[:2] for r in self.watches()], [("predecessor", "-")])
+        self.assertEqual((self.supervised("claude", "predecessor"), self.supervised("claude", "successor")), (["child"], []))
 
 
 class TakenBackTest(WatchBase):
@@ -657,7 +546,7 @@ class TakenBackTest(WatchBase):
     def start_over(self, accepted):
         meta = self._register_job()
         self.seat("claude", "claude")
-        self.watch("codex:child", "--until", "idle")
+        self.watch()
         self.assertEqual(self.hand_off()[0], 0)
         first = self.accept()[1]["acceptance"]["retire_id"] if accepted else None
         self.over = {"successor"}  # the new window is closed
@@ -675,7 +564,7 @@ class TakenBackTest(WatchBase):
         self.assertEqual((len(self.handover.resolved_steward_relations("claude", "second")),
                           self.handover.resolved_steward_relations("claude", "predecessor")
                           + self.handover.resolved_steward_relations("claude", "successor")), (1, []))
-        self.assertEqual([r[:2] for r in self.watches() if r[1] == "-"], [("second", "-")])
+        self.assertEqual(self.supervised("claude", "second"), ["child"])
         if first:
             self.assertEqual(self.store.get(first)["state"], "cancelled")
         self.assertEqual(self.store.get(row["acceptance"]["retire_id"])["intent"]["requester"]["session_id"], "second")
@@ -859,7 +748,7 @@ class SupervisorRoleTest(WatchBase):
 
     def role_goes_on(self, old, new):
         self.seat(old, new)
-        self.watch("codex:child", "--until", "idle", "--ref", "r1")
+        self.watch()
         chosen, = self.role(old, "predecessor")
         self.assertEqual(self.hand_off(old, new)[0], 0)
         self.assertEqual(self.role(old, "predecessor"), [chosen], "the role stays until the successor accepts")
@@ -867,13 +756,8 @@ class SupervisorRoleTest(WatchBase):
         self.assertEqual((self.role(new, "successor"), self.role(old, "predecessor")), ([chosen], []))
         self.assertFalse(peer_message.steward_marker_path(old, "predecessor").exists())
         self.assertIn(mock.call("settle_session", old, "predecessor", reason="handed-over"), self.check.call_args_list)
-        self.assertEqual(self.watches(), [("predecessor", "released", "working", "t1"), ("successor", "-", "working", "t1")])
-        mine, = [arm for arm in self.arms() if arm["steward"]["session_id"] == "successor"]
-        self.assertEqual((mine["until"], mine["refs"], mine["wake"], mine["wake_requested"], mine["steward"]["harness"]),
-                         (["idle"], ["r1"], "none", "auto", new))
-        self.assertEqual(mine["steward_seat"]["key"], self.tidy._pane_seat_of("w1:p2").key)
         self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)  # a replay adds nothing
-        self.assertEqual((len(self.watches()), self.role(new, "successor")), (2, [chosen]))
+        self.assertEqual(self.role(new, "successor"), [chosen])
 
     def test_a_role_that_cannot_be_read_keeps_the_acceptance_pending(self):
         self.assertEqual(self.hand_off()[0], 0)
@@ -901,15 +785,10 @@ class OpenWindowRoleTest(WatchBase):
         self.assertTrue(peer_message.grant_steward(
             harness, sid, target, "watch", "2026-12-28T01:36:07Z", "watch", steward_seat=seat)["written"])
 
-    def supervised(self, harness, sid):
-        return sorted(entry["session_id"] for row in self.handover.resolved_steward_relations(harness, sid)
-                      for entry in row["targets"])
-
     def hand_to_the_open_window(self, old="claude", new="claude"):
-        """``old`` supervises ``child`` (with a watch on it) and the window it then hands to, which has one
-        target of its own."""
+        """``old`` supervises ``child`` and the window it then hands to, which has one target of its own."""
         self.seat(old, new)
-        self.watch("codex:child", "--until", "idle", "--ref", "r1")
+        self.watch()
         self.supervises(old, "predecessor", {"harness": new, "session_id": "successor", "name": "new"}, "w1:p1")
         self.supervises(new, "successor", {"harness": "codex", "session_id": "its-own", "name": "own"}, "w1:p2")
         with mock.patch.object(self.steward, "_retire_subject_state", return_value="same"):
@@ -946,34 +825,12 @@ class OpenWindowRoleTest(WatchBase):
         self.assertEqual((self.supervised(new, "successor"), self.supervised(old, "predecessor")),
                          (["child", "its-own"], []))  # it is no target of its own
         self.assertFalse(peer_message.steward_marker_path(old, "predecessor").exists())
-        self.assertEqual(self.watches(), [("predecessor", "released", "working", "t1"), ("successor", "-", "working", "t1")])
         self.assertEqual(self.panel_peers(new), [["2"]])
         said = self.checked(new)
         self.assertIn("steward-check role=yes", said)
         self.assertIn("target name=child harness=codex", said)
-        self.child.update(status="idle", mark="t2")
-        self.assertEqual(self.runner_pass(), [("successor", "idle")])
         self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)  # a replay adds nothing
-        self.assertEqual((len(self.watches()), self.supervised(new, "successor")), (2, ["child", "its-own"]))
-
-    def test_a_handoff_stopped_while_the_watches_move_finishes_it_once(self):
-        self.hand_to_the_open_window()
-        write = self.steward._write_json_atomic
-
-        def full(path, value):
-            if (value.get("steward") or {}).get("session_id") == "successor":
-                raise OSError("no space")
-            return write(path, value)
-        with mock.patch.object(self.steward, "_write_json_atomic", side_effect=full), \
-             self.assertRaisesRegex(ValueError, "handoff-role-unsettled"):
-            self.accept()
-        self.assertEqual(self.watches(), [("predecessor", "-", "working", "t1")])
-        row, = self._pending_handoffs()
-        for _ in range(2):
-            self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
-            self.assertEqual(self.watches(), [("predecessor", "released", "working", "t1"), ("successor", "-", "working", "t1")])
-            self.assertEqual((self.supervised("claude", "successor"), self.supervised("claude", "predecessor")),
-                             (["child", "its-own"], []))
+        self.assertEqual(self.supervised(new, "successor"), ["child", "its-own"])
 
     def test_a_handoff_stopped_after_the_move_moves_nothing_again(self):
         self.hand_to_the_open_window()
@@ -981,14 +838,14 @@ class OpenWindowRoleTest(WatchBase):
              self.assertRaises((OSError, ValueError)):
             self.accept()
         self.assertEqual(self.supervised("claude", "successor"), ["child", "its-own"])
-        self.watch("codex:child", "--until", "idle")  # the old window, still open, takes up one of its own
+        self.watch()  # the old window, still open, takes up one of its own
         row, = self._pending_handoffs()
         self.runner.resume_handoff_acceptance(row["ref"], steward=self.steward)
         self.assertEqual(self.supervised("claude", "predecessor"), ["child"])
 
     def test_a_request_moves_no_supervision(self):
         self.seat("claude", "claude")
-        self.watch("codex:child", "--until", "idle")
+        self.watch()
         chosen = self.supervised("claude", "predecessor")
 
         def carrier(args, *, resolved_recipient=None, on_prepared=None, request=None, **_kwargs):
@@ -1005,7 +862,6 @@ class OpenWindowRoleTest(WatchBase):
         self.assertEqual(code, 0, out.getvalue())
         self.assertIn("delivery=delivered", out.getvalue())
         self.assertEqual((self.supervised("claude", "predecessor"), self.supervised("claude", "successor")), (chosen, []))
-        self.assertEqual(self.watches(), [("predecessor", "-", "working", "t1")])
         self.assertEqual(self.store.list(kinds={"retire"}), [])
 
 
@@ -1049,10 +905,10 @@ for _old, _new in PAIRS:  # one case each: every one needs its own state root
     setattr(OneCommandTest, f"test_{_old}_hands_its_own_seat_to_{_new}_with_one_command",
             lambda self, old=_old, new=_new: self.one_command(old, new))
 for _old, _new in PAIRS:
-    setattr(SupervisorRoleTest, f"test_the_role_and_watches_of_{_old}_go_on_in_{_new}",
+    setattr(SupervisorRoleTest, f"test_the_role_and_targets_of_{_old}_go_on_in_{_new}",
             lambda self, old=_old, new=_new: self.role_goes_on(old, new))
 for _old, _new in PAIRS:
-    setattr(OpenWindowRoleTest, f"test_the_role_and_watches_of_{_old}_go_to_an_open_{_new}_window",
+    setattr(OpenWindowRoleTest, f"test_the_role_and_targets_of_{_old}_go_to_an_open_{_new}_window",
             lambda self, old=_old, new=_new: self.goes_to_the_open_window(old, new))
 for _harness in ("claude", "codex", "opencode"):
     for _closed in (False, True):

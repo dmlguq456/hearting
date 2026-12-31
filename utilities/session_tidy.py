@@ -2388,14 +2388,14 @@ def _fold_ledger(seat: Seat) -> None:
     if len(lines) <= LEDGER_FOLD_LINES:
         return
     # Registered handovers keep the existing bounded retention. Steward lineage is
-    # retained by generation/watch identity so a marker-less holder and a release
+    # retained by generation so a marker-less holder and a release
     # remain resolvable after ordinary session rows fold.
     handovers = [(index, row) for index, row in enumerate(lines)
                  if row.get("event") in {"handover", "succession"}]
     keep_relation_indices = {index for index, _row in handovers[-HANDOVER_KEEP_ROWS:]}
     # A route handed here (``source=assign``) has no other record; such rows are never folded away.
     keep_relation_indices.update(index for index, row in handovers if row.get("source") == "assign")
-    latest_role_rows, latest_watch_rows = {}, {}
+    latest_role_rows = {}
     release_rows = []
     for index, item in enumerate(lines):
         if item.get("event") == "steward-release":
@@ -2405,17 +2405,7 @@ def _fold_ledger(seat: Seat) -> None:
             if isinstance(relation, dict) and relation.get("generation"):
                 latest_role_rows[(str(relation.get("seat_key") or item.get("seat_key") or ""),
                                   str(relation["generation"]))] = index
-        for watch in steward.get("watches") or ():
-            if isinstance(watch, dict) and watch.get("watch_id"):
-                latest_watch_rows[str(watch["watch_id"])] = (index, watch)
     keep_relation_indices.update(latest_role_rows.values())
-    for watch_id, (index, watch) in latest_watch_rows.items():
-        storage_root = watch.get("storage_root")
-        if storage_root:
-            ack = Path(str(storage_root)) / "peer-watches" / f"{watch_id}.ack.json"
-            if ack.exists():
-                continue
-        keep_relation_indices.add(index)
     # A release can suppress an origin marker that remains on its old session
     # after the role moved. Keep these compact tombstones in the same ledger.
     keep_relation_indices.update(index for index, _row in release_rows)

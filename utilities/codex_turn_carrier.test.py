@@ -40,8 +40,6 @@ class CarrierCase(unittest.TestCase):
             os.environ.pop(key, None)
         self.roots = mock.patch.object(carrier, "_roots", return_value=[self.root])
         self.roots.start()
-        self.watches = mock.patch.object(carrier, "watch_receipts", return_value=(None, []))
-        self.watches.start()
         self.acked = []
         def acknowledge(sid, batches):
             self.acked.append(batches)
@@ -272,16 +270,6 @@ class StopTest(CarrierCase):
         with mock.patch.object(carrier, "collect", return_value=("RECEIPT", [(self.root, [completion()])])):
             self.assertEqual(self.run_stop(), [])
 
-    def test_watch_receipts_continue_the_turn(self):
-        module = mock.Mock()
-        row = {"watch_id": "w1", "state": "receipt", "receipt_state": "done", "agent": {}}
-        with mock.patch.object(carrier, "collect", return_value=("", [])), \
-                mock.patch.object(carrier, "watch_receipts", return_value=(module, [row])), \
-                mock.patch.object(carrier, "ack_watches") as ack_watches:
-            output = self.run_stop()
-        self.assertIn("watch_id=w1", output[0]["reason"])
-        ack_watches.assert_called_once()
-
 
 class PostToolTest(CarrierCase):
     def test_owed_records_become_additional_context(self):
@@ -403,7 +391,6 @@ class BudgetAndMixedRootTest(unittest.TestCase):
             os.environ.pop(key, None)
         mock.patch.object(carrier, "_roots", return_value=[self.state]).start()
         mock.patch.object(carrier, "native_receiving_turn", return_value=None).start()
-        mock.patch.object(carrier, "watch_receipts", return_value=(None, [])).start()
         self.socketless = mock.patch.object(carrier, "queue_endpoint_absent", return_value=False)
         self.socketless.start()
 

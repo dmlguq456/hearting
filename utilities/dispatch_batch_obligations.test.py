@@ -45,7 +45,7 @@ class BatchObligationTest(unittest.TestCase):
             jobs=self.jobs, sealed_batch_id="batch-fixture",
             parent_attempt_id="att-parent", parent_session_id=None,
             attempt_id=["att-child"], delivery_parent_id="att-parent",
-            control_socket=self.base / "control.sock", queue_socket=None,
+            queue_socket=self.base / "queue.sock",
             thread_id=None, interval=0.1, timeout=1.0,
         )
 
@@ -227,7 +227,7 @@ class BatchObligationTest(unittest.TestCase):
         other_args.jobs = other_jobs
         other_args.sealed_batch_id = "batch-other-root"
         other_args.attempt_id = ["att-other-child"]
-        other_args.control_socket = other_root / "control.sock"
+        other_args.queue_socket = other_root / "queue.sock"
         other_duty_id, _other_record = obligations.create(other_args)
         duty_id, _record = obligations.create(self.args)
         unknown_args = Namespace(**vars(self.args))
@@ -293,7 +293,7 @@ class BatchObligationTest(unittest.TestCase):
         other_args.jobs = other_jobs
         other_args.sealed_batch_id = "batch-readable-root"
         other_args.attempt_id = ["att-readable-child"]
-        other_args.control_socket = other_root / "control.sock"
+        other_args.queue_socket = other_root / "queue.sock"
         other_duty_id, _other_record = obligations.create(other_args)
         duty_id, _record = obligations.create(self.args)
         first_registry_before = self.jobs.read_bytes()
@@ -1506,7 +1506,7 @@ class DeliveryDutyLifetimeTest(unittest.TestCase):
         values = dict(
             jobs=self.jobs, sealed_batch_id=batch, parent_attempt_id=None,
             parent_session_id=self.PARENT, thread_id=self.PARENT, attempt_id=[attempt],
-            delivery_parent_id=self.PARENT, control_socket=None,
+            delivery_parent_id=self.PARENT,
             queue_socket=self.base / "queue.sock", interval=0.1, timeout=3600.0)
         values.update(overrides)
         return Namespace(**values)
@@ -2819,7 +2819,7 @@ class ObserverBackoffTest(unittest.TestCase):
             jobs=self.jobs, sealed_batch_id="batch-fixture",
             parent_attempt_id="att-parent", parent_session_id=None,
             attempt_id=["att-child"], delivery_parent_id="att-parent",
-            control_socket=self.base / "control.sock", queue_socket=None,
+            queue_socket=self.base / "queue.sock",
             thread_id=None, interval=0.1, timeout=1.0,
         )
         self.clock = [1000.0]
@@ -3013,7 +3013,7 @@ class BatchExpiryTest(unittest.TestCase):
             parent_attempt_id=None if parent_session else "att-parent",
             parent_session_id=parent_session, attempt_id=[attempt],
             delivery_parent_id=parent_session or "att-parent",
-            control_socket=self.base / "control.sock", queue_socket=self.base / "queue.sock",
+            queue_socket=self.base / "queue.sock",
             thread_id=parent_session, interval=0.1, timeout=1.0,
         )
         duty_id, _record = obligations.create(args)
@@ -3159,7 +3159,7 @@ class BatchExpiryTest(unittest.TestCase):
         args = Namespace(
             jobs=self.jobs, sealed_batch_id="batch-two", parent_attempt_id=None,
             parent_session_id=self.PARENT, attempt_id=["att-child", second],
-            delivery_parent_id=self.PARENT, control_socket=self.base / "control.sock",
+            delivery_parent_id=self.PARENT,
             queue_socket=self.base / "queue.sock", thread_id=self.PARENT,
             interval=0.1, timeout=1.0)
         duty_id, _record = obligations.create(args)

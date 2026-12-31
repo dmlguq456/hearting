@@ -88,7 +88,7 @@ def probe_herdr() -> dict:
             "status": "warning",
             "detail": (
                 "herdr CLI not found (optional): inside tmux, peer windows (start/retire), "
-                "peer-steward watch, pane titles, peer delivery, automatic /clear "
+                "pane titles, peer delivery, automatic /clear "
                 "and question notifications use tmux, elsewhere they are off; a desktop "
                 "session also gets question notifications through notify-send; "
                 "core work is unaffected"

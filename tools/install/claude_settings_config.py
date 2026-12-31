@@ -36,6 +36,7 @@ _RETIRED_HOOKS = (
     "material-route-guard.py", "artifact-guard.sh", "core-first-guard.sh",
     "spec-skill-gate.sh", "worktree-path-guard.sh", "runtime-root-guard.sh",
     "git-state-guard.sh", "core-read-marker.sh", "pretooluse-write-guard.py",
+    "peer-steward-rewake.py",
 )
 
 # These entrypoints still serve prompts. Retire only their former startup
@@ -70,19 +71,19 @@ _OWNED_ROOT_HOOK_PATH = re.compile(
 # The one line a Claude window shows when an `asyncRewake` hook wakes it is fixed in the hook's
 # registration (`rewakeSummary`; "Stop hook feedback" without one). The shipped settings carry the
 # English words; an install writes the declared language's.
-_REWAKE_LINES = ("notice.rewake.work", "notice.rewake.watch")
+_REWAKE_LINE = "notice.rewake.work"
 
 
 def rewake_lines() -> dict[str, str]:
-    """Every wording of Hearting's rewake lines to the declared language's; {} when unreadable."""
+    """Every wording of Hearting's rewake line to the declared language's; {} when unreadable."""
     try:
         catalog = str(Path(__file__).resolve().parents[1] / "i18n")
         if catalog not in sys.path:
             sys.path.insert(0, catalog)
         import ui_text
         lang = ui_text.language()
-        return {ui_text.text(key, each): ui_text.text(key, lang)
-                for key in _REWAKE_LINES for each in ui_text.LANGUAGES}
+        return {ui_text.text(_REWAKE_LINE, each): ui_text.text(_REWAKE_LINE, lang)
+                for each in ui_text.LANGUAGES}
     except Exception:  # words never block an install: the shipped English stays
         return {}
 

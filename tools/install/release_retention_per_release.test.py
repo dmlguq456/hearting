@@ -532,17 +532,17 @@ class PerReleaseRetentionTest(unittest.TestCase):
         self.assertEqual(self._held_at(launched, after, family),
                          {"v4.40.0": False, "v4.41.0": False, "v4.42.0": False, "v4.43.0": True})
 
-    # -- 🔴5 the shell window, its host and the rewake hook show their release --
+    # -- 🔴5 the shell window and its host show their release --
     def _install_shell(self, release: Path) -> None:
         source = Path(__file__).resolve().parents[2]
         before = release.stat()
         for relative in ("utilities/session-shell/entry.py", "utilities/session-shell/host.cjs",
                          "utilities/session-shell/process-row.cjs", "utilities/session_shell.py",
-                         "utilities/node_lookup.py", "utilities/process_row.py", "hooks/peer-steward-rewake.py"):
+                         "utilities/node_lookup.py", "utilities/process_row.py"):
             target = release / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes((source / relative).read_bytes())
-        for directory in (release, release / "utilities", release / "hooks"):
+        for directory in (release, release / "utilities"):
             os.utime(directory, ns=(before.st_atime_ns, before.st_mtime_ns))
 
     def _loaded(self, module: Path):
@@ -569,7 +569,7 @@ class PerReleaseRetentionTest(unittest.TestCase):
             "process.stdin.on('data', () => leave(0));\n", encoding="utf-8")
         return self._started([node, "--require", str(preload), str(host), "claude", "native"])
 
-    def test_the_shell_window_host_and_rewake_hook_hold_their_release_by_descriptor(self):
+    def test_the_shell_window_and_host_hold_their_release_by_descriptor(self):
         family = self._family("v4.40.0", "v4.41.0", "v4.42.0", "v4.43.0", "v4.44.0")
         started_under = family[0]
         self._install_shell(started_under)
@@ -577,9 +577,7 @@ class PerReleaseRetentionTest(unittest.TestCase):
         hearting = self.root / "claude" / "hearting"
         for name, launch in (
                 ("entry.py", lambda: self._loaded(hearting / "utilities/session-shell/entry.py")),
-                ("host.cjs", lambda: self._hosted(hearting / "utilities/session-shell/host.cjs")),
-                ("peer-steward-rewake.py",
-                 lambda: self._loaded(hearting / "hooks/peer-steward-rewake.py"))):
+                ("host.cjs", lambda: self._hosted(hearting / "utilities/session-shell/host.cjs"))):
             with self.subTest(name):
                 self._project(started_under)
                 process = launch()

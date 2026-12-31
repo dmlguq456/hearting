@@ -22,14 +22,7 @@ import codex_queue_delivery as DELIVERY
 
 
 class QueueDispatchTest(unittest.TestCase):
-    def test_endpoint_prefers_legacy_session_appserver_for_existing_managed_panes(self):
-        socket = QUEUE.resolve_queue_socket({
-            "AGENT_CODEX_MANAGED_CONTROL_SOCKET": "/tmp/session/managed-control.sock",
-            "CODEX_HOME": "/unused/home",
-        })
-        self.assertEqual(socket, Path("/tmp/session/app-server.sock"))
-
-    def test_new_unmanaged_session_uses_native_control_socket(self):
+    def test_a_session_uses_its_homes_native_control_socket(self):
         socket = QUEUE.resolve_queue_socket({"CODEX_HOME": "/tmp/codex-home"})
         self.assertEqual(socket, Path("/tmp/codex-home/app-server-control/app-server-control.sock"))
 
@@ -55,7 +48,7 @@ class QueueDispatchTest(unittest.TestCase):
                              private_home / "app-server-control" / "app-server-control.sock")
             self.assertNotEqual(private_endpoint, source_endpoint)
 
-    def test_sidecar_uses_exact_thread_and_attempts_without_gateway_flags(self):
+    def test_sidecar_uses_exact_thread_and_attempts(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             jobs = root / "jobs.log"
@@ -74,8 +67,6 @@ class QueueDispatchTest(unittest.TestCase):
             self.assertIn("0100000e-0000-7000-8000-000000000016", command)
             self.assertIn("att-one", command)
             self.assertIn("att-two", command)
-            self.assertNotIn("--control-socket", command)
-            self.assertNotIn("--gateway-epoch", command)
             self.assertEqual(launched.pid, 4567)
             self.assertEqual(launched.log_file.stat().st_mode & 0o777, 0o600)
 

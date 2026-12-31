@@ -369,24 +369,18 @@ class ClaudeChildParentRuntimeDelivery(unittest.TestCase):
 
     def test_codex_parent_selects_native_queue_for_claude_child(self):
         args = self.parent_args()
-        binding = object()
         with mock.patch.dict(
             os.environ,
             {
                 "CODEX_THREAD_ID": args.parent_session_id,
                 "AGENT_DISPATCH_CHILD": "0",
-                "AGENT_CODEX_MANAGED_GATEWAY": "1",
-                "AGENT_CODEX_MANAGED_PARENT_RUNTIME": "codex",
             },
             clear=True,
-        ), mock.patch.object(
-            WH, "probe_managed_codex_parent", return_value=binding
         ):
             WH.bind_parent_completion_delivery(args)
         self.assertEqual(
             args.parent_completion_delivery, "codex-native-queue"
         )
-        self.assertIsNone(args.managed_gateway_binding)
         WH.validate_interactive_parent_launch(args)
 
     def test_unmanaged_codex_parent_is_identified_and_admitted(self):
@@ -430,7 +424,7 @@ class ClaudeChildParentRuntimeDelivery(unittest.TestCase):
             os.environ,
             {"CLAUDE_CODE_SESSION_ID": "claude-session"},
             clear=True,
-        ), mock.patch.object(WH, "probe_managed_codex_parent") as probe:
+        ):
             WH.bind_parent_completion_delivery(args)
         self.assertEqual(
             args.parent_completion_delivery, "claude-parent-runtime"
@@ -438,7 +432,6 @@ class ClaudeChildParentRuntimeDelivery(unittest.TestCase):
         self.assertEqual(
             args.parent_completion_reason, "claude-async-rewake-resume"
         )
-        probe.assert_not_called()
 
     def test_codex_caller_identity_overrides_synthetic_direct_parent(self):
         args = self.parent_args(
@@ -490,7 +483,7 @@ class ClaudeChildParentRuntimeDelivery(unittest.TestCase):
         # land on the exact same delivery kind and reason.
         with mock.patch.dict(
             os.environ, {"CLAUDE_CODE_SESSION_ID": "claude-session"}, clear=True,
-        ), mock.patch.object(WH, "probe_managed_codex_parent") as probe:
+        ):
             owner_args = self.parent_args(
                 parent_harness="claude", parent_session_id="claude-session", worker_type="owner",
             )
@@ -507,9 +500,8 @@ class ClaudeChildParentRuntimeDelivery(unittest.TestCase):
         self.assertEqual(frame_args.parent_completion_delivery, review_args.parent_completion_delivery)
         self.assertEqual(frame_args.parent_completion_delivery, "claude-parent-runtime")
         self.assertEqual(frame_args.parent_completion_reason, owner_args.parent_completion_reason)
-        probe.assert_not_called()
 
-    def test_depth_two_child_never_uses_root_gateway(self):
+    def test_depth_two_child_never_uses_the_root_carrier(self):
         args = self.parent_args(
             dispatch_depth=2,
             parent_harness="codex",
@@ -519,15 +511,13 @@ class ClaudeChildParentRuntimeDelivery(unittest.TestCase):
             os.environ,
             {
                 "CODEX_THREAD_ID": "thread-codex-parent",
-                "AGENT_CODEX_MANAGED_GATEWAY": "1",
             },
             clear=True,
-        ), mock.patch.object(WH, "probe_managed_codex_parent") as probe:
+        ):
             WH.bind_parent_completion_delivery(args)
         self.assertEqual(
             args.parent_completion_delivery, "poll-fallback"
         )
-        probe.assert_not_called()
 
 
 class ClaudeLaunchFenceFailure(unittest.TestCase):

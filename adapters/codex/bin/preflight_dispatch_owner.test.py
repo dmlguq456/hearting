@@ -38,9 +38,8 @@ class PreflightDispatchOwnerTest(unittest.TestCase):
         )
         # Strip every ambient dispatch/runtime identity variable by prefix
         # rather than an enumerated list: this test process itself may be a
-        # real registered nested worker (AGENT_DISPATCH_CHILD=1, a live
-        # managed gateway socket, real CODEX_THREAD_ID/CLAUDE_CODE_SESSION_ID,
-        # a real parent attempt id, ...), and any one of those leaking into a
+        # real registered nested worker (AGENT_DISPATCH_CHILD=1,
+        # real CODEX_THREAD_ID/CLAUDE_CODE_SESSION_ID, a real parent attempt id, ...), and any one of those leaking into a
         # subprocess meant to simulate an *unmanaged* interactive parent would
         # silently borrow this session's real managed/parent identity instead
         # of exercising the fixture's simulated one.
@@ -129,7 +128,6 @@ class PreflightDispatchOwnerTest(unittest.TestCase):
                 output = result.stdout + result.stderr
                 self.assertEqual(result.returncode, 0, output)
                 self.assertIn(f"adapter={adapter}", output)
-                self.assertNotIn("managed-entry-required", output)
                 self.assertIn("parent_session_id=0100000e-0000-7000-8000-000000000016", output)
                 self.assertIn("status=dry-run", output)
                 self.assertIn("child_spawned=0", output)

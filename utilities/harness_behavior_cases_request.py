@@ -48,7 +48,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness_behavior_scenarios import Reply, wait_for  # noqa: E402
-from harness_behavior_cases_d import WatchWakeScenario  # noqa: E402
+from harness_behavior_cases_d import SecondWindowScenario  # noqa: E402
 from dispatch_contract_roots import stable_state_root  # noqa: E402
 
 STEWARD = "hearting run peer-steward"  # the form the request lines and `show` print
@@ -56,7 +56,7 @@ REQUEST_LINE = re.compile(r"\[요청 (rq-[0-9a-f]{6})(?: [^\]]*)?\]")
 REPORT_LINE = re.compile(r"\[요청 답 (rq-[0-9a-f]{6})(?: [^\]]*)?\]([^\n]*)")
 CANCEL_LINE = re.compile(r"\[요청 취소 (rq-[0-9a-f]{6})\]")
 A_MARK = "SCENARIO-REQ-A"
-B_MARK = "SCENARIO-WATCH-TARGET"  # the second TUI keeps the watch scenarios' receiver marker
+B_MARK = "SCENARIO-WATCH-TARGET"  # the second window's own marker (`SecondWindowScenario`)
 
 
 # A busy step every harness runs (Claude refuses a bare ``sleep N`` followed by another command).
@@ -364,8 +364,7 @@ def _ids(text):
     return re.findall(r"request=(rq-[0-9a-f]{6})", text)
 
 
-class _RequestScenario(WatchWakeScenario):
-    surface = "tmux"
+class _RequestScenario(SecondWindowScenario):
     HOLD = 0
 
     def __init__(self):

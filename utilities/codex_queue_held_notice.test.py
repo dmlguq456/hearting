@@ -7,7 +7,6 @@ import contextlib
 import importlib.util
 import io
 import json
-import subprocess
 import time
 import unittest
 from pathlib import Path
@@ -252,8 +251,7 @@ class CodexQueueHeldNoticeTest(unittest.TestCase):
             self.assertEqual(output[0].count("[peer-message] ref " + row["ref"][:8]), 1)
             self._delay(row, 0)
 
-    def test_busy_warning_receipt_keeps_the_turn_record_and_watch_ack(self):
-        run = subprocess.run
+    def test_busy_warning_receipt_keeps_the_turn_record(self):
         path = Path(__file__).resolve().parents[1] / "hooks" / "peer-message-record.py"
         spec = importlib.util.spec_from_file_location("held_notice_prompt_hook", path)
         hook = importlib.util.module_from_spec(spec)
@@ -263,11 +261,6 @@ class CodexQueueHeldNoticeTest(unittest.TestCase):
             sid = row["from"]["session_id"]
             _text, incoming = peer.prepare_peer_message(
                 "[gate] Follow up this fixture.", row["to"], row["from"], defer=True)
-            watch_id = "a" * 16
-            watch = {"watch_id": watch_id, "receipt_state": "done", "target": "fixture"}
-            paths = steward._watch_paths(watch_id)
-            paths.arm.parent.mkdir(exist_ok=True)
-            paths.arm.write_text(json.dumps({**watch, "steward": row["from"]}), encoding="utf-8")
             payload = {"session_id": sid, "prompt_id": "fixture-turn"}
 
             class Output(io.StringIO):
@@ -276,16 +269,10 @@ class CodexQueueHeldNoticeTest(unittest.TestCase):
                     # A runner that already saw a stale row can get the lock after the flush.
                     contention.enter_context(peer.pending_lock(row["ref"]))
 
-            def run_ack(argv, **kwargs):
-                self.assertEqual(argv[1:3], ["-c", hook._ACK_SCRIPT])
-                return run(argv, **kwargs)
-
             output = Output()
             with mock.patch.object(steward.time, "time", return_value=row["created"] + 3610), \
                     mock.patch.object(hook, "_read_stdin_json", return_value=payload), \
                     mock.patch.object(hook, "_peer_message_module", return_value=peer), \
-                    mock.patch.object(hook, "sweep_undelivered", return_value=[watch]), \
-                    mock.patch.object(hook.subprocess, "run", side_effect=run_ack), \
                     mock.patch.object(sys, "argv", [str(path), "prompt"]), \
                     contextlib.redirect_stdout(output):
                 hook._STARTED = time.monotonic()
@@ -293,13 +280,9 @@ class CodexQueueHeldNoticeTest(unittest.TestCase):
 
             body = json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"]
             self.assertEqual(body.count("[peer-message] ref " + row["ref"][:8]), 1)
-            self.assertIn("watch_id=" + watch_id, body)
             self.assertEqual(peer._read_pending(incoming)["state"], "received")
             turn = hook._carrier().read_state(sid, payload["prompt_id"], self.world.tmp_root)
             self.assertEqual(turn["owed"], [{"kind": "peer-report", "required_action": "follow-through"}])
-            ack = json.loads(paths.ack.read_text(encoding="utf-8"))
-            self.assertEqual((ack["watch_id"], ack["session_id"], ack["carrier"]),
-                             (watch_id, sid, "userprompt-sweep"))
             self.assertEqual(peer._read_pending(row["ref"])["sender_notice_receipt"], "context-unverified")
             contention.close()
             with mock.patch.object(steward.time, "time", return_value=row["created"] + 3620):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A supervisor can watch a live session however its window was opened (2026-11-17).
+"""A supervisor can put a live session on its list however its window was opened (2026-11-17).
 
 The session's window value is the ``HERDR_PANE_ID``/``TMUX_PANE`` its own native
 process received from its window. A session the Hearting session shell attaches was
@@ -21,7 +21,6 @@ import select
 import subprocess
 import tempfile
 import unittest
-from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -128,12 +127,6 @@ class WindowValueTest(unittest.TestCase):
                 yield
             finally:
                 self.close_children()
-                root = peer._watch_root()
-                # Only this test's private ledger root is ever emptied.
-                if root.is_dir() and root.resolve().is_relative_to(Path(self.home).resolve()):
-                    for path in root.glob("*"):
-                        if path.is_file():
-                            path.unlink()
 
     def window_env(self, **window):
         env = {key: value for key, value in os.environ.items() if key not in _WORKER_MARKERS}
@@ -177,53 +170,48 @@ class WindowValueTest(unittest.TestCase):
                     self.assertEqual(agent["pid"], native.pid)
                     self.assertEqual(agent["pane_id"], expected)
 
-    def test_watch_by_full_session_address_arms_and_records_supervision(self):
-        self.watch_arms_and_records(lambda harness: f"{harness}:{_SID}")
+    def test_watch_by_full_session_address_records_supervision(self):
+        self.watch_records(lambda harness: f"{harness}:{_SID}")
 
-    def test_watch_by_window_address_arms_and_records_supervision(self):
+    def test_watch_by_window_address_records_supervision(self):
         # What a supervisor can run for a session already up, with or without this fix.
-        self.watch_arms_and_records(lambda harness: _PANE)
+        self.watch_records(lambda harness: _PANE)
 
-    def watch_arms_and_records(self, address):
+    def watch_records(self, address):
         for harness in sorted(session_shell.HARNESSES):
             with self.case(harness=harness):
-                native = self.attached_session(harness, **self.herdr_window())
-                args = peer.build_parser().parse_args(
-                    ["watch", address(harness), "--wake", "none", "--timeout", "1000"])
-                observer = SimpleNamespace(pid=native.pid)
+                self.attached_session(harness, **self.herdr_window())
+                args = peer.build_parser().parse_args(["watch", address(harness)])
                 with mock.patch.object(peer, "_HERDR_SESSION", _SERVER), \
                      mock.patch.object(peer, "_current_session_identity",
                                        return_value=("steward-sid", "codex")), \
                      mock.patch.object(peer, "_steward_seat", return_value=None), \
                      mock.patch.object(peer, "_herdr_missing", side_effect=AssertionError("Herdr probe")), \
-                     mock.patch.object(peer.subprocess, "Popen", return_value=observer), \
-                     mock.patch.object(peer, "end_with_test", side_effect=lambda child: child), \
-                     mock.patch.object(peer, "_mark_observed") as mark, \
+                     mock.patch.object(peer, "_record"), mock.patch.object(peer, "_ensure_steward_runner"), \
+                     mock.patch.object(peer, "_mark_observed", return_value={"written": True}) as mark, \
                      contextlib.redirect_stdout(io.StringIO()) as output:
                     code = peer.cmd_watch(args)
                 self.assertEqual(code, 0, output.getvalue())
-                self.assertIn("state=armed", output.getvalue())
-                self.assertNotIn("identity-unverified", output.getvalue())
+                self.assertIn("state=listed", output.getvalue())
                 mark.assert_called_once()
                 self.assertEqual(mark.call_args.args[:2], (harness, _SID))
                 self.assertEqual(mark.call_args.kwargs["pane"], _PANE)
 
-    def test_a_session_with_no_window_value_names_what_is_missing(self):
+    def test_a_session_with_no_window_value_is_supervised_all_the_same(self):
         for harness in sorted(session_shell.HARNESSES):
             with self.case(harness=harness):
                 self.attached_session(harness)
-                args = peer.build_parser().parse_args(
-                    ["watch", f"{harness}:{_SID}", "--wake", "none", "--timeout", "1000"])
+                args = peer.build_parser().parse_args(["watch", f"{harness}:{_SID}"])
                 with mock.patch.object(peer, "_current_session_identity",
                                        return_value=("steward-sid", "codex")), \
                      mock.patch.object(peer, "_steward_seat", return_value=None), \
-                     mock.patch.object(peer, "_mark_observed") as mark, \
+                     mock.patch.object(peer, "_record"), mock.patch.object(peer, "_ensure_steward_runner"), \
+                     mock.patch.object(peer, "_mark_observed", return_value={"written": True}) as mark, \
                      contextlib.redirect_stdout(io.StringIO()) as output:
                     code = peer.cmd_watch(args)
-                self.assertEqual(code, 4)
-                self.assertEqual(output.getvalue().strip(),
-                                 "native-unavailable reason=watch-target-window-unknown fallback=poll-fallback")
-                mark.assert_not_called()
+                self.assertEqual(code, 0, output.getvalue())
+                self.assertIn(f"state=listed agent={harness} session_id={_SID}", output.getvalue())
+                self.assertEqual(mark.call_args.args[:2], (harness, _SID))
 
     def test_window_address_skips_a_session_a_native_daemon_hosts(self):
         for harness in sorted(session_shell.HARNESSES):

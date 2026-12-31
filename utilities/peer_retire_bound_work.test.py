@@ -97,7 +97,7 @@ class RetireBoundWorkTest(unittest.TestCase):
                                     for status, row in entries))
 
     def stamp_delivery(self, row):
-        row["parent_completion_delivery"] = "codex-managed-gateway"
+        row["parent_completion_delivery"] = "codex-native-queue"
         row.update(dispatch._delivery_intent_values(self.fields("done", row), row))
 
     def create_delivery(self, row):
@@ -260,7 +260,7 @@ class RetireBoundWorkTest(unittest.TestCase):
                             self.route_path.write_text(json.dumps(self.route))
                             never = {"launch_claimed": "0"}
                             carrier, other = ({"parent_completion_delivery": name} for name in (
-                                ("codex-native-queue", "codex-managed-gateway")[::1 if told else -1]))
+                                ("codex-native-queue", "codex-stop-hook")[::1 if told else -1]))
                             row = self.row("this", route=route != "none", **carrier)
                             status = "done" if process == "ended" else "open"
                             if process == "live":
@@ -309,7 +309,7 @@ class RetireBoundWorkTest(unittest.TestCase):
             "registered-delivery-unread", "registered-delivery-unknown"})
 
     def test_a_result_nobody_read_stays_only_when_it_is_brought_after_the_window(self):
-        for carrier, follows in (("codex-native-queue", True), ("codex-managed-gateway", False)):
+        for carrier, follows in (("codex-native-queue", True), ("codex-stop-hook", False)):
             with self.subTest(carrier=carrier):
                 row = self.row("unread", note="completed-marker")
                 row["parent_completion_delivery"] = carrier
@@ -740,7 +740,7 @@ class RetireBoundWorkTest(unittest.TestCase):
                           failure_class="contract", launch_started="1")
         self.stamp_delivery(source)
         self.create_delivery(source)
-        target = {**self.replacement_owner(source), "parent_completion_delivery": "codex-managed-gateway"}
+        target = {**self.replacement_owner(source), "parent_completion_delivery": "codex-native-queue"}
         successor, identity = target["attempt_id"], (self.root, source["parent_sid"], source["delivery_id"])
         self.write_rows(("done", source), ("running", target))
         self.scan = processes.ProcessTableScan({successor: ((424243, "30", "S"),)}, {})

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Fleet hot path (2026-09-08 audit F): one collector tick took ~40 s against a 2 s
-refresh interval, and managed Codex app-server rows drew a blank `[  ]` badge.
+refresh interval, and Codex app-server rows drew a blank `[  ]` badge.
 
 Three tick-scoped fixes, each tested here against the measured cause:
 
@@ -13,10 +13,8 @@ Three tick-scoped fixes, each tested here against the measured cause:
    walk, once per attempt (187 rows, two walks each). One collect tick now holds one
    walk; the per-attempt verdict is the same one the single-shot probes give,
    parent-leader exclusion and namespace rules included.
-3. `codex.share_managed_tags` — the `app-server --listen` row of a managed session has
-   no rollout of its own, so `enrich` never minted its tag. It now shares the tag of the
-   `--remote` TUI client on the same exact managed `--state-dir`; a row that cannot pair
-   draws `[--]` instead of a blank slot. Existing tags are never rewritten.
+3. `codex.mark_untagged_app_servers` — an app-server row without a tag draws `[--]`
+   instead of a blank slot. Existing tags are never rewritten.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -487,68 +485,24 @@ class FakeProcEquivalenceTest(unittest.TestCase):
         self.assertEqual(got[("group", 88)].state, "populated")
 
 
-def _codex(pid, *, app_server=False, managed_dir=None, tag=None, harness="codex"):
+def _codex(pid, *, app_server=False, tag=None, harness="codex"):
     return SimpleNamespace(harness=harness, pid=pid, app_server=app_server,
-                           managed_dir=managed_dir, session_tag=tag, steward=False)
+                           session_tag=tag, steward=False)
 
 
-_DIR_A = "/home/u/.codex/.harness/managed-sessions/session-h18c__79"
-_DIR_B = "/home/u/.codex/.harness/managed-sessions/session-gsaa6r_a"
-
-
-class ManagedCodexTagTest(unittest.TestCase):
-    def test_app_server_row_shares_its_own_client_tag(self):
-        server, client = _codex(100, app_server=True, managed_dir=_DIR_A), _codex(200, managed_dir=_DIR_A, tag="9c")
-        other_server, other_client = _codex(300, app_server=True, managed_dir=_DIR_B), _codex(400, managed_dir=_DIR_B, tag="59")
-        codex.share_managed_tags([server, client, other_server, other_client])
-        self.assertEqual(server.session_tag, "9c")
-        self.assertEqual(other_server.session_tag, "59")
-        self.assertEqual((client.session_tag, other_client.session_tag), ("9c", "59"))
-        self.assertFalse(getattr(server, "_session_tag_unpaired", False))
-
-    def test_join_key_is_the_normalized_state_dir_not_the_thread_id(self):
-        server = _codex(100, app_server=True, managed_dir=_DIR_A + "/")
-        client = _codex(200, managed_dir=_DIR_A, tag="9c")
-        client.session_id = "01a07b2b-9108-7000-8000-000000000000"
-        codex.share_managed_tags([server, client])
-        self.assertEqual(server.session_tag, "9c")
-        self.assertFalse(hasattr(server, "session_id"))     # nothing else moves across
-
-    def test_existing_tags_are_never_rewritten(self):
-        server = _codex(100, app_server=True, managed_dir=_DIR_A, tag="ff")
-        client = _codex(200, managed_dir=_DIR_A, tag="9c")
-        codex.share_managed_tags([server, client])
-        self.assertEqual((server.session_tag, client.session_tag), ("ff", "9c"))
-
-    def test_ambiguous_or_missing_peers_stay_untagged_and_are_marked_unpaired(self):
-        lonely = _codex(100, app_server=True, managed_dir=_DIR_A)
-        crowded = _codex(300, app_server=True, managed_dir=_DIR_B)
-        twins = [_codex(400, managed_dir=_DIR_B, tag="59"), _codex(500, managed_dir=_DIR_B, tag="ef")]
-        untagged_client = _codex(600, managed_dir="/x/session-zzzz")
-        its_server = _codex(700, app_server=True, managed_dir="/x/session-zzzz")
-        plain_server = _codex(800, app_server=True)               # no state dir at all
-        plain_tui = _codex(900)                                   # plain Codex TUI, not app-server
-        claude = _codex(950, app_server=True, managed_dir=_DIR_A, harness="claude")
-        rows = [lonely, crowded, *twins, untagged_client, its_server, plain_server, plain_tui, claude]
-        codex.share_managed_tags(rows)
-        for row in (lonely, crowded, its_server, plain_server):
-            self.assertIsNone(row.session_tag)
-            self.assertTrue(row._session_tag_unpaired)
-        for row in (untagged_client, plain_tui, claude):
-            self.assertIsNone(row.session_tag)
+class UntaggedAppServerTest(unittest.TestCase):
+    def test_only_an_untagged_codex_app_server_is_marked(self):
+        untagged, tagged = _codex(100, app_server=True), _codex(200, app_server=True, tag="ff")
+        others = [_codex(300), _codex(400, app_server=True, harness="claude")]
+        codex.mark_untagged_app_servers([untagged, tagged, *others])
+        self.assertTrue(untagged._session_tag_unpaired)
+        self.assertEqual(tagged.session_tag, "ff")
+        for row in (tagged, *others):
             self.assertFalse(getattr(row, "_session_tag_unpaired", False))
-        self.assertEqual([t.session_tag for t in twins], ["59", "ef"])
 
-    def test_collect_all_runs_the_share_pass_on_real_session_rows(self):
-        from fleet.collectors import collect_all
-        server = Session(harness="codex", pid=100, cwd="/tmp/p", app_server=True, managed_dir=_DIR_A)
-        client = Session(harness="codex", pid=200, cwd="/tmp/p", managed_dir=_DIR_A)
-
-        def enrich(sess, tick=None):
-            if sess.pid == 200:
-                sess.session_tag = "9c"
-
-        from fleet.collectors import procscan
+    def test_collect_all_marks_the_real_session_rows(self):
+        from fleet.collectors import collect_all, procscan
+        server = Session(harness="codex", pid=100, cwd="/tmp/p", app_server=True)
         with tempfile.TemporaryDirectory() as tmp:
             jobs = os.path.join(tmp, "jobs.log")
             open(jobs, "w").close()
@@ -556,15 +510,13 @@ class ManagedCodexTagTest(unittest.TestCase):
                 "AGENT_DISPATCH_JOBS": jobs,
                 "AGENT_RESOURCE_RUN_INDEX": os.path.join(
                     tmp, "resource-runs.index.json"),
-            }), mock.patch.object(procscan, "scan", return_value=[server, client]), \
+            }), mock.patch.object(procscan, "scan", return_value=[server]), \
                  mock.patch.object(codex, "prepare_tick", return_value=SimpleNamespace()), \
-                 mock.patch.object(codex, "enrich", side_effect=enrich), \
+                 mock.patch.object(codex, "enrich"), \
                  mock.patch.object(dispatch_collector, "collect", return_value=[]):
-                sessions, _jobs = collect_all(harness_filter=["codex"])
-        by_pid = {s.pid: s for s in sessions}
-        self.assertEqual(by_pid[100].session_tag, "9c")
-        self.assertNotIn("_session_tag_unpaired", by_pid[100].to_dict())
-        self.assertEqual(by_pid[100].to_dict()["session_tag"], "9c")
+                collect_all(harness_filter=["codex"])
+        self.assertTrue(server._session_tag_unpaired)
+        self.assertNotIn("_session_tag_unpaired", server.to_dict())
 
 
 class UnpairedBadgeTest(unittest.TestCase):
@@ -572,7 +524,7 @@ class UnpairedBadgeTest(unittest.TestCase):
         return "".join(text for text, _style in segs)
 
     def test_unpaired_app_server_draws_a_visible_placeholder_in_the_same_slot(self):
-        row = _codex(100, app_server=True, managed_dir=_DIR_A)
+        row = _codex(100, app_server=True)
         row._session_tag_unpaired = True
         segs = render._session_tag_chip(row)
         self.assertEqual(self._text(segs), "[--] ")
@@ -588,9 +540,8 @@ class UnpairedBadgeTest(unittest.TestCase):
         self.assertEqual(self._text(render._session_tag_chip(steward)),
                          " " * render._TAG_W + "⚑ ")
 
-    def test_a_shared_tag_renders_exactly_like_a_minted_one(self):
-        paired = _codex(100, app_server=True, managed_dir=_DIR_A, tag="9c")
-        paired._session_tag_unpaired = False
+    def test_a_tagged_app_server_renders_its_tag(self):
+        paired = _codex(100, app_server=True, tag="9c")
         self.assertEqual(self._text(render._session_tag_chip(paired)), "[9c] ")
 
 

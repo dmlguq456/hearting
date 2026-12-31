@@ -640,8 +640,6 @@ class RewakeLineTests(unittest.TestCase):
     REPO = HERE.parents[1]
     WORK = {"ko": "Hearting 알림 — 맡긴 일에 소식이 있음",
             "en": "Hearting notice — there is news of work this window gave out"}
-    WATCH = {"ko": "Hearting 알림 — 지켜보던 다른 창에서 소식이 있음",
-             "en": "Hearting notice — there is news from another window this one watches"}
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -670,9 +668,8 @@ class RewakeLineTests(unittest.TestCase):
                 if hook.get("asyncRewake")]
 
     def expected(self, language):
-        owner, watch = "dispatch-owner-rewake.py", "peer-steward-rewake.py"
-        return [("PostToolUse", owner, self.WORK[language]), ("PostToolUse", watch, self.WATCH[language]),
-                ("SessionStart", owner, self.WORK[language]), ("Stop", owner, self.WORK[language])]
+        return [(event, "dispatch-owner-rewake.py", self.WORK[language])
+                for event in ("PostToolUse", "SessionStart", "Stop")]
 
     def before(self):
         """The shipped hooks of a release that had no line yet."""
@@ -687,7 +684,7 @@ class RewakeLineTests(unittest.TestCase):
         self.assertEqual(self.rewakes(self.shipped["hooks"]), self.expected("en"))
         with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "en"}):
             lines = claude_settings_config.rewake_lines()
-        self.assertEqual(set(lines), {*self.WORK.values(), *self.WATCH.values()})
+        self.assertEqual(set(lines), set(self.WORK.values()))
 
     def test_an_installed_user_gets_the_lines_once_and_keeps_their_own_hooks(self):
         old = self.before()
@@ -731,7 +728,7 @@ class RewakeLineTests(unittest.TestCase):
         self.merge("ko")
         got = self.settings()["hooks"]
         expected = self.expected("ko")
-        expected[2] = (*expected[2][:2], "my words")
+        expected[1] = (*expected[1][:2], "my words")
         self.assertEqual(self.rewakes(got), expected)
         self.assertEqual(got["Stop"][1]["hooks"][0]["timeout"], 99)
 

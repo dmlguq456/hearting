@@ -226,14 +226,6 @@ class SessionEndTest(f.GrantFixture):
             with mock.patch.object(f.peer_message, '_steward_process_evidence', return_value=dict(process)):
                 f.peer_message.observe_steward_resume(harness, resumed)
 
-        settled = []
-        steward_module = SimpleNamespace(settle_steward_exited_watch=lambda wid: settled.append(wid) or True)
-
-        def watches(harness=None, sid=None, **_kwargs):
-            if sid == resumed:
-                return [{'watch_id': 'resumed-watch', 'storage_root': str(f.peer_message.peer_state_root())}]
-            return []
-
         ordered = [store.get(sc.duty_id(harness, sid)) for sid in (first, resumed)]
         with mock.patch.object(f.fleet_steward, '_peer_message_module', return_value=f.peer_message), \
              mock.patch.object(f.peer_message, '_fleet_steward', return_value=f.fleet_steward), \
@@ -246,33 +238,29 @@ class SessionEndTest(f.GrantFixture):
              mock.patch.object(opencode, 'session_visibility', side_effect=lambda *a, **k: {
                  'complete': True, 'visible': frozenset(live), 'earliest_start_ms': 5_000}), \
              mock.patch.object(opencode, 'session_activity', return_value=(4_000, None)), \
-             mock.patch.object(handover, 'resolved_watch_references', side_effect=watches), \
-             mock.patch.object(f.peer_message, '_peer_steward_module', return_value=steward_module), \
              mock.patch.object(f.peer_steward, '_steward_check_module', return_value=sc), \
              mock.patch.object(f.peer_steward, '_release_freed_memory', side_effect=come_back), \
              mock.patch.dict(sys.modules, {'steward_check': sc}):  # memory is released after each duty
             f.peer_steward._reconcile_obligations(store, ordered,
                                                   read_context=PeerReadContext(registry_append_only=True))
         duty = store.get(sc.duty_id(harness, resumed))
-        return duty['state'], (duty.get('observation') or {}).get('reason'), settled
+        return duty['state'], (duty.get('observation') or {}).get('reason')
 
     def test_a_holder_that_stays_gone_is_released_in_the_round(self):
         for harness in self.RESUME_SIDS:
             with self.subTest(harness=harness):
                 self.assertEqual(self.round_with_resume(harness, None),
-                                 ('complete', 'session-ended', ['resumed-watch']))
+                                 ('complete', 'session-ended'))
 
-    def test_a_holder_resumed_after_the_round_reading_keeps_duty_and_watch(self):
+    def test_a_holder_resumed_after_the_round_reading_keeps_its_duty(self):
         for harness in self.RESUME_SIDS:
             with self.subTest(harness=harness):
-                state, _reason, settled = self.round_with_resume(harness, 'same')
-                self.assertEqual((state, settled), ('pending', []))
+                self.assertEqual(self.round_with_resume(harness, 'same')[0], 'pending')
 
-    def test_a_claude_holder_resumed_under_a_new_id_keeps_duty_and_watch(self):
-        state, _reason, settled = self.round_with_resume('claude', 'new')
-        self.assertEqual((state, settled), ('pending', []))
+    def test_a_claude_holder_resumed_under_a_new_id_keeps_its_duty(self):
+        self.assertEqual(self.round_with_resume('claude', 'new')[0], 'pending')
 
-    def test_other_registry_process_keeps_watch_for_three_harnesses(self):
+    def test_other_registry_process_keeps_the_role_for_three_harnesses(self):
         import subprocess
         from types import SimpleNamespace
         from fleet import session_registry
@@ -305,17 +293,12 @@ class SessionEndTest(f.GrantFixture):
                             self.assertEqual(hook.main(), 0)
                     else:
                         f.peer_message.observe_steward_end(harness, sid, reason='logout')
-                    settled = []
-                    fake = SimpleNamespace(settle_steward_exited_watch=lambda wid: settled.append(wid) or True)
-                    with mock.patch.object(handover, 'resolved_watch_references', return_value=[
-                            {'watch_id':'duplicate-watch', 'storage_root':str(f.peer_message.peer_state_root())}]), \
-                         mock.patch.object(f.peer_message, '_peer_steward_module', return_value=fake), \
-                         mock.patch.object(f.fleet_steward, '_peer_message_module', return_value=f.peer_message):
+                    with mock.patch.object(f.fleet_steward, '_peer_message_module', return_value=f.peer_message):
                         released = sc._release_if_window_closed(duty, store, harness, sid, 1e10)
                     actual = (f.fleet_steward.session_liveness(harness, sid, agents=()),
-                              released, len(settled), store.get(duty['id'])['state'])
+                              released, store.get(duty['id'])['state'])
                     print('duplicate-process', harness, actual, flush=True)
-                    self.assertEqual(actual, ('live', False, 0, 'pending'))
+                    self.assertEqual(actual, ('live', False, 'pending'))
                     self.assertTrue(f.fleet_steward.role_flag(harness, sid, sessions=self.rows))
                 finally:
                     second.kill(); second.wait()
@@ -409,20 +392,13 @@ class SessionEndTest(f.GrantFixture):
             release.assert_not_called()
             self.assertEqual(path.read_bytes(), original)
 
-    def test_natural_exit_settles_watches_without_revoking_resumable_role(self):
-        import dispatch_seat_handover as handover
+    def test_natural_exit_does_not_revoke_a_resumable_role(self):
         self.session('owner', self.primary)
         self.grant('owner')
-        settle = mock.Mock(return_value=True)
-        root = str(f.peer_message.peer_state_root())
-        with mock.patch.object(handover, 'resolved_watch_references', return_value=[
-                {'watch_id':'watch', 'storage_root':root}]), mock.patch.object(
-                f.peer_message, '_release_role_relations') as revoke:
-            result = f.peer_message.release_closed_session('claude', 'owner',
-                        reason='session-ended', settle_watch=settle)
+        with mock.patch.object(f.peer_message, '_release_role_relations') as revoke:
+            result = f.peer_message.release_closed_session('claude', 'owner', reason='session-ended')
         revoke.assert_not_called()
-        settle.assert_called_once_with('watch')
-        self.assertEqual(result['watches'], 1)
+        self.assertEqual(result, {'roles': 0, 'marker': 'retained'})
         self.assertTrue(self.marker_exists('owner'))
 
     def test_native_end_hooks_are_short_silent_and_preserve_clear(self):

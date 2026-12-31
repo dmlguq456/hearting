@@ -255,7 +255,6 @@ class GridStartTest(_TmpRootMixin, unittest.TestCase):
                          mock.patch.object(peer_steward, "_export_opencode_tui_scoped", return_value=None), \
                          mock.patch.object(peer_steward, "_process_session", return_value=None), \
                          mock.patch.object(peer_steward, "_read_screen", return_value=None), \
-                         mock.patch.object(peer_steward, "_pane_is_managed", return_value=False), \
                          mock.patch.object(peer_steward, "_record") as record, mock.patch("builtins.print"):
                         first = ["--prompt", "first-message"] if kind == "opencode" else ["first-message"]
                         self.assertEqual(peer_steward.main(["start", "grid", "--kind", kind,
@@ -289,8 +288,7 @@ class GridStartTest(_TmpRootMixin, unittest.TestCase):
             executable.chmod(0o755)
             first = ["--prompt", "first-message"] if kind == "opencode" else ["first-message"]
             args = SimpleNamespace(kind=kind, permission_mode="inherit", cwd=None, agent_args=first)
-            with patch_split(peer_steward, "_managed_ingress_dir", return_value=None), \
-                 patch_split(peer_steward, "_opencode_tui_scoped_config", return_value=None):
+            with patch_split(peer_steward, "_opencode_tui_scoped_config", return_value=None):
                 line, _ = peer_steward._tmux_launch_line(args)
             env = dict(os.environ, PATH=str(self.tmp_root) + os.pathsep + os.environ["PATH"],
                        FAKE_CAPTURE=str(capture))
@@ -354,7 +352,6 @@ class GridStartTest(_TmpRootMixin, unittest.TestCase):
              mock.patch.object(peer_steward, "_export_opencode_tui_scoped", return_value=None), \
              mock.patch.object(peer_steward, "_process_session", return_value=None), \
              mock.patch.object(peer_steward, "_read_screen", return_value=None), \
-             mock.patch.object(peer_steward, "_pane_is_managed", return_value=False), \
              mock.patch.object(terminal_surface, "tidy_panes", return_value=terminal_surface.TidyResult(
                  "herdr", changed=True)) as tidied, \
              mock.patch("builtins.print") as printed:
@@ -422,7 +419,6 @@ class ProjectStartTest(_TmpRootMixin, unittest.TestCase):
              mock.patch.object(peer_steward, "_start_shell_snapshot", return_value="ready"), \
              mock.patch.object(peer_steward, "_export_opencode_tui_scoped", return_value=None), \
              mock.patch.object(peer_steward, "_read_screen", return_value=None), \
-             mock.patch.object(peer_steward, "_pane_is_managed", return_value=False), \
              mock.patch.object(peer_steward, "_mark_seat_successor") as successor, \
              mock.patch("builtins.print", side_effect=lambda line: lines.append(line)):
             rc = peer_steward.main(["start", "project-peer", "--kind", kind])
@@ -557,7 +553,6 @@ class BesideStartTest(_TmpRootMixin, unittest.TestCase):
              mock.patch.object(peer_steward, "_start_shell_snapshot", return_value="ready"), \
              mock.patch.object(peer_steward, "_ensure_pane_ingress", return_value=None), \
              mock.patch.object(peer_steward, "_read_screen", return_value=None), \
-             mock.patch.object(peer_steward, "_pane_is_managed", return_value=False), \
              mock.patch.object(peer, "deliver_pending_codex", side_effect=queued) as queue, \
              contextlib.redirect_stdout(io.StringIO()):
             argv = ["start", "new", "--kind", "codex", "--beside", "w1:pOld", "--cwd", str(self.tmp_root)]
@@ -636,7 +631,6 @@ class BesideStartTest(_TmpRootMixin, unittest.TestCase):
                 ingress = patches.enter_context(mock.patch.object(peer_steward, "_ensure_pane_ingress", return_value=None))
                 patches.enter_context(mock.patch.object(peer_steward, "_process_session", return_value=None))
                 patches.enter_context(mock.patch.object(peer_steward, "_read_screen", return_value=None))
-                patches.enter_context(mock.patch.object(peer_steward, "_pane_is_managed", return_value=False))
                 patches.enter_context(mock.patch.object(peer, "deliver_pending_codex", side_effect=queue))
                 patches.enter_context(contextlib.redirect_stdout(io.StringIO()))
                 patches.enter_context(self.subTest(placement=placement, cleanup=cleanup))
@@ -784,7 +778,6 @@ class BesideStartTest(_TmpRootMixin, unittest.TestCase):
              mock.patch.object(peer_steward, "_start_shell_identity", return_value=(101, "700")), \
              mock.patch.object(peer_steward, "_start_shell_snapshot", return_value="ready"), \
              mock.patch.object(peer_steward, "_read_screen", return_value=None), \
-             mock.patch.object(peer_steward, "_pane_is_managed", return_value=False), \
              mock.patch("builtins.print") as printed:
             self.assertEqual(peer_steward.main(["start", "new", "--kind", "codex", "--beside", "w1:pOld"]), 0)
         self.assertEqual(calls[0][-2:], ["--cwd", str(primary)])
@@ -928,7 +921,6 @@ class BesideStartTest(_TmpRootMixin, unittest.TestCase):
 
         with mock.patch.object(peer_steward.shutil, "which", return_value="herdr"), \
              mock.patch.object(peer_steward.subprocess, "run", side_effect=run), \
-             patch_split(peer_steward, "_managed_ingress_dir", return_value=None), \
              patch_split(peer_steward, "_proc_start_ticks", return_value="700"), \
              patch_split(peer_steward, "_proc_cwd", side_effect=lambda pid:
                                cwd if clock["now"] >= .2 else "/previous"), \
@@ -980,12 +972,10 @@ class BesideStartTest(_TmpRootMixin, unittest.TestCase):
                      mock.patch.object(peer_steward.subprocess, "run", side_effect=run), \
                      patch_split(peer_steward, "_proc_start_ticks", return_value="700"), \
                      patch_split(peer_steward, "_proc_cwd", return_value=cwd), \
-                     patch_split(peer_steward, "_managed_ingress_dir", return_value=None), \
                      mock.patch.object(peer_steward, "_ensure_pane_ingress", return_value=None), \
                      mock.patch.object(peer_steward, "_export_opencode_tui_scoped", return_value="missing"), \
                      mock.patch.object(peer_steward, "_start_shell_snapshot", return_value="stable prompt"), \
                      mock.patch.object(peer_steward, "_read_screen", return_value=None), \
-                     mock.patch.object(peer_steward, "_pane_is_managed", return_value=False), \
                      mock.patch.object(peer_steward.time, "monotonic", side_effect=lambda: clock["now"]), \
                      mock.patch.object(peer_steward.time, "sleep", side_effect=lambda seconds:
                                        clock.update(now=clock["now"] + max(seconds, 5))), \
@@ -1577,35 +1567,6 @@ class RetireTest(_TmpRootMixin, unittest.TestCase):
         self.assertIn("pending=true", line)
         self.assertEqual(world.actions(), [])
 
-    def test_normal_retire_requests_the_exact_watch_terminal_receipt(self):
-        root = peer_steward._watch_root()
-        root.mkdir(parents=True, exist_ok=True)
-        watch_id = "retire-watch"
-        arm = {"schema_version": 1, "watch_id": watch_id, "target": "old",
-               "server": "default", "armed_ts": "then", "agent": {
-                   "harness": "opencode", "session_id": "old-sid", "name": "old",
-                   "pane": "w1:pOld"}, "foreground_identity": {"pid": 4242, "start": "800"},
-               "steward": {}, "watcher": {}, "refs": []}
-        paths = peer_steward._watch_paths(watch_id, root)
-        paths.arm.write_text(json.dumps(arm), encoding="utf-8")
-        lock_fd = peer_steward._open_lock(paths.lock)
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
-            with mock.patch.object(peer_steward.herdr_observation, "read_native_status",
-                                   return_value={"status": "idle"}):
-                rc, line = self.retire(_RetireWorld(harness="opencode", status="working"))
-            self.assertEqual(rc, 0, line)
-            self.assertEqual(json.loads(paths.observation.read_text())["state"], "terminal_pending")
-            self.assertFalse(paths.receipt.exists())
-        finally:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            os.close(lock_fd)
-        self.assertTrue(peer_steward._settle_terminal_watch_if_unobserved(
-            watch_id, arm, root))
-        receipt = json.loads(paths.receipt.read_text(encoding="utf-8"))
-        self.assertEqual((receipt["state"], receipt["reason"]),
-                         ("pane-exited", "completed-retire"))
-
     def test_current_runner_leaves_retire_untouched_while_legacy_runner_is_live(self):
         world = _RetireWorld(status="working")
         self.retire(world)
@@ -1817,7 +1778,7 @@ class RetireTest(_TmpRootMixin, unittest.TestCase):
                                 {"attempt_id": attempt, "status": "done"} for attempt in attempts]}
                             pending.create(
                                 self.jobs_path.parent, recipient_key=world.sid,
-                                recipient_kind="codex-managed-gateway",
+                                recipient_kind="codex-native-queue",
                                 delivery_id=f"delivery-{uuid4().hex}", session_generation="",
                                 session_generation_supported="0", attempt_ids=attempts,
                                 parent_attempt_id="att-retire-batch-parent", route_id=route["route_id"],
@@ -1933,32 +1894,18 @@ class RetireTest(_TmpRootMixin, unittest.TestCase):
 
     def test_a_window_that_goes_to_another_server_keeps_who_supervises_whom(self):
         import session_move
-        message, root = peer_steward.peer_message, peer_steward._watch_root()
-        root.mkdir(parents=True, exist_ok=True)
+        message = peer_steward.peer_message
         path = message.steward_marker_path("codex", "old-sid")
         path.parent.mkdir(parents=True, exist_ok=True)
 
-        def watch(watch_id, steward, agent):
-            path = peer_steward._watch_paths(watch_id, root).arm
-            path.write_text(json.dumps({
-                "schema_version": 1, "watch_id": watch_id, "target": agent["session_id"], "server": "default", "armed_ts": "then",
-                "agent": agent, "foreground_identity": {"pid": 4242, "start": "800"}, "watcher": {}, "refs": [], "until": ["idle"],
-                "steward": {"harness": "codex", "session_id": steward}}))
-
-        for moves, target_ended in ((True, "session-ended"), (False, "completed-retire")):
+        for moves in (True, False):
             with self.subTest(moves=moves), mock.patch.object(session_move, "left", return_value=moves):
                 path.write_text(json.dumps({
                     "schema_version": 2, "harness": "codex", "session_id": "old-sid", "generation": "1" * 32, "seat_key": "ab" * 8, "targets": {
                         "child": {"harness": "codex", "session_id": "child", "source": "watch", "ts": "2026-12-30T00:00:00Z"}}}))
-                for old in root.glob("w-*"):
-                    old.unlink()
-                watch("w-of-it", "another", {"harness": "codex", "session_id": "old-sid", "name": "old", "pane": "w1:pOld"})
-                watch("w-by-it", "old-sid", {"harness": "codex", "session_id": "child", "name": "child", "pane": "w1:pChild"})
                 rc, line = self.retire(_RetireWorld())
                 self.assertIn("retired=true", line)
                 self.assertEqual(path.exists(), moves)
-                self.assertEqual([json.loads(peer_steward._watch_paths(name, root).receipt.read_text())["reason"]
-                                  for name in ("w-of-it", "w-by-it")], [target_ended, "steward-exited"])
 
     def host_retire(self, world, answer):
         """Retire with a shell seat whose host answers `retire-keys` with `answer`."""
@@ -2117,7 +2064,6 @@ class RetireTest(_TmpRootMixin, unittest.TestCase):
                                    side_effect=lambda pid: "700" if pid == 101 else "800"), \
                  mock.patch.object(peer_steward.os, "stat", side_effect=stat), \
                  mock.patch.object(peer_steward, "_seat_handover", return_value=None), \
-                 mock.patch.object(peer_steward, "_request_watch_terminal", return_value=0), \
                  mock.patch.object(peer_steward.time, "monotonic", side_effect=lambda: next(clock)), \
                  mock.patch.object(peer_steward.time, "sleep"), \
                  mock.patch.object(peer_steward, "_runner_readiness_loop"), \
@@ -3254,7 +3200,6 @@ class DeferredRetireHandoverTest(_TmpRootMixin, unittest.TestCase):
              mock.patch.object(peer_steward, "_caller_pane", return_value="w1:pNew"), \
              patch_split(peer_steward, "_herdr_missing", return_value=False), \
              self._legacy_identity_patches()[1], self._legacy_identity_patches()[2], \
-             mock.patch.object(peer_steward, "_request_watch_terminal", return_value=0), \
              contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(parsed.target, "old")
             self.assertEqual(peer_steward.cmd_retire(parsed), 0)
@@ -3310,7 +3255,6 @@ class DeferredRetireHandoverTest(_TmpRootMixin, unittest.TestCase):
         store.update(duty["id"], state="complete", result="normal-exit")
         with mock.patch.object(peer_steward, "_current_session_identity", return_value=("observer", "claude")), \
              mock.patch.object(peer_steward, "_caller_pane", return_value=""), \
-             mock.patch.object(peer_steward, "_ensure_watch_observers"), \
              mock.patch.object(peer_steward.dispatch_batch_obligations, "ensure_observers"), \
              mock.patch.object(peer_steward.peer_obligations, "ensure_runner", return_value=False):
             self.assertEqual(peer_steward.cmd_ensure_obligations(None), 0)
@@ -3451,8 +3395,7 @@ class RetireTerminalFollowupRegressionTest(_TmpRootMixin, unittest.TestCase):
         predecessor_mark = self.tmp_root / "predecessor-successor.json"
         paths = {"w1:pRequester": requester_mark, "w1:pPredecessor": predecessor_mark}
         with patch_split(peer_steward, "_seat_successor_path",
-                               side_effect=lambda pane: paths[pane]), \
-             mock.patch.object(peer_steward, "_request_watch_terminal", return_value=0):
+                               side_effect=lambda pane: paths[pane]):
             result = peer_steward._mark_completed_retire_followup(
                 store, duty, identity, "completed-retire", "none")
 
@@ -3467,8 +3410,7 @@ class RetireTerminalFollowupRegressionTest(_TmpRootMixin, unittest.TestCase):
         predecessor_mark.touch()
         paths = {"w1:pRequester": requester_mark, "w1:pPredecessor": predecessor_mark}
         with patch_split(peer_steward, "_seat_successor_path",
-                               side_effect=lambda pane: paths[pane]) as path, \
-             mock.patch.object(peer_steward, "_request_watch_terminal", return_value=0):
+                               side_effect=lambda pane: paths[pane]) as path:
             self.assertTrue(peer_steward._retire_followup_ready(
                 duty, identity, "completed-retire", "none"))
         path.assert_called_once_with("w1:pRequester")
@@ -3479,8 +3421,7 @@ class RetireTerminalFollowupRegressionTest(_TmpRootMixin, unittest.TestCase):
         unreadable_mark.mkdir()
         for mark in (broken_mark, unreadable_mark):
             with self.subTest(mark=mark.name), \
-                 patch_split(peer_steward, "_seat_successor_path", return_value=mark), \
-                 mock.patch.object(peer_steward, "_request_watch_terminal", return_value=0):
+                 patch_split(peer_steward, "_seat_successor_path", return_value=mark):
                 self.assertFalse(peer_steward._retire_followup_ready(
                     duty, identity, "completed-retire", "none"))
 
@@ -3506,102 +3447,15 @@ class RetireTerminalFollowupRegressionTest(_TmpRootMixin, unittest.TestCase):
 
     def test_defer_if_missing_keeps_unlocated_successor_unresolved(self):
         store, duty, identity = self.completed_duty(requester=False)
-        with mock.patch.object(peer_steward, "_caller_pane", return_value=""), \
-             mock.patch.object(peer_steward, "_request_watch_terminal", return_value=0):
+        with mock.patch.object(peer_steward, "_caller_pane", return_value=""):
             self.assertFalse(peer_steward._retire_followup_ready(
                 duty, identity, "target-already-gone", None, defer_if_missing=True))
 
         store, duty, identity = self.completed_duty()
         with patch_split(peer_steward, "_seat_successor_path",
-                               return_value=self.tmp_root / "missing-successor.json"), \
-             mock.patch.object(peer_steward, "_request_watch_terminal", return_value=0):
+                               return_value=self.tmp_root / "missing-successor.json"):
             self.assertFalse(peer_steward._retire_followup_ready(
                 duty, identity, "target-already-gone", None, defer_if_missing=True))
-
-    def test_failed_terminal_watch_request_stays_active_until_retry_succeeds(self):
-        store, duty, identity = self.completed_duty()
-        watch = mock.Mock(side_effect=[OSError("terminal-watch write failed"), 0])
-        with patch_split(peer_steward, "_seat_successor_path",
-                               return_value=self.tmp_root / "absent-successor.json"), \
-             mock.patch.object(peer_steward, "_request_watch_terminal", watch):
-            pending = peer_steward._mark_completed_retire_followup(
-                store, duty, identity, "completed-retire", "none")
-            self.assertEqual(pending["observation"]["terminal_followup"], "pending")
-            self.assertIn(duty["id"], {row["id"] for row in store.list()})
-            with mock.patch.object(peer_steward, "_retire_handover", return_value="none"):
-                peer_steward._resume_retire_obligation(
-                    pending, store, persist_followup=True)
-
-        self.assertEqual(watch.call_count, 2)
-        completed = store.get(duty["id"])
-        self.assertEqual(completed["observation"]["terminal_followup"], "complete")
-        self.assertNotIn(duty["id"], {row["id"] for row in store.list()})
-
-    def test_inaccessible_watch_enumeration_stays_active_until_readable_retry(self):
-        store, duty, identity = self.completed_duty()
-        watch_root = self.tmp_root / "watch-root"
-        watch_root.mkdir()
-        absent_successor = self.tmp_root / "absent-successor.json"
-        real_scandir = os.scandir
-        scans = []
-
-        def fail_first_watch_scan(path):
-            if isinstance(path, (str, os.PathLike)) and Path(path) == watch_root:
-                scans.append(Path(path))
-                if len(scans) == 1:
-                    raise PermissionError("fixture denies watch-root enumeration")
-            return real_scandir(path)
-
-        with patch_split(peer_steward, "_watch_root", return_value=watch_root), \
-             patch_split(peer_steward, "_seat_successor_path",
-                               return_value=absent_successor), \
-             mock.patch.object(peer_steward.os, "scandir",
-                               side_effect=fail_first_watch_scan):
-            pending = peer_steward._mark_completed_retire_followup(
-                store, duty, identity, "completed-retire", "none")
-            self.assertEqual(pending["observation"]["terminal_followup"], "pending")
-            self.assertIn(duty["id"], {row["id"] for row in store.list()})
-            self.assertEqual(scans, [watch_root])
-
-            with mock.patch.object(peer_steward, "_retire_handover", return_value="none"):
-                peer_steward._resume_retire_obligation(
-                    pending, store, persist_followup=True)
-
-        self.assertEqual(scans, [watch_root, watch_root])
-        self.assertEqual(peer_steward._watch_entries(watch_root), [])
-        self.assertEqual(peer_steward._watch_entries(watch_root / "missing"), [])
-        completed = store.get(duty["id"])
-        self.assertEqual(completed["observation"]["terminal_followup"], "complete")
-        self.assertNotIn(duty["id"], {row["id"] for row in store.list()})
-
-    def test_watch_root_symlink_loop_stays_active_until_same_path_is_repaired(self):
-        store, duty, identity = self.completed_duty()
-        watch_root = self.tmp_root / "watch-root"
-        watch_root.symlink_to(watch_root)
-        self.assertFalse(watch_root.is_dir())
-        with self.assertRaises(OSError) as raised:
-            with os.scandir(watch_root):
-                pass
-        self.assertEqual(raised.exception.errno, errno.ELOOP)
-
-        absent_successor = self.tmp_root / "absent-successor.json"
-        with patch_split(peer_steward, "_watch_root", return_value=watch_root), \
-             patch_split(peer_steward, "_seat_successor_path",
-                               return_value=absent_successor):
-            pending = peer_steward._mark_completed_retire_followup(
-                store, duty, identity, "completed-retire", "none")
-            self.assertEqual(pending["observation"]["terminal_followup"], "pending")
-            self.assertIn(duty["id"], {row["id"] for row in store.list()})
-
-            watch_root.unlink()
-            watch_root.mkdir()
-            with mock.patch.object(peer_steward, "_retire_handover", return_value="none"):
-                peer_steward._resume_retire_obligation(
-                    pending, store, persist_followup=True)
-
-        completed = store.get(duty["id"])
-        self.assertEqual(completed["observation"]["terminal_followup"], "complete")
-        self.assertNotIn(duty["id"], {row["id"] for row in store.list()})
 
     def test_a_runner_pass_advances_each_retire_once(self):
         class PassDone(Exception):
@@ -3621,7 +3475,6 @@ class RetireTerminalFollowupRegressionTest(_TmpRootMixin, unittest.TestCase):
              mock.patch.object(peer_steward, "_resume_retire_obligation", side_effect=resume), \
              mock.patch.object(peer_steward, "_runner_readiness_loop"), \
              patch_split(peer_steward, "_external_obligation_snapshot", return_value={}), \
-             mock.patch.object(peer_steward, "_ensure_watch_observers"), \
              mock.patch.object(peer_steward.dispatch_batch_obligations, "ensure_observers"), \
              mock.patch.object(peer_steward, "_runner_maintenance_pass", side_effect=PassDone):
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -3654,7 +3507,6 @@ class RetireTerminalFollowupRegressionTest(_TmpRootMixin, unittest.TestCase):
              mock.patch.object(peer_steward, "_resume_retire_obligation", side_effect=resume), \
              mock.patch.object(peer_steward, "_runner_readiness_loop"), \
              patch_split(peer_steward, "_external_obligation_snapshot", return_value={}), \
-             mock.patch.object(peer_steward, "_ensure_watch_observers"), \
              mock.patch.object(peer_steward.dispatch_batch_obligations, "ensure_observers"), \
              mock.patch.object(peer_steward, "_runner_maintenance_pass", side_effect=PassDone):
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -4142,8 +3994,6 @@ class SessionNoticeIntegrationCorrectionTest(_TmpRootMixin, unittest.TestCase):
                  mock.patch.object(peer_steward, "_external_obligation_signature", return_value=()), \
                  mock.patch.object(peer_steward, "_external_obligation_snapshot_unchanged", return_value=True), \
                  mock.patch.object(peer_steward, "_reconcile_external_obligations"), \
-                 mock.patch.object(peer_steward, "_publish_watch_readiness"), \
-                 mock.patch.object(peer_steward, "_runner_readiness_fds", return_value=[]), \
                  mock.patch.object(peer_steward.time, "sleep", side_effect=wait), \
                  peer_session_fixture.notices_in_step(peer_steward, self.tmp_root):
                 self.assertEqual(peer_steward.cmd_obligation_runner(SimpleNamespace(
@@ -5863,7 +5713,6 @@ class ClosedParentNativeHandoverTest(_TmpRootMixin, unittest.TestCase):
         before = self.protected()
         with mock.patch.object(peer_steward, "_current_session_identity", return_value=("observer", "claude")), \
              mock.patch.object(peer_steward, "_caller_pane", return_value=""), \
-             mock.patch.object(peer_steward, "_ensure_watch_observers"), \
              mock.patch.object(peer_steward.dispatch_batch_obligations, "ensure_observers"), \
              mock.patch.object(peer_steward.subprocess, "run", side_effect=AssertionError("transport")):
             self.assertEqual(peer_steward.cmd_ensure_obligations(None), 0)
@@ -6176,7 +6025,7 @@ class ObservedStartTest(_TmpRootMixin, unittest.TestCase):
         with ExitStack() as stack:
             for name, value in (("_herdr_missing", False), ("_ensure_pane_ingress", None),
                                 ("_export_opencode_tui_scoped", "missing"),
-                                ("_read_screen", None), ("_pane_is_managed", False),
+                                ("_read_screen", None),
                                 ("_process_session", "observed-sid" if kind == "codex" else None),
                                 ("_current_session_identity", ("parent-sid", "claude"))):
                 stack.enter_context(patch_split(peer_steward, name, return_value=value))
@@ -7316,343 +7165,7 @@ class RegisteredParentReceiptAfterSuccessorTest(unittest.TestCase):
         self.assertNotEqual(record["state"], "acked")
 
 
-class WatchReceiptLockBudgetTest(_TmpRootMixin, unittest.TestCase):
-    """Native watch receipt publication keeps one bounded lock/deadline boundary."""
-    def setUp(self):
-        super().setUp()
-        from dispatch_contract import process_start_ticks
-        self.server="receipt-lock-server"; self.pane="w1:p55"
-        self.socket_path=None; self.watch_id="a1b2c3d4e5f60718"
-        self.watch_root=Path(peer_steward._watch_root()); self.watch_root.mkdir(parents=True,exist_ok=True)
-        self.paths=peer_steward._watch_paths(self.watch_id,self.watch_root)
-        self.start=str(process_start_ticks(os.getpid()))
-        self.namespace=os.readlink(f"/proc/{os.getpid()}/ns/pid")
-        self.identity=peer_steward.shared_readiness.target_identity(
-            server=self.server,endpoint="native:"+self.server,pane=self.pane,harness="claude",
-            session_id="target-session",shell_pid=os.getpid(),shell_start=self.start,native_state="idle")
-        self.arm={"watch_id":self.watch_id,"target":"target-agent","server":self.server,
-            "readiness_endpoint":"native:"+self.server,"observer_protocol":3,
-            "until":["idle"],"initial_state":"working","armed_ts":"armed",
-            "agent":{"pane":self.pane,"harness":"claude","session_id":"target-session",
-                "name":"target-agent","pid":os.getpid(),"pid_start":self.start,
-                "pid_namespace":self.namespace},
-            "pane_identity":{"native_pid":os.getpid(),"native_start":self.start,
-                "pid_namespace":self.namespace},
-            "steward":{"harness":"claude","session_id":"receipt-lock-steward"},
-            "watcher":{"pid":os.getpid(),"pid_start":self.start},"refs":[]}
-        peer_steward._write_json_atomic(self.paths.arm,self.arm)
-        self.store=peer_steward.peer_obligations.ObligationStore()
-        self.receipt={"schema_version":1,"watch_id":self.watch_id,"target":"target-agent",
-            "server":self.server,"steward":self.arm["steward"],"armed_ts":"armed",
-            "done_ts":"done","state":"idle","agent":self.arm["agent"],
-            "watcher":self.arm["watcher"],"refs":[]}
-
-    def _publish(self, *, deadline=None, readiness=None):
-        value=readiness or SimpleNamespace(state="ready",reason="native-ready")
-        patch_readiness=(dict(side_effect=value) if callable(value) else dict(return_value=value))
-        with mock.patch.object(peer_steward,"_watch_readiness_identity",return_value=self.identity), \
-             mock.patch.object(peer_steward,"_watch_transition_readiness",**patch_readiness):
-            return peer_steward._watch_publish_ready_receipt(
-                "target-agent","idle",self.arm,self.arm["agent"],self.server,
-                self.watch_id,self.paths,self.receipt,deadline=deadline)
-
-    def _holder(self,mode,hold_seconds=0.06):
-        ctx=multiprocessing.get_context("fork")
-        ready,jobs_released,release=ctx.Event(),ctx.Event(),ctx.Event()
-        process=ctx.Process(target=_hold_receipt_transition_locks,args=(
-            mode,str(self.jobs_path)+".lock",self.pane,self.server,None,
-            ready,jobs_released,release,hold_seconds))
-        process.start(); self.assertTrue(ready.wait(3))
-        return process,release
-
-    def _release(self,process,release):
-        release.set(); process.join(3)
-        if process.is_alive(): process.terminate(); process.join(2)
-        self.assertEqual(process.exitcode,0)
-
-    def test_selected_dispatch_root_owns_authority_lock(self):
-        jobs=self.tmp_root/"dispatch"/"jobs.log"; jobs.parent.mkdir(); jobs.touch()
-        peer_root=self.tmp_root/"peer-state"; peer_root.mkdir()
-        with mock.patch.dict(os.environ,{"AGENT_DISPATCH_JOBS":str(jobs),
-                                         "AGENT_PEER_LEDGER_ROOT":str(peer_root)}):
-            with peer_steward._watch_transition_authority_lock(self.identity,self.server):
-                selected=os.open(str(jobs)+".lock",os.O_RDWR)
-                try:
-                    with self.assertRaises(BlockingIOError):
-                        fcntl.flock(selected,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                finally: os.close(selected)
-                peer_lock=peer_root/"jobs.log.lock"
-                peer_fd=os.open(peer_lock,os.O_RDWR|os.O_CREAT,0o600)
-                try:
-                    fcntl.flock(peer_fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-                    fcntl.flock(peer_fd,fcntl.LOCK_UN)
-                finally: os.close(peer_fd)
-
-    def test_jobs_lock_contention_releases_to_writer_then_receipt_completes(self):
-        process,release=self._holder("jobs")
-        try: result=self._publish()
-        finally: self._release(process,release)
-        self.assertTrue(result)
-        self.assertEqual(peer_steward._read_json(self.paths.receipt)["watch_id"],self.watch_id)
-
-    def test_seat_lock_contention_is_bounded_and_keeps_receipt_pending(self):
-        process,release=self._holder("seat")
-        try: result=self._publish()
-        finally: self._release(process,release)
-        self.assertEqual(result,peer_steward._WATCH_RECEIPT_CONTENDED)
-        self.assertFalse(self.paths.receipt.exists())
-        fd=os.open(str(self.jobs_path)+".lock",os.O_RDWR|os.O_CREAT,0o600)
-        try: fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB); fcntl.flock(fd,fcntl.LOCK_UN)
-        finally: os.close(fd)
-
-    def test_deadline_wins_at_receipt_edge(self):
-        self.assertEqual(self._publish(deadline=time.monotonic()-0.01),
-                         peer_steward._WATCH_RECEIPT_EXPIRED)
-        self.assertFalse(self.paths.receipt.exists())
-
-    def test_unknown_readiness_keeps_receipt_pending(self):
-        self.assertFalse(self._publish(readiness=SimpleNamespace(state="unknown",reason="native-unknown")))
-        self.assertFalse(self.paths.receipt.exists())
-
-    def _probe_jobs_writer_progress(self):
-        fd=os.open(str(self.jobs_path)+".lock",os.O_RDWR|os.O_CREAT,0o600)
-        try:
-            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        except BlockingIOError:
-            self.fail("jobs writer remained blocked after the seat acquisition failed")
-        finally:
-            with contextlib.suppress(OSError): fcntl.flock(fd,fcntl.LOCK_UN)
-            os.close(fd)
-
-    def _assert_terminal_timeout(self, arm=None):
-        terminal=peer_steward._write_terminal_watch_receipt(
-            self.watch_id,arm or self.arm,"watch-deadline")
-        self.assertEqual((terminal["state"],terminal["reason"]),("timeout","watch-deadline"))
-
-    def test_jobs_then_seat_share_one_remaining_budget(self):
-        import dispatch_seat_handover
-        budget=peer_steward._WATCH_TRANSITION_LOCK_BUDGET_SEC
-        scheduler_delay=budget*0.8
-
-        class _LocalClock:
-            """Inject a scheduler pause without patching process-global time."""
-            def __init__(self):
-                self.now=10.0; self.deadline=None
-                self.delay_after_jobs_lock=False; self.delay_applied=False
-            def monotonic(self):
-                if self.deadline is None: self.deadline=self.now+budget
-                if self.delay_after_jobs_lock:
-                    self.now+=scheduler_delay
-                    self.delay_after_jobs_lock=False; self.delay_applied=True
-                return self.now
-            def __getattr__(self,name): return getattr(time,name)
-
-        clock=_LocalClock(); real_fcntl=peer_steward.fcntl
-
-        class _LocalFcntl:
-            """Advance only peer-steward's clock after its jobs flock succeeds."""
-            def flock(self,fd,operation):
-                result=real_fcntl.flock(fd,operation)
-                if operation&real_fcntl.LOCK_EX and operation&real_fcntl.LOCK_NB:
-                    clock.delay_after_jobs_lock=True
-                return result
-            def __getattr__(self,name): return getattr(real_fcntl,name)
-
-        real_seat_lock=dispatch_seat_handover.readiness_transition_lock
-        process,release=self._holder("seat")
-        try:
-            with patch_split(peer_steward,"time",clock), \
-                 patch_split(peer_steward,"fcntl",_LocalFcntl()), \
-                 mock.patch.object(dispatch_seat_handover,"readiness_transition_lock",
-                                   wraps=real_seat_lock) as seat_lock:
-                result=self._publish()
-            self.assertEqual(result,peer_steward._WATCH_RECEIPT_CONTENDED)
-            self.assertTrue(clock.delay_applied)
-            seat_lock.assert_called_once()
-            self.assertAlmostEqual(seat_lock.call_args.kwargs["wait"],
-                                   clock.deadline-clock.now,places=6)
-            self.assertAlmostEqual(seat_lock.call_args.kwargs["wait"],
-                                   budget-scheduler_delay,places=6)
-            self._probe_jobs_writer_progress()
-        finally: self._release(process,release)
-        self.assertFalse(self.paths.receipt.exists())
-
-    def test_watch_deadline_during_lock_acquisition_uses_terminal_timeout_receipt(self):
-        process,release=self._holder("jobs",hold_seconds=0.4)
-        try:
-            deadline=time.monotonic()+0.07
-            started=time.monotonic()
-            result=self._publish(deadline=deadline)
-            elapsed=time.monotonic()-started
-        finally: self._release(process,release)
-        self.assertEqual(result,peer_steward._WATCH_RECEIPT_EXPIRED)
-        self.assertLess(elapsed,0.18)
-        self.assertFalse(self.paths.receipt.exists())
-        self._assert_terminal_timeout()
-
-    def test_watch_deadline_during_fresh_authority_blocks_late_receipt(self):
-        deadline=time.monotonic()+0.04
-        def late_ready(*_args,**_kwargs):
-            time.sleep(0.07)
-            return SimpleNamespace(state="ready",reason="native-ready")
-        result=self._publish(deadline=deadline,readiness=late_ready)
-        self.assertEqual(result,peer_steward._WATCH_RECEIPT_EXPIRED)
-        self.assertFalse(self.paths.receipt.exists())
-        self._assert_terminal_timeout()
-
-    def test_real_500ms_deadline_keeps_timeout_after_valid_late_ready(self):
-        arm={**self.arm,"timeout":500,"deadline":peer_steward._watch_deadline(500)}
-        original_deadline=copy.deepcopy(arm["deadline"])
-        self.arm=arm
-        peer_steward._write_json_atomic(self.paths.arm,arm)
-        # One fixed real wait lets the original absolute deadline expire.
-        time.sleep(0.55)
-        self.assertEqual(peer_steward._watch_timeout_remaining_ms(arm),(0,"expired"))
-        resolved=peer_steward._watch_monotonic_deadline(arm)
-        self.assertEqual(resolved,original_deadline["monotonic_deadline"])
-        self.assertEqual(arm["deadline"],original_deadline)
-        # The native readiness is still valid (late); the receipt edge enforces the arm's deadline.
-        late=SimpleNamespace(state="ready",reason="native-ready")
-        self.assertEqual(self._publish(deadline=resolved,readiness=late),
-                         peer_steward._WATCH_RECEIPT_EXPIRED)
-        self.assertFalse(self.paths.receipt.exists())
-        self._assert_terminal_timeout(arm)
-
-    def _write_pending_transition(self,**extra):
-        observation={"watch_id":self.watch_id,"native_wait":{"state":"result","agent_state":"idle"},
-                     "readiness_transition":{"token":"same-token","identity":self.identity,
-                         "consumer":{"pid":os.getpid(),"pid_start":self.start},
-                         "requested_at":time.time()},**extra}
-        peer_steward._write_json_atomic(self.paths.observation,observation)
-        return observation
-
-    def test_repeated_same_transition_contention_coalesces_runner_wake(self):
-        root=peer_steward.peer_obligations.ObligationStore().root
-        self._write_pending_transition()
-        with mock.patch.object(peer_steward.shared_readiness,"clear_watch_transition"), \
-             mock.patch.object(peer_steward.shared_readiness,"wake_runner") as wake, \
-             mock.patch.object(peer_steward.peer_obligations,"ensure_normal_runner") as ensure:
-            peer_steward._watch_note_transition_lock_contention(root,self.watch_id,self.paths)
-            noted=peer_steward._read_json(self.paths.observation)
-            self.assertEqual(noted["readiness_contention"],{"request_token":"same-token"})
-            self.assertEqual(noted["reason"],"shared-readiness-authority-lock-busy")
-            wake.assert_called_once_with(root)
-            ensure.assert_called_once_with(reconciliation_required=True)
-            # The same unchanged request contending again wakes no live runner.
-            wake.reset_mock(); ensure.reset_mock()
-            with mock.patch.object(peer_steward,"process_start_ticks",return_value=self.start):
-                (root/"readiness-v1").mkdir(parents=True,exist_ok=True)
-                peer_steward._write_json_atomic(root/"readiness-v1"/"runner.json",
-                    {"pid":os.getpid(),"pid_start":self.start})
-                peer_steward._watch_note_transition_lock_contention(root,self.watch_id,self.paths)
-            wake.assert_not_called(); ensure.assert_not_called()
-
-    def _transition_readiness(self,cached):
-        with mock.patch.object(peer_steward,"_watch_readiness_identity",return_value=self.identity), \
-             mock.patch.object(peer_steward,"_watch_shared_readiness",return_value=cached), \
-             mock.patch.object(peer_steward.shared_readiness,"clear_watch_transition"), \
-             mock.patch.object(peer_steward.shared_readiness,"wake_runner",return_value=False) as wake, \
-             mock.patch.object(peer_steward.peer_obligations,"ensure_normal_runner",return_value=True) as ensure:
-            result=peer_steward._watch_transition_readiness(
-                "target-agent","idle",self.arm,self.arm["agent"],self.server,self.watch_id,self.paths)
-        return result,wake,ensure
-
-    def test_missing_initial_projection_ensures_the_existing_runner(self):
-        self._write_pending_transition()
-        observation=peer_steward._read_json(self.paths.observation); observation.pop("readiness_transition")
-        peer_steward._write_json_atomic(self.paths.observation,observation)
-        result,wake,ensure=self._transition_readiness(
-            SimpleNamespace(state="unknown",reason="shared-readiness-unavailable"))
-        self.assertEqual((result.state,result.reason),("pending","shared-readiness-revalidating"))
-        request=peer_steward._read_json(self.paths.observation)["readiness_transition"]
-        self.assertEqual(request["identity"],self.identity)
-        self.assertEqual(request["consumer"],{"pid":os.getpid(),"pid_start":self.start})
-        self.assertTrue(request["token"])
-        wake.assert_called_once_with(peer_steward.peer_obligations.ObligationStore().root)
-        ensure.assert_called_once_with(reconciliation_required=True)
-
-    def test_stale_pending_write_keeps_new_consumer_and_contention_reset(self):
-        previous=self._write_pending_transition(readiness_contention={"request_token":"same-token"})
-        previous["readiness_transition"]={**previous["readiness_transition"],
-            "token":"dead-previous-consumer-token","consumer":{"pid":2147483000,"pid_start":"1"}}
-        previous["readiness_contention"]={"request_token":"dead-previous-consumer-token"}
-        peer_steward._write_json_atomic(self.paths.observation,previous)
-        result,_wake,_ensure=self._transition_readiness(SimpleNamespace(state="ready",reason="fixture-ready"))
-        self.assertEqual((result.state,result.reason),("pending","shared-readiness-revalidating"))
-        fresh=peer_steward._read_json(self.paths.observation)["readiness_transition"]
-        self.assertNotEqual(fresh["token"],"dead-previous-consumer-token")
-        self.assertEqual(fresh["consumer"],{"pid":os.getpid(),"pid_start":self.start})
-        self.assertNotIn("readiness_contention",peer_steward._read_json(self.paths.observation))
-        # The stale local snapshot written right after it must not roll the request back.
-        peer_steward._write_watch_observation(self.paths,{**previous,"state":"pending",
-            "reason":result.reason,"observed_ts":peer_steward._utc_now()})
-        after=peer_steward._read_json(self.paths.observation)
-        self.assertEqual(after["readiness_transition"],fresh)
-        self.assertNotIn("readiness_contention",after)
-
-    def test_same_transition_contention_restarts_a_dead_runner_without_waking(self):
-        root=peer_steward.peer_obligations.ObligationStore().root
-        self._write_pending_transition(readiness_contention={"request_token":"same-token"})
-        with mock.patch.object(peer_steward.shared_readiness,"clear_watch_transition"), \
-             mock.patch.object(peer_steward.shared_readiness,"wake_runner") as wake, \
-             mock.patch.object(peer_steward.peer_obligations,"ensure_normal_runner") as ensure:
-            peer_steward._watch_note_transition_lock_contention(root,self.watch_id,self.paths)
-        wake.assert_not_called()
-        ensure.assert_called_once_with(reconciliation_required=True)
-
-    def test_stale_pending_write_cannot_roll_back_the_contention_marker(self):
-        root=peer_steward.peer_obligations.ObligationStore().root
-        previous=self._write_pending_transition()
-        with mock.patch.object(peer_steward.shared_readiness,"clear_watch_transition"), \
-             mock.patch.object(peer_steward.shared_readiness,"wake_runner"), \
-             mock.patch.object(peer_steward.peer_obligations,"ensure_normal_runner"):
-            peer_steward._watch_note_transition_lock_contention(root,self.watch_id,self.paths)
-        contention=peer_steward._read_json(self.paths.observation)["readiness_contention"]
-        self.assertEqual(contention,{"request_token":"same-token"})
-        # An ordinary write carrying the old snapshot keeps the newer request and its marker.
-        stale={**previous,"state":"pending","reason":"shared-readiness-revalidating",
-               "observed_ts":peer_steward._utc_now()}
-        peer_steward._write_watch_observation(self.paths,stale)
-        after=peer_steward._read_json(self.paths.observation)
-        self.assertEqual(after["readiness_transition"],previous["readiness_transition"])
-        self.assertEqual(after["readiness_contention"],contention)
-
-
 class SharedReadinessRunnerTest(unittest.TestCase):
-    def test_legacy_sidless_watch_stays_unknown_without_native_session_id(self):
-        identity={"server":"fixture","endpoint":"native:fixture","pane":"w1:p1",
-                  "harness":"codex","session_id":"","shell_pid":None,"shell_start":"",
-                  "native_state":"idle","purpose":"completion"}
-        result={"state":"ready","reason":"old-view"}
-        with mock.patch.object(peer_steward,"native_agent",return_value=None), \
-             mock.patch.object(peer_steward,"_retire_target",side_effect=AssertionError("no Herdr view")):
-            observed=peer_steward._watch_readiness_result("pane","idle",identity,result,"fixture")
-        self.assertEqual(observed.state,"unknown")
-        self.assertEqual(observed.reason,"shared-readiness-native-identity-changed")
-
-    def test_watch_identity_keeps_its_selected_endpoint_across_runner_contexts(self):
-        from dispatch_contract import process_start_ticks
-        start = str(process_start_ticks(os.getpid()))
-        arm = {
-            "server": "default", "target": "agent-a", "observer_protocol": 3,
-            "readiness_endpoint": "native:default",
-            "agent": {"pane": "w1:p1", "harness": "claude", "session_id": "sid-a",
-                      "pid": os.getpid(), "pid_start": start,
-                      "pid_namespace": os.readlink(f"/proc/{os.getpid()}/ns/pid")},
-            "pane_identity": {"native_pid": os.getpid(), "native_start": start,
-                              "pid_namespace": os.readlink(f"/proc/{os.getpid()}/ns/pid")},
-        }
-        with mock.patch.dict(os.environ, {
-                "AGENT_HERDR_SESSION": "secondary",
-                "HERDR_SOCKET_PATH": "/fixture/secondary.sock"}):
-            identity = peer_steward._watch_readiness_identity(arm, "idle")
-            self.assertEqual(identity["endpoint"], "native:default")
-            self.assertTrue(peer_steward._watch_readiness_identity_matches_arm(
-                identity, arm, "idle"))
-            crossed = {**identity, "endpoint": "native:secondary"}
-            self.assertFalse(peer_steward._watch_readiness_identity_matches_arm(
-                crossed, arm, "idle"), "a runner's endpoint cannot replace the arm's endpoint")
-
     def test_one_selection_observation_fans_out_to_live_consumer_duties(self):
         with tempfile.TemporaryDirectory() as temporary:
             state_root = Path(temporary)
@@ -7695,804 +7208,6 @@ class SharedReadinessRunnerTest(unittest.TestCase):
                 duty = store.get(peer_steward.shared_readiness.duty_id(identity))
                 self.assertEqual(peer_steward.shared_readiness.current_result(
                     duty, identity)["state"], "pending")
-
-    def test_watch_consumes_pending_projection_and_rechecks_ready_projection(self):
-        from dispatch_contract import process_start_ticks
-        start=str(process_start_ticks(os.getpid())); namespace=os.readlink(f"/proc/{os.getpid()}/ns/pid")
-        arm={"server":"server-a","target":"agent-a","observer_protocol":3,
-             "readiness_endpoint":"native:server-a",
-             "agent":{"pane":"w1:p1","harness":"claude","session_id":"sid-a",
-                      "pid":os.getpid(),"pid_start":start,"pid_namespace":namespace}}
-        expected={"pane":"w1:p1","harness":"claude","session_id":"sid-a"}
-        pending=SimpleNamespace(state="pending",reason="bound-registered-work-pending")
-        with mock.patch.object(peer_steward.peer_obligations,"ObligationStore"), \
-             mock.patch.object(peer_steward.shared_readiness,"target_result",
-                               return_value={"state":"pending","reason":pending.reason}), \
-             mock.patch.object(peer_steward,"_pane_readiness",
-                               side_effect=AssertionError("pending projection re-read per watch")):
-            observed=peer_steward._watch_shared_readiness("agent-a","idle",arm,expected,"server-a")
-        self.assertEqual((observed.state,observed.reason),(pending.state,pending.reason))
-
-        ready=SimpleNamespace(state="ready",reason="native-turn-ready",identity=(
-            ("server","server-a"),("pane","w1:p1"),("harness","claude"),
-            ("session_id","sid-a"),("pid_birth",f"{os.getpid()}:{start}")))
-        payload={"result":{"agent":{"agent":"claude","agent_status":"idle",
-            "agent_session":{"value":"sid-a"},"pane_id":"w1:p1","pid":os.getpid(),
-            "pid_start":start,"pid_namespace":namespace}}}
-        with mock.patch.object(peer_steward.peer_obligations,"ObligationStore"), \
-             mock.patch.object(peer_steward.shared_readiness,"target_result",return_value={
-                "state":"ready","reason":"native-turn-ready",
-                "lineage":{"shell_pid":os.getpid(),"shell_start":start}}), \
-             mock.patch.object(peer_steward,"native_agent",return_value=payload), \
-             mock.patch.object(peer_steward,"_pane_readiness",return_value=ready) as classify:
-            observed=peer_steward._watch_shared_readiness("agent-a","idle",arm,expected,"server-a")
-        self.assertEqual(observed.state,"ready")
-        self.assertEqual(dict(observed.identity),dict(ready.identity))
-        classify.assert_called_once()
-
-    def test_runner_reads_once_for_five_watches_per_exact_native_target(self):
-        from dispatch_contract import process_start_ticks
-        with tempfile.TemporaryDirectory() as temporary:
-            state_root=Path(temporary)/"peer-state"; state_root.mkdir()
-            watch_root=state_root/"peer-watches"; watch_root.mkdir()
-            jobs=Path(temporary)/"dispatch"/"jobs.log"; jobs.parent.mkdir(); jobs.write_text("")
-            store=peer_steward.peer_obligations.ObligationStore(state_root); store.ensure_directory()
-            pid=os.getpid(); start=str(process_start_ticks(pid)); namespace=os.readlink(f"/proc/{pid}/ns/pid")
-            peer_steward.shared_readiness.publish_runner_incarnation(
-                store.root,pid,start,"shared-native-runner")
-            arms=[]
-            for index in range(6):
-                pane="%1" if index<5 else "%2"
-                sid="sid-a" if index<5 else "sid-b"
-                watch_id=f"watch-{index}"
-                arm={"watch_id":watch_id,"target":f"agent-{index}","server":"server-a",
-                     "observer_protocol":3,"readiness_endpoint":"native:server-a",
-                     "until":["idle"],"initial_state":"working",
-                     "agent":{"pane":pane,"harness":"claude","session_id":sid,
-                              "name":f"agent-{index}","pid":pid,"pid_start":start,
-                              "pid_namespace":namespace},
-                     "pane_identity":{"native_pid":pid,"native_start":start,
-                                      "pid_namespace":namespace},
-                     "steward":{"harness":"claude","session_id":f"steward-{index}"}}
-                arms.append((watch_id,arm))
-                paths=peer_steward._watch_paths(watch_id,watch_root)
-                peer_steward._write_json_atomic(paths.arm,arm)
-            payloads={sid:{"result":{"agent":{"agent":"claude","agent_status":"idle",
-                "agent_session":{"value":sid},"pane_id":pane,"pid":pid,"pid_start":start,
-                "pid_namespace":namespace}}} for sid,pane in (("sid-a","%1"),("sid-b","%2"))}
-            def classify(_target,_state,*,expected_harness,expected_sid,expected_pane,**_kwargs):
-                return SimpleNamespace(state="pending",reason="bound-registered-work-pending",
-                    identity=(("server","server-a"),("pane",expected_pane),
-                              ("harness",expected_harness),("session_id",expected_sid),
-                              ("pid_birth",f"{pid}:{start}")))
-            with mock.patch.dict(os.environ,{"AGENT_DISPATCH_JOBS":str(jobs)}), \
-                 mock.patch.object(peer_steward,"_watch_selected_jobs_path",return_value=jobs), \
-                 mock.patch.object(peer_steward,"native_agent",
-                    side_effect=lambda h,sid,**kw:payloads[sid]) as read, \
-                 mock.patch.object(peer_steward,"_pane_readiness",side_effect=classify) as heavy:
-                result=peer_steward._publish_watch_readiness(
-                    store,{"watch_root":watch_root,"watches":tuple(arms)},
-                    read_context=None,incarnation="runner")
-                self.assertTrue(result)
-                self.assertEqual(read.call_count,2)
-                self.assertEqual(heavy.call_count,2)
-            for watch_id,arm in arms:
-                identity=peer_steward._watch_readiness_identity(arm,"idle")
-                projection=peer_steward.shared_readiness._read_json(
-                    peer_steward.shared_readiness._target_path(store.root,identity))
-                self.assertEqual(projection["result"]["state"],"pending")
-
-    def test_cached_readiness_response_is_bound_to_exact_native_birth_and_authority(self):
-        from dispatch_contract import process_start_ticks
-        for label,state in (("bound-work","pending"),("cleanup","pending"),("clear","ready")):
-            with self.subTest(label=label), tempfile.TemporaryDirectory() as temporary:
-                base=Path(temporary); state_root=base/"peer-state"; state_root.mkdir()
-                watch_root=state_root/"peer-watches"; watch_root.mkdir()
-                jobs=base/"dispatch"/"jobs.log"; jobs.parent.mkdir(); jobs.write_text("")
-                store=peer_steward.peer_obligations.ObligationStore(state_root); store.ensure_directory()
-                pid=os.getpid(); start=str(process_start_ticks(pid)); namespace=os.readlink(f"/proc/{pid}/ns/pid")
-                watch_id=f"watch-{label}"
-                arm={"watch_id":watch_id,"server":"server-a","target":"agent-a",
-                     "observer_protocol":3,"readiness_endpoint":"native:server-a",
-                     "until":["idle"],"initial_state":"working",
-                     "agent":{"pane":"%1","harness":"claude","session_id":"sid-a",
-                              "name":"agent-a","pid":pid,"pid_start":start,
-                              "pid_namespace":namespace},
-                     "pane_identity":{"native_pid":pid,"native_start":start,
-                                      "pid_namespace":namespace}}
-                paths=peer_steward._watch_paths(watch_id,watch_root)
-                peer_steward._write_json_atomic(paths.arm,arm)
-                identity=peer_steward._watch_readiness_identity(arm,"idle")
-                token="native-transition-"+label
-                peer_steward._write_json_atomic(paths.observation,{"watch_id":watch_id,
-                    "state":"pending","native_wait":{"state":"result","agent_state":"idle",
-                    "agent":{"harness":"claude","session_id":"sid-a","pane":"%1",
-                             "agent_state":"idle","pid":pid,"pid_start":start,
-                             "pid_namespace":namespace}},
-                    "readiness_transition":{"token":token,"identity":identity,
-                        "consumer":{"pid":pid,"pid_start":start},"requested_at":time.time()}})
-                incarnation="native-runner-"+label
-                peer_steward.shared_readiness.publish_runner_incarnation(
-                    store.root,pid,start,incarnation)
-                payload={"result":{"agent":{"agent":"claude","agent_status":"idle",
-                    "agent_session":{"value":"sid-a"},"pane_id":"%1","pid":pid,
-                    "pid_start":start,"pid_namespace":namespace}}}
-                projection=SimpleNamespace(state=state,reason=label,
-                    identity=(("server","server-a"),("pane","%1"),("harness","claude"),
-                              ("session_id","sid-a"),("pid_birth",f"{pid}:{start}")))
-                with mock.patch.dict(os.environ,{"AGENT_DISPATCH_JOBS":str(jobs)}), \
-                     mock.patch.object(peer_steward,"native_agent",return_value=payload), \
-                     mock.patch.object(peer_steward,"_pane_readiness",return_value=projection), \
-                     mock.patch.object(peer_steward,"_wake_watch_observer",return_value=True):
-                    changed=peer_steward._publish_watch_readiness(
-                        store,{"watch_root":watch_root,"watches":[(watch_id,arm)]},
-                        read_context=None,incarnation=incarnation)
-                    self.assertTrue(changed)
-                    response=peer_steward.shared_readiness.target_result(store.root,identity)
-                    self.assertIsNotNone(response)
-                    self.assertEqual(response["state"],state)
-                    self.assertEqual(peer_steward.shared_readiness._read_json(
-                        peer_steward.shared_readiness._target_path(store.root,identity))["identity"],identity)
-
-    def test_claim_handover_readiness_runs_the_real_projection_without_a_readiness_mock(self):
-        from dispatch_contract import process_start_ticks
-        # #1576 review follow-up F4: no `_pane_readiness` mock. The bound-work and
-        # cleanup outcomes need registered-child rows the fixture does not build;
-        # the existing mocked test above keeps them. Here the real projection decides
-        # the clear case from the exact native birth.
-        for label,state in (("clear","ready"),):
-            with self.subTest(label=label), tempfile.TemporaryDirectory() as temporary:
-                base=Path(temporary); state_root=base/"peer-state"; state_root.mkdir()
-                watch_root=state_root/"peer-watches"; watch_root.mkdir()
-                jobs=base/"dispatch"/"jobs.log"; jobs.parent.mkdir(); jobs.write_text("")
-                store=peer_steward.peer_obligations.ObligationStore(state_root); store.ensure_directory()
-                pid=os.getpid(); start=str(process_start_ticks(pid)); namespace=os.readlink(f"/proc/{pid}/ns/pid")
-                watch_id=f"watch-{label}"
-                arm={"watch_id":watch_id,"server":"server-a","target":"agent-a",
-                     "observer_protocol":3,"readiness_endpoint":"native:server-a",
-                     "until":["idle"],"initial_state":"working",
-                     "agent":{"pane":"%1","harness":"claude","session_id":"sid-a",
-                              "name":"agent-a","pid":pid,"pid_start":start,
-                              "pid_namespace":namespace},
-                     "pane_identity":{"native_pid":pid,"native_start":start,
-                                      "pid_namespace":namespace}}
-                paths=peer_steward._watch_paths(watch_id,watch_root)
-                peer_steward._write_json_atomic(paths.arm,arm)
-                identity=peer_steward._watch_readiness_identity(arm,"idle")
-                token="native-transition-"+label
-                peer_steward._write_json_atomic(paths.observation,{"watch_id":watch_id,
-                    "state":"pending","native_wait":{"state":"result","agent_state":"idle",
-                    "agent":{"harness":"claude","session_id":"sid-a","pane":"%1",
-                             "agent_state":"idle","pid":pid,"pid_start":start,
-                             "pid_namespace":namespace}},
-                    "readiness_transition":{"token":token,"identity":identity,
-                        "consumer":{"pid":pid,"pid_start":start},"requested_at":time.time()}})
-                incarnation="native-runner-"+label
-                peer_steward.shared_readiness.publish_runner_incarnation(
-                    store.root,pid,start,incarnation)
-                payload={"result":{"agent":{"agent":"claude","agent_status":"idle",
-                    "agent_session":{"value":"sid-a"},"pane_id":"%1","pid":pid,
-                    "pid_start":start,"pid_namespace":namespace}}}
-                projection=SimpleNamespace(state=state,reason=label,
-                    identity=(("server","server-a"),("pane","%1"),("harness","claude"),
-                              ("session_id","sid-a"),("pid_birth",f"{pid}:{start}")))
-                with mock.patch.dict(os.environ,{"AGENT_DISPATCH_JOBS":str(jobs)}), \
-                     mock.patch.object(peer_steward,"native_agent",return_value=payload), \
-                     mock.patch.object(peer_steward,"_wake_watch_observer",return_value=True):
-                    changed=peer_steward._publish_watch_readiness(
-                        store,{"watch_root":watch_root,"watches":[(watch_id,arm)]},
-                        read_context=None,incarnation=incarnation)
-                    self.assertTrue(changed)
-                    response=peer_steward.shared_readiness.target_result(store.root,identity)
-                    self.assertIsNotNone(response)
-                    self.assertEqual(response["reason"],"native-turn-ready")
-                    self.assertEqual((response["lineage"]["shell_pid"],str(response["lineage"]["shell_start"])),
-                                     (pid,start))
-                    self.assertEqual(response["state"],state)
-                    self.assertEqual(peer_steward.shared_readiness._read_json(
-                        peer_steward.shared_readiness._target_path(store.root,identity))["identity"],identity)
-
-    def test_native_identity_change_between_runner_and_receipt_blocks_ready(self):
-        from dispatch_contract import process_start_ticks
-        with tempfile.TemporaryDirectory() as temporary:
-            base=Path(temporary); state_root=base/"peer-state"; state_root.mkdir()
-            watch_root=state_root/"peer-watches"; watch_root.mkdir()
-            jobs=base/"jobs.log"; jobs.write_text("")
-            store=peer_steward.peer_obligations.ObligationStore(state_root); store.ensure_directory()
-            pid=os.getpid(); start=str(process_start_ticks(pid)); namespace=os.readlink(f"/proc/{pid}/ns/pid")
-            arm={"watch_id":"watch-boundary","server":"default","target":"agent-a",
-                 "observer_protocol":3,"readiness_endpoint":"native:default",
-                 "until":["idle"],"initial_state":"working",
-                 "agent":{"pane":"%1","harness":"claude","session_id":"sid-a","name":"agent-a",
-                          "pid":pid,"pid_start":start,"pid_namespace":namespace},
-                 "pane_identity":{"native_pid":pid,"native_start":start,"pid_namespace":namespace}}
-            paths=peer_steward._watch_paths(arm["watch_id"],watch_root)
-            peer_steward._write_json_atomic(paths.arm,arm)
-            identity=peer_steward._watch_readiness_identity(arm,"idle")
-            consumer={"pid":pid,"pid_start":start}; token="receipt-boundary"
-            peer_steward._write_json_atomic(paths.observation,{"watch_id":arm["watch_id"],
-                "native_wait":{"state":"armed"},"readiness_transition":{"token":token,
-                "identity":identity,"consumer":consumer,"requested_at":time.time()}})
-            incarnation="runner-native-boundary"
-            peer_steward.shared_readiness.publish_runner_incarnation(store.root,pid,start,incarnation)
-            payload={"result":{"agent":{"agent":"claude","agent_status":"idle",
-                "agent_session":{"value":"sid-a"},"pane_id":"%1","pid":pid,
-                "pid_start":start,"pid_namespace":namespace}}}
-            ready=SimpleNamespace(state="ready",reason="native-ready",
-                identity=(("server","default"),("pane","%1"),("harness","claude"),
-                          ("session_id","sid-a"),("pid_birth",f"{pid}:{start}")))
-            with mock.patch.dict(os.environ,{"AGENT_DISPATCH_JOBS":str(jobs)}), \
-                 mock.patch.object(peer_steward,"native_agent",return_value=payload), \
-                 mock.patch.object(peer_steward,"_pane_readiness",return_value=ready), \
-                 mock.patch.object(peer_steward,"_wake_watch_observer",return_value=True):
-                self.assertTrue(peer_steward._publish_watch_readiness(
-                    store,{"watch_root":watch_root,"watches":[(arm["watch_id"],arm)]},
-                    read_context=None,incarnation=incarnation))
-                response=peer_steward.shared_readiness.target_result(store.root,identity)
-                self.assertEqual(response["state"],"ready")
-            changed={"result":{"agent":{"agent":"claude","agent_status":"working",
-                "agent_session":{"value":"sid-a"},"pane_id":"%1","pid":pid,
-                "pid_start":"1","pid_namespace":namespace}}}
-            with mock.patch.object(peer_steward,"native_agent",return_value=changed), \
-                 mock.patch.object(peer_steward,"_pane_readiness",side_effect=AssertionError("stale birth")):
-                observed=peer_steward._watch_readiness_result(
-                    "agent-a","idle",identity,response,"default")
-            self.assertEqual(observed.state,"unknown")
-            self.assertEqual(observed.reason,"shared-readiness-native-identity-changed")
-            self.assertFalse(paths.receipt.exists())
-
-    def test_selected_authority_accepts_more_than_64_related_registry_rows(self):
-        from dispatch_contract import parse_registry_metadata
-        from dispatch_registry_cache import registry_view
-        from peer_read_context import PeerReadContext
-
-        with tempfile.TemporaryDirectory() as temporary:
-            jobs = Path(temporary) / "jobs.log"
-            extensions = {f"extension_{index:03d}": f"generated-value-{index:03d}"
-                          for index in range(127)}
-            lines = []
-            route_id, route_hash = "rt-generated-related-set", "sha256:" + "c" * 64
-            for index in range(70):
-                metadata = {
-                    "attempt_id": f"att-generated-related-{index:03d}",
-                    "attempt_schema_version": "2",
-                    "dispatch_depth": "1",
-                    "worker_type": "review",
-                    "registered_worker": "1",
-                    "execution_surface": "registered-headless",
-                    "harness": "claude",
-                    "parent_sid": "generated-parent-session",
-                    "parent_harness": "claude",
-                    "route_id": route_id,
-                    "route_hash": route_hash,
-                    "route_node": "review",
-                    "note": "completed-marker",
-                    "failure_class": "pass",
-                    "receipt_state": "settled",
-                    "cleanup_pending": "0",
-                    "generated_extension_detail": "x" * 2400,
-                    **extensions,
-                }
-                raw = ",".join(f"{key}={value}" for key, value in metadata.items())
-                lines.append("\t".join((
-                    "2026-10-20T00:00:00Z", "done", "/generated/repo",
-                    "/generated/worktree", f"review-{index:03d}", raw)))
-            jobs.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-            view = registry_view(jobs)
-            related = view.completion_related("att-generated-owner", route_id, route_hash)
-            self.assertEqual(len(related), 70)
-            selected = [{
-                "status": record.status,
-                "metadata": parse_registry_metadata(record.fields[5]),
-                "completion_metadata": record.completion_metadata(),
-                "fields": list(record.fields),
-            } for record in related]
-            self.assertEqual(selected[0]["metadata"], selected[0]["completion_metadata"])
-            self.assertGreater(len(selected[0]["metadata"]), 64)
-            self.assertGreater(len(selected[0]["fields"][5]), 4096)
-            self.assertGreater(max(map(len, selected[0]["metadata"].values())), 2048)
-
-            import dispatch_registry_cache
-            authority = {"rows": [], "handover_keys": []}
-            with mock.patch.object(dispatch_registry_cache, "registry_view",
-                                   side_effect=AssertionError(
-                                       "selected authority consumer rebuilt RegistryView")):
-                work, state = peer_steward.peer_obligations.bound_work_for_pane(
-                    "w1:p1", "claude", "sid-unrelated", jobs=jobs,
-                    execution_attempt_ids=(), include_parent=False,
-                    read_context=PeerReadContext(registry_append_only=True),
-                    authority_out=authority, selected_rows=selected,
-                    expected_handover_keys=[])
-            self.assertEqual(state, "observed")
-            self.assertEqual(work, ())
-            self.assertEqual(len(authority["rows"]), 70)
-            self.assertTrue(peer_steward.shared_readiness.valid_watch_authority(authority))
-
-    def test_receipt_boundary_rechecks_published_authority_and_serializes_seat_writers(self):
-        from dispatch_contract import process_start_ticks
-        from peer_read_context import PeerReadContext
-
-        terminal_spec = importlib.util.spec_from_file_location(
-            "terminal_tests_for_watch_transition", _HERE / "dispatch_terminal_commit.test.py")
-        terminal_tests = importlib.util.module_from_spec(terminal_spec)
-        terminal_spec.loader.exec_module(terminal_tests)
-        terminal_case = terminal_tests.OwnerTerminalPlacementReplayTest(
-            "test_a_replayed_settlement_after_a_checkpoint_completes_for_every_harness")
-        try:
-            with tempfile.TemporaryDirectory() as temporary:
-                base = Path(temporary)
-                jobs = base / "jobs.log"
-                env = {
-                    "AGENT_HOME": str(base),
-                    "AGENT_DISPATCH_JOBS": str(jobs),
-                    "XDG_STATE_HOME": str(base / "xdg-state"),
-                }
-                with mock.patch.dict(os.environ, env):
-                    fixture, terminal, route, route_file, jobs, owner, _report, _meta = (
-                        terminal_case._settled("claude", "owner-report.md"))
-                    os.environ["AGENT_DISPATCH_JOBS"] = str(jobs)
-                    os.environ["AGENT_PEER_LEDGER_ROOT"] = str(jobs.parent)
-                    os.environ["XDG_STATE_HOME"] = str(base / "xdg-state")
-                    store = peer_steward.peer_obligations.ObligationStore(jobs.parent)
-                    self.assertTrue(store.ensure_directory())
-                    watch_root = jobs.parent / "peer-watches"
-                    watch_root.mkdir()
-                    lines = jobs.read_text(encoding="utf-8").splitlines()
-                    for index, line in enumerate(lines):
-                        fields = line.split("\t")
-                        metadata = terminal.dispatch_contract.parse_registry_metadata(fields[5])
-                        if metadata.get("attempt_id") == owner:
-                            metadata.update(parent_sid="owner-parent", parent_harness="claude")
-                            fields[5] = ",".join(
-                                f"{key}={value}" for key, value in metadata.items())
-                            lines[index] = "\t".join(fields)
-                            break
-                    task_attempt = "att-watch-handover"
-                    task_route, task_hash, task_node = (
-                        "rt-watch-handover", "sha256:" + "b" * 64, "owner")
-                    import dispatch_pending_delivery as pending
-                    task_delivery_id = "delivery-watch-handover"
-                    task_delivery_revision = "watch-row-revision"
-                    task_receipt = {"schema_version": 1, "attempt_id": task_attempt,
-                                    "route_id": task_route, "route_node": task_node}
-                    task_delivery_digest = pending._canonical_receipt_digest(task_receipt)
-                    task_metadata = {
-                        "attempt_id": task_attempt, "attempt_schema_version": "2",
-                        "dispatch_depth": "1", "worker_type": "owner",
-                        "registered_worker": "1", "harness": "claude",
-                        "parent_sid": "fixture-parent", "parent_harness": "claude",
-                        "route_id": task_route, "route_hash": task_hash,
-                        "route_node": task_node, "note": "completed-marker",
-                        "failure_class": "pass", "launch_outcome": "reaped-before-publish",
-                        "delivery_intent": "1", "delivery_id": task_delivery_id,
-                        "delivery_receipt_digest": task_delivery_digest,
-                        "delivery_row_revision": task_delivery_revision,
-                        "parent_completion_delivery": "claude-parent-runtime",
-                    }
-                    lines.append("\t".join((
-                        "2026-09-08T00:00:00Z", "done", str(base), str(base),
-                        "watch-handover", ",".join(
-                            f"{key}={value}" for key, value in task_metadata.items()))))
-                    jobs.write_text("\n".join(lines) + "\n", encoding="utf-8")
-                    pending.create(
-                        root=jobs.parent, recipient_kind="claude-parent-runtime",
-                        recipient_key="fixture-parent", delivery_id=task_delivery_id,
-                        session_generation="", session_generation_supported="0",
-                        attempt_ids=[task_attempt], parent_attempt_id=owner,
-                        route_id=task_route, route_node=task_node, receipt=task_receipt,
-                        receipt_digest=task_delivery_digest,
-                        row_revisions={task_attempt: task_delivery_revision},
-                    )
-                    from dispatch_completion_join import exact_attempt_row
-                    owner_meta = exact_attempt_row(jobs, owner).metadata
-                    with mock.patch.dict(os.environ, {
-                            "AGENT_DISPATCH_JOBS": str(jobs),
-                            "AGENT_ARTIFACT_ROOT": str(fixture.root)}):
-                        settled = terminal.settle_owner_completion(jobs, "done", owner_meta)
-                    self.assertEqual(settled.result, "completed", settled)
-                    request = terminal.TerminalCommitRequest(
-                        route_file, owner, jobs, fixture.root)
-                    state_path = terminal._commit_state_path(request)
-                    claim_path = terminal.dispatch_contract.terminal_claim_path(
-                        jobs, route["route_id"], owner)
-                    goal_path = terminal.campaign_goal_path(request)
-
-                    # Generate sanitized writer-shaped related rows with an
-                    # extensible metadata set. These remain unrelated to the
-                    # watched session, but the selected route authority must
-                    # carry them intact through the runner and receipt reader.
-                    related_route, related_hash, related_node = (
-                        task_route, task_hash, task_node)
-                    extensions = {
-                        f"extension_{index:03d}": f"generated-value-{index:03d}"
-                        for index in range(127)
-                    }
-                    related_lines = []
-                    for index in range(6):
-                        metadata = {
-                            "attempt_id": f"att-generated-related-{index:03d}",
-                            "attempt_schema_version": "2",
-                            "dispatch_depth": "1",
-                            "worker_type": "owner",
-                            "registered_worker": "1",
-                            "harness": "claude",
-                            "parent_sid": "fixture-parent",
-                            "parent_harness": "claude",
-                            "route_id": related_route,
-                            "route_hash": related_hash,
-                            "route_node": related_node,
-                            "note": "completed-marker",
-                            "failure_class": "pass",
-                            "launch_outcome": "reaped-before-publish",
-                            "receipt_state": "settled",
-                            "cleanup_pending": "0",
-                            "generated_extension_detail": "x" * 2400,
-                            **extensions,
-                        }
-                        raw_metadata = ",".join(
-                            f"{key}={value}" for key, value in metadata.items())
-                        related_lines.append("\t".join((
-                            "2026-10-20T00:00:00Z", "done", str(base), str(base),
-                            f"generated-owner-{index:03d}", raw_metadata)))
-                    with jobs.open("a", encoding="utf-8") as stream:
-                        stream.write("\n".join(related_lines) + "\n")
-
-                    start = str(process_start_ticks(os.getpid()))
-                    pid = os.getpid()
-                    namespace = os.readlink(f"/proc/{pid}/ns/pid")
-                    server, socket_path = "server-watch-authority", ""
-                    watch_id = "watch-real-authority-boundary"
-                    agent = {"pane": "w1:p7", "harness": "claude",
-                             "session_id": "sid-a", "name": "agent-a", "pid": pid,
-                             "pid_start": start, "pid_namespace": namespace}
-                    import session_tidy
-                    steward_sid = "steward-large-envelope"
-                    steward_seat = session_tidy.Seat(
-                        "pane", "watch-authority-steward-seat", "w1:p8", "claude",
-                        sid=steward_sid, endpoint="fixture").as_dict()
-                    arm = {
-                        "watch_id": watch_id, "server": server, "target": "agent-a",
-                        "observer_protocol": 3, "readiness_endpoint": "native:" + server,
-                        "until": ["idle"], "initial_state": "working", "agent": agent,
-                        "steward": {"harness": "claude", "session_id": steward_sid,
-                                    "project": str(base)},
-                        "steward_seat": steward_seat,
-                        "pane_identity": {"native_pid": pid, "native_start": start,
-                                          "pid_namespace": namespace},
-                    }
-                    paths = peer_steward._watch_paths(watch_id, watch_root)
-                    peer_steward._write_json_atomic(paths.arm, arm)
-                    native_wait = {"state": "result", "agent_state": "idle",
-                                   "agent": {"harness": agent["harness"],
-                                             "session_id": agent["session_id"],
-                                             "pane": agent["pane"], "pid": pid,
-                                             "pid_start": start, "pid_namespace": namespace}}
-                    identity = peer_steward._watch_readiness_identity(arm, "idle")
-                    token = "receipt-boundary-token"
-                    peer_steward._write_json_atomic(paths.observation, {
-                        "watch_id": watch_id, "state": "pending", "native_wait": native_wait,
-                        "readiness_transition": {
-                            "token": token, "identity": identity,
-                            "consumer": {"pid": os.getpid(), "pid_start": start},
-                            "requested_at": time.time(),
-                        },
-                    })
-                    incarnation = "real-authority-transition"
-                    peer_steward.shared_readiness.publish_runner_incarnation(
-                        store.root, os.getpid(), start, incarnation)
-                    jobs_before = jobs.read_bytes()
-                    snapshot = {"watch_root": watch_root, "watches": ((watch_id, arm),)}
-
-                    native_payload = {"result": {"agent": {
-                        "agent": "claude", "agent_status": "idle",
-                        "agent_session": {"value": "sid-a"}, "pane_id": "w1:p7",
-                        "pid": pid, "pid_start": start, "pid_namespace": namespace}}}
-                    def publish_ready_response(expected_state="ready"):
-                        with mock.patch.object(peer_steward, "native_agent",
-                                               return_value=native_payload), \
-                                mock.patch.object(peer_steward.peer_obligations,
-                                    "execution_attempts_for_processes", return_value=(owner,)), \
-                                patch_split(peer_steward,
-                                    "_wake_watch_observer", return_value=True):
-                            peer_steward._publish_watch_readiness(
-                                store, snapshot,
-                                read_context=PeerReadContext(registry_append_only=True),
-                                incarnation=incarnation)
-                        response = peer_steward.shared_readiness.watch_transition_result(
-                            store.root, watch_id, identity, token)
-                        self.assertEqual(response["state"], expected_state,
-                                         response.get("reason"))
-                        return response
-
-                    # The exact executor remains ready; the separate task is
-                    # still owned by fixture-parent and is not yet selected.
-                    first = publish_ready_response()
-                    self.assertGreaterEqual(len(first["authority"]["rows"]), 2)
-
-                    # Publish an incoming handover through the target pane's
-                    # existing seat lock and ledger writer. Registry bytes stay fixed.
-                    import dispatch_seat_handover as handover
-                    import session_tidy
-                    scope_env = {"AGENT_HERDR_SESSION": server}
-                    endpoint_scope = session_tidy._endpoint_scope(scope_env)
-                    seat_key = session_tidy._digest("pane", endpoint_scope, agent["pane"])
-                    seat = session_tidy.Seat(
-                        "pane", seat_key, agent["pane"], "claude", endpoint=endpoint_scope)
-                    binding = {
-                        "jobs": str(jobs.resolve()), "attempt": task_attempt,
-                        "route": task_route, "hash": task_hash,
-                        "node": task_node, "parent": "fixture-parent",
-                    }
-                    st = session_tidy
-                    snapshot_value = {
-                        "schema": handover.SCHEMA, "seat": seat.as_dict(),
-                        "from": {"harness": "claude", "sid": "sid-a"},
-                        "at": time.time(), "bindings": [binding],
-                    }
-                    ledger_row = {
-                        "ts": time.time(), "harness": "claude", "sid": "sid-a",
-                        "event": handover.ROW_EVENT, "from": "fixture-parent",
-                        "source": "fixture", "bindings": [binding],
-                    }
-                    with st.seat_lock(seat.key):
-                        st.atomic_write_json(handover._snapshot_path(seat.key), snapshot_value)
-                        st._append_ledger_entry(seat, ledger_row)
-                    self.assertEqual(jobs.read_bytes(), jobs_before)
-
-                    receipt = {"schema_version": 1, "watch_id": watch_id,
-                               "state": "idle", "agent": agent}
-                    with mock.patch.dict(os.environ, {
-                            "AGENT_DISPATCH_JOBS": str(jobs),
-                            "AGENT_ARTIFACT_ROOT": str(fixture.root)}), \
-                            mock.patch.object(peer_steward, "native_agent", return_value=native_payload), \
-                            mock.patch.object(peer_steward.peer_obligations,
-                                "execution_attempts_for_processes", return_value=(owner,)):
-                        accepted = peer_steward._watch_publish_ready_receipt(
-                            "agent-a", "idle", arm,
-                            {"pane": agent["pane"], "harness": "claude",
-                             "session_id": "sid-a"}, server, watch_id, paths, receipt)
-                    self.assertFalse(accepted, "the published ready response omitted the new handover")
-                    self.assertFalse(paths.receipt.exists())
-                    self.assertEqual(peer_steward._read_json(paths.observation)["state"], "pending")
-                    self.assertEqual(jobs.read_bytes(), jobs_before)
-
-                    # The runner sees the new parent binding, but its exact
-                    # result delivery is still open, so the watch stays pending.
-                    pending_response = publish_ready_response("pending")
-                    self.assertEqual(pending_response["reason"],
-                                     "bound-registered-work-pending")
-                    pending_authority = pending_response["authority"]
-                    self.assertGreaterEqual(len(pending_authority["rows"]), 3)
-                    self.assertGreater(len(pending_authority["rows"]), 6)
-                    generated_row = next(
-                        row for row in pending_authority["rows"]
-                        if row["metadata"].get("attempt_id") == "att-generated-related-000")
-                    self.assertGreater(len(generated_row["metadata"]), 64)
-                    self.assertGreater(len(generated_row["fields"][5]), 4096)
-                    self.assertGreater(max(map(len, generated_row["metadata"].values())), 2048)
-                    self.assertEqual(generated_row["metadata"],
-                                     generated_row["completion_metadata"])
-                    authority_wire_bytes = len(json.dumps(
-                        pending_authority, sort_keys=True,
-                        separators=(",", ":")).encode("ascii"))
-                    self.assertGreater(authority_wire_bytes, 65536)
-                    self.assertEqual(jobs.read_bytes(), jobs_before)
-
-                    # A real claim keeps the obligation open. Only the exact
-                    # recipient ACK settles this parent delivery.
-                    pending.claim(jobs.parent, "fixture-parent", task_delivery_id,
-                                  claim_owner="watch-parent-carrier", lease_seconds=30)
-                    claimed_response = publish_ready_response("pending")
-                    self.assertEqual(claimed_response["reason"],
-                                     "bound-registered-work-pending")
-                    pending.ack(jobs.parent, "fixture-parent", task_delivery_id,
-                                acked_by="watch-parent-recipient")
-                    response = publish_ready_response()
-                    first_authority = response["authority"]
-                    self.assertGreaterEqual(len(first_authority["rows"]), 3)
-                    self.assertTrue(peer_steward.shared_readiness.valid_watch_authority(
-                        first_authority))
-
-                    # Revoke the actual terminal claim after ready publication.
-                    claim_before = claim_path.read_bytes()
-                    claim = json.loads(claim_before)
-                    claim["proof"] = {}
-                    claim_path.write_text(json.dumps(claim), encoding="utf-8")
-                    with mock.patch.dict(os.environ, {
-                            "AGENT_DISPATCH_JOBS": str(jobs),
-                            "AGENT_ARTIFACT_ROOT": str(fixture.root)}), \
-                            mock.patch.object(peer_steward, "native_agent", return_value=native_payload), \
-                            mock.patch.object(peer_steward.peer_obligations,
-                                "execution_attempts_for_processes", return_value=(owner,)):
-                        self.assertFalse(peer_steward._watch_publish_ready_receipt(
-                            "agent-a", "idle", arm,
-                            {"pane": agent["pane"], "harness": "claude",
-                             "session_id": "sid-a"}, server, watch_id, paths, receipt))
-                    self.assertFalse(paths.receipt.exists())
-                    claim_path.write_bytes(claim_before)
-
-                    # A separate actual cleanup/gate record also stays visible
-                    # while jobs.log remains byte-identical.
-                    goal_before = goal_path.read_bytes() if goal_path.exists() else None
-                    state = json.loads(state_path.read_text(encoding="utf-8"))
-                    goal_path.parent.mkdir(parents=True, exist_ok=True)
-                    goal_path.write_text(json.dumps({
-                        "status": "pending",
-                        "terminal_commit_id": state["terminal_commit_id"],
-                    }), encoding="utf-8")
-                    with mock.patch.dict(os.environ, {
-                            "AGENT_DISPATCH_JOBS": str(jobs),
-                            "AGENT_ARTIFACT_ROOT": str(fixture.root)}), \
-                            mock.patch.object(peer_steward, "native_agent", return_value=native_payload), \
-                            mock.patch.object(peer_steward.peer_obligations,
-                                "execution_attempts_for_processes", return_value=(owner,)):
-                        self.assertEqual(peer_steward._WATCH_RECEIPT_PENDING,
-                                         peer_steward._watch_publish_ready_receipt(
-                            "agent-a", "idle", arm,
-                            {"pane": agent["pane"], "harness": "claude",
-                             "session_id": "sid-a"}, server, watch_id, paths, receipt))
-                    self.assertFalse(paths.receipt.exists())
-                    if goal_before is None:
-                        goal_path.unlink()
-                    else:
-                        goal_path.write_bytes(goal_before)
-                    self.assertEqual(jobs.read_bytes(), jobs_before)
-
-                    # Once the external authority is clear, publish a fresh
-                    # response and prove the real receipt edge succeeds. Hold
-                    # the receipt write briefly to show a cooperating seat
-                    # writer cannot cross that edge.
-                    response = publish_ready_response()
-                    selected_authority = response["authority"]
-                    with mock.patch.dict(os.environ, {"AGENT_DISPATCH_JOBS": str(jobs)}):
-                        selected_work, selected_state = peer_steward.peer_obligations.bound_work_for_pane(
-                            agent["pane"], "claude", "sid-a", jobs=jobs,
-                            execution_attempt_ids=(owner,),
-                            include_parent=True,
-                            registry_append_only=True,
-                            read_context=PeerReadContext(registry_append_only=True),
-                            selected_rows=selected_authority["rows"],
-                            expected_handover_keys=selected_authority["handover_keys"])
-                    self.assertEqual(selected_state, "observed")
-                    executor_work = next(work for work in selected_work
-                                         if work.attempt_id == owner)
-                    parent_work = next(work for work in selected_work
-                                       if work.attempt_id == task_attempt)
-                    self.assertEqual((executor_work.pane_relation,
-                                      executor_work.owner_completion_state),
-                                     ("executor", "settled"), selected_work)
-                    self.assertEqual((parent_work.pane_relation,
-                                      parent_work.owner_completion_state,
-                                      parent_work.delivery_state),
-                                     ("parent", "pending", "acked"), selected_work)
-                    with mock.patch.object(peer_steward.peer_obligations,
-                                           "execution_attempts_for_processes",
-                                           return_value=(owner,)):
-                        direct_readiness = peer_steward._pane_readiness(
-                            "agent-a", "idle", expected_harness="claude",
-                            expected_sid="sid-a", expected_pane=agent["pane"],
-                            target_observation=("idle", agent),
-                            pane_info={"shell_pid": os.getpid(), "foreground_processes": []},
-                            registry_append_only=True,
-                            read_context=PeerReadContext(registry_append_only=True),
-                            selected_authority=selected_authority,
-                            server=server)
-                    self.assertEqual((direct_readiness.state, direct_readiness.reason),
-                                     ("ready", "native-turn-ready"), direct_readiness)
-                    receipt_write_entered = threading.Event()
-                    release_receipt_write = threading.Event()
-                    writer_started = threading.Event()
-                    writer_entered = threading.Event()
-                    claim_writer_started = threading.Event()
-                    claim_writer_entered = threading.Event()
-                    result_holder = {}
-                    real_write = peer_steward._write_json_atomic
-                    def blocked_receipt_write(path, value):
-                        if Path(path) == paths.receipt:
-                            receipt_write_entered.set()
-                            if not release_receipt_write.wait(5):
-                                raise TimeoutError("receipt lock fixture timed out")
-                        return real_write(path, value)
-                    expected = {"pane": agent["pane"], "harness": "claude",
-                                "session_id": "sid-a"}
-                    import dispatch_registry_cache
-                    import owner_route_binding
-                    def reject_registry_reparse(*args, **kwargs):
-                        import traceback
-                        traceback.print_stack()
-                        raise AssertionError("receipt consumer rebuilt RegistryView")
-                    with mock.patch.dict(os.environ, {
-                            "AGENT_DISPATCH_JOBS": str(jobs),
-                            "AGENT_ARTIFACT_ROOT": str(fixture.root)}), \
-                            mock.patch.object(peer_steward, "native_agent", return_value=native_payload), \
-                            mock.patch.object(peer_steward.peer_obligations,
-                                "execution_attempts_for_processes", return_value=(owner,)), \
-                            patch_split(peer_steward, "_write_json_atomic",
-                                              side_effect=blocked_receipt_write), \
-                            mock.patch.object(dispatch_registry_cache, "registry_view",
-                                side_effect=reject_registry_reparse), \
-                            mock.patch.object(owner_route_binding, "registry_view",
-                                side_effect=reject_registry_reparse):
-                        consumer = threading.Thread(target=lambda: result_holder.setdefault(
-                            "accepted", peer_steward._watch_publish_ready_receipt(
-                                "agent-a", "idle", arm, expected, server,
-                                watch_id, paths, receipt)))
-                        transition_started = time.perf_counter()
-                        consumer.start()
-                        self.assertTrue(receipt_write_entered.wait(3),
-                                        f"consumer did not reach receipt write: {result_holder!r}; "
-                                        f"observation={peer_steward._read_json(paths.observation)!r}")
-                        transition_check_seconds = time.perf_counter() - transition_started
-                        def cooperating_handover_writer():
-                            writer_started.set()
-                            with st.seat_lock(seat.key):
-                                writer_entered.set()
-                        def cooperating_claim_writer():
-                            fd = os.open(str(jobs) + ".lock",
-                                         os.O_RDWR | os.O_CREAT, 0o600)
-                            try:
-                                claim_writer_started.set()
-                                fcntl.flock(fd, fcntl.LOCK_EX)
-                                claim_writer_entered.set()
-                                fcntl.flock(fd, fcntl.LOCK_UN)
-                            finally:
-                                os.close(fd)
-                        writer = threading.Thread(target=cooperating_handover_writer)
-                        claim_writer = threading.Thread(target=cooperating_claim_writer)
-                        writer.start()
-                        claim_writer.start()
-                        self.assertTrue(writer_started.wait(1))
-                        self.assertTrue(claim_writer_started.wait(1))
-                        self.assertTrue(receipt_write_entered.is_set(),
-                                        f"receipt transition did not publish: {result_holder!r}")
-                        self.assertFalse(writer_entered.wait(0.1),
-                                         "target seat writer crossed the receipt transition lock")
-                        self.assertFalse(claim_writer_entered.wait(0.1),
-                                         "terminal claim writer crossed the jobs lock")
-                        release_receipt_write.set()
-                        consumer.join(3)
-                        writer.join(3)
-                        claim_writer.join(3)
-                    self.assertFalse(consumer.is_alive())
-                    self.assertFalse(writer.is_alive())
-                    self.assertTrue(result_holder.get("accepted"))
-                    self.assertTrue(writer_entered.is_set())
-                    self.assertTrue(claim_writer_entered.is_set())
-                    self.assertEqual(peer_steward._read_json(paths.receipt)["state"], "idle")
-                    self.assertEqual(jobs.read_bytes(), jobs_before)
-                    transfer_ref = peer_steward._prepare_watch_notice(watch_id, arm, receipt)
-                    self.assertTrue(transfer_ref)
-                    peer_steward._record(
-                        to_harness=agent["harness"], to_name=agent["name"],
-                        kind="notice", ref=[], receipt=watch_id, status="received",
-                        summary_text=f"[notice] watch {watch_id} state=idle target=agent-a",
-                        from_identity=(steward_sid, "claude", str(base)))
-                    notice_rows = []
-                    for ledger in (peer_steward.peer_message.peer_state_root()
-                                   / "peer-messages").rglob("*.jsonl"):
-                        for line in ledger.read_text(encoding="utf-8").splitlines():
-                            if line.strip():
-                                row = json.loads(line)
-                                if (row.get("kind") == "notice"
-                                        and (row.get("delivery") or {}).get("receipt") == watch_id):
-                                    notice_rows.append(row)
-                    self.assertEqual(len(notice_rows), 1)
-                    from dispatch_seat_handover import acknowledge_watch, watch_ack_valid
-                    self.assertEqual(acknowledge_watch(
-                        watch_id, "claude", steward_sid, "large-authority-test"), "created")
-                    self.assertTrue(watch_ack_valid(paths.ack, watch_id, "claude", steward_sid))
-                    print(f"watch_authority_rows={len(first_authority['rows'])} "
-                          f"watch_authority_wire_bytes={authority_wire_bytes} "
-                          f"generated_metadata_keys={len(generated_row['metadata'])} "
-                          f"generated_raw_field_chars={len(generated_row['fields'][5])} "
-                          f"generated_max_value_chars={max(map(len, generated_row['metadata'].values()))}")
-                    print(f"watch_receipt_authority_check_seconds={transition_check_seconds:.6f} "
-                          "transport=fake target-observation=fake check=selected-authority "
-                          "receipt=notice=ack=verified")
-        finally:
-            terminal_case.doCleanups()
-
 
 class RegisteredDeliverySettlementTest(_TmpRootMixin, unittest.TestCase):
     CARRIER = "claude-parent-runtime"
@@ -9583,10 +8298,7 @@ class SessionNoticePriorityTest(_TmpRootMixin, unittest.TestCase):
              mock.patch.object(peer_steward, "_external_obligation_signature", return_value=(("open",),)), \
              mock.patch.object(peer_steward, "_reconcile_external_obligations",
                                side_effect=lambda *_a, **_k: settle and settle()), \
-             mock.patch.object(peer_steward, "_publish_watch_readiness"), \
-             mock.patch.object(peer_steward, "_watch_readiness_pending", return_value=False), \
              mock.patch.object(peer_steward, "_runner_maintenance_pass"), \
-             mock.patch.object(peer_steward, "_runner_readiness_fds", return_value=[]), \
              mock.patch.object(peer_steward.peer_obligations, "exec_service_runner",
                                side_effect=service_exec), \
              mock.patch.object(peer_steward.time, "sleep", side_effect=rest):
@@ -10350,43 +9062,10 @@ class DelayNoticeSettlementTest(_TmpRootMixin, unittest.TestCase):
         stored = peer_steward.peer_obligations.ObligationStore().get("delay-" + ref)
         self.assertTrue(stored["observation"]["transfer_ref"])
 
-    def test_self_watch_notice_gets_no_sender_delay_notice(self):
-        # A peer-watch receipt queued to the steward itself: sender == recipient.
-        # An overdue notice would be a second message about the same event to the
-        # same window, so it is skipped; the watch row itself stays pending for
-        # its own delivery and retry, unstamped.
-        pm = peer_steward.peer_message
-        steward_ep = {"harness": "claude", "session_id": "watch-steward", "name": None}
-        watch_id = "a" * 16
-        _text, ref = pm.prepare_peer_message(
-            "[peer-steward] watch_id=%s state=done target=x; exact watch receipt is available"
-            % watch_id,
-            steward_ep, steward_ep, defer=True, refs=["peer-watch:" + watch_id],
-            receipt="peer-steward-watch:" + watch_id)
-        pm._save_pending(dict(pm._read_pending(ref), created=time.time() - 7200))
-        with mock.patch.object(peer_steward.peer_obligations, "ensure_normal_runner"):
-            self.assertIsNone(peer_steward._ensure_sender_delay_notice_if_due(
-                pm._read_pending(ref)))
-            self.assertIsNone(peer_steward._ensure_sender_delay_notice(pm._read_pending(ref)))
-        store = peer_steward.peer_obligations.ObligationStore()
-        self.assertEqual([d["id"] for d in store.list() if d["id"].startswith("delay-")], [])
-        after = pm._read_pending(ref)
-        self.assertEqual(after["state"], "pending")
-        self.assertNotIn("sender_notice_at", after)
-
-    def test_non_watch_self_message_and_watch_to_other_still_get_delay_notice(self):
-        # The skip is only the self watch receipt: a plain self-addressed message
-        # and a watch-referenced row addressed elsewhere keep the sender notice.
+    def test_a_self_message_gets_a_delay_notice_too(self):
         pm = peer_steward.peer_message
         steward_ep = {"harness": "claude", "session_id": "watch-steward-2", "name": None}
-        other = {"harness": "codex", "session_id": "watch-other", "name": None}
-        cases = (
-            pm.prepare_peer_message("self note", steward_ep, steward_ep, defer=True)[1],
-            pm.prepare_peer_message(
-                "watch elsewhere", steward_ep, other, defer=True,
-                refs=["peer-watch:" + "b" * 16],
-                receipt="peer-steward-watch:" + "b" * 16)[1],
-        )
+        cases = (pm.prepare_peer_message("self note", steward_ep, steward_ep, defer=True)[1],)
         with mock.patch.object(peer_steward.peer_obligations, "ensure_normal_runner"):
             for ref in cases:
                 with self.subTest(ref=ref):

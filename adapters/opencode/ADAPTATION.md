@@ -323,8 +323,7 @@ caps or the process count per turn.
 ## Behavior carriers (Claude parity, measured 2026-11-10)
 
 Claude keeps the next action in the runtime through hook carriers: the `Stop` and
-`PostToolUse(Bash)` `asyncRewake` hooks (`dispatch-owner-rewake.py`,
-`peer-steward-rewake.py`) wake an idle session when a registered child finishes,
+`PostToolUse(Bash)` `asyncRewake` hook (`dispatch-owner-rewake.py`) wake an idle session when a registered child finishes,
 `PostToolUse` `peer-message-record.py` puts a report into the working turn, and the
 `UserPromptSubmit` sweeps re-deliver whatever is still owed. The plugin realizes the
 same meanings with no extra process or input:

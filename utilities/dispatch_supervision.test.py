@@ -347,7 +347,7 @@ class ResponsibilityTest(unittest.TestCase):
         with mock.patch.object(supervision, "_rows", return_value={ATT_OWNER: ("done", metadata)}), \
              mock.patch("dispatch_replacement._route", return_value=(route_file, {"route_id": "rt-owner"})):
             continued = supervision.continue_for_parent(record, session_id="parent",
-                recipient_kind="codex-managed-gateway", environ={}, arm=arm)
+                recipient_kind="codex-native-queue", environ={}, arm=arm)
         self.assertEqual(continued, {"state": "armed", "cause": "replacement"})
         self.assertEqual(seen[0][0], {"reason": "no-progress", "route_id": "rt-owner",
                                       "source_attempt_id": ATT_OWNER})
@@ -388,7 +388,7 @@ class ResponsibilityTest(unittest.TestCase):
                 with mock.patch("dispatch_replacement._route",
                                 return_value=(route_file, {"route_id": "rt-unit"})):
                     continued = supervision.continue_for_parent(record, session_id="parent",
-                        recipient_kind="codex-managed-gateway", environ=carrier_env, arm=arm)
+                        recipient_kind="codex-native-queue", environ=carrier_env, arm=arm)
                 self.assertEqual(continued, {"state": "armed"})
                 arm.assert_called_once_with(
                     {"reason": supervision.UNIT_CAPACITY_PAUSE, "route_id": "rt-unit",
@@ -406,12 +406,12 @@ class ResponsibilityTest(unittest.TestCase):
                                "job_registry": str(self.jobs)}}
         arm = mock.Mock(side_effect=AssertionError("stall advisory must not arm"))
         self.assertIsNone(supervision.continue_for_parent(
-            record, session_id="parent", recipient_kind="codex-managed-gateway", arm=arm))
+            record, session_id="parent", recipient_kind="codex-native-queue", arm=arm))
         arm.assert_not_called()
 
     def test_stall_notice_explains_the_observation_with_read_only_next_command(self):
         metadata = {**CURRENT, "attempt_id": "att-worker", "parent_sid": "parent",
-                    "parent_completion_delivery": "codex-managed-gateway"}
+                    "parent_completion_delivery": "codex-native-queue"}
         self.jobs.write_text(row("att-worker", **metadata))
         receipt = {"schema_version": 1, "kind": supervision.KIND, "state": "attention",
             "owner_attempt_id": "att-worker", "monitored_attempt_ids": ["att-worker"],
@@ -461,7 +461,7 @@ class ResponsibilityTest(unittest.TestCase):
         metadata = {**CURRENT, "attempt_id": "att-worker", "route_id": route["route_id"],
             "route_hash": route["route_hash"], "route_node": "execute",
             "route_file": str(route_file), "parent_sid": "parent",
-            "parent_harness": "codex", "parent_completion_delivery": "codex-managed-gateway",
+            "parent_harness": "codex", "parent_completion_delivery": "codex-native-queue",
             "parent_attempt_id": "-"}
         self.jobs.write_text(row("att-worker", **metadata), encoding="utf-8")
         receipt_path = self.root / "start-receipts"
@@ -668,7 +668,7 @@ except d.DispatchContractError as e: print(json.dumps({'reason':e.reason}))
             expected_row_sha256=hashlib.sha256(raw.encode()).hexdigest(), review=review)
         self.assertTrue(contract.claim_attempt_row(self.jobs, "att-second", successor, launch=True))
 
-    def _notice_rows(self, kind="codex-managed-gateway"):
+    def _notice_rows(self, kind="codex-native-queue"):
         self.jobs.write_text(row(ATT_OWNER, dispatch_depth="1", parent_attempt_id="", parent_sid="parent-test",
             parent_completion_delivery=kind, route_node="__owner__",
             managed_sealed_batch_id="batch-test", pid="99999999", pid_start="1")
@@ -1424,7 +1424,7 @@ except d.DispatchContractError as e: print(json.dumps({'reason':e.reason}))
         raw = Path(f"/proc/{live.pid}/stat").read_text()
         start = raw[raw.rfind(")") + 2:].split()[19]
         self.jobs.write_text(row(ATT_OWNER, dispatch_depth="1", parent_attempt_id="", parent_sid="parent-test",
-            parent_completion_delivery="codex-managed-gateway", route_node="__owner__",
+            parent_completion_delivery="codex-native-queue", route_node="__owner__",
             managed_sealed_batch_id="batch-test", pid="99999999", pid_start="1")
             + row("att-child", pid=str(live.pid), pid_start=start, pgid=str(live.pid)))
         self._conflicted_child(pid=str(live.pid), pid_start=start, pgid=str(live.pid))

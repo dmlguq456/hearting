@@ -394,7 +394,7 @@ class OwnerPreviewApprovalTest(OwnerRefineBase):
 
 
 PARENTS = (("claude-parent-runtime", "claude"), ("codex-native-queue", "codex"),
-           ("codex-managed-gateway", "codex"), ("opencode-turn", "opencode"), ("poll-fallback", "opencode"))
+           ("opencode-turn", "opencode"), ("poll-fallback", "opencode"))
 # Parent kinds whose carrier reads the parent's own records, so a raise keeps one.
 RECORD_CARRIERS = ("claude-parent-runtime", "opencode-turn")
 

@@ -51,8 +51,7 @@ class Catalog(unittest.TestCase):
     def rewake_lines():
         """The words the shipped Claude settings carry for a hook that wakes a window."""
         hooks = json.loads((ROOT / "adapters/claude/settings.json").read_text(encoding="utf-8"))["hooks"]
-        keys = {"dispatch-owner-rewake.py": "notice.rewake.work", "peer-steward-rewake.py": "notice.rewake.watch"}
-        return {keys[hook["command"].rsplit(" ", 1)[-1]]: hook["rewakeSummary"]
+        return {"notice.rewake.work": hook["rewakeSummary"]
                 for groups in hooks.values() for group in groups for hook in group["hooks"] if hook.get("asyncRewake")}
 
     def test_every_english_entry_is_the_literal_the_code_falls_back_to(self):

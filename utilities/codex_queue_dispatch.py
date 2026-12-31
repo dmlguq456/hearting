@@ -24,14 +24,8 @@ SESSION_ID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 
 def resolve_queue_socket(environ: Mapping[str, str] | None = None) -> Path:
-    """Find the App Server that owns this TUI, including legacy managed panes."""
+    """Find the App Server that owns this TUI."""
     env = os.environ if environ is None else environ
-    raw_control = env.get("AGENT_CODEX_MANAGED_CONTROL_SOCKET")
-    if raw_control:
-        control = Path(raw_control)
-        if not control.is_absolute() or control.is_symlink() or control.name != "managed-control.sock":
-            raise ManagedDispatchError("native-queue-endpoint-invalid")
-        return control.parent / "app-server.sock"
     raw_home = env.get("CODEX_HOME") or "~/.codex"
     home = Path(raw_home).expanduser()
     if not home.is_absolute() or home.is_symlink():

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The watch's own seat proof reaches Herdr only for the caller's own window.
+"""The steward's own seat proof reaches Herdr only for the caller's own window.
 
 A logging `herdr` first on PATH records every call; each case ends by asserting what it saw.
 """
@@ -18,7 +18,7 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "tools")]
 import pane_ownership  # noqa: E402
-import peer_steward_watch as watch  # noqa: E402
+import peer_steward_seat as steward_seat  # noqa: E402
 import session_shell  # noqa: E402
 import session_tidy  # noqa: E402
 from fleet.collectors import procscan  # noqa: E402
@@ -73,21 +73,21 @@ class StewardSeatReachTest(unittest.TestCase):
                 with mock.patch.dict(os.environ, {"TMUX": f"{self.tmp}/none,1,0", "TMUX_PANE": "%3"}), \
                         mock.patch.object(pane_ownership, "_caller_runtime",
                                           return_value=(None, False)):
-                    self.assertIsNone(watch._steward_seat(harness, SID))
+                    self.assertIsNone(steward_seat._steward_seat(harness, SID))
         self.assertEqual(self.calls(), [])
 
     def test_a_caller_with_no_window_is_not_searched_for(self):
         with mock.patch.object(session_tidy, "resolve_seat") as resolve, \
                 mock.patch.object(pane_ownership, "codex_tui_process_bindings") as walk, \
                 mock.patch.object(pane_ownership, "_caller_runtime", return_value=((1, 1, 1, 1, 1, "1"), False)):
-            self.assertIsNone(watch._steward_seat("codex", SID))
+            self.assertIsNone(steward_seat._steward_seat("codex", SID))
         resolve.assert_not_called()
         walk.assert_not_called()
         self.assertEqual(self.calls(), [])
 
     def test_a_caller_in_a_herdr_window_asks_about_its_own_pane_only(self):
         with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "w1:p9"}):
-            self.assertIsNone(watch._steward_seat("claude", SID))
+            self.assertIsNone(steward_seat._steward_seat("claude", SID))
         self.assertEqual(self.calls(), ["pane process-info --pane w1:p9"])
 
     def test_a_codex_service_caller_finds_its_tui_pane_through_tmux_not_herdr(self):
@@ -106,7 +106,7 @@ class StewardSeatReachTest(unittest.TestCase):
                                   return_value={"TMUX": f"{socket},1,0", "TMUX_PANE": "%3",
                                                 "HERDR_PANE_ID": "w9:p9"}), \
                 mock.patch.object(pane_ownership, "verified_pane", side_effect=verified):
-            seat = watch._steward_seat("codex", SID)
+            seat = steward_seat._steward_seat("codex", SID)
         pane = f"%3@{os.path.realpath(socket)}"
         self.assertEqual((seat or {}).get("kind"), "pane", seat)
         self.assertEqual(seat["pane"], pane)
@@ -139,7 +139,7 @@ class StewardSeatReachTest(unittest.TestCase):
                                        return_value=case["processes"]), \
                         mock.patch.object(procscan, "read_environ", return_value=case["environ"]), \
                         mock.patch.object(pane_ownership, "verified_pane", return_value=case["proof"]):
-                    self.assertIsNone(watch._steward_seat("codex", SID))
+                    self.assertIsNone(steward_seat._steward_seat("codex", SID))
                 self.walk.assert_not_called()
         self.assertEqual(self.calls(), [])
 
@@ -157,7 +157,7 @@ class StewardSeatReachTest(unittest.TestCase):
                                   return_value={"HERDR_PANE_ID": "w9:p9",
                                                 "HERDR_SOCKET_PATH": "/run/h.sock"}), \
                 mock.patch.object(pane_ownership, "verified_pane", side_effect=verified):
-            seat = watch._steward_seat("codex", SID)
+            seat = steward_seat._steward_seat("codex", SID)
         self.assertEqual((seat or {}).get("kind"), "pane", seat)
         self.assertEqual(seat["pane"], "w9:p9")
         self.assertEqual(proven, [("w9:p9", "codex", SID, "/run/h.sock")])
@@ -179,14 +179,14 @@ class StewardSeatReachTest(unittest.TestCase):
                 mock.patch.object(pane_ownership, "_codex_identity_observation", return_value=None), \
                 mock.patch.object(pane_ownership, "_shell_seat_pane", return_value=None), \
                 mock.patch.object(procscan, "read_environ", side_effect=lambda pid: envs.get(int(pid), {})):
-            self.assertIsNone(watch._steward_seat("codex", SID))  # the logging herdr refuses it
+            self.assertIsNone(steward_seat._steward_seat("codex", SID))  # the logging herdr refuses it
         self.assertEqual(self.calls(), ["pane process-info --pane w9:p9"])
 
     def test_another_threads_service_caller_has_no_seat(self):
         self.codex_service()
         os.environ["CODEX_THREAD_ID"] = "019a0000-0000-7000-8000-0000000000ee"
         with mock.patch.object(pane_ownership, "codex_tui_processes_for_session") as lookup:
-            self.assertIsNone(watch._steward_seat("codex", SID))
+            self.assertIsNone(steward_seat._steward_seat("codex", SID))
         lookup.assert_not_called()
 
 
@@ -228,7 +228,7 @@ class StewardSeatReachTest(unittest.TestCase):
         for item in stack:
             item.start()
             self.addCleanup(item.stop)
-        return watch._steward_seat("codex", SID), os.path.realpath(socket)
+        return steward_seat._steward_seat("codex", SID), os.path.realpath(socket)
 
     def test_the_attachment_proves_the_seat_when_neither_caller_nor_tui_env_names_a_window(self):
         seat, socket = self.attached()

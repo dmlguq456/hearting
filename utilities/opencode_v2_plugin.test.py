@@ -1692,7 +1692,7 @@ try {
                         self.assertIn(row["state"], {"queued", "received"}, case)
 
     def test_v2_timer_does_not_resume_a_replaced_registration(self):
-        # Use the real scheduler with a manual tick. Hold a prior watch lookup
+        # Use the real scheduler with a manual tick. Hold a pass's first lookup
         # across re-registration and an activation across disposal.
         node = shutil.which("node")
         if not node:
@@ -1715,30 +1715,31 @@ function fixture() {
   const reachedList = new Promise(resolve => { lookupStarted = resolve })
   const first = new Promise(resolve => { firstStarted = resolve })
   const held = new Promise(resolve => { unblock = resolve })
-  const events = []
-  const ctx = {nativeHost: 'v2', armedSessions: new Map(), client: {session: {
-    promptAsync: async () => { events.push('watch'); return {error: 'no native service'} },
-  }}}
+  const events = [], reasons = []
+  const ctx = {nativeHost: 'v2', armedSessions: new Map(), client: {
+    session: {promptAsync: async () => { events.push('prompt') }},
+    app: {log: async ({body}) => { reasons.push(body.extra.reason) }},
+  }}
   const api = vm.runInNewContext(build, {
     ctx, setTimeout, clearTimeout, clearInterval, v2ActiveSession: context,
     setInterval(fn) { tick = AsyncResource.bind(fn); return {unref() {}} },
     isWorkerSession: () => false, knownChildSession: () => false, v2ForeignSession: () => false,
     carrierOrigin: () => '/fixture', pendingPeerRoot: () => true, pendingPeerStatus: new Map(),
     CARRIER_KIND: 'opencode-turn', CARRIER_INTERVAL_MS: 5000, CARRIER_ROOTS_RETRY_MS: 1000,
-    WATCH_HEADER: 'fixture', WATCH_SEND_LIMIT: 1, WATCH_MAX_ROWS: 4, watchReceiptLine: () => '',
+    process: {pid: 1}, baseDir: () => '', CARRIER_RECIPIENT_CACHE_MS: 1000, CARRIER_NEGATIVE_CACHE_MS: 1000,
     carrierCommand: async (op, sid) => {
       if (op === 'activate') return activating
       if (op === 'roots') { events.push('roots:' + sid + ':' + context.getStore()); return ['/fixture'] }
+      if (op === 'recipients') { lookupStarted(); return listing }
+      events.push(op)
       return null
     },
-    watchReceiptWaiting: () => true,
-    stewardCommand: () => { lookupStarted(); return listing },
     pendingPeerDelivery: async (_, sid) => {
       events.push('peer:' + sid + ':' + context.getStore())
       if (sid === 'A') { firstStarted(); await held }
     },
   })
-  return {api, events, activate, list, reachedList, first, unblock, tick: () => tick}
+  return {api, events, reasons, activate, list, reachedList, first, unblock, tick: () => tick}
 }
 const deadline = setTimeout(() => { throw Error('missing carrier callback') }, 5000)
 try {
@@ -1759,9 +1760,10 @@ try {
   b.api.forget('B')
   b.api.env('B')
   b.api.status('B', 'idle')
-  b.list(JSON.stringify({watches: [{watch_id: '123456789abcdef0'}]}))
+  b.list({generation: 'g1', digests: [], delivery_ids: ['delivery-owed']})
   await pass
   assert.deepEqual(b.events, ['roots:B:B'])
+  assert.equal(b.reasons.at(-1), 'native-admission-withheld')
   b.api.dispose(true)
 
   const c = fixture()
@@ -1770,7 +1772,7 @@ try {
   c.api.status('A', 'idle')
   c.api.markIdle('A')
   c.api.idleReady('A')
-  c.list('{}')
+  c.list(null)
   const sweep = c.tick()()
   await c.first
   c.api.markIdle('B')
@@ -2755,10 +2757,8 @@ try {
   // 2.0.32 order: execute.before, then create.before with no OPENCODE_SESSION_ID.
   const main = await shellEnv("ses_main", "echo main")
   assert.equal(main.AGENT_PARENT_COMPLETION_CARRIER, "opencode-turn:ses_main")
-  assert.equal(main.AGENT_STEWARD_WATCH_WAKE, "opencode")  // only a plugin that can wake says it
   const worker = await shellEnv("ses_worker", "echo worker")
   assert.equal(worker.AGENT_PARENT_COMPLETION_CARRIER, "")
-  assert.equal(worker.AGENT_STEWARD_WATCH_WAKE, "")
   await hooks.get("tool.execute.before")({ tool: "shell", sessionID: "ses_main",
                                            input: { command: "echo shared" } })
   await hooks.get("tool.execute.before")({ tool: "shell", sessionID: "ses_other",

@@ -694,13 +694,7 @@ def _usable_registry(path):
 
 
 def _authoritative_jobs(values, env):
-    """The registry a depth-1 owner is started into, under two parent rules.
-
-    Managed interactive Codex parent: the launcher exported the enrolled
-    registry once (a packaged activation root is immutable source, not
-    runtime state); a different explicit ``--jobs`` would split the attempt
-    graph, so it is refused (`managed-parent-registry-immutable`) and a
-    realpath alias of the same file is accepted.
+    """The registry a depth-1 owner is started into.
 
     Interactive Claude parent: its asyncRewake hook trusts exactly one
     registry -- the inherited `AGENT_DISPATCH_JOBS` when the variable is set
@@ -717,14 +711,6 @@ def _authoritative_jobs(values, env):
 
     explicit = values.get("--jobs", "")
     inherited = env.get("AGENT_DISPATCH_JOBS", "")
-    managed = (
-        env.get("AGENT_CODEX_MANAGED_GATEWAY") == "1"
-        and env.get("AGENT_CODEX_MANAGED_PARENT_RUNTIME") == "codex"
-    )
-    if managed and inherited:
-        if explicit and _resolved_path(explicit) != _resolved_path(inherited):
-            raise OwnerError("managed-parent-registry-immutable")
-        return inherited
     if _caller_harness(env) == "claude":
         if "AGENT_DISPATCH_JOBS" in env:
             if not _usable_registry(inherited):

@@ -25,8 +25,8 @@ def validate_pending_record(record: dict, **kwargs) -> dict:
     return codec(record.get("receipt")).validate_pending_record(record, **kwargs)
 
 
-def gateway_delivery_id(receipt: dict) -> str:
-    return codec(receipt).gateway_delivery_id(receipt)
+def notice_delivery_id(receipt: dict) -> str:
+    return codec(receipt).notice_delivery_id(receipt)
 
 
 def context(receipt: dict, delivery_id: str, lang: str | None = None) -> dict:
@@ -62,7 +62,7 @@ def native_text(receipt: dict, lang: str | None = None) -> str:
     if receipt.get("kind") == "notice":
         import session_notice
         return session_notice.render_text(receipt)
-    additional = context(receipt, gateway_delivery_id(receipt), lang).get("additionalContext")
+    additional = context(receipt, notice_delivery_id(receipt), lang).get("additionalContext")
     values = [value.get("value") for value in additional.values()
               if isinstance(value, dict) and isinstance(value.get("value"), str)] \
         if isinstance(additional, dict) else []

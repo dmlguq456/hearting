@@ -75,7 +75,6 @@ class WrappedFleetIdentityTest(unittest.TestCase):
                             force_current=kwargs.get('force_current', False))
         with mock.patch.object(codex, '_home', return_value=str(home)), \
              mock.patch.object(codex, 'process_rollouts', return_value=({}, set())), \
-             mock.patch.object(codex, '_transfer_managed_rollouts'), \
              mock.patch.object(codex, '_tick_subagents'), \
              mock.patch.object(herdr, 'codex_pane_sessions', side_effect=current):
             tick = codex.prepare_tick([self.row])

@@ -347,7 +347,6 @@ class BusyRowReceiptTest(fixture.Fixture):
         output = io.StringIO()
         with mock.patch.object(hook, "_read_stdin_json", return_value=self.payload(prompt)), \
                 mock.patch.object(hook, "_peer_message_module", return_value=pm), \
-                mock.patch.object(hook, "sweep_undelivered", return_value=[]), \
                 mock.patch.object(sys, "argv", [str(path), "prompt"]), \
                 contextlib.redirect_stdout(output):
             hook.main()

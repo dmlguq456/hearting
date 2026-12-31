@@ -242,7 +242,7 @@ class CollectorTest(unittest.TestCase):
             ]
             for duty in duties:
                 (obligations / f"{duty['id']}.json").write_text(json.dumps(duty), encoding="utf-8")
-            watch_root = root / "peer-watches"
+            watch_root = root / "peer-watches"   # what a release of up to v4.198 left: not read
             watch_root.mkdir()
             (watch_root / "watch-a.json").write_text(json.dumps({
                 "watch_id": "watch-a", "armed_ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
@@ -252,11 +252,11 @@ class CollectorTest(unittest.TestCase):
             result = peer_messages.collect(state_roots=[str(root)])
 
         pending = result["by_session"][("claude", "sid-a")]["pending_obligations"]
-        self.assertEqual({item["kind"] for item in pending}, {"message", "delay", "retire", "watch"})
+        self.assertEqual({item["kind"] for item in pending}, {"message", "delay", "retire"})
         self.assertNotIn("PRIVATE_BODY_SENTINEL", json.dumps(pending))
         session = Session(harness="claude", pid=1, session_id="sid-a")
         collectors.apply_peer_rows([session], result["by_session"])
-        self.assertEqual(len(session.peer_obligations), 4)
+        self.assertEqual(len(session.peer_obligations), 3)
         strip = render._peer_obligation_strip(session.peer_obligations, term_width=120)
         rendered = "".join(text for text, _style in strip[0])
         self.assertIn("pending", rendered)
@@ -622,7 +622,6 @@ class LedgerFormatTest(unittest.TestCase):
         self.assertTrue(str(peer_message._ledger_path("sid-a")).startswith(root))
         self.assertTrue(str(peer_message._transfer_path(ref)).startswith(root))
         self.assertTrue(str(peer_message.steward_marker_path("codex", "sid-a")).startswith(root))
-        self.assertTrue(str(peer_steward._watch_root()).startswith(root))
 
 
 class StateRootsPeerPromotionTest(unittest.TestCase):
