@@ -521,7 +521,7 @@ def _measure_codex_queue(source_root: Path, variant: str) -> dict:
         sent, timeline, held = [], [], []
         def send(_path, **kwargs):
             sent.append(kwargs)
-            return {"status": "consumed", "turn_id": f"turn-{len(sent)}", "turn_status": "completed"}
+            return {"status": "consumed", "turn_id": f"turn-{len(sent)}"}
 
         for index, member in enumerate(members):
             attempt, delivery_id, receipt, failed = (member["attempt_id"], member["delivery_id"],

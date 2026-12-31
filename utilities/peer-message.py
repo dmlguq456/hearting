@@ -4616,12 +4616,15 @@ def _codex_steer_eligible(row):
     return not first.startswith(_CODEX_STEER_SKIP_PREFIXES)
 
 
-def _codex_queue_receipt(result, start_interrupted):
+def _codex_queue_receipt(result, start_interrupted, sid=""):
     """Honest receipt for a queued (not steered) native delivery."""
     if result.get("started_after_interrupt"):
         return "native-queue-started"
     status = result.get("latest_turn_status")
     if status == "interrupted":
+        import session_resume
+        if session_resume.codex_turn_runs(sid):     # in a window of its own, which takes the item after this turn
+            return "native-queue-behind-active-turn"
         if start_interrupted is True:
             hold = result.get("start_hold")
             return "native-queue-held-interrupted:" + (
@@ -4890,7 +4893,7 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
                                steer_turn_id=result["steer_turn_id"]))
             receipt = "native-steer-accepted"
         else:
-            receipt = _codex_queue_receipt(result, start_interrupted)
+            receipt = _codex_queue_receipt(result, start_interrupted, recipient["session_id"])
             _save_pending(dict({key: value for key, value in current.items()
                                 if key != "steer_turn_id"},
                                state="queued", rpc_claim=None, receipt=receipt))

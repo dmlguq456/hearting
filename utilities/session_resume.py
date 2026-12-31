@@ -530,19 +530,48 @@ def _opened(harness, sid, launch, *, cwd, resume_argv=None):
     return register(harness, sid, source="resume")
 
 
+def _codex_open_turn(sid):
+    """When the last turn of this conversation began, if its transcript does not say that it ended; else None."""
+    import tidy_transcripts
+    rows = _tail(tidy_transcripts.locate_transcript("codex", sid), sid)
+    if not rows:
+        return None
+    last = next((row for row in reversed(rows) if row.get("type") == "event_msg" and (row.get("payload") or {}).get(
+        "type") in {"task_started", "task_complete", "turn_aborted"}), None)
+    if last is not None and last["payload"]["type"] != "task_started":
+        return None
+    return _epoch((last or rows[0]).get("timestamp")) or 0.0    # a long turn began before the part that was read
+
+
+def codex_turn_runs(sid):
+    """Whether a turn of this conversation runs now, whoever runs it.
+
+    The shared service says ``interrupted`` of every unfinished turn of a conversation it does not run itself, the one
+    a window with its own profile runs now too. Whoever runs a conversation holds its transcript open, so its unfinished
+    turn runs if that process was there when the turn began. One from before it was cut with the process before."""
+    began = _codex_open_turn(sid)
+    if began is None:
+        return False
+    import os
+    import process_row
+    from dispatch_contract_process import _macos, _start_token_now
+    tools = str(Path(__file__).resolve().parents[1] / "tools")
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    from fleet.collectors import codex
+    token = _start_token_now() - (time.time() - began) * (1 if _macos() else os.sysconf("SC_CLK_TCK"))
+    before = [pid for pid in process_row.pids() or () if (row := process_row.row(pid)) and int(row["start"]) <= token]
+    return sid in (codex.open_rollout_sessions(before) or {}).get("open", ())
+
+
 def codex_reopened(sid, launch, endpoint, *, cwd):
     """Codex runs no hook when a window is reopened, so nothing there says that its turn was cut.
 
-    Its own service does: a turn it still runs is left alone. So is one the person stopped, which
-    the transcript keeps as ``turn_aborted``; a server that went down leaves no such line."""
+    Its own service does: a turn it still runs is left alone. So is one that the reopened window runs itself, and one
+    the person stopped, which the transcript keeps as ``turn_aborted``; a server that went down leaves no such line."""
     import codex_queue_delivery
-    import tidy_transcripts
-    if codex_queue_delivery._latest_turn_status(endpoint, sid, timeout=5.0) != "interrupted":
-        return None
-    rows = _tail(tidy_transcripts.locate_transcript("codex", sid), sid)
-    kinds = [(row.get("payload") or {}).get("type") for row in rows or () if row.get("type") == "event_msg"]
-    if not rows or next((kind for kind in reversed(kinds) if kind in {"task_started", "task_complete", "turn_aborted"}),
-                        "task_started") != "task_started":      # a long turn began before the part that was read
+    if (codex_queue_delivery._latest_turn_status(endpoint, sid, timeout=5.0) != "interrupted"
+            or _codex_open_turn(sid) is None or codex_turn_runs(sid)):
         return None
     return _opened("codex", sid, launch, cwd=cwd)
 

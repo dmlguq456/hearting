@@ -195,15 +195,14 @@ class ParentReadFixture(unittest.TestCase):
         def send(*_args, **kwargs):
             kwargs["before_add"]()
             sent.append(kwargs["message"])
-            return {"status": "consumed", "turn_id": "turn-1", "turn_status": "completed"}
+            return {"status": "consumed", "turn_id": "turn-1"}
 
         args = SimpleNamespace(queue_socket=Path("/tmp/none.sock"), thread_id=PARENT, jobs=self.jobs,
                                timeout=10.0, delivery_retry_interval=0.01)
         receipt = self.record()["receipt"]
         with mock.patch.object(observer.codex_queue_delivery, "_rpc",
                                return_value={"thread": {"id": PARENT, "cwd": "/repo"}}), \
-             mock.patch.object(observer.codex_queue_delivery, "send_at_least_once", side_effect=send), \
-             mock.patch("peer_obligations.retain_registered_completion", return_value=True):
+             mock.patch.object(observer.codex_queue_delivery, "send_at_least_once", side_effect=send):
             result = observer.deliver_to_native_queue(args, receipt, {self.attempt})
         self.assertEqual(result["status"], "accepted", result)
         return sent

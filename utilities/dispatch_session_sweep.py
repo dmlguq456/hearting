@@ -747,53 +747,6 @@ def record_jobs(root: Path, record: dict, *, observed_jobs=None) -> Path | None:
         return None
 
 
-def retain_receiving_turn(batches: list[tuple[Path, list[dict]]], session_id: str,
-                          receiving_turn: dict | None, *,
-                          request_context: str | None = None) -> set[tuple[str, str]]:
-    """Persist exact completion/turn ownership before a Codex prompt is ACKed.
-
-    Returned keys identify records that the hook may ACK after successful
-    rendering. Non-completion notices need no follow-through duty.
-    """
-    ackable: set[tuple[str, str]] = set()
-    for root, records in batches:
-        for record in records:
-            delivery_id = record.get("delivery_id")
-            receipt = record.get("receipt") if isinstance(record.get("receipt"), dict) else {}
-            children = receipt.get("children")
-            if not isinstance(children, list):
-                if isinstance(delivery_id, str):
-                    ackable.add((str(root), delivery_id))
-                continue
-            attempt_ids = record.get("attempt_ids")
-            if (not isinstance(attempt_ids, list) or not attempt_ids
-                    or not isinstance(delivery_id, str) or receiving_turn is None):
-                continue
-            receipt_attempts = {child.get("attempt_id") for child in children
-                                if isinstance(child, dict)}
-            if any(attempt not in receipt_attempts for attempt in attempt_ids):
-                continue
-            jobs = record_jobs(root, record)
-            if jobs is None:
-                continue
-            from peer_obligations import retain_registered_completion
-            retained = True
-            for attempt in attempt_ids:
-                try:
-                    if not retain_registered_completion(
-                            jobs, attempt, session_id, record.get("recipient_kind", ""),
-                            delivery_record=record, receiving_turn=receiving_turn,
-                            request_context=request_context):
-                        retained = False
-                        break
-                except (OSError, ValueError, RuntimeError):
-                    retained = False
-                    break
-            if retained:
-                ackable.add((str(root), delivery_id))
-    return ackable
-
-
 def sweep_deliver(
     root: Path, recipient_kind: str, session_id: str, *, now_ns: int | None = None,
     native_evidence: dict | None = None, receipt_observer=None,

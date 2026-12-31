@@ -564,10 +564,12 @@ def wholly_ours(root: Path, storage_key: str, client_id: object, content: object
     members = [pending.read(root, storage_key, marker.split()[1]) for marker in markers]
     if not members or None in members or receipt_markers(storage_key, members) != markers:
         return False
+    text = content[0]["text"]
     if client_id == native_client_message_id(storage_key, [member["delivery_id"] for member in members], batch=True):
         receipts = [None]
     else:
-        receipts = [one for one in (receipt, members[0]["receipt"] if len(members) == 1 else None) if one]
+        receipts = [one for one in (receipt, members[0]["receipt"] if len(members) == 1 else None,
+                                    _couriers_receipt(root, storage_key, members, text)) if one]
 
     def body(one, **options):
         if one is None:
@@ -576,12 +578,39 @@ def wholly_ours(root: Path, storage_key: str, client_id: object, content: object
         return native_completion_body(storage_key, members, one, completion_followup_text(
             one, jobs=jobs, **options), first_line=False)
 
-    text = content[0]["text"]
     under = notice_text.under_first_line(text)
     return (text == under or delivery_first_line.is_its_line(text, _batch_view(root, storage_key, members))) \
         and under in with_sent_wordings(
             body(one, lang=lang, **options)
             for one in receipts for lang in notice_text.languages() for options in COMPLETION_MATCH_VARIANTS)
+
+
+def _couriers_receipt(root: Path, storage_key: str, members: list[dict], text: str) -> dict | None:
+    """The receipt a courier put into its own message for these records, from what they keep and what the registry says
+    of them; from the message itself only the times that courier saw. It settles nothing anew: a hook asks for this."""
+    import dispatch_completion_join as join
+    import dispatch_pending_delivery as pending
+    from dispatch_receipt_identity import completion_classification
+    import notice_text
+    try:
+        said = json.loads(notice_text.under_first_line(text).split("\n", 2)[1])
+        told = {child["attempt_id"]: child for child in said["children"]}
+        jobs, children = Path(root) / "jobs.log", []
+        for child in (child for member in members for child in member["receipt"]["children"]):
+            attempt = child["attempt_id"]
+            child = {"reason": "registry-closed", **child}      # its writer keeps the reason of no success
+            for key, read in (("next_leg", join._completed_next_leg), ("apply_followup", join._completed_apply_followup)):
+                if key in told[attempt]:
+                    child[key] = read(jobs, attempt)
+            children.append(child)
+        kept = {**join._project_legacy_receipt(members[0]["receipt"], jobs,
+                                               "parent-session-" + pending.recipient_digest(storage_key)),
+                "children": sorted(children, key=lambda child: child["attempt_id"]),
+                "delivery_classification": completion_classification(children),
+                "delivery_timing": join.validate_delivery_timing(said["delivery_timing"])}
+        return kept if said == kept else None
+    except (OSError, ValueError, KeyError, IndexError, TypeError, join.JoinContractError):
+        return None
 
 
 def retire_acked_completion(root: Path, path: Path, thread_id: str, seed: dict | list[dict],
@@ -664,6 +693,21 @@ def _latest_turn_status(path: Path, thread_id: str, *, timeout: float,
     return status if isinstance(status, str) else None
 
 
+def turn_running(path: Path, thread_id: str, *, timeout: float = 5.0) -> bool:
+    """Whether the thread's latest native turn runs; one that cannot be read is not known to.
+
+    The service calls every unfinished turn of a thread it does not run itself ``interrupted``, the one a window with
+    its own profile runs now too: there who holds the transcript open tells (``session_resume.codex_turn_runs``)."""
+    try:
+        status = _latest_turn_status(path, thread_id, timeout=timeout)
+        if status != "interrupted":
+            return status == "inProgress"
+        import session_resume
+        return session_resume.codex_turn_runs(thread_id)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _turns_page(path: Path, thread_id: str, cursor: str | None, view: str, limit: int, *, timeout: float,
                 session: DeliverySession | None = None) -> tuple[list[Any], str | None]:
     """``(turns, the next page's cursor)``, newest first."""
@@ -677,28 +721,9 @@ def _turns_page(path: Path, thread_id: str, cursor: str | None, view: str, limit
     return turns, response.get("nextCursor")
 
 
-def _turn_items(path: Path, thread_id: str, turn_id: str, cursor: str | None, index: int, *, timeout: float,
-                session: DeliverySession | None = None) -> list[Any] | None:
-    """The items of the turn at ``index`` of the page that begins at ``cursor``; None when they fit no message."""
-    if index:
-        _, cursor = _turns_page(path, thread_id, cursor, "notLoaded", index, timeout=timeout, session=session)
-    try:
-        turns, _ = _turns_page(path, thread_id, cursor, "full", 1, timeout=timeout, session=session)
-    except QueueDeliveryError as exc:
-        if exc.reason != "queue-websocket-message-oversized":
-            raise
-        return None
-    if not turns or not isinstance(turns[0], dict) or turns[0].get("id") != turn_id:
-        raise QueueDeliveryError("queue-turn-history-changed")
-    return turns[0].get("items")
-
-
 def read_exact_turn(path: Path, thread_id: str, turn_id: str, *, timeout: float = 5.0,
                     session: DeliverySession | None = None) -> dict[str, Any] | None:
-    """Read one exact native turn from the thread history; never use message IDs.
-
-    Its ``items`` are read only when it was interrupted: what it was asked is needed to go on with it.
-    What all turns of a long conversation hold does not fit one message."""
+    """Read one exact native turn from the thread history; never use message IDs."""
     if not isinstance(thread_id, str) or not thread_id or not isinstance(turn_id, str) or not turn_id:
         raise QueueDeliveryError("queue-turn-identity-invalid")
     cursor = None
@@ -706,21 +731,17 @@ def read_exact_turn(path: Path, thread_id: str, turn_id: str, *, timeout: float 
     for _ in range(MAX_QUEUE_PAGES):
         turns, following = _turns_page(path, thread_id, cursor, "notLoaded", MAX_PAGE_SIZE,
                                        timeout=timeout, session=session)
-        matches.extend((turn, cursor, index) for index, turn in enumerate(turns)
-                       if isinstance(turn, dict) and turn.get("id") == turn_id)
+        matches.extend(turn for turn in turns if isinstance(turn, dict) and turn.get("id") == turn_id)
         if len(matches) > 1:
             raise QueueDeliveryError("queue-turn-identity-conflict")
         cursor = following
         if not cursor:
             if not matches:
                 return None
-            turn, page, index = matches[0]
-            status = turn.get("status")
+            status = matches[0].get("status")
             if not isinstance(status, str) or not status:
                 raise QueueDeliveryError("queue-turn-status-unavailable")
-            items = (_turn_items(path, thread_id, turn_id, page, index, timeout=timeout, session=session)
-                     if status == "interrupted" else None)
-            return {"id": turn_id, "status": status, "items": items}
+            return {"id": turn_id, "status": status}
     raise QueueDeliveryError("queue-turn-history-page-limit-exceeded")
 
 
@@ -897,7 +918,7 @@ def _observe_peer_message(path, thread_id, client_message_id, *, timeout,
                                                 "failed": [item for item, status in found if status == "failed"]})
         rows = history_db.execute(
             "SELECT ti.turn_id, ti.item_id, ti.item_type, ti.item_json, "
-            "tt.turn_id AS confirmed_turn_id, tt.status AS confirmed_turn_status "
+            "tt.turn_id AS confirmed_turn_id "
             "FROM thread_items AS ti "
             "LEFT JOIN thread_turns AS tt "
             "ON tt.thread_id = ti.thread_id AND tt.turn_id = ti.turn_id "
@@ -926,12 +947,7 @@ def _observe_peer_message(path, thread_id, client_message_id, *, timeout,
                 return _PeerObservation("conflict", reason="candidate-content-conflict")
             if not projection_complete:
                 return unknown("native-projection-incomplete")
-            # The confirmed turn's own status is the receiving-turn evidence a
-            # consumed completion is retained with; without it, proven
-            # consumption could never be accepted.
-            return _PeerObservation("matched", {"id": turn_id,
-                                                "status": row["confirmed_turn_status"],
-                                                "items": [item]})
+            return _PeerObservation("matched", {"id": turn_id, "items": [item]})
         if not projection_complete:
             return unknown("native-projection-incomplete")
         return _PeerObservation("not_observed")
@@ -982,18 +998,25 @@ def _start_interrupted_owned_item(
     # code reaches queue/start only for the exact Hearting clientUserMessageId,
     # and for a notice only while ``own_text`` knows its input: a person can edit
     # an item that waits, and has not submitted what they wrote.
-    queued = list_queue(path, thread_id, timeout=timeout, **_session_kwargs(session))
-    pending, current_id = _pending_item(queued, client_message_id)
-    if not pending or current_id != item_id:
+    # The service calls every unfinished turn of a thread it does not run itself
+    # "interrupted", the one a window with its own profile runs now too, and then
+    # refuses the start. The item waits for that window, which takes it itself:
+    # a refusal is no failed send.
+    try:
+        queued = list_queue(path, thread_id, timeout=timeout, **_session_kwargs(session))
+        pending, current_id = _pending_item(queued, client_message_id)
+        if (not pending or current_id != item_id
+                or _latest_turn_status(path, thread_id, timeout=timeout,
+                                       **_session_kwargs(session)) != "interrupted"
+                or own_text is not None and not own_text(
+                    next(item.get("input") for item in queued if item.get("id") == item_id))):
+            return False
+        result = _rpc(path, "thread/queue/start", {"threadId": thread_id, "queuedSubmissionId": item_id},
+                      timeout=timeout, **_session_kwargs(session))
+    except QueueDeliveryError as exc:
+        if exc.ambiguous:
+            raise
         return False
-    if _latest_turn_status(path, thread_id, timeout=timeout,
-                           **_session_kwargs(session)) != "interrupted":
-        return False
-    if own_text is not None and not own_text(next(item.get("input") for item in queued if item.get("id") == item_id)):
-        return False
-    params = {"threadId": thread_id, "queuedSubmissionId": item_id}
-    result = _rpc(path, "thread/queue/start", params, timeout=timeout,
-                  **_session_kwargs(session))
     turn = result.get("turn")
     if not isinstance(turn, dict) or not isinstance(turn.get("id"), str):
         raise QueueDeliveryError("queue-start-response-invalid", ambiguous=True)
@@ -1095,14 +1118,9 @@ def _peer_interrupted_start(
             owner = item.get("clientUserMessageId")
             if not isinstance(owner, str) or not owner.startswith("delivery-"):
                 return False, "user-queue"
-    try:
-        started = _start_interrupted_owned_item(
-            path, thread_id=thread_id, client_message_id=client_message_id,
-            item_id=item_id, timeout=timeout, **_session_kwargs(session))
-    except QueueDeliveryError as exc:
-        if exc.ambiguous:
-            raise
-        return False, "start-refused"
+    started = _start_interrupted_owned_item(
+        path, thread_id=thread_id, client_message_id=client_message_id,
+        item_id=item_id, timeout=timeout, **_session_kwargs(session))
     return (True, None) if started else (False, "start-refused")
 
 
@@ -1229,7 +1247,7 @@ def send_at_least_once(
                 raise QueueDeliveryError("queue-peer-history-mismatch", ambiguous=True)
             return done({"status": "consumed", "queued_submission_id": None,
                          "already_pending": False, "started_after_interrupt": False,
-                         "turn_id": consumed.get("id"), "turn_status": consumed.get("status")})
+                         "turn_id": consumed.get("id")})
         queued = list_queue(path, thread_id, timeout=timeout, **_session_kwargs(session))
         pending, item_id = _pending_item(queued, client_message_id)
         if pending:
@@ -1277,7 +1295,7 @@ def send_at_least_once(
                 raise QueueDeliveryError("queue-peer-history-mismatch", ambiguous=True)
             return done({"status": "consumed", "queued_submission_id": None,
                          "already_pending": False, "started_after_interrupt": False,
-                         "turn_id": consumed.get("id"), "turn_status": consumed.get("status")})
+                         "turn_id": consumed.get("id")})
         lost = False
         if steer_turn_id and not allow_add:
             known = read_exact_turn(path, thread_id, steer_turn_id, timeout=timeout,
@@ -1298,7 +1316,7 @@ def send_at_least_once(
                     raise QueueDeliveryError("queue-peer-history-mismatch", ambiguous=True)
                 return done({"status": "consumed", "queued_submission_id": None,
                              "already_pending": False, "started_after_interrupt": False,
-                             "turn_id": turn.get("id"), "turn_status": turn.get("status")})
+                             "turn_id": turn.get("id")})
             if observation.status == "conflict":
                 raise QueueDeliveryError("queue-peer-history-conflict")
             if observation.status != "not_observed":
