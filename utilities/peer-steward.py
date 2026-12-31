@@ -4939,6 +4939,8 @@ def _sender_notice_target(row):
             any(isinstance(value, str) and value.startswith("delay-notice:")
                 for value in refs)):
         return None
+    if peer_message._old_watch_notice(row):
+        return None
     sender = row.get("from") or {}
     if not (peer_message._valid_transfer_endpoint(sender)
             or peer_message._valid_pane_bound_endpoint(sender)):

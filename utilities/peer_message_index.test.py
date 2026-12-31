@@ -693,6 +693,19 @@ class ContextHookIndexTest(IndexTestCase):
         peer_message.emit_peer_context(self.target, stream=again)
         self.assertEqual(again.getvalue(), "")
 
+    def test_hour_old_notice_of_an_earlier_releases_watch_gets_no_sender_warning(self):
+        _text, own = peer_message.prepare_peer_message(
+            "[peer-steward] watch receipt", self.target, self.target, defer=True, refs=["peer-watch:" + "b" * 16])
+        peer_message.rebuild_recipient_index(self.dispatch_root, time_budget_s=60.0)
+        with peer_message.pending_lock(own):
+            peer_message._save_pending(dict(peer_message._read_pending(own), created=time.time() - 7200))
+        for _again in range(2):
+            out = io.StringIO()
+            peer_message.emit_peer_context(self.target, stream=out)
+            self.assertEqual(out.getvalue(), "")
+        after = peer_message._read_pending(own)
+        self.assertEqual((after["state"], after.get("sender_notice_at")), ("pending", None))
+
     def test_indexed_read_returns_the_full_scans_rows_in_its_order(self):
         _text, inbound = self.pending("in", sender=self.other, recipient=self.target)
         _text, outbound = self.pending("out", sender=self.target, recipient=self.other)

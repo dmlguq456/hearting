@@ -3552,6 +3552,11 @@ def _same_transfer_session(left, right):
             and all(left.get(key) == right.get(key) for key in ("harness", "session_id")))
 
 
+def _old_watch_notice(row):
+    """What the observer of a release of up to v4.198 left waiting for its own steward: it gets no "not delivered" notice."""
+    return any(str(ref).startswith("peer-watch:") for ref in row.get("refs") or ())
+
+
 def _raw_pending_row(path):
     """``(row, raw bytes)`` of one pending file without validation; ``(None, b"")``
     when it cannot be read or parsed (the caller's full read then owns it)."""
@@ -6765,7 +6770,7 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
         except (TypeError, ValueError):
             continue
         if (row["state"] not in {"pending", "queued", "unverified"} or row.get("sender_notice_at")
-                or any(row["from"].get(k) != recipient[k] for k in ("harness", "session_id"))
+                or _old_watch_notice(row) or any(row["from"].get(k) != recipient[k] for k in ("harness", "session_id"))
                 or not math.isfinite(age) or age < 3600):
             continue
         if expired():
