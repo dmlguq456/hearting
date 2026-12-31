@@ -3212,6 +3212,12 @@ class ObligationStoreTest(unittest.TestCase):
                      mock.patch.object(peer_steward.peer_message, "_read_pending", return_value={"state": "queued"}), \
                      mock.patch.object(supervision, "continue_for_parent", side_effect=lambda *a, **k:
                          armed.append(k) or {"state": "armed"}):
+                    if harness == "codex":  # A working turn keeps it here; nothing is steered into it.
+                        with mock.patch.object(peer_steward, "_codex_turn_in_progress", return_value=True):
+                            peer_steward._reconcile_obligations(self.store, [duty])
+                        self.assertEqual((sent, pending.read(
+                            self.root, "idle-parent", record["delivery_id"])["state"]), ([], "pending"))
+                        duty = self.store.get(duty["id"])
                     peer_steward._reconcile_obligations(self.store, [duty])
                     latest = self.store.get(duty["id"])
                     self.assertEqual((latest.get("observation") or {}).get("transfer_ref"), "a" * 32,

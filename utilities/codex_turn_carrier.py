@@ -20,10 +20,11 @@ UserPromptSubmit bridge already uses for queued receipts:
 1. **Owed records in the turn.** A completion receipt or session notice
    (including a due steward check) that is pending for this exact thread is
    rendered at the next tool boundary, or at Stop, instead of waiting for the
-   turn to end and the native queue to start another one. Only records that the
-   bridge may ACK are rendered, each whole and at most once per turn, and only
-   the records whose text fits the output budget whole are ACKed; the rest stay
-   pending for the next boundary. A Stop continuation therefore always ends: an
+   turn to end and the native queue to start another one. A supervision notice
+   waits for Stop: the job it is about may settle before the turn ends. Only
+   records that the bridge may ACK are rendered, each whole and at most once per
+   turn, and only the records whose text fits the output budget whole are ACKed;
+   the rest stay pending for the next boundary. A Stop continuation therefore always ends: an
    ACKed record is gone, an unACKable one (a completion without the exact
    running turn) is left unclaimed for the native queue and the next prompt
    exactly as before, and a notice beside it is still carried.
@@ -551,6 +552,10 @@ def _is_completion(record: dict) -> bool:
     return isinstance((record.get("receipt") or {}).get("children"), list)
 
 
+def _is_supervision(record: dict) -> bool:
+    return (record.get("receipt") or {}).get("kind") == "supervision"
+
+
 def fit(batches, render, max_chars: int):
     """The shared leading-units fit for a hard limit (``dispatch_session_sweep.fit_inline``).
 
@@ -563,7 +568,7 @@ def fit(batches, render, max_chars: int):
 
 def collect(sid: str, tid: str, *, budget_seconds: float, skip: set[str] = frozenset(),
             request_context: str | None = None, max_chars: int = MAX_REASON_CHARS,
-            shown: list | None = None):
+            shown: list | None = None, mid_turn: bool = False):
     """Claim this thread's owed records; return ``(text, ackable_batches)``.
 
     Records the bridge cannot ACK (a completion without an exact running native
@@ -575,6 +580,9 @@ def collect(sid: str, tid: str, *, budget_seconds: float, skip: set[str] = froze
     record is appended to ``shown``. A notice in the same root needs no
     turn binding and is still carried. Only records whose text fits
     ``max_chars`` whole are returned for ACK; the rest are handed back pending.
+
+    ``mid_turn`` (a tool boundary) leaves supervision notices unclaimed: one that
+    resolves while the turn runs is then never said. Stop judges and carries them.
     """
     from dispatch_notice_state import NoticeReadContext
     from dispatch_session_sweep import (addressed_records, delivery_context,
@@ -594,11 +602,15 @@ def collect(sid: str, tid: str, *, budget_seconds: float, skip: set[str] = froze
         # native queue courier off. Without that turn the completions are left
         # unclaimed to their existing queue and prompt carriers; the root's
         # notices, which need no turn binding, are still carried.
+        def carried(record):
+            return not (mid_turn and _is_supervision(record))
+
         addressed, _count = addressed_records(root, RECIPIENT_KIND, sid, deadline_ns=deadline_ns)
-        fresh = [record for record in addressed if record.get("delivery_id") not in skip]
+        fresh = [record for record in addressed
+                 if record.get("delivery_id") not in skip and carried(record)]
         if not fresh:
             continue
-        select = None
+        select = carried if mid_turn else None
         if any(_is_completion(record) for record in fresh):
             if not receiving_read:
                 receiving, receiving_read = native_receiving_turn(sid, tid), True
@@ -607,12 +619,12 @@ def collect(sid: str, tid: str, *, budget_seconds: float, skip: set[str] = froze
                     socketless = queue_endpoint_absent()
                     already_shown = shown_unbound(sid) if socketless else set()
                 if socketless:
-                    select = lambda record: (not _is_completion(record)  # noqa: E731
-                                             or record.get("delivery_id") not in already_shown)
+                    select = lambda record: carried(record) and (not _is_completion(record)  # noqa: E731
+                                                                 or record.get("delivery_id") not in already_shown)
                 elif all(_is_completion(record) for record in fresh):
                     continue
                 else:
-                    select = lambda record: not _is_completion(record)  # noqa: E731
+                    select = lambda record: carried(record) and not _is_completion(record)  # noqa: E731
         records, _count = sweep_deliver(root, RECIPIENT_KIND, sid, notice_context=notice_context,
                                        deadline_ns=deadline_ns, select=select)
         records = [record for record in records if record.get("delivery_id") not in skip]
@@ -706,7 +718,7 @@ def post_tool(payload: dict, stream) -> int:
     try:
         state = read_state(sid, tid)
         text, batches = collect(sid, tid, budget_seconds=POST_TOOL_BUDGET_SECONDS,
-                                skip=set(state.get("rendered") or []), shown=shown)
+                                skip=set(state.get("rendered") or []), shown=shown, mid_turn=True)
     except Exception:  # noqa: BLE001
         return 0
     if not text:

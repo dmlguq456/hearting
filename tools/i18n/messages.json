@@ -370,6 +370,10 @@
    "en": "to review with a model other than the producer's",
    "ko": "만든 쪽과 다른 모델로 검토"
   },
+  "allocation.reason.same-as-last-turn": {
+   "en": "stays with the harness that ran the last turn",
+   "ko": "앞 차례를 한 하네스가 이어서"
+  },
   "allocation.reason.set-share": {
    "en": "set to take a larger share",
    "ko": "설정에서 더 많이 맡기는 쪽"
@@ -1357,6 +1361,30 @@
   "conversation.unavailable": {
    "en": "{label} · {name} · transcript {status}: {reason}",
    "ko": "{label} · {name} · 원문 {status}: {reason}"
+  },
+  "deck.border": {
+   "en": "line",
+   "ko": "선"
+  },
+  "deck.differs": {
+   "en": "Shapes that differ from the original: {count}",
+   "ko": "원본과 다른 도형 {count}"
+  },
+  "deck.head": {
+   "en": "arrow",
+   "ko": "화살표"
+  },
+  "deck.kept": {
+   "en": "original slides as they were: {count}",
+   "ko": "원래 장 {count} 그대로"
+  },
+  "deck.size": {
+   "en": "size",
+   "ko": "크기"
+  },
+  "deck.text": {
+   "en": "text",
+   "ko": "글자"
   },
   "deliverables.apply_hint": {
    "en": "To apply it, open a code task with `--parent-cycle {cycle} --apply {path}`.",

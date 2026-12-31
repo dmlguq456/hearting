@@ -44,6 +44,36 @@ class HarnessRunTest(unittest.TestCase):
                 self.assertEqual(done.returncode, 0, done.stderr)
                 self.assertEqual(done.stdout.split(), [str(self.home), "--route", "r.json"])
 
+    def test_discovery_guesses_and_version_use_the_selected_root(self):
+        env = {"AGENT_HOME": str(self.home)}
+        (self.home / "RELEASE_VERSION").write_text("v4.2.1\n")
+        self.assertEqual(launch("--version", env=env).stdout.strip(), "v4.2.1")
+        utility = self.home / "utilities" / "look-up.py"
+        utility.write_text("if __name__ == '__main__': raise SystemExit(17)\n")
+        self.assertIn("look-up", run("--help", env=env).stdout.splitlines())
+        typo = run("lok-up", env=env)
+        self.assertEqual(typo.returncode, 2)
+        self.assertIn("look-up", typo.stderr)
+        typo = launch("instal")
+        self.assertEqual(typo.returncode, 64)
+        self.assertIn("install", typo.stderr.splitlines()[-1].split())
+        self.assertIn("peer-steward", run("peer-stewrd").stderr.splitlines()[-1].split())
+        self.assertIn("list", run("backlog", "lsit").stderr.splitlines()[-1].split())
+        mem = self.home / "tools/memory/mem.py"
+        mem.parent.mkdir(parents=True)
+        mem.write_text("import sys; print(repr(sys.argv[1:]))\n")
+        self.assertEqual(run("mem", "recall", "two words", env=env).stdout.strip(), "['recall', 'two words']")
+
+    def test_unrelated_names_offer_the_list_without_recommending_a_command(self):
+        unknown = run("zzz", env={"AGENT_HOME": str(self.home)})
+        self.assertEqual(unknown.returncode, 2)
+        self.assertIn("hearting run --help", unknown.stderr)
+        self.assertNotIn("hearting run mem", unknown.stderr)
+        subcommand = run("backlog", "zzz")
+        self.assertEqual(subcommand.returncode, 2)
+        self.assertNotIn("Try hearting run", subcommand.stderr)
+        self.assertIn("list", subcommand.stderr.splitlines()[-1])
+
     def test_without_a_session_root_the_launcher_root_answers(self):
         done = run("agent-home")
         self.assertEqual(done.returncode, 0, done.stderr)

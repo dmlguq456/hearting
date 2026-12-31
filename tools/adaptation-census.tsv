@@ -28,10 +28,12 @@ shared-utility-deferred	backlog_items.py
 shared-utility-deferred	board.py
 shared-utility-deferred	campaign_title_repair.py
 shared-utility-deferred	claude_process_identity.py
+shared-utility-deferred	deck_values.py
 shared-utility-deferred	delivery_first_line.py
 shared-utility-deferred	detached_lifetime.py
 shared-utility-deferred	directory_record_index.py
 shared-utility-deferred	codex_permission_profile.py
+shared-utility-deferred	command_names.py
 shared-utility-deferred	compute-hosts
 shared-utility-deferred	context_alert.py
 shared-utility-deferred	context_repeat.py

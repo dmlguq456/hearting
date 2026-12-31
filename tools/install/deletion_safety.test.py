@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Incident regressions for invalid requests, profile races, and uninstall CAS."""
+"""Incident regressions for invalid requests, crashed locks, and uninstall CAS."""
 
 from __future__ import annotations
 import os, sys  # noqa: E401
@@ -58,37 +58,6 @@ def _tree_signature(root: Path) -> tuple[tuple[object, ...], ...]:
     return tuple((str(path.relative_to(root)), *_leaf_signature(path)) for path in paths)
 
 
-def _profile_install_worker(
-    fixture: str,
-    profile_root: str,
-    codex_home: str,
-    bin_dir: str,
-    vendor: str,
-    queue: multiprocessing.Queue,
-) -> None:
-    os.environ.update(
-        {
-            "HEARTING_FIXTURE_ROOT": fixture,
-            "HOME": str(Path(fixture) / "home"),
-            "ZDOTDIR": profile_root,
-            "SHELL": "/bin/zsh",
-            "CODEX_HOME": codex_home,
-            "HARNESS_BIN_DIR": bin_dir,
-            "PATH": str(Path(vendor).parent),
-        }
-    )
-    try:
-        result = codex_launcher.install(
-            codex_home=Path(codex_home),
-            bin_dir=Path(bin_dir),
-            real_command=vendor,
-            profile_policy="manage",
-        )
-        queue.put(("ok", result["status"]))
-    except Exception as exc:  # noqa: BLE001 - child result is asserted by parent.
-        queue.put(("blocked", type(exc).__name__))
-
-
 def _crash_lock_worker(target: str, ready: multiprocessing.Event) -> None:
     with safe_fs.TargetLock(target):
         ready.set()
@@ -142,12 +111,8 @@ class DeletionSafetyTest(unittest.TestCase):
                 canary_before = _leaf_signature(canary)
                 fixture_before = _tree_signature(self.fixture)
                 with ExitStack() as stack:
-                    launcher_capture = stack.enter_context(
-                        mock.patch.object(
-                            codex_launcher,
-                            "capture_snapshot",
-                            wraps=codex_launcher.capture_snapshot,
-                        )
+                    launcher_retirement = stack.enter_context(
+                        mock.patch.object(codex_launcher, "uninstall", wraps=codex_launcher.uninstall)
                     )
                     runtime_capture = stack.enter_context(
                         mock.patch.object(
@@ -188,61 +153,12 @@ class DeletionSafetyTest(unittest.TestCase):
 
                 self.assertEqual(result["exit"], installer.EXIT_BLOCKED)
                 self.assertIn("invalid-before-mutation", json.dumps(result))
-                launcher_capture.assert_not_called()
+                launcher_retirement.assert_not_called()
                 runtime_capture.assert_not_called()
                 for spy in mutation_spies + lock_spies:
                     spy.assert_not_called()
                 self.assertEqual(_leaf_signature(canary), canary_before)
                 self.assertEqual(_tree_signature(self.fixture), fixture_before)
-
-    def _run_profile_race(self, *, existing: bool) -> None:
-        race_root = self.fixture / ("file-preimage" if existing else "missing-preimage")
-        profile_root = race_root / "zdot"
-        profile_root.mkdir(parents=True)
-        profile = profile_root / ".zshrc"
-        original = b"pre-existing profile\n"
-        if existing:
-            profile.write_bytes(original)
-            profile.chmod(0o640)
-        vendor = race_root / "vendor" / "codex"
-        vendor.parent.mkdir(parents=True)
-        vendor.write_bytes(b"#!/bin/sh\nexit 0\n")
-        vendor.chmod(0o755)
-
-        queue: multiprocessing.Queue = multiprocessing.Queue()
-        processes = []
-        for index in range(4):
-            codex_home = race_root / f"codex-home-{index}"
-            bin_dir = race_root / f"bin-{index}"
-            process = multiprocessing.Process(
-                target=_profile_install_worker,
-                args=(
-                    str(self.fixture),
-                    str(profile_root),
-                    str(codex_home),
-                    str(bin_dir),
-                    str(vendor),
-                    queue,
-                ),
-            )
-            processes.append(process)
-            process.start()
-        for process in processes:
-            process.join(10)
-            self.assertEqual(process.exitcode, 0)
-        results = [queue.get(timeout=2) for _ in processes]
-        self.assertEqual(sum(status == "ok" for status, _ in results), 1)
-        self.assertTrue(profile.is_file())
-        payload = profile.read_bytes()
-        if existing:
-            self.assertTrue(payload.startswith(original))
-        self.assertEqual(payload.count(codex_launcher.PROFILE_START), 1)
-        self.assertEqual(payload.count(codex_launcher.PROFILE_END), 1)
-
-    @unittest.skipIf(safe_fs.fcntl is None, "POSIX flock required")
-    def test_four_codex_homes_serialize_file_and_missing_profile_preimages(self) -> None:
-        self._run_profile_race(existing=True)
-        self._run_profile_race(existing=False)
 
     @unittest.skipIf(safe_fs.fcntl is None, "POSIX flock required")
     def test_crash_releases_target_lock_without_replacing_lock_inode(self) -> None:

@@ -129,7 +129,7 @@ class ReviewVerdictRecordTest(unittest.TestCase):
         self.f.jobs.write_text("\t".join(["2026-12-22T00:00:00Z", "open", str(self.f.repo), str(self.f.repo), "owner",
                                           ",".join(f"{key}={value}" for key, value in owner.items())]) + "\n")
 
-    def row(self, aid=AID, verdict="FAIL", extra=""):
+    def row(self, aid=AID, verdict="FAIL", extra="", node_id="plan-check"):
         """A registered review whose process has ended and whose log holds its own final handoff."""
         log = self.f.base / f"{aid}.jsonl"
         text = (f"artifact: {self.report}\nverdict: {verdict}\n"
@@ -142,7 +142,7 @@ class ReviewVerdictRecordTest(unittest.TestCase):
         self.f.write_row("open", aid, aid, (
             f"worker_type=review,harness=codex,parent_attempt_id={OWNER},parent_sid={SID}"
             f",artifact_root={self.f.artifact},route_file={self.path},log_file={log},pid=99999999,pid_start={start}"
-            f",pgid=99999999,pid_ns={namespace},pid_observer_ns={namespace}{extra}"), node_id="plan-check")
+            f",pgid=99999999,pid_ns={namespace},pid_observer_ns={namespace}{extra}"), node_id=node_id)
 
     def complete(self, aid=AID):
         return R.complete_node(self.route, self.node, "plan-check", self.report, self.f.jobs, aid)[0]
@@ -209,6 +209,20 @@ class ReviewVerdictRecordTest(unittest.TestCase):
             self.assertIn(f"`## Verdict: {verdict}`", out.stderr)
             self.report.write_text(f"## 📋 Code Review Results\n\n## Verdict: {verdict}\n")
             self.assertEqual(artifact_declared_verdict(self.report), verdict)
+
+    def test_failed_implementation_review_preserves_the_reason_and_leaves_the_stage_open(self):
+        self.report.write_text("## Verdict: FAIL\n")
+        self.row(node_id="impl-review")
+        before = self.f.jobs.read_bytes()
+        out = subprocess.run([sys.executable, "-B", str(ROOT / "utilities/capability-route.py"), "complete",
+                              "--route", str(self.path), "--node", "impl-review", "--evidence", str(self.report),
+                              "--jobs", str(self.f.jobs), "--attempt-id", AID],
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 64)
+        self.assertEqual(J._refusal_word(out.stderr), ":" + REFUSED, out.stderr)
+        self.assertIn("verdict: FAIL", out.stderr)
+        self.assertEqual(before, self.f.jobs.read_bytes())
+        self.assertFalse((self.dir / "impl-review.json").exists())
 
     def test_a_review_that_has_not_handed_off_yet_is_not_a_pass(self):
         self.report.write_text("**Verdict** ✅ No issues\n")

@@ -174,8 +174,7 @@ class UpdateRuntimeHomesTest(unittest.TestCase):
             stack.enter_context(mock.patch.dict(os.environ, {**self.env, **env}, clear=True))
             for name, result in (("_release_metadata", release), ("_expected_checksum", digest),
                                  ("_migration_m0_preflight", {}), ("_succeed_dispatch_state", True),
-                                 ("_list_refresh_begin", None), ("_model_follow_pass", ([], [])),
-                                 ("_reconcile_codex_launcher", {})):
+                                 ("_list_refresh_begin", None), ("_model_follow_pass", ([], []))):
                 stack.enter_context(mock.patch.object(distribution, name, return_value=result))
             for name in ("_cleanup_releases", "_cleanup_orphan_source_pycache",
                          "run_dispatch_state_migration"):

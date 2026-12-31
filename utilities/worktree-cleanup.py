@@ -1738,10 +1738,11 @@ def take_away(target: Path, context: CleanupPass, jobs: Path, integration_ref: s
 
 
 def remove_one(target: Path, context: CleanupPass, jobs: Path, audit: Path, *,
-               integration_ref: str | None, repository_mode: str, apply: bool) -> tuple[int, Path | None]:
-    """Check one worktree and, with `apply`, remove it when eligible; prints the verdict.
+               integration_ref: str | None, repository_mode: str, apply: bool) -> int:
+    """Check one worktree and, with `apply`, remove it when eligible; prints the verdict, returns the failures.
 
-    Returns (failures, the primary checkout of the folder when it was removed)."""
+    Nothing is pruned: `git worktree remove` drops its own registration, and a prune would also drop
+    folders that this host merely cannot see, such as another server's under its own path to the drive."""
     import worktree_results
     try:
         gitdir = worktree_results.git_dir(target) if apply else None
@@ -1755,21 +1756,21 @@ def remove_one(target: Path, context: CleanupPass, jobs: Path, audit: Path, *,
         print(f"worktree={printable(str(target))}")
         print("reasons=evidence-error")
         print(f"detail={printable(str(e))}")
-        return 1, None
+        return 1
 
     if not verdict.eligible:
         emit(verdict, "blocked")
-        return 1, None
+        return 1
     if not apply:
         emit(verdict, "eligible")
-        return 0, None
+        return 0
 
     verdict, detail, moved = take_away(target, context, jobs, integration_ref, repository_mode, verdict)
     if not verdict.eligible:
         emit(verdict, "blocked")
         if detail:
             print(f"detail={printable(detail)}")
-        return 1, None
+        return 1
     if moved is not None:
         with contextlib.suppress(OSError):  # the record already says where everything is
             moved.finish()
@@ -1811,7 +1812,7 @@ def remove_one(target: Path, context: CleanupPass, jobs: Path, audit: Path, *,
     append_audit(audit, record)
     emit(verdict, "removed", reconciled)
     print(f"audit_log={audit}")
-    return failed, verdict.primary
+    return failed
 
 
 def worktree_place(primary: Path) -> Path:
@@ -1914,9 +1915,8 @@ def note_in_use(folder: Path) -> None:
 
 def sweep(jobs: Path) -> None:
     """The daily pass: remove, one at a time, the unused folders of `made_worktrees` that pass every
-    check `--apply` makes. Branches stay, and nothing is pruned: `git worktree remove` drops its own
-    registration, and a prune would also drop folders that this host merely cannot see. What a folder
-    that stays still holds is not measured: that reads every file of a `node_modules` on a network drive."""
+    check `--apply` makes. Branches stay. What a folder that stays still holds is not measured: that
+    reads every file of a `node_modules` on a network drive."""
     state = dispatch_state_root(jobs)
     with (state / "worktree-cleanup.sweep.lock").open("a") as lock:
         try:
@@ -2075,35 +2075,16 @@ def main(argv: list[str]) -> int:
         targets = [lexical(args.worktree)]
 
     blocked = 0
-    removed_primaries = set()
-    unsettled = False
     try:
         for index, target in enumerate(targets):
             if index:
                 print()
-            failed, primary = remove_one(target, context, jobs, audit, integration_ref=args.integration_ref,
-                                         repository_mode=args.repository_mode, apply=apply)
-            blocked += failed
-            if primary is not None:
-                removed_primaries.add(primary)
-
+            blocked += remove_one(target, context, jobs, audit, integration_ref=args.integration_ref,
+                                  repository_mode=args.repository_mode, apply=apply)
     except UnsettledObservation as exc:
-        unsettled = True
         blocked += 1
         print("status=blocked\nreasons=observation-descendants-unresolved")
         print(f"detail={exc}")
-    finally:
-        # One prune after successful removals, including a partial/interrupted
-        # pass. Branch refs are deliberately retained for rollback.
-        for primary in removed_primaries:
-            if unsettled:
-                print(f"prune_deferred={primary}: observation descendants unresolved", file=sys.stderr)
-                continue
-            try:
-                run(["git", "-C", str(primary), "worktree", "prune"])
-            except (OSError, RuntimeError) as exc:
-                print(f"prune_deferred={exc}", file=sys.stderr)
-                blocked += 1
 
     return 3 if blocked else 0
 

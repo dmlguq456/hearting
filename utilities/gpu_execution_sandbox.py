@@ -33,6 +33,14 @@ def fresh_gpu_resource_nodes(route):
     return result
 
 
+def one_shot_lab_owner(route):
+    """An experiment one owner runs whole: it has no compute node, so the owner itself needs the GPU.
+
+    It is no lease target. Only a new route is judged so; an earlier one without a seal stays as it was."""
+    return (route.get("capability") == "autopilot-lab" and route.get("execution_topology") == "one-shot-owner"
+            and route.get("owner_dispatch_depth") == 1)
+
+
 def _host_part(route, node):
     """A detached, supervised resource node whose registered part declares `host-process`."""
     return (node.get("kind") == "resource-runner"
@@ -115,7 +123,8 @@ def _choice(route, *, node, owner, requested, environ, historical):
     else:
         host_targets = fresh_host_payload_nodes(route)
         targets = fresh_gpu_resource_nodes(route)
-        scoped = (bool(targets) and (owner or node in targets))
+        scoped = (bool(targets) and (owner or node in targets)
+                  or not historical and owner and one_shot_lab_owner(route))
         mode = "danger-full-access" if scoped else "workspace-write"
         source = "gpu-compute-resource" if scoped else "default"
 
@@ -206,7 +215,7 @@ def advisory(route, *, owner_harness=None, selection=None, applied=False):
         return []
     mode = choice["sandbox"]
     message = (f"Codex compute GPU: {mode} ({choice['source']}); 대상 owner와 compute resource node: "
-               + ", ".join(choice["gpu_resource_nodes"]) + ". ")
+               + (", ".join(choice["gpu_resource_nodes"]) or "없음(owner 하나가 실험 전체를 실행)") + ". ")
     if mode == "danger-full-access":
         message += "filesystem/network OS enforcement가 없습니다. 승인된 root와 child≤parent는 논리적 경계입니다. "
     else:

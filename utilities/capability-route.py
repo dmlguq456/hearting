@@ -1941,7 +1941,7 @@ def _compile_from_recipe(registry, recipe, capability, capability_mode, requeste
                          "terminal_commit_contract":RUNTIME_SUPPORT.TERMINAL_COMMIT_CONTRACT,
                          "terminal_handoff_contract":RUNTIME_SUPPORT.TERMINAL_HANDOFF_CONTRACT,
                          "producer_binding_contract":RUNTIME_SUPPORT.PRODUCER_BINDING_CONTRACT}}
-    if GPU_SANDBOX.fresh_gpu_resource_nodes(payload):
+    if GPU_SANDBOX.fresh_gpu_resource_nodes(payload) or GPU_SANDBOX.one_shot_lab_owner(payload):
         payload["codex_execution_sandbox"] = GPU_SANDBOX.select_fresh(payload)
     payload.update(slug_fields)
     payload.update(_sealed_field(registry, recipe, capability, capability_mode, field, field_source))
@@ -1999,7 +1999,8 @@ def _held_elsewhere(route_id, jobs):
 @compose_command_snapshot
 def main():
     from dispatch_parent_completion import default_parent_harness
-    p=argparse.ArgumentParser(allow_abbrev=False)
+    from command_names import CommandParser
+    p=CommandParser(allow_abbrev=False)
     sub=p.add_subparsers(dest="command",required=True,
                          parser_class=functools.partial(argparse.ArgumentParser, allow_abbrev=False))
     c=sub.add_parser("compile"); c.add_argument("--capability",required=True); c.add_argument("--capability-mode",default="default")

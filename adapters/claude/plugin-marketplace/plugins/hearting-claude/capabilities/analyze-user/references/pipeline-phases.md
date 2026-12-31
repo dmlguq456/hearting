@@ -156,13 +156,13 @@ Procedure:
 
 ### Phase 5b: Extract PPTX Objects — figure aspect only
 
-Extract vector slide objects as a user reference library. The LLM does not recreate paper architecture figures; the user completes them in PPTX while design roles provide layout guidance.
+Extract vector slide objects as a user reference library.
 
 1. Convert every slide in `figure_ppt/*.pptx`, or the corresponding converted PDF, with `pdftocairo -svg -f N -l N <pdf> out.svg`.
 2. Store `<agent-home>/user_profile/assets/figure/svg/<base>_slide-N.svg` and optionally copy representative slides to canonical `ex1_*.svg` anchors.
 3. Point the delivered figure-style preference about asset libraries at the SVG library rather than raster previews (supersede that one preference; do not rewrite unrelated rules).
 
-Return extracted-slide count and canonical anchors. If the source library is absent, report it and provide layout guidance only; do not attempt LLM reconstruction.
+Return extracted-slide count and canonical anchors. If the source library is absent, report it.
 
 ### Phase 6: Pipeline Summary
 

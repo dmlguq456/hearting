@@ -14,6 +14,7 @@ import shutil
 import sys
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -406,6 +407,46 @@ class SessionShellInstallTest(unittest.TestCase):
         install.set_enabled(False)
         self.assertEqual(rc.read_bytes(), rc_before)
         self.assertEqual(login.read_bytes(), login_before)
+
+    def test_each_shell_has_one_startup_file_and_an_unknown_one_none(self):
+        zdotdir, config = self.root / "zdot", self.root / "config"
+        for shell, expected in (("/bin/sh", self.profile), ("/bin/zsh", zdotdir / ".zshrc"),
+                                ("/usr/bin/fish", config / "fish/conf.d/hearting-session-shell.fish"), ("/bin/tcsh", None)):
+            with self.subTest(shell), patch.dict(os.environ, {"SHELL": shell, "ZDOTDIR": str(zdotdir)}):
+                self.assertEqual(install._profile_path(), expected)
+
+    def test_an_unsafe_startup_file_is_kept_and_the_reason_says_how_to_go_on(self):
+        before = self.profile.read_bytes()
+        self.profile.chmod(0o664)
+        said = self.run_shell("enable", exit_code=1)
+        self.assertIn(f"run chmod go-w {self.profile}, then run this again", said)
+        elsewhere = self.home / "dotfiles-bashrc"
+        self.profile.chmod(0o600)
+        self.profile.rename(elsewhere)
+        self.profile.symlink_to(elsewhere)
+        said = self.run_shell("enable", exit_code=1)
+        self.assertIn(f"{self.profile} is a link to {elsewhere.resolve()}", said)
+        self.assertTrue(self.profile.is_symlink())
+        self.assertEqual(elsewhere.read_bytes(), before)
+
+    @unittest.skipUnless(os.name == "posix" and os.access("/var/tmp", os.W_OK), "requires a sticky /var/tmp")
+    def test_a_system_directory_above_the_startup_file_is_no_reason_to_refuse(self):
+        # /var is root's and not writable by this user, which is safe.
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as temporary:
+            install._validate_profile_path(Path(temporary) / ".bashrc")
+
+    def test_a_parent_another_user_can_change_is_refused(self):
+        foreign = self.root / "foreign"
+        (foreign / "owned").mkdir(parents=True)
+        foreign.chmod(0o777)
+        real_stat = Path.stat
+
+        def another_owner(candidate, *args, **options):
+            info = real_stat(candidate, *args, **options)
+            return SimpleNamespace(st_mode=info.st_mode, st_uid=os.geteuid() + 1) if candidate == foreign else info
+
+        with patch.object(Path, "stat", another_owner), self.assertRaisesRegex(ValueError, "parent is not owner-writable"):
+            install._validate_profile_path(foreign / "owned/.bashrc")
 
     def enable_ready_panel(self):
         node = self.native / "node"

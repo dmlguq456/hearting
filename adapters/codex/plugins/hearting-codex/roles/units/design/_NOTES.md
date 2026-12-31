@@ -65,11 +65,11 @@ The behavioral rules (derived score, always-full table, unanswered=false, lean-f
 drill floor = production fallback floor) are all in the unit; the OCD/drill provenance
 lives only here.
 
-## 10. Maker figure-policy provenance
+## 10. Maker lines dropped on 2026-12-31
 
-KO `maker.md:20`: the layout-guide-only rule is date-stamped "2026-05-28 policy" with
-rationale (LLM element-level recomposition also falls under the user-craft limit —
-infinite regress). Rule preserved in the unit; date/rationale only here.
+The 2026-05-28 limit that left architecture figures for the person to finish is gone: the
+maker finishes them as editable shapes and continues from the person's edited file. "Never
+start without context" left the unit too: `_design-rules.md` principle 3 says it.
 
 ## Two-layer move, turn 9-3 (2026-11-25) — placement log: design/verifier
 
@@ -85,7 +85,7 @@ copied in.
 No line removed; old `##` headings became `###`. `design/maker` — 지킬 것: the "read
 `_design-rules.md` before work" pointer, the ownership boundaries (data figures to material,
 production integration to dev, critique to the critic; no edits to LaTeX, code or equations),
-the whole Procedure (the figure-layout-guide limit, context before work, scaffolds, the render
+the whole Procedure (context before work, scaffolds, the render
 loop, sibling reviews), the Environment contract (never install automatically), Output.
 참고: the matrices-and-lanes layout line (the `Procedure` heading is repeated in both layers),
 the cross-project profile defaults, memory (under its own `Memory` heading).
