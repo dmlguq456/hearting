@@ -858,14 +858,17 @@ class ExperimentObservationTest(unittest.TestCase):
 
     def test_a_comparison_that_began_in_mid_epoch_does_not_take_the_rest_of_it_for_an_epoch(self):
         epoch = 128 * 60
-        signal = lambda value: {"completed": value, "recorded": value, "total": None, "unit": "epoch",  # noqa: E731
-                                "stream_id": "tfevents|valid|step|loss", "generation": "g"}
-        tracker, _, _ = progress._advance_progress_tracker(None, signal(41), 41.9 * epoch, None, 0.0)
-        tracker, _, _ = progress._advance_progress_tracker(tracker, signal(42), 42 * epoch, None, 0.0)
-        stopped = lambda minutes: progress._advance_progress_tracker(  # noqa: E731
-            tracker, signal(42), 42 * epoch + minutes * 60, None, 0.0)[2]["stagnation"]
-        self.assertIsNone(stopped(125))                 # the next epoch is still running
-        self.assertIsNotNone(stopped(200))              # half an epoch late: it stopped
+        # A metric file says how many values it holds, a counter only how many it did.
+        for stream, recorded in (("tfevents|valid|step|loss", ("completed", "recorded")), ("counter", ("completed",))):
+            signal = lambda value: {**dict.fromkeys(recorded, value), "total": None, "unit": "epoch",  # noqa: E731,B023
+                                    "stream_id": stream, "generation": "g"}  # noqa: B023
+            tracker, _, _ = progress._advance_progress_tracker(None, signal(41), 41.9 * epoch, None, 0.0)
+            tracker, _, _ = progress._advance_progress_tracker(tracker, signal(42), 42 * epoch, None, 0.0)
+            stopped = lambda minutes: progress._advance_progress_tracker(  # noqa: E731
+                tracker, signal(42), 42 * epoch + minutes * 60, None, 0.0)[2]["stagnation"]  # noqa: B023
+            with self.subTest(stream=stream):
+                self.assertIsNone(stopped(125))                 # the next epoch is still running
+                self.assertIsNotNone(stopped(200))              # half an epoch late: it stopped
 
     def test_a_followed_training_stream_counts_epochs_when_validation_numbers_them_alike(self):
         def rows(split, last):
@@ -1538,6 +1541,23 @@ class ExperimentObservationTest(unittest.TestCase):
         self.assertEqual(stagnant_at, increases[-1] + 1.5 * step)  # not at two hours
         self.assertEqual(tracker["longest_quiet_seconds"], step)
         self.assertEqual(tracker["unit_seconds"], step)  # and the time per unit the ETA is made of
+
+    def test_a_count_with_a_new_total_or_source_keeps_how_long_the_run_was_once_quiet(self):
+        # Epochs of 130 minutes and scoring counted together: a scoring added raises the total, and the
+        # next epoch, 121 minutes after a scoring that came at 70, is no stop.
+        minute, base = 60, {"unit": "epochs and scorings", "stream_id": "counter"}
+        for changed in ({"total": 131}, {"generation": "b"}, {"unit": "epoch"}):
+            with self.subTest(changed=changed):
+                before = {**base, "total": 130, "generation": "a"}
+                tracker, told = None, []
+                rises = [130 * minute, 260 * minute, 330 * minute, 451 * minute]
+                for now in range(0, rises[-1] + 5 * 3600, minute):
+                    signal = {**before, **(changed if now >= 260 * minute else {}),
+                              "completed": 100 + sum(at <= now for at in rises)}
+                    tracker, _, result = progress._advance_progress_tracker(tracker, signal, now)
+                    if result["stagnation"] and now >= 260 * minute:
+                        told.append(now)
+                self.assertEqual(told[:1], [rises[-1] + 1.5 * 130 * minute])   # the stop after them still is
 
     def _epoch_run(self, *, step=None, total, first=0, until, poll=600, planned=None, unit="epoch", stop=None,
                    rises=None, start=None):
