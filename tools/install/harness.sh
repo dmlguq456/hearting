@@ -47,6 +47,11 @@ HEARTING_PYTHON=python3 HEARTING_PYTHON_ERROR=
 if [ -n "$HEARTING_PYTHON_ERROR" ]; then echo "harness: $HEARTING_PYTHON_ERROR" >&2; exit 1; fi
 PY=$(command -v "$HEARTING_PYTHON" || echo "$HEARTING_PYTHON")
 
+if [ "$#" -eq 1 ] && [ "$1" = --version ]; then
+  if [ -s "$AGENT_HOME/RELEASE_VERSION" ]; then exec cat "$AGENT_HOME/RELEASE_VERSION"; fi
+  exec git -C "$AGENT_HOME" describe --tags --always
+fi
+
 # `hearting run <utility> [args...]` runs one utility from the active root:
 # AGENT_HOME when the caller set one (a checkout, a worker's sealed release),
 # else the release installed right now. It needs no environment, so the same
@@ -57,6 +62,7 @@ if [ "${1:-}" = run ]; then
   name=$1
   shift
   case $name in
+    mem) exec "$PY" "$AGENT_HOME/tools/memory/mem.py" "$@" ;;
     ""|*/*|.*) echo "harness: not a utility name: $name" >&2; exit 2 ;;
   esac
   for entry in "$AGENT_HOME/utilities/$name" "$AGENT_HOME/utilities/$name.py" "$AGENT_HOME/utilities/$name.sh"; do
@@ -67,8 +73,7 @@ if [ "${1:-}" = run ]; then
     if [ -x "$entry" ]; then exec "$entry" "$@"; fi
     exec sh "$entry" "$@"
   done
-  echo "harness: no utility named $name under $AGENT_HOME/utilities" >&2
-  exit 2
+  exec "$PY" "$HARNESS_ROOT/utilities/command_names.py" "$AGENT_HOME" "$name"
 fi
 
 # `hearting reports` / `hearting open`: the artifact read entrance, the same

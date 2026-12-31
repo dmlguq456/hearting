@@ -641,8 +641,10 @@ def _route_id(value):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="hearting run backlog", allow_abbrev=False, description=__doc__.split("\n\n")[0])
+    from command_names import CommandParser
+    parser = CommandParser(prog="hearting run backlog", allow_abbrev=False, description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("list", help="show each open job's state and title")
     put = sub.add_parser("add", allow_abbrev=False, help="add one job to <artifact root>/backlog.md",
                          epilog="example: hearting run backlog add 'Panel shows the wrong count'")
     put.add_argument("title", help=f"the job in one line of at most {TITLE_COLUMNS} columns")
@@ -687,6 +689,12 @@ def main(argv=None):
     note.add_argument("--note-file", metavar="PATH", help="the note text from a file ('-': standard input)")
     note.add_argument("--correction", dest="again", action="store_true", help="the person said this correction again: a stamped correction: line")
     args = parser.parse_args(argv)
+    if args.command == "list":
+        content, _ = _read(_root() / NAME)
+        for _, job in B.jobs(B.parse((content or b"").decode().splitlines(), detail=False)):
+            if job["state"] != "installed":
+                print(f"{job['state'] or '—'}  {job['title']}")
+        return 0
     if args.command in ("close", "state", "note", "link"):
         for name in ("text", "note"):
             file = getattr(args, f"{name}_file", None)

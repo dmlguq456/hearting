@@ -696,11 +696,12 @@ def discard_unused_snapshot(spec_root: Path, version: int, snapshot: Path) -> No
 
 
 def main():
-    parser=argparse.ArgumentParser(); sub=parser.add_subparsers(dest="command",required=True); run=sub.add_parser("run")
+    from command_names import CommandParser
+    parser=CommandParser(); sub=parser.add_subparsers(dest="command",required=True); run=sub.add_parser("run")
     run.add_argument("--artifact-root",required=True); run.add_argument("--worktree",required=True)
     run.add_argument("--route",required=True,help="absolute route file or route ID in the artifact root")
     run.add_argument("--node",required=True)
-    run.add_argument("--spec-root",help="component spec root under <artifact-root>/spec")
+    run.add_argument("--spec-root",help="omit for the default or give a component relative to this cycle's artifacts/spec")
     run.add_argument("--reference",help="existing shared spec reference ID")
     run.add_argument("--key",help="existing shared spec reference key")
     run.add_argument("--wait-timeout",type=float,default=600); run.add_argument("--poll",type=float,default=.05)
@@ -788,7 +789,8 @@ def main():
     spec_root=spec_root.resolve()
     try: component=spec_root.relative_to(spec_base).as_posix()
     except ValueError:
-        emit({"status":"blocked","reason":"spec-root-outside-artifact","spec_root":str(spec_root),"spec_base":str(spec_base),"layout":spec_layout},args.events); return 65
+        emit({"status":"blocked","reason":"spec-root-outside-artifact",
+              "hint":f"Omit --spec-root or give a component relative to {spec_base}", "spec_root":str(spec_root),"spec_base":str(spec_base),"layout":spec_layout},args.events); return 65
     if component==".": component=""
     try: route,node,_=GUARD.validate_route_contract(args.route,args.node,worktree,artifact)
     except GUARD.WorkerRouteError as exc:

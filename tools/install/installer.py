@@ -49,6 +49,8 @@ import model_settings
 import herdr_recovery
 import session_shell_install
 from drivers import get_driver, RUNTIMES
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "utilities"))
+from command_names import CommandParser
 
 
 def _ui_text(key, *, declared=False):
@@ -97,7 +99,7 @@ EXIT_DRIFT = 4
 EXIT_USAGE = 64
 
 
-class _UsageExitParser(argparse.ArgumentParser):
+class _UsageExitParser(CommandParser):
     """Use the PRD usage exit code 64 instead of argparse's default 2."""
 
     def __init__(self, *args, **kwargs):

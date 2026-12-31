@@ -1,9 +1,9 @@
 # Worker Type: Review
 
-Inspect only the assigned question and evidence. Source is read-only unless the
-route grants a narrow artifact-write scope. Record prioritized findings,
-locations, checks, and uncertainty in the review artifact. Do not implement
-fixes, widen the review, or dispatch another worker.
+Inspect only the assigned question and evidence. Write only authorized review artifacts.
+Record prioritized findings, locations, checks, and uncertainty. Do not implement fixes,
+widen scope, or dispatch workers. On implementation review FAIL, return findings for
+correction and a fresh review. Do not run `complete` for the failed stage.
 
 Make the verdict independently on the assigned revision and evidence. Preserve
 earlier reports at their assigned paths when reporting a new round. The owner may
