@@ -1192,9 +1192,12 @@ def _advance_progress_tracker(previous, signal, now, planned_seconds=None, start
             or value < previous.get("last_sample", value)):
         tracker = {"stream_id": signal.get("stream_id"),
                    "generation": signal.get("generation"), "unit": unit, "total": total,
-                   "first_observed_at": sample_at, "first_recorded": signal.get("recorded"),
+                   "first_observed_at": sample_at, "first_recorded": signal.get("recorded", value),
                    "last_sample": value, "last_sample_at": sample_at, "last_increase_at": None,
                    "active_episode_id": None}
+        # The comparison begins anew; how long this run was once quiet before it went on stays known.
+        if _step_seconds(previous.get("longest_quiet_seconds")):
+            tracker["longest_quiet_seconds"] = previous["longest_quiet_seconds"]
         return tracker, {"completed": value, "total": total, "unit": unit}, \
             {"rate_per_second": None, "comparison_valid": False, "stagnation": None}
 
@@ -1205,7 +1208,7 @@ def _advance_progress_tracker(previous, signal, now, planned_seconds=None, start
             or isinstance(last_sample_at, bool):
         tracker = {"stream_id": signal.get("stream_id"), "generation": signal.get("generation"),
                    "unit": unit, "total": total, "first_observed_at": sample_at,
-                   "first_recorded": signal.get("recorded"),
+                   "first_recorded": signal.get("recorded", value),
                    "last_sample": value, "last_sample_at": sample_at,
                    "last_increase_at": None, "active_episode_id": None}
         return tracker, {"completed": value, "total": total, "unit": unit}, \
