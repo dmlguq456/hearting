@@ -7,7 +7,6 @@ A real shell in a private tmux (synthetic native and backend); one `send-keys` i
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
-import contextlib
 import importlib.util
 import json
 import shlex
@@ -36,7 +35,7 @@ class Window:
     """One shell on a private tmux, its panel holding a question whose recommended choice is the first."""
 
     def __init__(self, case, env, cols, rows, sid, harness, fixture):
-        self.case, self.sid, self.asked = case, sid, 0
+        self.case, self.sid, self.asked, self.harness, self.server = case, sid, 0, harness, None
         (case / "project").mkdir(parents=True)
         self.questions = case / "questions.json"
         self.questions.write_text("{}")
@@ -116,8 +115,7 @@ class Window:
             self.send(f"\x1b[<0;{x + 1};{y + 1}{end}", wait=.1)
 
     def close(self):
-        with contextlib.suppress(Exception):
-            self.tmux("kill-server")
+        self.harness.end_window(self.server, self.case / "config")
 
 
 class WindowCase(unittest.TestCase):
@@ -149,6 +147,29 @@ class WindowCase(unittest.TestCase):
                         self.harness, self.fixture)
         self.addCleanup(window.close)
         return window
+
+
+class WindowEndTest(unittest.TestCase):
+    def test_closing_waits_for_a_process_that_still_writes_into_the_folder(self):
+        harness = load("ao_harness", ROOT / "utilities/session_shell_question_input.test.py")
+        late = ("import pathlib, signal, sys, time\n"
+                "def ending(*_):\n"
+                "    for n in range(20): pathlib.Path(sys.argv[1], str(n)).touch(); time.sleep(.02)\n"
+                "    sys.exit()\n"
+                "signal.signal(signal.SIGTERM, ending); print('up', flush=True); time.sleep(60)")
+        with tempfile.TemporaryDirectory(prefix="ao-end-") as folder:
+            config = Path(folder) / "config"
+            process = subprocess.Popen([sys.executable, "-c", late, folder], env=dict(os.environ, LOOP_CONFIG=str(config)),
+                                       stdout=subprocess.PIPE, text=True)
+            self.addCleanup(process.wait)
+            self.addCleanup(process.stdout.close)
+            process.stdout.readline()
+            other = subprocess.Popen(["sleep", "60"], env=dict(os.environ, LOOP_CONFIG=str(config) + "-other"))
+            self.addCleanup(other.wait)
+            self.addCleanup(other.kill)
+            harness.end_window(process.pid, config)
+            self.assertTrue((Path(folder) / "19").exists(), "it was let finish")
+            self.assertIsNone(other.poll(), "another window's process is left alone")
 
 
 class AnswerOriginTest(WindowCase):

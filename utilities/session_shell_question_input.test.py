@@ -103,6 +103,39 @@ if(process.argv.some(a=>a.endsWith('/session-shell/host.cjs'))){
 }
 '''
 
+def end_window(server, config, limit=30):
+    """End the private tmux ``server`` of the window started with ``LOOP_CONFIG=config`` and wait until every process of
+    that window is gone: a shell, backend or native still closing writes into the folder the test removes next."""
+    mark = ('LOOP_CONFIG='+str(config)).encode()
+    def live():
+        found = {}
+        for entry in Path('/proc').iterdir():
+            if entry.name.isdigit():
+                try:
+                    if mark in (entry/'environ').read_bytes().split(b'\0'):
+                        found[int(entry.name)] = (entry/'cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace')
+                except OSError:
+                    pass
+        return found
+    def stop(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    if server in live():                                 # never a process that only took over its number
+        stop(server)
+    end, quiet = time.monotonic()+limit, 0
+    while quiet < 2:                                     # looked at twice: one may start as the one before it goes
+        left = live()
+        quiet = 0 if left else quiet+1
+        for pid, command in left.items():
+            if 'human_wait_state.py' in command:         # the panel's detached producer outlives its window: it is told
+                stop(pid)
+        if left and time.monotonic() > end:
+            raise AssertionError('the window did not end: '+'; '.join(f'{pid} {command[-120:]}' for pid, command in left.items()))
+        time.sleep(.02)
+
+
 class PrivateClient:
     """An attached client on an owned PTY, used only with a private server."""
     def __init__(self, sock, env, cols, rows):
@@ -333,7 +366,7 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
     def test_private_tmux_visible_choice_payload_table(self):
         if not shutil.which('tmux'):
             self.skipTest('tmux unavailable')
-        with tempfile.TemporaryDirectory(prefix='qm-', ignore_cleanup_errors=True) as temp:  # the shell's helpers may still be writing
+        with tempfile.TemporaryDirectory(prefix='qm-') as temp:
             root = Path(temp)
             runner = load('qm_isolation', ROOT/'tools/run-tests.py')
             env = runner.build_isolated_env(root, repo_root=ROOT)
@@ -396,7 +429,6 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                 command = shlex.join([sys.executable, str(SHELL/'entry.py'), 'claude', sys.executable, str(case/'native.py')])
                 tm('new-session', '-d', '-s', 'qi', '-x', str(cols), '-y', '30', '-c', str(case/'project'), command)
                 server = int(tm('display-message', '-p', '#{pid}').strip())
-                birth = Path(f'/proc/{server}/stat').read_text().rsplit(') ', 1)[1].split()[19]
                 def screen():
                     return tm('capture-pane', '-p', '-t', 'qi:0.0').splitlines()
                 def waitfor(predicate, what=''):
@@ -454,16 +486,11 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                         send('\x1d')
                     send('\x04')
                 finally:
-                    try:
-                        stat = Path(f'/proc/{server}/stat').read_text().rsplit(') ', 1)[1].split()
-                        if stat[19] == birth:
-                            os.kill(server, signal.SIGTERM)
-                    except FileNotFoundError:
-                        pass
+                    end_window(server, case/'config')
 
     def test_private_tmux_caret_and_native_bytes(self):
         if not shutil.which('tmux'):self.skipTest('tmux unavailable')
-        with tempfile.TemporaryDirectory(prefix='qi-',ignore_cleanup_errors=True) as temp:  # the shell's helpers may still be writing
+        with tempfile.TemporaryDirectory(prefix='qi-') as temp:
             root=Path(temp)
             runner=load('qi_isolation',ROOT/'tools/run-tests.py')
             env=runner.build_isolated_env(root,repo_root=ROOT)
@@ -497,13 +524,6 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                     command=shlex.join([sys.executable,str(SHELL/'entry.py'),'claude',sys.executable,str(case/'native.py')])
                     tm('new-session','-d','-s','qi','-x',str(cols),'-y','30','-c',str(case/'project'),command)
                     server=int(tm('display-message','-p','#{pid}').strip())
-                    birth=Path(f'/proc/{server}/stat').read_text().rsplit(') ',1)[1].split()[19]
-                    def stop_server():
-                        try:
-                            stat=Path(f'/proc/{server}/stat').read_text().rsplit(') ',1)[1].split()
-                            if stat[19]==birth:os.kill(server,signal.SIGTERM)
-                        except ProcessLookupError:pass
-                        except FileNotFoundError:pass
                     try:
                         def screen():return tm('capture-pane','-p','-t','qi:0.0').splitlines()
                         def waitfor(word):
@@ -637,18 +657,13 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                             frame_checks.extend(dict(layout=layout,**json.loads(line)) for line in Path(cfg['frames']).read_text().splitlines())
                         send('\x04')
                     finally:
-                        stop_server()
-                        # Only the recorded server PID with the same birth, never a process-name match.
-                        for _ in range(50):
-                            if not Path(f'/proc/{server}').exists():break
-                            time.sleep(.02)
+                        end_window(server,case/'config')
                 plain=root/'plain';plain.mkdir()
                 cfg=dict(sid=SID,received=str(plain/'received'),native_output=str(plain/'output'),state=str(plain/'state'))
                 (plain/'state').write_text('idle');(plain/'config').write_text(json.dumps(cfg));(plain/'native.py').write_text(NATIVE)
                 e=dict(env,LOOP_CONFIG=str(plain/'config'),TERM='xterm-256color');sock=str(plain/'tmux.sock')
                 tm('new-session','-d','-s','qi','-x','100','-y','30',shlex.join([sys.executable,str(plain/'native.py')]))
                 server=int(tm('display-message','-p','#{pid}').strip())
-                birth=Path(f'/proc/{server}/stat').read_text().rsplit(') ',1)[1].split()[19]
                 try:
                     waitfor('READY');begin=Path(cfg['native_output']).stat().st_size;clock=time.monotonic()
                     for _ in range(10):send('x',.1)
@@ -658,7 +673,7 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                     self.assertEqual(raw,b'x'*10)
                     send('\x04')
                 finally:
-                    stop_server()
+                    end_window(server,plain/'config')
                 evidence=dict(caret=measured,frame_checks=frame_checks,rates=rates,transport=transport,plain=plain_result)
                 print('QI_MEASURE='+json.dumps(evidence,ensure_ascii=False),flush=True)
                 self.assertTrue(all(x['equal'] for x in transport),transport)
