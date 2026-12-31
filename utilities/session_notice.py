@@ -814,7 +814,7 @@ def context(receipt: dict, delivery_id: str) -> dict:
     return {"kind": KIND, "delivery_id": delivery_id, "text": render_text(receipt)}
 
 
-def gateway_delivery_id(receipt: dict) -> str:
+def notice_delivery_id(receipt: dict) -> str:
     return "delivery-" + hashlib.sha256(f"{KIND}\0{validate(receipt)['key']}".encode()).hexdigest()
 
 

@@ -35,7 +35,7 @@ import notice_text  # noqa: E402
 
 _KINDS = ("watch", "steer", "handoff", "gate-relay", "notice", "request", "report")
 _SURFACES = (
-    "claude-native", "herdr", "codex-queue", "codex-gateway-steer",
+    "claude-native", "herdr", "codex-queue",
     "opencode-native", "opencode-unknown", "manual-paste", "unresolved",
 )
 _STATUSES = ("sent", "delivered", "received", "failed", "unknown")

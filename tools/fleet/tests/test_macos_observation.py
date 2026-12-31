@@ -364,17 +364,6 @@ class QuestionBoardTest(MacCase):
                 self.assertFalse(board["complete"])
                 self.assertEqual([row["source"] for row in board["health"]], ["S1"])
 
-    def test_the_codex_answer_path_finds_its_gateway(self):
-        control_path = str(self.home / "control.sock")
-        gateway = Process("/usr/bin/python3", ["python3", "/x/codex-managed-gateway.py", "--control", control_path])
-        status = {"status": "ready", "binding_blocked": False, "thread_id": CODEX_SID, "upstream_clients": 1,
-                  "epoch": 3}
-        with on(Mac({92600: gateway})), \
-                mock.patch.object(waits, "_codex_control_request", return_value=status) as asked:
-            found = waits._codex_control(CODEX_SID)
-        self.assertEqual((found["pid"], found["proc_start"], asked.call_args.args[0]),
-                         (92600, str(CLAUDE_START), control_path))
-
 
 class UnknownIsNotGoneTest(MacCase):
     """(3) A process that is there and gives nothing is unknown, never gone."""

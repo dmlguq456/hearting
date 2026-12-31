@@ -523,8 +523,8 @@ def _session_tag_slot(s, dim=False):
     steward = bool(getattr(s, "steward", False))
     if not isinstance(tag, str) or not tag:
         if getattr(s, "_session_tag_unpaired", False) and not steward:
-            # A Codex app-server row whose managed state dir paired with no tagged TUI
-            # client (collectors/codex.share_managed_tags): say so instead of a blank slot.
+            # A Codex app-server row without a tag (collectors/codex.mark_untagged_app_servers):
+            # say so instead of a blank slot.
             body = "--"[: _TAG_W - 3].ljust(_TAG_W - 3)
             return [("[", "dim"), (body, "tag_dim"), ("]", "dim"), (" ", None)]
         if not steward:

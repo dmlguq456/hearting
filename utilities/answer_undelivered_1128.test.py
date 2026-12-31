@@ -280,8 +280,8 @@ class AnswerUndeliveredTest(unittest.TestCase):
                 sid = "managed-" + case.split()[0]
                 queued = []
                 args = SimpleNamespace(queue_socket=self.f.root / "app-server.sock", jobs=self.f.jobs,
-                                       parent_session_id=sid, sealed_batch_id="", interval=0.1, control_socket=None)
-                watcher = module.NoticeWatcher(args, set(), capability=None)
+                                       parent_session_id=sid, sealed_batch_id="", interval=0.1)
+                watcher = module.NoticeWatcher(args, set())
 
                 def send(_socket, **kwargs):
                     queued.append(kwargs["message"])

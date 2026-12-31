@@ -54,7 +54,7 @@ class OrdinaryReviewDeliveryTest(unittest.TestCase):
             "attempt_id": self.attempt, "harness": harness,
             "parent_attempt_id": "att-review-parent",
             "parent_sid": "session-review-parent", "parent_cwd": str(self.base),
-            "parent_completion_delivery": "codex-managed-gateway",
+            "parent_completion_delivery": "codex-native-queue",
             "artifact_root": str(self.root), "log_file": str(self.log),
             "pid": "99999997", "pid_start": "456", "pgid": "99999997",
             "pid_ns": os.readlink("/proc/self/ns/pid"),

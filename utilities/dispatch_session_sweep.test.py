@@ -5581,8 +5581,8 @@ class ActivationDispatchReconcileTest(IsolatedRootMixin, unittest.TestCase):
         args = SimpleNamespace(
             jobs=jobs, sealed_batch_id="batch-activation", parent_attempt_id="att-parent",
             parent_session_id=None, attempt_id=["att-sidecar"],
-            delivery_parent_id="att-parent", control_socket=self.root / "control.sock",
-            queue_socket=None, thread_id=None, interval=0.1, timeout=1.0,
+            delivery_parent_id="att-parent", queue_socket=self.root / "queue.sock",
+            thread_id=None, interval=0.1, timeout=1.0,
         )
         duty_id, _record = OBLIGATIONS.create(args)
         unreadable = b"\xffactivation-registry\n"
@@ -5606,7 +5606,7 @@ class ActivationDispatchReconcileTest(IsolatedRootMixin, unittest.TestCase):
         other_args.jobs = other_jobs
         other_args.sealed_batch_id = "batch-secondary-activation"
         other_args.attempt_id = ["att-secondary-sidecar"]
-        other_args.control_socket = secondary / "control.sock"
+        other_args.queue_socket = secondary / "queue.sock"
         other_duty_id, _other_record = OBLIGATIONS.create(other_args)
 
         with mock.patch("dispatch_contract.resolve_agent_home", return_value=self.root.parent), \
@@ -5886,8 +5886,7 @@ class DetachedCommonRecoveryTest(IsolatedRootMixin, unittest.TestCase):
             parent_session_id=None,
             attempt_id=["att-r6-a", "att-r6-b"],
             delivery_parent_id="att-r6-parent",
-            control_socket=self.root.parent / "control.sock",
-            queue_socket=None,
+            queue_socket=self.root.parent / "queue.sock",
             thread_id=None,
             interval=0.05,
             timeout=120.0,

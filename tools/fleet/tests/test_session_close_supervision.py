@@ -378,9 +378,11 @@ class NativeRegistryCapTest(CloseSupervisionBase):
         self.registry = session_registry
         self.rows.clear()
 
-    def native(self, session, pid):
-        self.registry.write("codex", pid, {"sessionId": session, "cwd": str(self.repo),
-                                           "status": "idle"})
+    def native(self, session, pid, **fields):
+        path = Path(self.registry.registry_path("codex", pid))
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.write_text(json.dumps({"pid": pid, "sessionId": session, "cwd": str(self.repo),
+                                    "status": "idle", **fields}), encoding="utf-8")
 
     def test_a_second_steward_over_the_cap_is_limited_from_registry_rows(self):
         first, second, third = sid("c1c1c1c1"), sid("c2c2c2c2"), sid("c3c3c3c3")
@@ -398,10 +400,7 @@ class NativeRegistryCapTest(CloseSupervisionBase):
         # Birth time that cannot match the running process: the recorded pid was recycled.
         for session, pid, born in ((first, os.getpid(), None), (second, os.getppid(), "1"),
                                    (third, 1, None)):
-            fields = {"sessionId": session, "cwd": str(self.repo), "status": "idle"}
-            if born:
-                fields["procStart"] = born
-            self.registry.write("codex", pid, fields)
+            self.native(session, pid, **({"procStart": born} if born else {}))
         self.holder("codex", first)
         self.holder("codex", second)
         result = self.grant("codex", third)

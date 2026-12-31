@@ -95,7 +95,7 @@ class _StartHarness(_Isolated):
                 ("_start_shell_identity", (101, "700")),
                 ("_wait_for_created_shell", (None, (101, "700"))),
                 ("_start_shell_snapshot", "ready"), ("_ensure_pane_ingress", None),
-                ("_read_screen", None), ("_pane_is_managed", False), ("_process_session", None),
+                ("_read_screen", None), ("_process_session", None),
                 ("_mark_seat_successor", None), ("_retain_start_failure", None),
                 ("_failed_start_cleanup", "closed")):
             mock.patch.object(peer, target, return_value=value).start()

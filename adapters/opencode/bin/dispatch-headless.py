@@ -171,8 +171,7 @@ from model_profile import (  # noqa: E402
     validate_registered_profile,
 )
 from codex_managed_dispatch import (
-    MANAGED_PARENT_DELIVERY, ManagedDispatchError, probe_managed_codex_parent,
-    registered_parent_delivery,
+    ManagedDispatchError, registered_parent_delivery,
 )
 import dispatch_parent_completion as parent_completion
 from codex_queue_dispatch import launch_codex_queue_completion_sidecar
@@ -943,15 +942,11 @@ def _effective_parent_cwd(args):
 
 
 def resolve_parent_completion_delivery(args: argparse.Namespace) -> str:
-    return WRAPPER_COMMON.resolve_parent_completion_delivery(
-        args, probe=probe_managed_codex_parent,
-    )
+    return WRAPPER_COMMON.resolve_parent_completion_delivery(args)
 
 
 def bind_parent_completion_delivery(args: argparse.Namespace) -> None:
-    return WRAPPER_COMMON.bind_parent_completion_delivery(
-        args, probe=probe_managed_codex_parent,
-    )
+    return WRAPPER_COMMON.bind_parent_completion_delivery(args)
 
 
 def validate_interactive_parent_launch(args: argparse.Namespace) -> None:

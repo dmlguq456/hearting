@@ -2012,7 +2012,6 @@ class F100cPromptAndResolutionTest(_TmpRootMixin, unittest.TestCase):
             endpoint = home / "app-server-control" / "app-server-control.sock"
             endpoint.parent.mkdir(parents=True, mode=0o700)
             stack.enter_context(mock.patch.dict(os.environ, CODEX_HOME=str(home)))
-            os.environ.pop("AGENT_CODEX_MANAGED_CONTROL_SOCKET", None)
             server = stack.enter_context(socketserver.ThreadingUnixStreamServer(str(endpoint), Handler))
             endpoint.chmod(0o600)
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
@@ -3912,8 +3911,7 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
             args = SimpleNamespace(
                 jobs=self.jobs_path, sealed_batch_id="sealed-" + suffix,
                 parent_attempt_id="att-parent", parent_session_id=None,
-                attempt_id=["att-child-" + suffix], control_socket=None,
-                queue_socket=None, thread_id=None, interval=1.0, timeout=2.0,
+                attempt_id=["att-child-" + suffix], queue_socket=None, thread_id=None, interval=1.0, timeout=2.0,
             )
             duty_id, _ = batch.create(args)
             batch.update(self.jobs_path, duty_id, state="delivery-pending",
@@ -4313,8 +4311,7 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
                 args = SimpleNamespace(
                     jobs=self.jobs_path, sealed_batch_id="accepted-at-unlock",
                     parent_attempt_id="att-parent", parent_session_id=None,
-                    attempt_id=["att-child-unlock"], control_socket=None,
-                    queue_socket=None, thread_id=None, interval=1.0, timeout=2.0,
+                    attempt_id=["att-child-unlock"], queue_socket=None, thread_id=None, interval=1.0, timeout=2.0,
                 )
                 created.append(batch.create(args)[0])
                 inside_create = False
@@ -4374,7 +4371,7 @@ class ObligationStartupTest(_TmpRootMixin, unittest.TestCase):
             jobs=self.jobs_path, sealed_batch_id="accepted-during-read",
             parent_attempt_id="att-parent", parent_session_id=None,
             attempt_id=["att-child-scan-race"], delivery_parent_id="att-parent",
-            control_socket=None, queue_socket=None, thread_id=None,
+            queue_socket=None, thread_id=None,
             interval=1.0, timeout=2.0,
         )
         created = []

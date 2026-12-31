@@ -3361,7 +3361,7 @@ def _network_down(source, moved=None):
 
 
 # The looks a hold repeats, besides a read that failed: the parent's proof could not be taken at that
-# moment (its arm, process or gateway did not answer), or its seat lineage could not be read. Every
+# moment (its arm or process did not answer), or its seat lineage could not be read. Every
 # other refusal is an answer, whatever its name, and goes to the parent at once.
 _PASSING_REFUSALS = frozenset({'replacement-parent-identity-unproven', 'handover-unreadable'})
 

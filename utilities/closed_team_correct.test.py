@@ -140,7 +140,7 @@ class ClosedTeamCorrectTest(unittest.TestCase):
                      parent_harness="codex", harness="codex", owner_harness="codex", launch_claimed="1",
                      launch_started="1", capability="autopilot-code", capability_mode="dev", intensity="standard",
                      artifact_root=str(self.root), owner_route_file=evidence, owner_route_id=started["route_id"],
-                     owner_route_hash=started["route_hash"], parent_completion_delivery="codex-managed-gateway")
+                     owner_route_hash=started["route_hash"], parent_completion_delivery="codex-native-queue")
             return subprocess.CompletedProcess(command, 0, f"attempt_id={attempt}\nworker_type=owner\nharness=codex\n", "")
         return W.correct_owner_route(route or self.route, path or self.path, self.jobs, text, run=run, **kw)
 

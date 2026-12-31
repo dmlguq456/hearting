@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Join one exact child batch and deliver one bounded receipt to a managed gateway."""
+"""Join one exact child batch and deliver one bounded receipt to a Codex thread's queue."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ import errno
 import hashlib
 import json
 import os
-import re
 from pathlib import Path
 import shlex
 import socket
@@ -28,7 +27,6 @@ from dispatch_completion_join import (  # noqa: E402
     JoinContractError,
     CompletionDeferred,
     CODEX_QUEUE_PARENT_DELIVERY,
-    MANAGED_SESSION_PARENT_DELIVERY,
     OPEN_STATES,
     advance_delivery_timing,
     current_children,
@@ -47,14 +45,12 @@ import human_gate_receipt
 import dispatch_notice_receipt as notice_receipt  # noqa: E402
 
 
-MAX_RESPONSE_BYTES = 16 * 1024
 MAX_RECEIPT_BYTES = 2048
 from dispatch_receipt_identity import COMPLETION_REASONS as ALLOWED_REASONS, COMPLETION_ACTIONS as REQUIRED_ACTIONS
-from dispatch_receipt_identity import legacy_parent_close_receipt
 
 
 class CompletionError(RuntimeError):
-    """The exact batch or gateway control contract is invalid."""
+    """The exact batch or queue contract is invalid."""
 
 
 class ObserverOwnershipLost(StopWaiting):
@@ -292,14 +288,13 @@ class NoticeWatcher:
     """
 
     def __init__(
-        self, args: argparse.Namespace, attempts: set[str], capability: dict[str, Any] | None
+        self, args: argparse.Namespace, attempts: set[str]
     ):
         self.args = args
         self.root = args.jobs.resolve(strict=False).parent
         self.recipient = args.parent_session_id or ""
         self.owner = f"codex-notice:{os.getpid()}"
         self.attempts = set(attempts)
-        self.epoch = int(capability["epoch"]) if capability else 0
         self._changed_at: int | None = None  # this thread's folder as it was last listed
         self._files: dict[Path, tuple] = {}  # its records then: path -> (file mark, the open gate or stop)
         self._full_look_at = 0.0
@@ -380,11 +375,9 @@ class NoticeWatcher:
         """One open gate or stop of this observer's carrier; None for any other record."""
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
-            carrier = (CODEX_QUEUE_PARENT_DELIVERY if getattr(self.args, "queue_socket", None)
-                       else MANAGED_SESSION_PARENT_DELIVERY)
             set(record["attempt_ids"])
             return record if (notice_receipt.is_notice(record["receipt"]) and record["receipt"]["kind"] != "notice"
-                              and record["recipient_kind"] == carrier
+                              and record["recipient_kind"] == CODEX_QUEUE_PARENT_DELIVERY
                               and record["state"] in pending_delivery.OPEN_STATES) else None
         except (ValueError, TypeError, KeyError):
             return None  # not a record a carrier can use
@@ -442,38 +435,31 @@ class NoticeWatcher:
         retry_failure = "notice-not-consumed"
         storage_key = storage_key or self.recipient
         try:
-            queue_socket = getattr(self.args, "queue_socket", None)
+            queue_socket = self.args.queue_socket
             record = record or json.loads(path.read_text(encoding="utf-8"))
             receipt = record.get("receipt") if isinstance(record, dict) else None
             if not notice_receipt.is_notice(receipt) or not self._carries(record):
                 return
-            if queue_socket and self._historical_notice_receipt(record, storage_key):
+            if self._historical_notice_receipt(record, storage_key):
                 return
             # Reclaim only after checking the live monotonic deadline.  The
             # old carrier's lease may still be valid, so a fresh watcher must
             # preserve that claim; using deadline+1 here incorrectly steals a
             # live lease. Sent-ambiguous is made eligible for the existing
-            # gateway lookup/no-resend path, not for a blind second send.
+            # queue lookup/no-resend path, not for a blind second send.
             if (record.get("state") in {"claimed", "sent-ambiguous"}
                     and (type(record.get("claim_deadline_ns")) is not int
                          or pending_delivery.claim_is_live(record))):
                 raise pending_delivery.PendingDeliveryError(
                     "pending-delivery-claim-refused", "lease-not-expired")
-            capability = (
-                {"epoch": 1} if queue_socket
-                else negotiate_human_gate(self.args)
-            )
-            if capability is None:
-                raise CompletionError("notice-recipient-unavailable")
-            self.epoch = int(capability["epoch"])
             # Validation may raise supervision-resolved. Its cleanup path
             # must claim the same storage row with this exact generation.
-            claim_epoch = (self.epoch if storage_key == self.recipient
+            claim_epoch = (1 if storage_key == self.recipient
                            else int(record.get("session_generation") or 0))
             target = queue_target(self.args.jobs, self.attempts, self.recipient,
                                   record=record, storage_key=storage_key)
-            if not target or not queue_socket and target != self.recipient:
-                raise CompletionError("notice-recipient-unavailable")  # a gateway reaches its own thread only
+            if not target:
+                raise CompletionError("notice-recipient-unavailable")
             retry_context = f"{storage_key}:{claim_epoch}:{target}"
             expected_attempts = set(record.get("attempt_ids") or self.attempts)
             notice_receipt.validate_pending_record(
@@ -494,7 +480,7 @@ class NoticeWatcher:
                 claimed = copy.deepcopy(pending_delivery.claim(
                     self.root, storage_key, record["delivery_id"],
                     claim_owner=self.owner,
-                    lease_seconds=300.0 if queue_socket else 30.0,
+                    lease_seconds=300.0,
                     require_generation_proof=True,
                     live_recipient_generation=(storage_key, str(claim_epoch)),
                     jobs=self.args.jobs,
@@ -516,150 +502,109 @@ class NoticeWatcher:
                 expected_attempts=set(claimed.get("attempt_ids") or self.attempts),
                 expected_sealed_batch_id=str(receipt.get("sealed_batch_id") or ""),
             )
-            if queue_socket:
-                import notice_text
-                from dispatch_recipient_receipt import claimed_send_current
-                body, markers = self._native_notice_text(claimed, storage_key)
-                fresh_target = queue_target(
-                    self.args.jobs, self.attempts, self.recipient,
-                    record=claimed, storage_key=storage_key)
-                if fresh_target != target:
+            import notice_text
+            from dispatch_recipient_receipt import claimed_send_current
+            body, markers = self._native_notice_text(claimed, storage_key)
+            fresh_target = queue_target(
+                self.args.jobs, self.attempts, self.recipient,
+                record=claimed, storage_key=storage_key)
+            if fresh_target != target:
+                raise CompletionError("native-queue-target-changed")
+            fence_identity = pending_delivery.submission_fence_identity(claimed, target)
+            fence = pending_delivery.read_submission_fence(
+                self.root, storage_key, claimed["delivery_id"],
+                expected_identity=fence_identity)
+            allow_add = fence is None or fence["state"] == "not-accepted"
+            prepared_attempt = None
+
+            def before_add():
+                nonlocal sent, prepared_attempt
+                if queue_target(
+                        self.args.jobs, self.attempts, self.recipient,
+                        record=claimed, storage_key=storage_key) != target:
                     raise CompletionError("native-queue-target-changed")
-                fence_identity = pending_delivery.submission_fence_identity(claimed, target)
-                fence = pending_delivery.read_submission_fence(
+                if not claimed_send_current(self.root, storage_key, claimed,
+                        self.owner, "codex", target, jobs=self.args.jobs):
+                    raise CompletionError("native-queue-target-changed")
+                prepared = pending_delivery.prepare_submission_fence(
                     self.root, storage_key, claimed["delivery_id"],
-                    expected_identity=fence_identity)
-                allow_add = fence is None or fence["state"] == "not-accepted"
-                prepared_attempt = None
+                    claim_owner=self.owner, expected_identity=fence_identity)
+                prepared_attempt = prepared["attempt"]
+                sent = True
 
-                def before_add():
-                    nonlocal sent, prepared_attempt
-                    if queue_target(
-                            self.args.jobs, self.attempts, self.recipient,
-                            record=claimed, storage_key=storage_key) != target:
-                        raise CompletionError("native-queue-target-changed")
-                    if not claimed_send_current(self.root, storage_key, claimed,
-                            self.owner, "codex", target, jobs=self.args.jobs):
-                        raise CompletionError("native-queue-target-changed")
-                    prepared = pending_delivery.prepare_submission_fence(
+            # Claim and ack stay with the registered recipient; the queue is the successor's after a /clear.
+            try:
+                queue_result = codex_queue_delivery.send_at_least_once(
+                    queue_socket, thread_id=target,
+                    client_message_id=claimed["delivery_id"], message=body, markers=markers,
+                    timeout=5.0, allow_add=allow_add, retry_ambiguous=False,
+                    require_message_match=True, before_add=before_add,
+                    own_text=lambda waiting: any(codex_queue_delivery._peer_text_input(waiting, text)
+                        for lang in notice_text.languages()
+                        for sent in self._native_notice_text(claimed, storage_key, lang)[:1]
+                        for text in (sent, notice_text.under_first_line(sent))),
+                )
+            except codex_queue_delivery.QueueDeliveryError as exc:
+                if (prepared_attempt is not None and not exc.ambiguous
+                        and exc.reason.startswith("queue-rpc-refused:thread/queue/add:")):
+                    pending_delivery.record_submission_not_accepted(
                         self.root, storage_key, claimed["delivery_id"],
-                        claim_owner=self.owner, expected_identity=fence_identity)
-                    prepared_attempt = prepared["attempt"]
-                    sent = True
-
-                # Claim and ack stay with the registered recipient; the queue is the successor's after a /clear.
+                        claim_owner=self.owner, expected_identity=fence_identity,
+                        expected_attempt=prepared_attempt, reason=exc.reason)
+                    sent = False
+                raise
+            submission_recorded = False
+            if queue_result.get("status") in {"queued", "consumed"}:
                 try:
-                    queue_result = codex_queue_delivery.send_at_least_once(
-                        queue_socket, thread_id=target,
-                        client_message_id=claimed["delivery_id"], message=body, markers=markers,
-                        timeout=5.0, allow_add=allow_add, retry_ambiguous=False,
-                        require_message_match=True, before_add=before_add,
-                        own_text=lambda waiting: any(codex_queue_delivery._peer_text_input(waiting, text)
-                            for lang in notice_text.languages()
-                            for sent in self._native_notice_text(claimed, storage_key, lang)[:1]
-                            for text in (sent, notice_text.under_first_line(sent))),
+                    pending_delivery.record_submission_accepted(
+                        self.root, storage_key, claimed["delivery_id"],
+                        claim_owner=self.owner, expected_identity=fence_identity,
+                        queue_submission_id=queue_result.get("queued_submission_id"),
+                        source=("queue-response" if prepared_attempt is not None
+                                else "exact-observation"),
+                        expected_attempt=prepared_attempt,
                     )
-                except codex_queue_delivery.QueueDeliveryError as exc:
-                    if (prepared_attempt is not None and not exc.ambiguous
-                            and exc.reason.startswith("queue-rpc-refused:thread/queue/add:")):
-                        pending_delivery.record_submission_not_accepted(
-                            self.root, storage_key, claimed["delivery_id"],
-                            claim_owner=self.owner, expected_identity=fence_identity,
-                            expected_attempt=prepared_attempt, reason=exc.reason)
-                        sent = False
-                    raise
-                submission_recorded = False
-                if queue_result.get("status") in {"queued", "consumed"}:
-                    try:
-                        pending_delivery.record_submission_accepted(
-                            self.root, storage_key, claimed["delivery_id"],
-                            claim_owner=self.owner, expected_identity=fence_identity,
-                            queue_submission_id=queue_result.get("queued_submission_id"),
-                            source=("queue-response" if prepared_attempt is not None
-                                    else "exact-observation"),
-                            expected_attempt=prepared_attempt,
-                        )
-                        submission_recorded = True
-                    except (OSError, pending_delivery.PendingDeliveryError) as exc:
-                        # The prepared fence still owns no-resend. An exact
-                        # original receipt can settle after claim transfer too.
-                        self._record_error(str(exc))
-                if (queue_result.get("status") == "queued"
-                        and not queue_result.get("already_pending") and submission_recorded):
-                    try:
-                        pending_delivery.record_send(
-                            self.root, storage_key, claimed["delivery_id"],
-                            source="codex-native-queue-notice-accepted",
-                            event_id=str(queue_result.get("queued_submission_id") or claimed["delivery_id"]),
-                            expected_identity=original_identity)
-                    except (pending_delivery.PendingDeliveryError, OSError):
-                        pass  # Timing is evidence, never delivery or execution authority.
-                if queue_result.get("status") == "consumed":
-                    pending_delivery.ack_received(self.root, storage_key, claimed["delivery_id"],
-                        expected_identity=original_identity, acked_by=self.owner)
-                    return
-                queued = codex_queue_delivery.list_queue(
-                    queue_socket, target, timeout=5.0
-                )
-                pending_item = next((item for item in queued
-                                     if item.get("clientUserMessageId") == claimed["delivery_id"]), None)
-                if pending_item is None:
-                    turn = codex_queue_delivery._known_consumed(
-                        queue_socket, target, claimed["delivery_id"], timeout=5.0,
-                        strict_history=True, expected_message=markers,
-                    )
-                    if turn is not None:
-                        pending_delivery.ack_received(
-                            self.root, storage_key, claimed["delivery_id"],
-                            expected_identity=original_identity, acked_by=self.owner,
-                        )
-                        return
-                pending_delivery.mark_sent_ambiguous(
-                    self.root, storage_key, claimed["delivery_id"],
-                    claim_owner=self.owner,
-                    expected_identity=original_identity,
-                )
-                retry_failure = "native-queue-notice-consumption-pending"
+                    submission_recorded = True
+                except (OSError, pending_delivery.PendingDeliveryError) as exc:
+                    # The prepared fence still owns no-resend. An exact
+                    # original receipt can settle after claim transfer too.
+                    self._record_error(str(exc))
+            if (queue_result.get("status") == "queued"
+                    and not queue_result.get("already_pending") and submission_recorded):
+                try:
+                    pending_delivery.record_send(
+                        self.root, storage_key, claimed["delivery_id"],
+                        source="codex-native-queue-notice-accepted",
+                        event_id=str(queue_result.get("queued_submission_id") or claimed["delivery_id"]),
+                        expected_identity=original_identity)
+                except (pending_delivery.PendingDeliveryError, OSError):
+                    pass  # Timing is evidence, never delivery or execution authority.
+            if queue_result.get("status") == "consumed":
+                pending_delivery.ack_received(self.root, storage_key, claimed["delivery_id"],
+                    expected_identity=original_identity, acked_by=self.owner)
                 return
-            request = {"schema_version": 1, "op": "deliver-notice",
-                       "thread_id": self.recipient,
-                       "recipient_epoch": self.epoch,
-                       "parent_attempt_id": receipt["owner_attempt_id"],
-                       "sealed_batch_id": receipt["sealed_batch_id"],
-                       "delivery_id": notice_receipt.gateway_delivery_id(receipt),
-                       "receipt_digest": claimed["receipt_digest"],
-                       "receipt": receipt}
-            result = gateway_request(self.args.control_socket, request)
-            sent = True
-            if result.get("status") == "accepted":
-                pending_delivery.ack_received(
-                    self.root, storage_key, claimed["delivery_id"],
-                    expected_identity=original_identity, acked_by=self.owner,
+            queued = codex_queue_delivery.list_queue(
+                queue_socket, target, timeout=5.0
+            )
+            pending_item = next((item for item in queued
+                                 if item.get("clientUserMessageId") == claimed["delivery_id"]), None)
+            if pending_item is None:
+                turn = codex_queue_delivery._known_consumed(
+                    queue_socket, target, claimed["delivery_id"], timeout=5.0,
+                    strict_history=True, expected_message=markers,
                 )
-            elif result.get("status") == "sent-ambiguous":
-                pending_delivery.mark_sent_ambiguous(
-                    self.root, storage_key, claimed["delivery_id"],
-                    claim_owner=self.owner, expected_identity=original_identity,
-                )
-            elif result.get("status") == "retryable":
-                retry_failure = str(result.get("reason") or "gateway-retryable")
-                self._record_error(retry_failure)
-            elif result.get("status") == "rejected":
-                reason = result.get("reason")
-                if (result.get("ledger_commit") == "unconfirmed"
-                        or (isinstance(reason, str) and reason.endswith("-ledger-commit-failed"))):
-                    self._record_error("gateway-rejection-commit-unconfirmed")
+                if turn is not None:
+                    pending_delivery.ack_received(
+                        self.root, storage_key, claimed["delivery_id"],
+                        expected_identity=original_identity, acked_by=self.owner,
+                    )
                     return
-                if (not isinstance(reason, str)
-                        or not re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)+(?:[:].*)?", reason)):
-                    self._record_error("gateway-rejection-untyped")
-                    return
-                if receipt.get("kind") == "supervision" and reason != "supervision-resolved":
-                    self._record_error(reason)
-                    return
-                pending_delivery.reject_claimed(
-                    self.root, storage_key, claimed["delivery_id"],
-                    claim_owner=self.owner, reason=reason, expected_identity=original_identity)
+            pending_delivery.mark_sent_ambiguous(
+                self.root, storage_key, claimed["delivery_id"],
+                claim_owner=self.owner,
+                expected_identity=original_identity,
+            )
+            retry_failure = "native-queue-notice-consumption-pending"
         except Exception as exc:
             retry_failure = str(exc) or type(exc).__name__
             if str(exc) == "supervision-resolved" and "record" in locals():
@@ -696,33 +641,10 @@ class NoticeWatcher:
                     pass
             self._record_error(str(exc))
         finally:
-            if getattr(self.args, "queue_socket", None) and "claimed" in locals():
+            if "claimed" in locals():
                 from dispatch_recipient_receipt import release_unsubmitted_claim
                 release_unsubmitted_claim(self.root, storage_key, claimed, self.owner,
                     target, failure_reason=retry_failure)
-
-
-# Compatibility name for callers; there is only one notice courier.
-HumanGateWatcher = NoticeWatcher
-
-
-def negotiate_human_gate(args: argparse.Namespace) -> dict[str, Any] | None:
-    try:
-        result = gateway_request(args.control_socket, {
-            "schema_version": 1, "op": "status",
-        })
-    except CompletionError:
-        return None
-    capability = (result.get("capabilities") or {}).get("human_gate_delivery")
-    if not (
-        result.get("status") == "ready" and isinstance(capability, dict)
-        and capability.get("version") == 1
-        and capability.get("thread_id") == args.parent_session_id
-        and isinstance(capability.get("epoch"), int)
-        and capability["epoch"] >= 1
-    ):
-        return None
-    return dict(capability)
 
 
 def canonical(value: Any) -> str:
@@ -783,7 +705,7 @@ def wait_for_session_launch_claims(
             if (
                 metadata.get("parent_sid") != args.parent_session_id
                 or metadata.get("parent_completion_delivery")
-                != (CODEX_QUEUE_PARENT_DELIVERY if args.queue_socket else MANAGED_SESSION_PARENT_DELIVERY)
+                != CODEX_QUEUE_PARENT_DELIVERY
                 or metadata.get("attempt_schema_version") != "2"
                 or metadata.get("dispatch_depth") != "1"
                 or metadata.get("execution_surface") != "registered-headless"
@@ -826,10 +748,7 @@ def run_join(args: argparse.Namespace, attempts: set[str]) -> dict[str, Any]:
                     jobs=args.jobs,
                     parent_session_id=args.parent_session_id,
                     expected_attempts=set(attempts),
-                    parent_completion_delivery=(
-                        CODEX_QUEUE_PARENT_DELIVERY if args.queue_socket
-                        else MANAGED_SESSION_PARENT_DELIVERY
-                    ),
+                    parent_completion_delivery=CODEX_QUEUE_PARENT_DELIVERY,
                     interval=args.interval,
                     timeout=args.timeout,
                     recover_receiptless=True,
@@ -872,7 +791,7 @@ def run_join(args: argparse.Namespace, attempts: set[str]) -> dict[str, Any]:
             "--parent-session-id",
             args.parent_session_id,
             "--parent-completion-delivery",
-            (CODEX_QUEUE_PARENT_DELIVERY if args.queue_socket else MANAGED_SESSION_PARENT_DELIVERY),
+            CODEX_QUEUE_PARENT_DELIVERY,
         ]
     else:
         command += ["--parent-attempt-id", args.parent_attempt_id]
@@ -920,7 +839,7 @@ def normalize_receipt(
     parent_session_id: str | None,
     delivery_parent_id: str,
     attempts: set[str],
-    parent_completion_delivery: str = MANAGED_SESSION_PARENT_DELIVERY,
+    parent_completion_delivery: str = CODEX_QUEUE_PARENT_DELIVERY,
     accept_stage_advance: bool = False,
     stage_advance_record: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -1055,87 +974,6 @@ def delivery_parent_id(args: argparse.Namespace) -> str:
         digest = hashlib.sha256(args.parent_session_id.encode("utf-8")).hexdigest()
         return f"parent-session-{digest}"
     return args.parent_attempt_id or ""
-
-
-def gateway_request(path: Path, value: dict[str, Any], *, timeout: float = 130.0) -> dict[str, Any]:
-    if not path.is_absolute() or path.is_symlink():
-        raise CompletionError("control-socket-path-unsafe")
-    connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    connection.settimeout(max(0.05, float(timeout)))
-    try:
-        connection.connect(str(path))
-        connection.sendall((canonical(value) + "\n").encode("utf-8"))
-        response = bytearray()
-        while b"\n" not in response:
-            chunk = connection.recv(4096)
-            if not chunk:
-                break
-            response.extend(chunk)
-            if len(response) > MAX_RESPONSE_BYTES:
-                raise CompletionError("control-response-oversized")
-    except OSError as exc:
-        raise CompletionError("control-socket-unavailable") from exc
-    finally:
-        connection.close()
-    line, separator, remainder = bytes(response).partition(b"\n")
-    if not separator or remainder.strip():
-        raise CompletionError("control-response-framing-invalid")
-    try:
-        result = json.loads(line.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise CompletionError("control-response-json-invalid") from exc
-    if not isinstance(result, dict) or result.get("schema_version") != 1:
-        raise CompletionError("control-response-schema-invalid")
-    return result
-
-
-def deliver_with_retry(
-    args: argparse.Namespace,
-    request: dict[str, Any],
-    *, stop_check=None,
-) -> dict[str, Any]:
-    """Retry only a provably unsent/retryable delivery.
-
-    A `sent-ambiguous` result is never retried: doing so could duplicate a turn
-    after the server accepted the first request but the acknowledgement was
-    lost. The gateway's durable ledger handles accepted replays locally.
-    """
-
-    deadline = time.monotonic() + max(0.0, args.delivery_retry_window)
-    last_reason = "control-socket-unavailable"
-    while True:
-        if stop_check is not None:
-            stopped = stop_check() or ""
-            if stopped:
-                return {"schema_version": 1, "status": "retryable", "reason": stopped}
-        try:
-            result = gateway_request(args.control_socket, request,
-                                     timeout=5.0 if stop_check is not None else 130.0)
-        except CompletionError as exc:
-            if str(exc) != "control-socket-unavailable":
-                raise
-            result = {
-                "schema_version": 1,
-                "status": "retryable",
-                "reason": str(exc),
-            }
-        status = result.get("status")
-        if status != "retryable":
-            return result
-        last_reason = str(result.get("reason") or "gateway-retryable")
-        if stop_check is not None:
-            stopped = stop_check() or ""
-            if stopped:
-                return {"schema_version": 1, "status": "retryable", "reason": stopped}
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            args._time_budget_spent = True
-            return {
-                "schema_version": 1,
-                "status": "retryable",
-                "reason": f"delivery-retry-exhausted:{last_reason}",
-            }
-        time.sleep(min(max(args.delivery_retry_interval, 0.05), remaining))
 
 
 def queue_target(jobs: Path, attempts: set[str], registered: str, *,
@@ -1885,11 +1723,6 @@ def _record_parent_session_ended(args, attempts, duty_id, outcome=None):
 
 def parser() -> argparse.ArgumentParser:
     value = argparse.ArgumentParser(description=__doc__)
-    value.add_argument(
-        "--control-socket",
-        type=Path,
-        default=os.environ.get("AGENT_CODEX_MANAGED_CONTROL_SOCKET"),
-    )
     value.add_argument("--queue-socket", type=Path)
     value.add_argument(
         "--jobs",
@@ -1903,13 +1736,10 @@ def parser() -> argparse.ArgumentParser:
     value.add_argument("--parent-session-id")
     value.add_argument("--sealed-batch-id")
     value.add_argument("--thread-id")
-    value.add_argument("--gateway-epoch", type=int)
-    value.add_argument("--binding-generation", type=int)
     value.add_argument("--attempt-id", action="append", default=[])
     value.add_argument("--interval", type=float, default=2.0)
     value.add_argument("--timeout", type=float, default=3600.0)
     value.add_argument("--launch-ready-timeout", type=float, default=60.0)
-    value.add_argument("--delivery-retry-window", type=float, default=300.0)
     value.add_argument("--delivery-retry-interval", type=float, default=2.0)
     value.add_argument("--join-command")
     value.add_argument("--resume-obligation", help=argparse.SUPPRESS)
@@ -1922,7 +1752,7 @@ def parser() -> argparse.ArgumentParser:
 def _control_socket_connection_failed(path: Path | None) -> bool:
     """True only for a hard connection failure -- the socket file is simply
     gone (ENOENT) or nothing is listening (ECONNREFUSED). Any other outcome
-    (connected but the gateway answered "not ready", a slow accept, ...) is
+    (connected but not ready yet, a slow accept, ...) is
     an ordinary transient state a plain retry may still resolve, not proof
     the receiver itself is gone."""
     if path is None:
@@ -1957,32 +1787,15 @@ def _receiver_unavailable_reason(args: argparse.Namespace, attempts: set[str]) -
 
     Only a proven connection failure AND every monitored attempt already
     terminal justifies giving up -- a live attempt still deserves the
-    delivery once the gateway comes back, and a connectable-but-not-ready
-    gateway is not "unavailable" (the ordinary join-deadline retry already
+    delivery once the queue comes back, and a connectable-but-not-ready
+    queue is not "unavailable" (the ordinary join-deadline retry already
     covers that).
     """
-    if not _control_socket_connection_failed(args.queue_socket or args.control_socket):
+    if not _control_socket_connection_failed(args.queue_socket):
         return ""
     if _any_attempt_open(args.jobs, attempts):
         return ""
     return "receiver-unavailable"
-
-
-def replacement_authority(args: argparse.Namespace, jobs: Path, aid: str, metadata: dict) -> bool:
-    """Only the still-current managed TUI binding can replace its child."""
-    if (Path(jobs).resolve() != args.jobs.resolve()
-            or metadata.get("dispatch_depth") != "1"
-            or metadata.get("parent_sid") != args.parent_session_id
-            or metadata.get("parent_completion_delivery") != MANAGED_SESSION_PARENT_DELIVERY):
-        return False
-    try:
-        status = gateway_request(args.control_socket, {"schema_version": 1, "op": "status"})
-    except CompletionError:
-        return False
-    return bool(status.get("status") == "ready" and status.get("tui_connected") is True
-        and status.get("thread_id") == args.parent_session_id
-        and type(args.gateway_epoch) is int and status.get("epoch") == args.gateway_epoch
-        and type(args.binding_generation) is int and status.get("binding_generation") == args.binding_generation)
 
 
 def _await_notice_ack(
@@ -2015,8 +1828,8 @@ def _await_notice_ack(
 
 
 def _execute_once(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
-    if args.control_socket is None and args.queue_socket is None:
-        raise CompletionError("control-socket-missing")
+    if args.queue_socket is None:
+        raise CompletionError("queue-socket-missing")
     if (
         args.jobs is None
         or not args.jobs.is_absolute()
@@ -2050,8 +1863,7 @@ def _execute_once(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         recovered = recover_acknowledged_batch_outcome(
             args.jobs, effective, recipient_sid=args.parent_session_id,
             parent_attempt_id=delivery_parent_id(args),
-            parent_completion_delivery=(CODEX_QUEUE_PARENT_DELIVERY if args.queue_socket
-                                        else MANAGED_SESSION_PARENT_DELIVERY),
+            parent_completion_delivery=CODEX_QUEUE_PARENT_DELIVERY,
         )
         if recovered is not None:
             if _observer_ownership_lost(args):
@@ -2069,8 +1881,7 @@ def _execute_once(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         cached_state = cached_batch_delivery_state(
             args.jobs, effective, recipient_sid=args.parent_session_id,
             parent_attempt_id=delivery_parent_id(args),
-            parent_completion_delivery=(CODEX_QUEUE_PARENT_DELIVERY if args.queue_socket
-                                        else MANAGED_SESSION_PARENT_DELIVERY),
+            parent_completion_delivery=CODEX_QUEUE_PARENT_DELIVERY,
             cached=normalized,
         )
         if cached_state == "resolved":
@@ -2089,12 +1900,9 @@ def _execute_once(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             return {"schema_version": 1, "status": "retryable", "reason": reason}, 75
     if normalized is None:
         wait_for_session_launch_claims(args, attempts)
-        watcher: HumanGateWatcher | None = None
+        watcher: NoticeWatcher | None = None
         if args.parent_session_id:
-            capability = (
-                {"epoch": 1} if args.queue_socket else negotiate_human_gate(args)
-            )
-            watcher = HumanGateWatcher(args, attempts, capability)
+            watcher = NoticeWatcher(args, attempts)
             watcher.start()
         try:
             from dispatch_supervision import wait_for_batch
@@ -2106,8 +1914,8 @@ def _execute_once(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 if _observer_ownership_lost(args):
                     raise ObserverOwnershipLost("completion-observer-ownership-lost")
                 advanced = advance_batch(args.jobs, selected,
-                    authority_check=(lambda jobs, aid, metadata: replacement_authority(args, jobs, aid, metadata))
-                        if args.parent_session_id else None)
+                    # A thread's queue proves no live window, so this observer launches no replacement.
+                    authority_check=(lambda *_: False) if args.parent_session_id else None)
                 monitored = set(advanced[0])
                 held = network_held(advanced[2], held)
                 if watcher is not None:
@@ -2185,10 +1993,7 @@ def _execute_once(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                     parent_session_id=args.parent_session_id,
                     delivery_parent_id=delivery_parent,
                     attempts=attempts,
-                    parent_completion_delivery=(
-                        CODEX_QUEUE_PARENT_DELIVERY if args.queue_socket
-                        else MANAGED_SESSION_PARENT_DELIVERY
-                    ),
+                    parent_completion_delivery=CODEX_QUEUE_PARENT_DELIVERY,
                 )
             except CompletionDeferred:
                 raise
@@ -2249,32 +2054,11 @@ def _execute_once(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             _record_parent_session_ended(args, attempts, duty_id, normalized)
         return reason
 
-    if args.queue_socket:
-        if delivery_stop_check():
-            return {"schema_version": 1, "status": "retryable",
-                    "reason": PARENT_SESSION_ENDED}, 75
-        result = deliver_to_native_queue(args, normalized, attempts,
-                                         stop_check=delivery_stop_check)
-        status = result.get("status")
-        return result, {
-            "accepted": 0,
-            "retryable": 75,
-            "sent-ambiguous": 74,
-            "rejected": 65,
-        }.get(status, 65)
-    request = {
-        "schema_version": 1,
-        "op": "deliver",
-        "thread_id": args.thread_id or "",
-        "parent_attempt_id": delivery_parent,
-        "sealed_batch_id": args.sealed_batch_id,
-        "receipt": normalized,
-    }
-    if args.gateway_epoch is not None:
-        request["gateway_epoch"] = args.gateway_epoch
-    if args.binding_generation is not None:
-        request["binding_generation"] = args.binding_generation
-    result = deliver_receipt(args, request, stop_check=delivery_stop_check)
+    if delivery_stop_check():
+        return {"schema_version": 1, "status": "retryable",
+                "reason": PARENT_SESSION_ENDED}, 75
+    result = deliver_to_native_queue(args, normalized, attempts,
+                                     stop_check=delivery_stop_check)
     status = result.get("status")
     return result, {
         "accepted": 0,
@@ -2284,24 +2068,9 @@ def _execute_once(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
     }.get(status, 65)
 
 
-def deliver_receipt(args: argparse.Namespace, request: dict[str, Any], *, stop_check=None) -> dict[str, Any]:
-    """Deliver one completion receipt to the managed gateway.
-
-    A gateway started before `cancelled` existed lives until its Codex session
-    ends, while this observer follows the installed release. Its typed refusal
-    of a settled parent close is answered once with the form it knows
-    (`success`, reason `cancelled-by-parent`), which it renders as settled."""
-    result = deliver_with_retry(args, request, stop_check=stop_check)
-    legacy = legacy_parent_close_receipt(request["receipt"])
-    if (legacy is not None and result.get("status") == "rejected"
-            and result.get("reason") == "receipt-child-contract-invalid"):
-        result = deliver_with_retry(args, {**request, "receipt": legacy}, stop_check=stop_check)
-    return result
-
-
 def _restore_obligation_arguments(record: dict) -> argparse.Namespace:
     values = dict(record.get("arguments") or {})
-    for name in ("jobs", "control_socket", "queue_socket"):
+    for name in ("jobs", "queue_socket"):
         if values.get(name) is not None:
             values[name] = Path(values[name])
     return argparse.Namespace(**values)
@@ -2311,8 +2080,6 @@ def _validate_obligation_identity(args: argparse.Namespace, identity: dict) -> N
     if args.jobs is None:
         raise CompletionError("jobs-path-invalid")
     args.jobs = Path(args.jobs)
-    if args.control_socket is not None:
-        args.control_socket = Path(args.control_socket)
     if args.queue_socket is not None:
         args.queue_socket = Path(args.queue_socket)
     if not args.parent_attempt_id and not args.parent_session_id:
@@ -2363,8 +2130,6 @@ def execute(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
                 or not Path(args.jobs).is_file():
             raise CompletionError("jobs-path-invalid")
         args.jobs = Path(args.jobs)
-        if args.control_socket is not None:
-            args.control_socket = Path(args.control_socket)
         if args.queue_socket is not None:
             args.queue_socket = Path(args.queue_socket)
         if not args.parent_attempt_id and not args.parent_session_id:

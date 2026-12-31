@@ -153,7 +153,7 @@ class SourceWorktreeFixture(unittest.TestCase):
                         "dispatch_depth": "1", "route_id": published["route_id"],
                         "route_hash": published["route_hash"], "owner_route_id": published["route_id"],
                         "owner_route_hash": published["route_hash"], "pid": str(pid), "pid_start": pid_start,
-                        "parent_completion_delivery": "codex-managed-gateway"}
+                        "parent_completion_delivery": "codex-native-queue"}
             with Path(value("--jobs")).open("a", encoding="utf-8") as stream:
                 stream.write("now\topen\t" + str(route["cwd"]) + "\t" + str(route["cwd"])
                              + "\towner\t" + ",".join(f"{key}={item}" for key, item in metadata.items()) + "\n")

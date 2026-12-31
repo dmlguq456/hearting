@@ -1904,7 +1904,6 @@ class OwnerCompletionStateTest(_TerminalCommitFixture):
 
     def test_registry_change_after_selection_keeps_gate_pinned_then_requires_fresh_generation(self):
         import dispatch_registry_cache as registry
-        import shared_readiness
 
         owner_line = ("job\tdone\t/repo\t/wt\towner\t"
                       "attempt_id=att-a,attempt_schema_version=2,worker_type=owner\n")
@@ -1933,12 +1932,14 @@ class OwnerCompletionStateTest(_TerminalCommitFixture):
                 self.assertEqual(state.state, "pending")
                 self.assertIs(snapshots[-1].view, selected_view)
                 self.assertEqual(snapshots[-1].lines, selected_view.lines)
-                self.assertIsNone(shared_readiness.registry_generation(
-                    self.jobs, snapshots[-1].view, selected=True))
+                self.assertFalse(any("att-prereq" in line for line in snapshots[-1].lines))
+            # The next judgement reads the registry as it is by then.
+            pinned = snapshots[-1]
+            T.owner_completion_state(self.jobs, "done", self._metadata(attempt_id="att-a"))
             fresh = registry.registry_snapshot(self.jobs)
-            self.assertNotEqual(fresh.signature, snapshots[-1].signature)
-            self.assertIsNotNone(shared_readiness.registry_generation(
-                self.jobs, fresh.view, selected=True))
+            self.assertNotEqual(snapshots[-1].signature, pinned.signature)
+            self.assertEqual(snapshots[-1].signature, fresh.signature)
+            self.assertTrue(any("att-prereq" in line for line in snapshots[-1].lines))
 
     def test_incomplete_or_unreadable_registry_cannot_prove_no_commit_gate(self):
         request = SimpleNamespace(route_file=self.route_file, jobs=self.jobs)

@@ -26,7 +26,7 @@ token-bearing claim-state contract.
 ack-before-output is forbidden on token-less surfaces (stdout
 ``systemMessage``, ``additionalContext``): those surfaces call
 :func:`mark_sent_ambiguous`, never the generic :func:`ack`. The queue exposes
-that token-bearing transition for recipients such as codex-managed-gateway;
+that token-bearing transition for recipients such as codex-native-queue;
 carrier wiring withholds it for token-less recipients. The separate
 :func:`ack_received` transition requires the caller's verified receipt binding.
 """
@@ -69,7 +69,6 @@ FILE_MODE = 0o600
 RECIPIENT_KINDS = frozenset({
     "claude-parent-runtime",
     "codex-stop-hook",
-    "codex-managed-gateway",
     "codex-native-queue",
     "opencode-turn",
 })
@@ -1246,52 +1245,6 @@ def _verify_identity(existing: dict, candidate: dict) -> None:
             raise PendingDeliveryError("pending-delivery-identity-conflict", key)
 
 
-def _verified_gateway_consumption(proof: dict, recipient_key: str) -> set[str]:
-    """A durable accepted gateway transaction, never a send or timeout, is proof."""
-    from dispatch_replacement import adopt_receipt
-    receipt = proof["receipt"]
-    jobs = Path(receipt["job_registry"])
-    ledger_path = Path(proof["ledger_path"])
-    if ledger_path.is_symlink():
-        raise ValueError("replacement-consumption-ledger-unsafe")
-    ledger = json.loads(ledger_path.read_text())
-    entry = ledger["deliveries"][proof["delivery_id"]]
-    digest = "sha256:" + hashlib.sha256(json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
-    if (entry.get("state") != "accepted" or entry.get("thread_id") != recipient_key
-            or entry.get("receipt_digest") != digest or proof.get("recipient_key") != recipient_key):
-        raise ValueError("replacement-consumption-unproven")
-    originals = {child["attempt_id"] for child in receipt["children"]}
-    for edge in receipt["replacement_lineage"]:
-        originals.discard(edge["replacement_attempt_id"])
-        originals.add(edge["original_attempt_id"])
-    _, consumed = adopt_receipt(jobs, originals, receipt)
-    return consumed
-
-
-def record_replacement_consumption(root: Path, recipient_key: str, receipt: dict, *, ledger_path: Path, delivery_id: str) -> None:
-    """Persist a replayable acknowledgement proof without acking a failure row."""
-    if not receipt.get("replacement_lineage"):
-        return
-    from artifact_receipt import _write_once
-    proof = {"receipt": receipt, "recipient_key": recipient_key,
-             "ledger_path": str(ledger_path.resolve()), "delivery_id": delivery_id}
-    consumed = _verified_gateway_consumption(proof, recipient_key)
-    directory = Path(root) / "replacement-delivery-consumed"
-    directory.mkdir(parents=True, exist_ok=True)
-    for aid in consumed:
-        path = directory / (hashlib.sha256((recipient_key + "\0" + aid).encode()).hexdigest() + ".json")
-        if path.is_symlink():
-            raise ValueError("replacement-consumption-unsafe")
-        _write_once(directory, path, (json.dumps(proof, sort_keys=True) + "\n").encode())
-
-
-def _gateway_consumed(root: Path, recipient_key: str, aid: str) -> bool:
-    path = Path(root) / "replacement-delivery-consumed" / (hashlib.sha256((recipient_key + "\0" + aid).encode()).hexdigest() + ".json")
-    if not path.is_file() or path.is_symlink():
-        return False
-    return aid in _verified_gateway_consumption(json.loads(path.read_text()), recipient_key)
-
-
 def _closed_unlaunched_notice(jobs, rows, record, aid, recipient):
     """An accepted retry can outlive its workflow. Only retire its exact obsolete failure.
 
@@ -1405,8 +1358,6 @@ def _replacement_disposition(root: Path, recipient_key: str, value: dict,
                 if any(state in {"accepted", "unknown"} for state in states):
                     return "defer"
                 return ""
-            if all(_gateway_consumed(root, recipient_key, edge["original_attempt_id"]) for edge in edges):
-                return "consumed"
             if selected & effective or any(
                     rows[aid][1].get("parent_completion_delivery") not in RECIPIENT_KINDS
                     for aid in effective):
@@ -1420,7 +1371,6 @@ def _replacement_disposition(root: Path, recipient_key: str, value: dict,
 
 
 _RETIRED_REASONS = {
-    "consumed": "replacement-consumed",
     "superseded": "replacement-successor-not-launched",
     "resolved": "notice-obligation-resolved",
     "launched": REPLACEMENT_LAUNCHED,
@@ -2007,7 +1957,7 @@ def reject_claimed(root: Path, recipient_key: str, delivery_id: str, *, claim_ow
             raise PendingDeliveryError("pending-delivery-identity-conflict", "reject-identity-changed")
         updated = dict(value)
         updated["state"] = "rejected"
-        updated["expiry_reason"] = str(reason)[:1024] or "gateway-rejected"
+        updated["expiry_reason"] = str(reason)[:1024] or "carrier-rejected"
         _write_unlocked(path, updated)
         return _public_record(updated)
 

@@ -774,9 +774,6 @@ class FleetQuestionActionTests(unittest.TestCase):
             kind="commandExecution/requestApproval",
             detail={"operation": "run command", "availableDecisions":
                     ["acceptForSession", "decline", "cancel"]})
-        limited["native_ref"] = {"transport": "codex-managed-control",
-                                  "request": {"method":
-                                              "item/commandExecution/requestApproval"}}
         limited["actions"] = ["reject", "defer"]
         text = "\n".join(draw(vm, self.state(limited), 140, 45).text_rows())
         self.assertFalse(_has_hit(vm, self.state(limited), ("question.decision", "approve")))
@@ -895,20 +892,16 @@ class FleetQuestionActionTests(unittest.TestCase):
             self.assertIn("disabled", render._EXPLORER_STATE.question_overlay["status"])
 
 
-    def test_legacy_command_choices_and_explicit_backend_limits_stay_distinct(self):
+    def test_decisions_follow_the_actions_the_backend_offers(self):
         from fleet.explorer.state import question_decisions, reduce
 
-        for native_detail in ({"operation": "Run requested command"},
-                              {"operation": "Run requested command", "availableDecisions": None}):
-            legacy = self.envelope(kind="approval", detail=native_detail)
-            legacy["native_ref"] = {"transport": "codex-managed-control",
-                                     "request": {"method": "item/commandExecution/requestApproval"}}
-            legacy["actions"] = ["approve", "reject", "defer"]
-            self.assertEqual(question_decisions(legacy), ("approve", "reject", "defer"))
-            _state, effects = reduce(self.state(legacy), {"type": "click", "action":
-                                                         ("question.decision", "approve")})
-            self.assertEqual(effects[0][2], {"decision": "approve"})
-        limited = dict(legacy, detail={"availableDecisions": []}, actions=["defer"])
+        offered = self.envelope(kind="approval", detail={"operation": "Run requested command"})
+        offered["actions"] = ["approve", "reject", "defer"]
+        self.assertEqual(question_decisions(offered), ("approve", "reject", "defer"))
+        _state, effects = reduce(self.state(offered), {"type": "click", "action":
+                                                     ("question.decision", "approve")})
+        self.assertEqual(effects[0][2], {"decision": "approve"})
+        limited = dict(offered, actions=["defer"])
         self.assertEqual(question_decisions(limited), ("defer",))
         file_missing = self.envelope(kind="approval", detail={"operation": "Apply file changes"})
         file_missing["actions"] = ["reject", "defer"]
@@ -966,7 +959,7 @@ class FleetQuestionActionTests(unittest.TestCase):
 
 
 class FleetQuestionBackendIntegrationTests(unittest.TestCase):
-    """Exercise the real selected-wait API through its strict control transport seam."""
+    """Exercise the real selected-wait API over one native runtime's observe and reply seam."""
 
     def setUp(self):
         from time import time
@@ -977,62 +970,41 @@ class FleetQuestionBackendIntegrationTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.now = time()
         self._install_wait()
-        self.discovery = mock.patch.object(human_wait_state, "_codex_control",
-                                           side_effect=self._discover_control)
-        self.transport = mock.patch.object(human_wait_state, "_codex_control_request",
-                                           side_effect=self._control_request)
-        self.discovery.start()
-        self.transport.start()
-        self.addCleanup(self.discovery.stop)
-        self.addCleanup(self.transport.stop)
+        for name, seam in (("_opencode_current_selected", self._observe), ("_opencode_submit", self._reply)):
+            patched = mock.patch.object(human_wait_state, name, side_effect=seam)
+            patched.start()
+            self.addCleanup(patched.stop)
 
     def _install_wait(self, kind="question", *, stale=False, questions=None,
                       request_id="native-request-q1"):
-        self.kind = kind
         self.item_id = "S1:integration-q1"
         self.session_id = "thread-integration-q1"
         self.request_id = request_id
         self.turn_id = "native-turn-q1"
         self.question_id = "native-question-q1" if kind == "question" else None
-        self.epoch = 17
-        self.ref = {"id": self.item_id, "harness": "codex",
+        self.ref = {"id": self.item_id, "harness": "opencode",
                     "session_id": self.session_id, "request_id": self.request_id,
                     "turn_id": self.turn_id}
         if self.question_id:
             self.ref["question_id"] = self.question_id
-        self.native_ref = {"harness": "codex", "session_id": self.session_id,
-                           "request_id": self.request_id, "turn_id": self.turn_id,
-                           "item_id": "native-item-q1", "connection_epoch": self.epoch}
-        self.gateway = {"path": str(Path(self.tmp.name) / "control.sock"), "pid": 73,
-                        "proc_start": "730", "epoch": self.epoch,
-                        "status": {"status": "ready", "thread_id": self.session_id}}
-        if kind == "approval":
-            native_detail = {"operation": "run command", "target": "workspace",
-                             "permissions": ["execute once"]}
-            native_questions = None
-        else:
-            native_detail = {"questions": list(questions or ({
-                "id": self.question_id, "question": "Which route should run?",
-                "options": [{"label": "Green route", "description": "Preferred route"},
-                            {"label": "Blue route", "description": "Alternative route"}],
-            },))}
-            native_questions = native_detail["questions"]
-        self.detail_request = {"harness": "codex", "session_id": self.session_id,
-                               "request_id": self.request_id, "turn_id": self.turn_id,
-                               "item_id": "native-item-q1", "kind": kind,
-                               "detail": native_detail, "state": "open",
-                               "connection_epoch": self.epoch}
-        if self.question_id:
-            self.detail_request["question_id"] = self.question_id
-        if native_questions and len(native_questions) == 1:
-            self.detail_request["choices"] = native_questions[0].get("options", [])
-        self.transport_calls = []
+        questions = None if kind == "approval" else list(questions or ({
+            "id": self.question_id, "question": "Which route should run?",
+            "choices": [{"label": "Green route", "value": "Green route"},
+                        {"label": "Blue route", "value": "Blue route"}]},))
+        self.native = {"state": "open", "kind": kind, "request_id": self.request_id,
+                       "turn_id": self.turn_id, "question_id": self.question_id,
+                       "item_id": "native-item-q1", "support": True,
+                       "detail": {"questions": questions} if questions else
+                       {"operation": "run command", "target": "workspace", "permissions": ["execute once"]},
+                       "choices": questions[0]["choices"] if questions and len(questions) == 1 else None,
+                       "native_ref": {"transport": "fixture-native", "generation": "one"}}
+        self.observed = []
         self.replies = []
         item = {"id": self.item_id, "source": "S1",
                 "kind": "approval" if kind == "approval" else "decision",
                 "since": self.now, "stale": stale, "attribution": "exact",
                 "question": "PRIVATE-QUESTION-SENTINEL",
-                "owner": {"harness": "codex", "session_id": self.session_id,
+                "owner": {"harness": "opencode", "session_id": self.session_id,
                           "seat_key": "integration-seat"},
                 "request_id": self.request_id, "turn_id": self.turn_id,
                 "item_id": "native-item-q1"}
@@ -1043,32 +1015,15 @@ class FleetQuestionBackendIntegrationTests(unittest.TestCase):
             "total": 0 if stale else 1, "health": [],
         }))
 
-    def _discover_control(self, session_id):
-        return self.gateway if session_id == self.session_id else None
+    def _observe(self, base, *, requested_id=None):
+        self.assertEqual(base["session_id"], self.session_id)
+        self.observed.append(requested_id)
+        return dict(self.native)
 
-    def _control_request(self, path, payload):
-        self.assertEqual(path, self.gateway["path"])
-        self.transport_calls.append(dict(payload))
-        operation = payload.get("op")
-        if operation == "interaction-list":
-            self.assertEqual(set(payload), {"schema_version", "op", "session_id"})
-            self.assertEqual(payload["schema_version"], 1)
-            self.assertEqual(payload["session_id"], self.session_id)
-            return {"schema_version": 1, "status": "ready", "requests": [self.native_ref]}
-        if operation == "interaction-detail":
-            self.assertEqual(set(payload), {"schema_version", "op", "ref"})
-            self.assertEqual(payload["schema_version"], 1)
-            self.assertEqual(payload["ref"], self.native_ref)
-            return {"schema_version": 1, "status": "ready",
-                    "request": dict(self.detail_request)}
-        if operation == "interaction-reply":
-            self.assertEqual(set(payload), {"schema_version", "op", "ref", "response", "action_id"})
-            self.assertEqual(payload["schema_version"], 1)
-            self.assertEqual(payload["ref"], self.native_ref)
-            self.replies.append(dict(payload))
-            return {"schema_version": 1, "status": "applied",
-                    "request": self.native_ref, "action_id": payload["action_id"]}
-        self.fail(f"unexpected Codex control operation: {operation}")
+    def _reply(self, envelope, portable):
+        self.assertEqual(envelope["request_id"], self.request_id)
+        self.replies.append({"response": portable})
+        return "applied", {"transport": "received"}
 
     def _read_into_ui(self, state=None):
         from fleet.explorer.state import NavState, question_draft_from_backend, reduce
@@ -1140,8 +1095,8 @@ class FleetQuestionBackendIntegrationTests(unittest.TestCase):
 
         self._install_wait(questions=[{
             "id": self.question_id, "question": "Which route should run?",
-            "isOther": True,
-            "options": [{"label": "Green route"}, {"label": "Blue route"}],
+            "field_type": "string", "custom": True, "options_present": True, "is_other": True,
+            "choices": [{"label": "Green route"}, {"label": "Blue route"}],
         }])
         state, envelope = self._read_into_ui()
         state, _ = reduce(state, {"type": "click", "action": ("question.edit", self.question_id)})
@@ -1190,11 +1145,11 @@ class FleetQuestionBackendIntegrationTests(unittest.TestCase):
         self._install_wait(stale=True)
         current = {"id": "S1:current-integration", "source": "S1", "kind": "decision",
                    "since": self.now, "stale": False, "attribution": "exact",
-                   "owner": {"harness": "codex", "session_id": self.session_id},
+                   "owner": {"harness": "opencode", "session_id": self.session_id},
                    "request_id": "native-request-current", "turn_id": "native-turn-current"}
         older = {"id": self.item_id, "source": "S1", "kind": "decision",
                  "since": self.now, "stale": True, "attribution": "exact",
-                 "owner": {"harness": "codex", "session_id": self.session_id},
+                 "owner": {"harness": "opencode", "session_id": self.session_id},
                  "request_id": self.request_id, "turn_id": self.turn_id,
                  "item_id": "native-item-q1"}
         self.assertTrue(human_wait_state.publish_cache({
@@ -1244,8 +1199,7 @@ class FleetQuestionBackendIntegrationTests(unittest.TestCase):
 
     def test_multiple_native_questions_show_no_false_single_answer_support(self):
         from fleet.explorer.runtime import ExplorerRuntime
-        from fleet.explorer.state import (question_action_supported,
-                                          question_answer_supported,
+        from fleet.explorer.state import (question_answer_supported,
                                           question_draft_from_backend, reduce, restore,
                                           serialize)
         from fleet.explorer.frame import draw
@@ -1253,9 +1207,9 @@ class FleetQuestionBackendIntegrationTests(unittest.TestCase):
 
         self._install_wait(questions=[
             {"id": "native-question-one", "question": "First?",
-             "options": [{"label": "A", "value": "first-a"}]},
+             "choices": [{"label": "A", "value": "A"}]},
             {"id": "native-question-two", "question": "Second?",
-             "options": [{"label": "B", "value": "second-b"}]},
+             "choices": [{"label": "B", "value": "B"}]},
         ])
         state, envelope = self._read_into_ui()
         self.assertEqual(len(envelope["detail"]["questions"]), 2)
@@ -1314,36 +1268,6 @@ class FleetQuestionBackendIntegrationTests(unittest.TestCase):
         text = "\n".join(draw(vm, restarted, 140, 45).text_rows())
         self.assertNotIn("Multiple question response is unavailable", text)
 
-        # This is a new native request. Reusing the answered request identity
-        # correctly keeps it out of the current body-free cache.
-        self._install_wait(kind="elicitation", request_id="native-elicitation-q2")
-        self.ref["turn_id"] = None
-        self.native_ref.update(kind="elicitation", method="mcpServer/elicitation/request",
-                               turn_id=None)
-        self.native_ref.pop("item_id", None)
-        self.detail_request.update(kind="elicitation", turn_id=None,
-                                   detail={"message": "Continue in the native prompt."})
-        self.detail_request.pop("item_id", None)
-        cached = human_wait_state._read_cache()
-        unsupported_item = dict(cached["items"][0], kind="elicitation", turn_id=None)
-        unsupported_item.pop("item_id", None)
-        self.assertTrue(human_wait_state.publish_cache({
-            "items": [unsupported_item], "complete": True,
-            "observed_at": self.now, "total": 1, "health": [],
-        }))
-        no_turn_state, no_turn = self._read_into_ui()
-        self.assertIsNone(no_turn["turn_id"])
-        self.assertFalse(no_turn["support"]["supported"])
-        self.assertEqual(no_turn["actions"], [])
-        self.assertFalse(question_answer_supported(no_turn))
-        self.assertFalse(question_action_supported(no_turn))
-        _, effects = reduce(no_turn_state, {"type": "click", "action":
-                                            ("question.choice", "native-question-one", "A")})
-        self.assertEqual(effects, ())
-        _, effects = reduce(no_turn_state, {"type": "click", "action": ("question.submit",)})
-        self.assertEqual(effects, ())
-        self.assertFalse(self.replies)
-
     def test_terminal_submit_states_refresh_exact_ref_and_changed_selection_cannot_send(self):
         from collections import deque
         from fleet import render
@@ -1368,11 +1292,11 @@ class FleetQuestionBackendIntegrationTests(unittest.TestCase):
                 pump.request.assert_called_once_with(force=True)
 
         changed = NavState(view="QUESTIONS", folds=(("qsel:QUESTIONS", "S1:other"),),
-                           question_overlay={"ref": {"id": "S1:other", "harness": "codex",
+                           question_overlay={"ref": {"id": "S1:other", "harness": "opencode",
                                                       "session_id": self.session_id},
                                              "state": "open"})
         queue = deque([effect])
-        before = len(self.transport_calls)
+        before = len(self.observed)
         with mock.patch.object(render, "_EXPLORER_STATE", changed), \
              mock.patch.object(render, "_EXPLORER_MODEL", model), \
              mock.patch.object(render, "_EXPLORER_QUESTION_QUEUE", queue):
@@ -1383,77 +1307,26 @@ class FleetQuestionBackendIntegrationTests(unittest.TestCase):
                                                      "result": dict(envelope, state="applied")})
             self.assertEqual(render._EXPLORER_STATE.question_overlay,
                              changed.question_overlay)
-        self.assertEqual(len(self.transport_calls), before)
+        self.assertEqual(len(self.observed), before)
 
 
-    def test_item_only_marker_resolves_rpc_id_from_the_actual_native_request(self):
-        cache = human_wait_state._read_cache()
-        cache["items"][0].pop("request_id")
-        self.assertTrue(human_wait_state.publish_cache(cache))
-        selected = human_wait_state.read_selected_request({
-            "id": self.item_id, "harness": "codex", "session_id": self.session_id})
-        self.assertEqual(selected["state"], "open")
-        self.assertEqual(selected["request_id"], self.request_id)
-        self.assertEqual(selected["native_ref"]["request"]["item_id"], "native-item-q1")
-        self.assertFalse(self.replies)
-
-    def test_reused_rpc_id_on_a_new_native_item_does_not_inherit_applied(self):
+    def test_a_new_native_item_does_not_inherit_applied(self):
         from fleet.explorer.runtime import ExplorerRuntime
 
-        selected_state, first = self._read_into_ui()
-        old_item = human_wait_state._selected_identity(first)["item_id"]
+        _state, first = self._read_into_ui()
         answered = ExplorerRuntime.execute_question_action(("questions.submit",
             dict(first, id=self.item_id), {"answers": {self.question_id: ["Green route"]}}))
         self.assertEqual(answered["state"], "applied")
-        self.epoch += 1
-        self.gateway["epoch"] = self.epoch
-        self.native_ref = dict(self.native_ref, item_id="native-item-q2",
-                               connection_epoch=self.epoch)
-        self.detail_request = dict(self.detail_request, item_id="native-item-q2",
-                                   connection_epoch=self.epoch)
+        self.native = dict(self.native, item_id="native-item-q2")
         cache = human_wait_state._read_cache()
         cache["items"][0]["item_id"] = "native-item-q2"
         self.assertTrue(human_wait_state.publish_cache(cache))
         _state, second = self._read_into_ui()
         self.assertEqual(second["state"], "open")
-        self.assertNotEqual(human_wait_state._selected_identity(second)["item_id"], old_item)
-        second_answer = ExplorerRuntime.execute_question_action(("questions.submit",
-            dict(second, id=self.item_id), {"answers": {self.question_id: ["Blue route"]}}))
-        self.assertEqual(second_answer["state"], "applied")
-        ExplorerRuntime.execute_question_action(("questions.submit", dict(second, id=self.item_id),
-            {"answers": {self.question_id: ["Blue route"]}}))
+        for _again in range(2):
+            ExplorerRuntime.execute_question_action(("questions.submit", dict(second, id=self.item_id),
+                {"answers": {self.question_id: ["Blue route"]}}))
         self.assertEqual(len(self.replies), 2)  # two actual native items, once each
-        cache = human_wait_state._read_cache()
-        cache["items"][0]["item_id"] = "different-item-from-stale-observation"
-        self.assertTrue(human_wait_state.publish_cache(cache))
-        mismatched = human_wait_state.read_selected_request(self.ref)
-        self.assertEqual(mismatched["state"], "unknown")
-        self.assertIsNone(mismatched["detail"])
-
-    def test_selected_open_request_can_refresh_late_native_target_details(self):
-        from fleet import render
-        from fleet.explorer.state import reduce
-        from fleet.explorer.runtime import ExplorerRuntime
-
-        self._install_wait(kind="approval")
-        self.native_ref["method"] = "item/fileChange/requestApproval"
-        self.detail_request["detail"] = {"operation": "Apply file changes", "grantRoot": None,
-                                         "changes": []}
-        state, missing = self._read_into_ui()
-        self.assertNotIn("approve", missing["actions"])
-        self.detail_request["detail"]["changes"] = [{"path": "/repo/report.py",
-                                                      "kind": {"type": "update"}}]
-        loading, effects = reduce(state, {"type": "click", "action":
-                                         ("question.select", self.item_id, self.ref)})
-        self.assertEqual(len(effects), 1)
-        self.assertEqual(effects[0][0], "questions.read")
-        latest = ExplorerRuntime.execute_question_action(effects[0])
-        with mock.patch.object(render, "_EXPLORER_STATE", loading), \
-             mock.patch.object(render, "_EXPLORER_MODEL", SimpleNamespace(
-                 questions=({"id": self.item_id, "ref": self.ref},))):
-            render._explorer_accept_question_result({"effect": effects[0], "result": latest})
-            self.assertIn("approve", render._EXPLORER_STATE.question_overlay["detail"]["actions"])
-        self.assertFalse(self.replies)
 
     def test_numeric_request_ids_reach_actual_render_without_string_coercion(self):
         from fleet import render
@@ -2579,7 +2452,7 @@ class FleetWorkflowQuestionIntegrationTests(unittest.TestCase):
         self.assertIsNotNone(render._explorer_question_envelope(row["ref"], envelope))
         for change in ({"session_id": "another-session"}, {"request_id": "another-request"},
                        {"route_id": "another-route"}, {"turn_id": "invented-native-turn"},
-                       {"native_ref": {"transport": "codex-managed-control"}}):
+                       {"native_ref": {"transport": "opencode-http-v2"}}):
             with self.subTest(change=change):
                 self.assertIsNone(render._explorer_question_envelope(
                     row["ref"], {**envelope, **change}))
@@ -2729,7 +2602,7 @@ class FleetWorkflowQuestionIntegrationTests(unittest.TestCase):
         from fleet.explorer.state import question_free_text_supported, question_values_valid
 
         native = {"harness": "codex", "kind": "question", "question_id": "native-q",
-                  "native_ref": {"transport": "codex-managed-control"},
+                  "native_ref": {"transport": "fixture-native"},
                   "detail": {"questions": [{"id": "native-q", "choices": [],
                                             "is_other": False}]}}
         self.assertFalse(question_free_text_supported(native, "native-q"))

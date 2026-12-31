@@ -1073,7 +1073,7 @@ def _route_state_roots(route_id, jobs, home=None, node_evidence=None):
     """Return route-owned state roots, with observer state only as a last fallback.
 
     A standalone Fleet process may carry a different ``AGENT_DISPATCH_JOBS`` or
-    ``AGENT_HOME`` than the managed parent.  Once a live row or terminal evidence
+    ``AGENT_HOME`` than the parent.  Once a live row or terminal evidence
     names the registry that owns this route, mixing observer state back into the
     lookup would make the gate verdict depend on who launched Fleet.
     """

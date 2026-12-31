@@ -253,7 +253,6 @@ def resolve_parent_edges(sessions, jobs):
     for session in sessions:
         if getattr(session, "session_id", None):
             sessions_by_sid.setdefault(session.session_id, []).append(session)
-    managed_parents = model.unique_managed_parents(sessions)
     parent_context = _parent_read_context()
     for j in jobs:
         parent_sid = getattr(j, "parent_sid", None)
@@ -284,7 +283,7 @@ def resolve_parent_edges(sessions, jobs):
                     j._route_holder = (parent_harness, parent_sid)
         if not parent_sid:
             j._parent_edge_sid, j._parent_edge_promoted_orphan = model.parent_edge_unknown(j.slug)
-            continue  # Unreadable current lineage cannot establish a new managed-dir edge.
+            continue  # Unreadable current lineage cannot establish a new edge.
 
         candidates = sessions_by_sid.get(parent_sid, [])
         if parent_harness:
@@ -294,20 +293,6 @@ def resolve_parent_edges(sessions, jobs):
         parent_session = (visible[0] if len(visible) == 1 else
                           candidates[0] if len(candidates) == 1 else None)
         resolved_sid = parent_sid
-        directory = getattr(j, "parent_managed_dir", None)
-        # A managed app-server can know the current fork while its visible TUI
-        # still carries the original thread. Resolve the exact client here,
-        # before grace/orphan classification, not later in the renderer.
-        hidden_companion = (parent_session is not None
-                            and getattr(parent_session, "app_server", False)
-                            and getattr(parent_session, "managed_dir", None) == directory
-                            and getattr(parent_session, "liveness", None) != "dead")
-        if (not visible and (not candidates or hidden_companion) and directory
-                and getattr(j, "source", None) != "plugin-queue"):
-            client = managed_parents.get(os.path.normpath(directory))
-            if client is not None and getattr(client, "session_id", None):
-                parent_session = client
-                resolved_sid = client.session_id
         if parent_session is None:
             # Complete collector-side absence — cannot be told apart from a real registry
             # gap, so it gets grace like any other non-visible reason (F-80 L2c "완전 부재").
@@ -741,20 +726,10 @@ def _collect_all(harness_filter=None, jobs_path=None, usage="cache-only", fast_f
                     fn(s)
             except Exception:
                 pass  # enrichment failure never removes the backbone row
-    # Managed Codex: the hidden app-server row shares the tag its TUI client minted,
-    # joined on the exact managed state dir (additive; never touches an existing tag).
     try:
-        share_tags = getattr(modules.get("codex"), "share_managed_tags", None)
-        if share_tags and codex_tick is not None:
-            share_tags(sessions)
-    except Exception:
-        pass
-    # B-2c: server → client copy of tier-1 session_registry state (sessionId/status),
-    # the same managed_dir pairing as share_tags above but the opposite direction.
-    try:
-        share_registry_state = getattr(modules.get("codex"), "share_managed_registry_state", None)
-        if share_registry_state and codex_tick is not None:
-            share_registry_state(sessions)
+        mark_untagged = getattr(modules.get("codex"), "mark_untagged_app_servers", None)
+        if mark_untagged and codex_tick is not None:
+            mark_untagged(sessions)
     except Exception:
         pass
     # One exact OpenCode session id → one row. If multiple process rows prove

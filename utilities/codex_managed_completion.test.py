@@ -14,7 +14,6 @@ import itertools
 import json
 import os
 from pathlib import Path
-import socket
 import sqlite3
 import subprocess
 import sys
@@ -25,7 +24,6 @@ import unittest
 import uuid
 from types import SimpleNamespace
 from unittest import mock
-from typing import Any
 from split_module_fixture import patch_split
 
 
@@ -90,66 +88,10 @@ def session_row(attempt_id: str, *, harness: str) -> str:
         "attempt_schema_version=2,dispatch_depth=1,transport=headless,"
         "execution_surface=registered-headless,registered_worker=1,"
         "launch_claimed=1,launch_outcome=never-launched,"
-        "parent_completion_delivery=codex-managed-gateway,"
+        "parent_completion_delivery=codex-native-queue,"
         f"attempt_id={attempt_id},parent_sid={SESSION},harness={harness},"
         "note=RAW_SESSION_CHILD_SENTINEL\n"
     )
-
-
-class ControlServer:
-    def __init__(self, path: Path) -> None:
-        self.path = path
-        self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.listener.bind(str(path))
-        self.listener.listen(1)
-        self.request: dict[str, Any] | None = None
-        self.called = threading.Event()
-        self.thread = threading.Thread(target=self._serve, daemon=True)
-        self.thread.start()
-
-    def _serve(self) -> None:
-        while True:
-            try:
-                connection, _ = self.listener.accept()
-            except OSError:
-                return
-            data = bytearray()
-            while b"\n" not in data:
-                chunk = connection.recv(4096)
-                if not chunk:
-                    break
-                data.extend(chunk)
-            if not data:
-                connection.close()
-                continue
-            request = json.loads(bytes(data).split(b"\n", 1)[0])
-            if request.get("op") == "status":
-                response = {
-                    "schema_version": 1, "status": "ready",
-                    "capabilities": {"human_gate_delivery": {
-                        "version": 1, "thread_id": SESSION, "epoch": 1,
-                    }},
-                }
-            else:
-                self.request = request
-                self.called.set()
-                response = {
-                    "schema_version": 1,
-                    "status": "accepted",
-                    "delivery_id": "dlv-fixture",
-                    "action": "start",
-                    "replay": False,
-                }
-            connection.sendall(
-                (json.dumps(response, separators=(",", ":")) + "\n").encode()
-            )
-            connection.close()
-            if request.get("op") != "status":
-                return
-
-    def close(self) -> None:
-        self.listener.close()
-        self.thread.join(timeout=2)
 
 
 def direct_latest_rows(jobs: Path, attempts: set[str]) -> dict:
@@ -381,31 +323,13 @@ class ParentLifetimeStopTest(unittest.TestCase):
             self.assertEqual(self.module.parent_session_stop_reason(self.args, {"att-child"}), "")
 
 
-class ReplacementAuthorityTest(unittest.TestCase):
-    def test_requires_current_epoch_generation_and_exact_parent(self):
-        from argparse import Namespace
-        module = load_completion_module()
-        args = Namespace(jobs=Path("/tmp/jobs.log"), parent_session_id="sid", control_socket=Path("/tmp/socket"),
-                         gateway_epoch=7, binding_generation=3)
-        metadata = {"dispatch_depth": "1", "parent_sid": "sid", "parent_completion_delivery": module.MANAGED_SESSION_PARENT_DELIVERY}
-        status = {"status": "ready", "tui_connected": True, "thread_id": "sid", "epoch": 7, "binding_generation": 3}
-        with mock.patch.object(module, "gateway_request", return_value=status):
-            self.assertTrue(module.replacement_authority(args, args.jobs, "att-old", metadata))
-            self.assertFalse(module.replacement_authority(args, args.jobs, "att-old", dict(metadata, parent_sid="foreign")))
-            status["binding_generation"] = 4
-            self.assertFalse(module.replacement_authority(args, args.jobs, "att-old", metadata))
-            status["binding_generation"] = 3
-            status["tui_connected"] = False
-            self.assertFalse(module.replacement_authority(args, args.jobs, "att-old", metadata))
-
-
 class ManagedCompletionTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
         self.jobs = self.base / "jobs.log"
-        self.control_path = self.base / "control.sock"
+        self.queue_path = self.base / "queue.sock"
         self.join = self.base / "fake_join.py"
         self.join_calls = self.base / "join-calls.log"
         self.join.write_text(
@@ -463,7 +387,7 @@ raise SystemExit(3 if state == 'timeout' else 0)
         args = SimpleNamespace(
             jobs=self.jobs, sealed_batch_id="sealed-observer-owner",
             parent_attempt_id=PARENT, parent_session_id=None,
-            attempt_id=["att-observer-owner"], control_socket=None,
+            attempt_id=["att-observer-owner"],
             queue_socket=None, thread_id=None, interval=1.0, timeout=30.0,
         )
         duty_id, _record = batch.create(args)
@@ -566,8 +490,8 @@ raise SystemExit(3 if state == 'timeout' else 0)
         command = [
             sys.executable,
             str(SIDECAR),
-            "--control-socket",
-            str(self.control_path),
+            "--queue-socket",
+            str(self.queue_path),
             "--jobs",
             str(self.jobs),
             "--parent-attempt-id",
@@ -589,14 +513,13 @@ raise SystemExit(3 if state == 'timeout' else 0)
         self,
         attempts: list[str],
         *,
-        retry_window: float = 0.0,
         launch_ready_timeout: float = 1.0,
     ) -> list[str]:
         command = [
             sys.executable,
             str(SIDECAR),
-            "--control-socket",
-            str(self.control_path),
+            "--queue-socket",
+            str(self.queue_path),
             "--jobs",
             str(self.jobs),
             "--parent-session-id",
@@ -611,8 +534,6 @@ raise SystemExit(3 if state == 'timeout' else 0)
             "0.1",
             "--launch-ready-timeout",
             str(launch_ready_timeout),
-            "--delivery-retry-window",
-            str(retry_window),
             "--delivery-retry-interval",
             "0.02",
             "--join-command",
@@ -622,50 +543,27 @@ raise SystemExit(3 if state == 'timeout' else 0)
             command += ["--attempt-id", attempt]
         return command
 
-    def test_human_gate_watcher_rechecks_exact_batch_and_uses_gateway_identity(self) -> None:
+    def deliver(self, command: list[str]) -> tuple[dict, int, list[dict]]:
+        """Run one observer here; its queue send is taken as accepted and its receipts are returned."""
         module = load_completion_module()
-        self.jobs.write_text("fixture\n", encoding="utf-8")
-        record_path = self.base / "delivery.json"
-        receipt = {
-            "kind": "human-gate", "owner_attempt_id": "att-owner",
-            "sealed_batch_id": "batch-session",
-        }
-        record = watcher_record(module, self.jobs.parent, "delivery-pending", receipt,
-                                carrier="codex-managed-gateway", epoch="9")
-        record_path = module.pending_delivery.record_path(self.jobs.parent, SESSION, record["delivery_id"])
-        args = type("Args", (), {
-            "jobs": self.jobs, "parent_session_id": SESSION,
-            "sealed_batch_id": "batch-session", "control_socket": self.control_path,
-            "interval": 0.01,
-        })()
-        watcher = module.HumanGateWatcher(
-            args, {"att-owner"}, {"epoch": 9}
-        )
-        with mock.patch.object(module.human_gate_receipt, "validate_pending_record") as validate, \
-             mock.patch.object(module, "queue_target", return_value=SESSION), \
-             mock.patch.object(module, "negotiate_human_gate", return_value={"epoch": 9}), \
-             mock.patch.object(module.human_gate_receipt, "gateway_delivery_id",
-                               return_value="hg-dlv-exact"), \
-             mock.patch.object(module.pending_delivery, "ack_received", wraps=module.pending_delivery.ack_received) as ack, \
-             mock.patch.object(module, "gateway_request",
-                               return_value={"schema_version": 1, "status": "accepted"}) as send:
-            watcher._one(record_path)
-        self.assertEqual(validate.call_count, 2)
-        for call in validate.call_args_list:
-            self.assertEqual(call.kwargs["expected_attempts"], {"att-owner"})
-            self.assertEqual(call.kwargs["expected_epoch"], 9)
-            self.assertEqual(call.kwargs["expected_sealed_batch_id"], "batch-session")
-        self.assertEqual(send.call_args.args[1]["delivery_id"], "hg-dlv-exact")
-        ack.assert_called_once_with(
-            self.jobs.parent, SESSION, "delivery-pending", acked_by=watcher.owner,
-            expected_identity=module.pending_delivery.received_ack_identity(record, SESSION, "delivery-pending")
-        )
+        sent = []
+
+        def queue(_args, receipt, _attempts, *, stop_check=None):
+            sent.append(receipt)
+            return {"schema_version": 1, "status": "accepted"}
+
+        tui = [{"pid": os.getpid(), "pid_start": "1", "session_id": SESSION}]
+        with mock.patch.object(module, "deliver_to_native_queue", side_effect=queue), \
+             mock.patch.object(module, "_receiver_unavailable_reason", return_value=""), \
+             mock.patch("pane_ownership.codex_tui_processes_for_session", return_value=tui):
+            result, code = module.execute(module.parser().parse_args(command[2:]))
+        return result, code, sent
 
     def test_watcher_error_diagnostics_are_bounded(self) -> None:
         module = load_completion_module()
         args = type("Args", (), {"jobs": self.jobs, "parent_session_id": SESSION,
                                   "interval": 0.01})()
-        watcher = module.HumanGateWatcher(args, {PARENT}, {"epoch": 1})
+        watcher = module.NoticeWatcher(args, {PARENT})
         for index in range(100):
             watcher._record_error(f"malformed-{index}")
         self.assertLessEqual(len(watcher.errors), 32)
@@ -680,20 +578,11 @@ raise SystemExit(3 if state == 'timeout' else 0)
             + row(attempts[1], harness="claude"),
             encoding="utf-8",
         )
-        server = ControlServer(self.control_path)
-        self.addCleanup(server.close)
-        result = self.run_sidecar(
-            self.command(attempts),
-            text=True,
-            capture_output=True,
-            timeout=5,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertTrue(server.called.wait(2))
-        assert server.request is not None
-        children = server.request["receipt"]["children"]
-        self.assertEqual(server.request["receipt"]["schema_version"], 2)
-        self.assertEqual(server.request["receipt"]["job_registry"], str(self.jobs))
+        result, code, (receipt,) = self.deliver(self.command(attempts))
+        self.assertEqual((result["status"], code), ("accepted", 0))
+        children = receipt["children"]
+        self.assertEqual(receipt["schema_version"], 2)
+        self.assertEqual(receipt["job_registry"], str(self.jobs))
         self.assertEqual(
             {child["harness"] for child in children},
             {"codex", "claude"},
@@ -706,7 +595,7 @@ raise SystemExit(3 if state == 'timeout' else 0)
             {child["delivery_classification"] for child in children},
             {"attention"},
         )
-        timing = server.request["receipt"]["delivery_timing"]
+        timing = receipt["delivery_timing"]
         self.assertEqual(timing["delivery_timing_schema_version"], 1)
         self.assertIsInstance(timing["last_child_terminal_ns"], int)
         self.assertIsInstance(timing["join_completed_ns"], int)
@@ -723,12 +612,12 @@ raise SystemExit(3 if state == 'timeout' else 0)
                 "owner_terminal_envelope_ns",
             },
         )
-        encoded = json.dumps(server.request)
+        encoded = json.dumps(receipt)
         self.assertNotIn("RAW_CHILD_SENTINEL", encoded)
         self.assertLessEqual(
             len(
                 json.dumps(
-                    server.request["receipt"],
+                    receipt,
                     sort_keys=True,
                     separators=(",", ":"),
                 ).encode()
@@ -736,7 +625,7 @@ raise SystemExit(3 if state == 'timeout' else 0)
             2048,
         )
 
-    def test_symlinked_registry_is_rejected_before_gateway(self) -> None:
+    def test_symlinked_registry_is_rejected_before_delivery(self) -> None:
         target = self.base / "real-jobs.log"
         target.write_text(row("att-one", harness="codex"), encoding="utf-8")
         self.jobs.symlink_to(target)
@@ -748,7 +637,7 @@ raise SystemExit(3 if state == 'timeout' else 0)
         )
         self.assertEqual(result.returncode, 65)
         self.assertIn("jobs-path-invalid", result.stdout)
-        self.assertFalse(self.control_path.exists())
+        self.assertFalse(self.queue_path.exists())
 
     def test_timeout_retains_completion_carrier_without_terminal_delivery(self) -> None:
         attempts = ["att-a", "att-b"]
@@ -767,7 +656,7 @@ raise SystemExit(3 if state == 'timeout' else 0)
             time.sleep(0.7)
             self.assertIsNone(process.poll())
             self.assertEqual(self.jobs.read_bytes(), before)
-            self.assertFalse(self.control_path.exists())
+            self.assertFalse(self.queue_path.exists())
         finally:
             process.terminate()
             out, err = process.communicate(timeout=5)
@@ -789,13 +678,13 @@ raise SystemExit(3 if state == 'timeout' else 0)
         payload = json.loads(result.stdout)
         self.assertEqual(payload["status"], "retryable")
         self.assertEqual(payload["reason"], "watch-deadline")
-        # No gateway was ever contacted -- the deadline path returns before
-        # `normalize_receipt`/`deliver_with_retry` run at all.
-        self.assertFalse(self.control_path.exists())
+        # No queue was ever contacted -- the deadline path returns before
+        # `normalize_receipt`/`deliver_to_native_queue` run at all.
+        self.assertFalse(self.queue_path.exists())
 
     def test_sidecar_stops_when_receiver_gone_and_rows_terminal(self) -> None:
-        # plan.md item 8, defect (4): the gateway is unreachable (ENOENT --
-        # no server was ever started at this control-socket path) and every
+        # plan.md item 8, defect (4): the queue is unreachable (ENOENT --
+        # no server was ever started at this queue-socket path) and every
         # monitored attempt is already terminal, so the sidecar gives up on
         # the very first join timeout instead of waiting out its own
         # deadline (deliberately set far larger than this test's runtime).
@@ -813,27 +702,22 @@ raise SystemExit(3 if state == 'timeout' else 0)
 
     def test_late_batch_completion_resumes_same_join_and_delivers_after_deadline(self) -> None:
         self.jobs.write_text(row("att-late", harness="codex", status="open"), encoding="utf-8")
-        server = ControlServer(self.control_path)
-        self.addCleanup(server.close)
-        initial = self.run_sidecar(
-            self.command(["att-late"], mode="timeout-once", timeout="0"),
-            text=True, capture_output=True, timeout=5,
-        )
-        self.assertEqual(initial.returncode, 75, initial.stdout + initial.stderr)
-        self.assertEqual(json.loads(initial.stdout)["reason"], "watch-deadline")
-        self.assertTrue(server.called.wait(5), "recovered batch was not delivered")
-        self.assertEqual(server.request["op"], "deliver")
-        self.assertEqual(server.request["sealed_batch_id"], "batch-1")
+        import dispatch_batch_obligations as obligations
+        with mock.patch.object(obligations, "handoff_observer", return_value=True) as handoff:
+            initial, code, sent = self.deliver(
+                self.command(["att-late"], mode="timeout-once", timeout="0"))
+        self.assertEqual((initial["reason"], code, sent), ("watch-deadline", 75, []))
+        duty_id = handoff.call_args.args[1]
+        os.close(handoff.call_args.args[2])  # the successor's lease; it takes its own here
+        resumed, code, sent = self.deliver(
+            [sys.executable, str(SIDECAR), "--jobs", str(self.jobs), "--resume-obligation", duty_id])
+        self.assertEqual((resumed["status"], code), ("accepted", 0))
+        self.assertEqual([child["attempt_id"] for child in sent[0]["children"]], ["att-late"])
         self.assertEqual(self.join_calls.read_text(encoding="utf-8").count("x\n"), 2)
 
-        import dispatch_batch_obligations as obligations
         records = list((self.base / "supervisor-state" / "obligations").glob("batch-*.json"))
         self.assertEqual(len(records), 1)
-        deadline = time.monotonic() + 5
         duty = obligations.read(self.jobs, records[0].stem)
-        while duty["state"] != "complete" and time.monotonic() < deadline:
-            time.sleep(0.02)
-            duty = obligations.read(self.jobs, records[0].stem)
         self.assertEqual(duty["state"], "complete")
         self.assertEqual(duty["delivery"], "accepted")
         self.assertEqual(duty["outcome"]["state"], "ready")
@@ -855,18 +739,10 @@ raise SystemExit(3 if state == 'timeout' else 0)
         # test's runtime) or call the join a second time.
         attempts = ["att-a"]
         self.jobs.write_text(row(attempts[0], harness="codex", status="done"), encoding="utf-8")
-        server = ControlServer(self.control_path)
-        self.addCleanup(server.close)
-        result = self.run_sidecar(
-            self.command(attempts, mode="closure-blocked", timeout="30"),
-            text=True, capture_output=True, timeout=10,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        payload = json.loads(result.stdout)
-        self.assertEqual(payload["status"], "accepted")
-        self.assertTrue(server.called.wait(2))
-        assert server.request is not None
-        child = server.request["receipt"]["children"][0]
+        result, code, (receipt,) = self.deliver(
+            self.command(attempts, mode="closure-blocked", timeout="30"))
+        self.assertEqual((result["status"], code), ("accepted", 0))
+        child = receipt["children"][0]
         self.assertEqual(child["reason"], "closure-blocked:completion-attempt-not-current")
         self.assertEqual(child["required_action"], "inspect-recovery")
         self.assertEqual(
@@ -878,23 +754,14 @@ raise SystemExit(3 if state == 'timeout' else 0)
             row("att-terminal", harness="codex", status="open"),
             encoding="utf-8",
         )
-        server = ControlServer(self.control_path)
-        self.addCleanup(server.close)
-        result = self.run_sidecar(
-            self.command(["att-terminal"], mode="terminal"),
-            text=True,
-            capture_output=True,
-            timeout=5,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertTrue(server.called.wait(2))
-        assert server.request is not None
-        child = server.request["receipt"]["children"][0]
+        result, code, (receipt,) = self.deliver(self.command(["att-terminal"], mode="terminal"))
+        self.assertEqual((result["status"], code), ("accepted", 0))
+        child = receipt["children"][0]
         self.assertEqual(child["status"], "open")
         self.assertEqual(child["reason"], "terminal-failure-or-unclosed")
         self.assertEqual(child["required_action"], "complete-open")
 
-    def test_foreign_or_missing_attempt_fails_before_gateway(self) -> None:
+    def test_foreign_or_missing_attempt_fails_before_delivery(self) -> None:
         self.jobs.write_text(
             row("att-current", harness="codex")
             + row(
@@ -913,7 +780,7 @@ raise SystemExit(3 if state == 'timeout' else 0)
         self.assertEqual(result.returncode, 65)
         payload = json.loads(result.stdout)
         self.assertEqual(payload["status"], "rejected")
-        self.assertFalse(self.control_path.exists())
+        self.assertFalse(self.queue_path.exists())
 
     def test_duplicate_attempt_argument_fails_closed(self) -> None:
         self.jobs.write_text(
@@ -936,54 +803,15 @@ raise SystemExit(3 if state == 'timeout' else 0)
             + session_row(attempts[2], harness="opencode"),
             encoding="utf-8",
         )
-        server = ControlServer(self.control_path)
-        self.addCleanup(server.close)
-        result = self.run_sidecar(
-            self.session_command(attempts),
-            text=True,
-            capture_output=True,
-            timeout=5,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertTrue(server.called.wait(2))
-        assert server.request is not None
-        self.assertEqual(server.request["thread_id"], SESSION)
-        self.assertTrue(
-            server.request["parent_attempt_id"].startswith("parent-session-")
-        )
-        encoded = json.dumps(server.request)
+        result, code, (receipt,) = self.deliver(self.session_command(attempts))
+        self.assertEqual((result["status"], code), ("accepted", 0))
+        self.assertTrue(receipt["parent_attempt_id"].startswith("parent-session-"))
+        encoded = json.dumps(receipt)
         self.assertNotIn("RAW_SESSION_CHILD_SENTINEL", encoded)
         self.assertEqual(
-            {child["harness"] for child in server.request["receipt"]["children"]},
+            {child["harness"] for child in receipt["children"]},
             {"codex", "claude", "opencode"},
         )
-
-    def test_retryable_disconnect_reconnect_sends_once_after_server_appears(self) -> None:
-        self.jobs.write_text(
-            session_row("att-reconnect", harness="codex"),
-            encoding="utf-8",
-        )
-        holder: dict[str, ControlServer] = {}
-
-        def delayed_server() -> None:
-            import time
-            time.sleep(0.08)
-            holder["server"] = ControlServer(self.control_path)
-
-        thread = threading.Thread(target=delayed_server)
-        thread.start()
-        result = self.run_sidecar(
-            self.session_command(["att-reconnect"], retry_window=1.0),
-            text=True,
-            capture_output=True,
-            timeout=5,
-        )
-        thread.join(timeout=2)
-        server = holder["server"]
-        self.addCleanup(server.close)
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertTrue(server.called.wait(2))
-        self.assertEqual(server.request["sealed_batch_id"], "batch-session")
 
     def test_prelaunched_sidecar_waits_for_atomic_worker_claim(self) -> None:
         unclaimed = session_row("att-prelaunch", harness="codex").replace(
@@ -994,9 +822,6 @@ raise SystemExit(3 if state == 'timeout' else 0)
         )
         claimed = unclaimed.replace("launch_claimed=0", "launch_claimed=1")
         self.jobs.write_text(unclaimed, encoding="utf-8")
-        server = ControlServer(self.control_path)
-        self.addCleanup(server.close)
-
         def claim_worker() -> None:
             import time
             time.sleep(0.08)
@@ -1004,17 +829,11 @@ raise SystemExit(3 if state == 'timeout' else 0)
 
         thread = threading.Thread(target=claim_worker)
         thread.start()
-        result = self.run_sidecar(
-            self.session_command(["att-prelaunch"]),
-            text=True,
-            capture_output=True,
-            timeout=5,
-        )
+        result, code, sent = self.deliver(self.session_command(["att-prelaunch"]))
         thread.join(timeout=2)
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertTrue(server.called.wait(2))
+        self.assertEqual((result["status"], code, len(sent)), ("accepted", 0, 1))
 
-    def test_never_launched_registration_fails_before_gateway(self) -> None:
+    def test_never_launched_registration_fails_before_delivery(self) -> None:
         never_launched = session_row(
             "att-never-launched", harness="claude"
         ).replace("launch_claimed=1", "launch_claimed=0")
@@ -1029,7 +848,7 @@ raise SystemExit(3 if state == 'timeout' else 0)
         )
         self.assertEqual(result.returncode, 65)
         self.assertIn("registered-child-never-launched", result.stdout)
-        self.assertFalse(self.control_path.exists())
+        self.assertFalse(self.queue_path.exists())
 
 
 class OneSidedCachedReceiptPathTest(unittest.TestCase):
@@ -1106,7 +925,7 @@ class OneSidedCachedReceiptPathTest(unittest.TestCase):
                 args = SimpleNamespace(
                     jobs=jobs, attempt_id=[attempt], sealed_batch_id="batch-" + "a" * 32,
                     parent_attempt_id=None, parent_session_id=session_id, thread_id=session_id,
-                    queue_socket=base / "queue.sock", control_socket=None, timeout=0.06,
+                    queue_socket=base / "queue.sock", timeout=0.06,
                     delivery_retry_interval=0.05, parent_lifetime=None,
                 )
                 duty_id, _record = batch.create(args)
@@ -1222,8 +1041,8 @@ class NormalizeReceiptStageAdvanceNegotiationTest(unittest.TestCase):
         for resume in (False, True):
             with self.subTest(resume=resume):
                 args = SimpleNamespace(parent_attempt_id=PARENT, parent_session_id=None, thread_id=None,
-                    attempt_id=["att-child"], jobs=self.jobs, control_socket=Path(self.temp.name) / "control.sock",
-                    queue_socket=None, timeout=0,
+                    attempt_id=["att-child"], jobs=self.jobs,
+                    queue_socket=Path(self.temp.name) / "queue.sock", timeout=0,
                     _resume_execution=resume, _obligation_id="existing-duty")
                 now = [100.0]
                 def pause(seconds):
@@ -1255,7 +1074,7 @@ class NormalizeReceiptStageAdvanceNegotiationTest(unittest.TestCase):
         module = self.module
         recovered = {"schema_version": 2, "state": "ready", "parent_attempt_id": "parent-session-x",
                      "job_registry": str(self.jobs), "children": []}
-        args = SimpleNamespace(control_socket=None, queue_socket=Path("/tmp/codex.sock"),
+        args = SimpleNamespace(queue_socket=Path("/tmp/codex.sock"),
             jobs=self.jobs, parent_attempt_id=None, parent_session_id=SESSION, thread_id=SESSION,
             attempt_id=["att-child"], timeout=0, _obligation_id="duty-exact", _resume_execution=False)
         current = {"outcome": None, "effective_attempts": ["att-child"]}
@@ -1281,7 +1100,7 @@ class NormalizeReceiptStageAdvanceNegotiationTest(unittest.TestCase):
         module = self.module
         cached = {"schema_version": 2, "state": "ready", "parent_attempt_id": "parent-session-x",
                   "job_registry": str(self.jobs), "children": []}
-        args = SimpleNamespace(control_socket=None, queue_socket=Path("/tmp/codex.sock"),
+        args = SimpleNamespace(queue_socket=Path("/tmp/codex.sock"),
             jobs=self.jobs, parent_attempt_id=None, parent_session_id=SESSION, thread_id=SESSION,
             attempt_id=["att-child"], timeout=0, _obligation_id="duty-stale", _resume_execution=True)
         with mock.patch.object(module.batch_obligations, "read", return_value={
@@ -2686,7 +2505,7 @@ class NativeQueueDeliveryTest(unittest.TestCase):
                 watcher_record(module, root, delivery_id, receipt)
                 args = SimpleNamespace(queue_socket=root / "private.sock", jobs=jobs,
                     parent_session_id=SESSION, sealed_batch_id="batch-exact", interval=0.1)
-                watcher = module.NoticeWatcher(args, {"att-owner"}, capability=None)
+                watcher = module.NoticeWatcher(args, {"att-owner"})
                 with mock.patch.object(pending.time, "monotonic_ns",
                                        return_value=time.monotonic_ns() + uptime_ahead):
                     pending.claim(root, SESSION, delivery_id, claim_owner="old-notice",
@@ -2695,7 +2514,7 @@ class NativeQueueDeliveryTest(unittest.TestCase):
                 with mock.patch.object(module.notice_receipt, "validate_pending_record"), \
                      mock.patch.object(module.notice_receipt, "context", return_value={
                          "additionalContext": {"notice": {"value": "typed notice"}}}), \
-                     mock.patch.object(module.notice_receipt, "gateway_delivery_id", return_value="notice-id"), \
+                     mock.patch.object(module.notice_receipt, "notice_delivery_id", return_value="notice-id"), \
                      mock.patch.object(module, "queue_target", return_value=SESSION), \
                      mock.patch.object(module.codex_queue_delivery, "send_at_least_once",
                          side_effect=native_add_result({"status": "queued"})) as send, \
@@ -2718,7 +2537,7 @@ class NativeQueueDeliveryTest(unittest.TestCase):
             watcher_record(module, root, delivery_id, receipt)
             args = SimpleNamespace(queue_socket=root / "private.sock", jobs=jobs,
                 parent_session_id=SESSION, sealed_batch_id="batch-exact", interval=0.1)
-            watcher = module.NoticeWatcher(args, {"att-owner"}, capability=None)
+            watcher = module.NoticeWatcher(args, {"att-owner"})
             item = {"id": "queue-item", "clientUserMessageId": delivery_id}
             original = pending.claim(root, SESSION, delivery_id, claim_owner="old-notice",
                 lease_seconds=30, require_generation_proof=True,
@@ -2736,7 +2555,7 @@ class NativeQueueDeliveryTest(unittest.TestCase):
             with mock.patch.object(module.notice_receipt, "validate_pending_record"), \
                  mock.patch.object(module.notice_receipt, "context", return_value={
                      "additionalContext": {"notice": {"value": "typed notice"}}}), \
-                 mock.patch.object(module.notice_receipt, "gateway_delivery_id", return_value="notice-id"), \
+                 mock.patch.object(module.notice_receipt, "notice_delivery_id", return_value="notice-id"), \
                  mock.patch.object(module, "queue_target", return_value=SESSION), \
                  mock.patch.object(pending, "prepare_submission_fence", wraps=pending.prepare_submission_fence) as prepare, \
                  mock.patch.object(pending, "ack_received", wraps=pending.ack_received) as ack, \
@@ -2779,14 +2598,14 @@ class NativeQueueDeliveryTest(unittest.TestCase):
                 with mock.patch.object(module.notice_receipt, "validate_pending_record"), \
                      mock.patch.object(module.notice_receipt, "context", return_value={
                          "additionalContext": {"notice": {"value": "exact notice body"}}}), \
-                     mock.patch.object(module.notice_receipt, "gateway_delivery_id", return_value="notice-id"), \
+                     mock.patch.object(module.notice_receipt, "notice_delivery_id", return_value="notice-id"), \
                      mock.patch.object(module, "queue_target", return_value=SESSION), \
                      mock.patch.object(pending, "ack_received", wraps=pending.ack_received) as ack, \
                      mock.patch.object(module.codex_queue_delivery, "send_at_least_once",
                          side_effect=native_add_result({"status": "queued", "already_pending": True})), \
                      mock.patch.object(module.codex_queue_delivery, "list_queue", return_value=[]), \
                      mock.patch.object(module.codex_queue_delivery, "_known_consumed", return_value=consumed) as observed:
-                    module.NoticeWatcher(args, {"att-owner"}, capability=None)._one(
+                    module.NoticeWatcher(args, {"att-owner"})._one(
                         pending.record_path(root, SESSION, delivery_id))
                 from dispatch_recipient_receipt import receipt_marker
                 observed.assert_called_once_with(args.queue_socket, SESSION, delivery_id,
@@ -2820,14 +2639,14 @@ class NativeQueueDeliveryTest(unittest.TestCase):
             with mock.patch.object(module.notice_receipt, "validate_pending_record"), \
                  mock.patch.object(module.notice_receipt, "context", return_value={
                      "additionalContext": {"notice": {"value": "typed notice"}}}), \
-                 mock.patch.object(module.notice_receipt, "gateway_delivery_id", return_value="notice-id"), \
+                 mock.patch.object(module.notice_receipt, "notice_delivery_id", return_value="notice-id"), \
                  mock.patch.object(module, "queue_target", return_value=SESSION), \
                  mock.patch.object(pending, "prepare_submission_fence",
                      side_effect=pending.PendingDeliveryError("delivery-persistence-refused", "forced")), \
                  mock.patch.object(pending, "mark_sent_ambiguous", wraps=pending.mark_sent_ambiguous) as ambiguous, \
                  mock.patch.object(pending, "ack_received", wraps=pending.ack_received) as ack, \
                  mock.patch.object(module.codex_queue_delivery, "send_at_least_once", side_effect=queue_send) as send:
-                module.NoticeWatcher(args, {"att-owner"}, capability=None)._one(
+                module.NoticeWatcher(args, {"att-owner"})._one(
                     pending.record_path(root, SESSION, delivery_id))
             send.assert_called_once()
             self.assertEqual(queue_adds, [])
@@ -2898,7 +2717,7 @@ class NativeQueueDeliveryTest(unittest.TestCase):
                  mock.patch.object(module.notice_receipt, "context", return_value={
                      "additionalContext": {"notice": {"value": "typed notice"}},
                  }), \
-                 mock.patch.object(module.notice_receipt, "gateway_delivery_id",
+                 mock.patch.object(module.notice_receipt, "notice_delivery_id",
                                    return_value="notice-id"), \
                  mock.patch.object(module.codex_queue_delivery, "send_at_least_once",
                                    side_effect=queue_observation), \
@@ -2908,7 +2727,7 @@ class NativeQueueDeliveryTest(unittest.TestCase):
                                         "clientUserMessageId": current_delivery[-1]}]), \
                  mock.patch.object(module, "queue_target", return_value=SESSION), \
                  mock.patch.object(module.codex_queue_delivery, "_known_consumed", return_value=None):
-                watcher = module.NoticeWatcher(args, {"att-owner"}, capability=None)
+                watcher = module.NoticeWatcher(args, {"att-owner"})
                 clock.return_value = initial_deadline + 1
                 watcher._one(pending.record_path(root, SESSION, delivery_id))
                 self.assertEqual(pending.read_submission_fence(
@@ -2917,7 +2736,7 @@ class NativeQueueDeliveryTest(unittest.TestCase):
 
                 old_claim = pending.read(root, SESSION, delivery_id)
                 clock.return_value = old_claim["claim_deadline_ns"] + 1
-                module.NoticeWatcher(args, {"att-owner"}, capability=None)._one(
+                module.NoticeWatcher(args, {"att-owner"})._one(
                     pending.record_path(root, SESSION, delivery_id))
                 self.assertEqual(pending.read_submission_fence(
                     root, SESSION, delivery_id,
@@ -2926,7 +2745,7 @@ class NativeQueueDeliveryTest(unittest.TestCase):
                 new_id = "delivery-" + "b" * 32
                 new_receipt = {**receipt, "sealed_batch_id": "batch-new-conflict"}
                 create_notice(new_id, new_receipt)
-                module.NoticeWatcher(args, {"att-owner"}, capability=None)._one(
+                module.NoticeWatcher(args, {"att-owner"})._one(
                     pending.record_path(root, SESSION, new_id))
                 self.assertEqual(pending.read_submission_fence(
                     root, SESSION, new_id,
@@ -4329,7 +4148,7 @@ class NoticeWatcherIdentityTest(unittest.TestCase):
         handover._LINEAGE_GRAPH_CACHE.clear()
         args = SimpleNamespace(jobs=self.jobs, parent_session_id=sid,
             sealed_batch_id="", queue_socket=self.root / "private.sock", interval=0.1)
-        watcher = module.NoticeWatcher(args, {meta["attempt_id"]}, None)
+        watcher = module.NoticeWatcher(args, {meta["attempt_id"]})
         path = module.pending_delivery.record_path(self.root, sid, record["delivery_id"])
         return module, watcher, path, sid, target, meta
 
@@ -4533,7 +4352,7 @@ class NoticeWatcherIdentityTest(unittest.TestCase):
         self.assertEqual(fence["state"], "accepted")
         # Lose all current authority without altering original delivery identity.
         self.jobs.write_text("partial-registry")
-        restart = module.NoticeWatcher(watcher.args, watcher.attempts, None)
+        restart = module.NoticeWatcher(watcher.args, watcher.attempts)
         with mock.patch.object(module.codex_queue_delivery, "send_at_least_once") as send, \
              mock.patch.object(module.codex_queue_delivery, "_known_consumed", return_value={"id": "exact-original"}) as history, \
              mock.patch.object(module, "queue_target", side_effect=AssertionError("historical ACK asked for current target")):
@@ -4560,7 +4379,7 @@ class NoticeWatcherIdentityTest(unittest.TestCase):
         before = path.read_bytes()
         with mock.patch.object(module.codex_queue_delivery, "send_at_least_once") as send, \
              mock.patch.object(module.codex_queue_delivery, "_known_consumed", return_value={"id": "old-turn"}) as history:
-            module.NoticeWatcher(watcher.args, watcher.attempts, None)._one(path)
+            module.NoticeWatcher(watcher.args, watcher.attempts)._one(path)
         self.assertEqual(path.read_bytes(), before)
         send.assert_not_called()
         history.assert_not_called()
@@ -4675,29 +4494,6 @@ class NoticeWatcherIdentityTest(unittest.TestCase):
                     self.assertEqual(len(held), 1)
                     self.assertEqual(path.read_bytes(), held[0])
 
-    def test_gateway_rejection_cleanup_does_not_adopt_replacement(self):
-        module = load_completion_module()
-        receipt = {"schema_version": 1, "kind": "human-gate", "owner_attempt_id": "att-owner",
-                   "sealed_batch_id": "private-batch"}
-        record = watcher_record(module, self.root, "delivery-" + "f" * 32, receipt,
-                                carrier="codex-managed-gateway")
-        path = module.pending_delivery.record_path(self.root, SESSION, record["delivery_id"])
-        args = SimpleNamespace(jobs=self.jobs, parent_session_id=SESSION, sealed_batch_id="private-batch",
-                               control_socket=self.root / "private-control.sock", interval=0.1)
-        watcher = module.NoticeWatcher(args, {"att-owner"}, None)
-        held = []
-        def reject(*_args, **kwargs):
-            self.change(path, route_id="replacement-before-rejection")
-            held.append(path.read_bytes())
-            return {"status": "rejected", "reason": "private-permanent-refusal"}
-        with mock.patch.object(module, "negotiate_human_gate", return_value={"epoch": 1}), \
-             mock.patch.object(module.notice_receipt, "validate_pending_record"), \
-             mock.patch.object(module.notice_receipt, "gateway_delivery_id", return_value="private-gate"), \
-             mock.patch.object(module, "gateway_request", side_effect=reject):
-            watcher._one(path)
-        self.assertEqual(len(held), 1)
-        self.assertEqual(path.read_bytes(), held[0])
-
     def test_resolved_supervision_cleanup_uses_only_the_original_snapshot(self):
         for after_claim in (False, True):
             for replacement in (False, True):
@@ -4706,12 +4502,11 @@ class NoticeWatcherIdentityTest(unittest.TestCase):
                     receipt = {"schema_version": 1, "kind": "supervision", "owner_attempt_id": "att-owner",
                                "sealed_batch_id": "private-batch"}
                     record = watcher_record(module, self.root,
-                        "delivery-" + hashlib.sha256(f"{after_claim}:{replacement}".encode()).hexdigest(), receipt,
-                        carrier="codex-managed-gateway")
+                        "delivery-" + hashlib.sha256(f"{after_claim}:{replacement}".encode()).hexdigest(), receipt)
                     path = module.pending_delivery.record_path(self.root, SESSION, record["delivery_id"])
                     args = SimpleNamespace(jobs=self.jobs, parent_session_id=SESSION, sealed_batch_id="private-batch",
-                                           control_socket=self.root / "private-control.sock", interval=0.1)
-                    watcher = module.NoticeWatcher(args, {"att-owner"}, None)
+                                           queue_socket=self.root / "private-queue.sock", interval=0.1)
+                    watcher = module.NoticeWatcher(args, {"att-owner"})
                     calls, held = [], []
                     def validate(*_args, **_kwargs):
                         calls.append(True)
@@ -4721,9 +4516,8 @@ class NoticeWatcherIdentityTest(unittest.TestCase):
                                 held.append(path.read_bytes())
                             raise ValueError("supervision-resolved")
                         return receipt
-                    with mock.patch.object(module, "negotiate_human_gate", return_value={"epoch": 1}), \
-                         mock.patch.object(module.notice_receipt, "validate_pending_record", side_effect=validate), \
-                         mock.patch.object(module, "gateway_request") as send:
+                    with mock.patch.object(module.notice_receipt, "validate_pending_record", side_effect=validate), \
+                         mock.patch.object(module.codex_queue_delivery, "send_at_least_once") as send:
                         watcher._one(path)
                     send.assert_not_called()
                     self.assertEqual(len(calls), 2 if after_claim else 1)
@@ -4755,7 +4549,7 @@ class NoticeWatcherIdentityTest(unittest.TestCase):
                 meta, record = self.ordinary(sid, label=label)
                 module = load_completion_module()
                 watcher = module.NoticeWatcher(SimpleNamespace(jobs=self.jobs, parent_session_id=sid, interval=0.1,
-                    sealed_batch_id="", queue_socket=self.root / "private.sock"), {meta["attempt_id"]}, None)
+                    sealed_batch_id="", queue_socket=self.root / "private.sock"), {meta["attempt_id"]})
                 path = module.pending_delivery.record_path(self.root, sid, record["delivery_id"])
                 before = path.read_bytes()
                 self.assertEqual(watcher._candidate_paths(), [])
@@ -4770,7 +4564,7 @@ class NoticeWatcherIdentityTest(unittest.TestCase):
 
     def test_a_stop_another_carrier_holds_is_not_opened_again_until_its_lease_ends(self):
         module, watcher, path, sid, _target, _meta = self.notice()
-        sibling = module.NoticeWatcher(watcher.args, {"att-still-running"}, None)
+        sibling = module.NoticeWatcher(watcher.args, {"att-still-running"})
         pending = module.pending_delivery
         pending.claim(self.root, sid, path.stem, claim_owner="another-carrier", lease_seconds=300,
             require_generation_proof=True, live_recipient_generation=(sid, "1"), jobs=self.jobs)
@@ -4811,7 +4605,7 @@ class NoticeWatcherIdentityTest(unittest.TestCase):
         paths = [module.pending_delivery.record_path(self.root, sid, record["delivery_id"]) for record in records]
         before = [path.read_bytes() for path in paths]
         watchers = [module.NoticeWatcher(SimpleNamespace(jobs=self.jobs, parent_session_id=sid, interval=0.05,
-            sealed_batch_id="", queue_socket=self.root / "private.sock"), {f"att-long-run-{number}"}, None)
+            sealed_batch_id="", queue_socket=self.root / "private.sock"), {f"att-long-run-{number}"})
             for number in range(4)]
         with mock.patch.object(module.codex_queue_delivery, "send_at_least_once") as queued, \
              mock.patch.object(module.codex_queue_delivery, "_known_consumed") as history:
@@ -4893,7 +4687,7 @@ class NoticeWatcherIdentityTest(unittest.TestCase):
     def test_only_a_changed_file_is_read_again_and_a_sibling_wakes_nobody(self):
         module, one, _path, sid, _target, _meta = self.notice()
         _module, two, _path, _sid, _target, other = self.notice()
-        idle = module.NoticeWatcher(one.args, {"att-still-running"}, None)
+        idle = module.NoticeWatcher(one.args, {"att-still-running"})
         with mock.patch.object(module.NoticeWatcher, "_open_notice", autospec=True,
                                side_effect=module.NoticeWatcher._open_notice) as read, \
              mock.patch.object(idle, "_one", wraps=idle._one) as taken:

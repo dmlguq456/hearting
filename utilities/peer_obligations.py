@@ -346,8 +346,7 @@ def _same_directory(left, right) -> bool:
 
 _WORKER_IDENTITY_VARIABLES = (
     "AGENT_SESSION_ROLE", "AGENT_DISPATCH_CHILD", "AGENT_DISPATCH_DEPTH",
-    "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "CLAUDE_SECURESTORAGE_CONFIG_DIR",
-    "AGENT_CODEX_MANAGED_CONTROL_SOCKET")
+    "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "CLAUDE_SECURESTORAGE_CONFIG_DIR")
 
 
 def _original_home(path, pinned=None):
@@ -392,8 +391,8 @@ def _user_service_environment(environ):
     replaced (followed through nested workers and mixed harnesses by each home's
     manifest), or to the native default when that is the default; a home the
     user chose is kept. The worker markers and the identity variables that make
-    the runner look like a worker (role, dispatch, the harness session ids and
-    the managed control socket) stay with the worker; any other environment is
+    the runner look like a worker (role, dispatch and the harness session ids)
+    stay with the worker; any other environment is
     returned unchanged (``None`` keeps meaning "inherit this process's
     environment").
     """

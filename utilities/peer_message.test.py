@@ -5017,7 +5017,7 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
             self.steward._mark_seat_successor(
                 args.pane, args.beside, args.kind, self.successor_sid or "")
             print(f"started=true agent={args.kind} name={args.name} pane={args.pane} "
-                  f"permission_mode=bypass session_id={self.successor_sid or '-'} managed=-")
+                  f"permission_mode=bypass session_id={self.successor_sid or '-'}")
             return 0
 
         patches = [
