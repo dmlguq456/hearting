@@ -839,6 +839,28 @@ class ExperimentObservationTest(unittest.TestCase):
         self.assertEqual(gaps["unit"], "step")
         huge = progress._progress_signal(None, [sample(1), sample(2 ** 60)], None, {}, "loss", 9000)
         self.assertEqual(huge["unit"], "step")
+        for first in (0, 7):      # a count from zero, and a folder whose first values are gone
+            run_on = progress._progress_signal(None, [sample(first), sample(first + 1)], None, {}, "loss", 9000)
+            self.assertEqual(run_on["unit"], "epoch", first)
+
+    def test_a_resumed_run_counts_epochs_with_what_its_earlier_attempt_wrote(self):
+        def sample(n, at):
+            return {"epoch": n, "unit": "step", "split": "valid", "format": "tfevents",
+                    "metrics": {"loss": 1.0}, "source_generation": "source", "source_updated_at": at}
+        signal = progress._progress_signal(
+            None, [sample(1, 500.0), sample(2, 500.0), sample(3, 8990.0)], None, {"started_at": 8000.0}, "loss", 9000)
+        self.assertEqual((signal["completed"], signal["recorded"], signal["unit"]), (3, 1, "epoch"))
+
+    def test_a_followed_training_stream_counts_epochs_when_validation_numbers_them_alike(self):
+        def rows(split, last):
+            return [{"epoch": n, "unit": "step", "split": split, "format": "tfevents",
+                     "metrics": {"loss": 1.0}, "source_generation": "source"} for n in range(1, last + 1)]
+        def unit(trained, validated):
+            signal = progress._progress_signal(None, rows("train", trained) + rows("valid", validated), None, {},
+                                               None, 9000, "tfevents|train|step|loss")
+            self.assertEqual(signal["stream_id"], "tfevents|train|step|loss")     # the stream itself stays
+            return signal["unit"]
+        self.assertEqual([unit(4, 4), unit(5, 4), unit(400, 4), unit(5, 0)], ["epoch", "epoch", "step", "step"])
 
     def test_samples_kept_from_before_a_split_was_read_at_the_end_of_a_tag_still_count(self):
         kept = [{"epoch": n, "unit": "step", "split": "", "format": "tfevents",
