@@ -353,7 +353,7 @@ worktree is the same repository) and every target the session holds wherever its
 checked, each row its number (in its harness hue), its harness and a check box (no state). Space or Enter checks a row or
 presses SAVE or TURN OFF (↑↓ Tab move, Esc closes; no key reaches the native). SAVE sends only the rows whose check differs
 from the list as read, by harness and session id, through the existing steward commands alone (`steward on` before a first
-target, and refused it arms no watch; `watch` for a new check, `release_steward_target` for one taken off), after this window
+target; `watch` for a new check, `release_steward_target` for one taken off), after this window
 and the targets are read again; TURN OFF lets every target go, then `steward off` (a target not let go stops it there). Each
 row sent is then told ✓ or ✕ from the relation read again (a release that failed stays ✕), never from a command's exit code,
 and the flag follows at once; the work is waited for however long it takes. What it changed is then told through `peer-steward

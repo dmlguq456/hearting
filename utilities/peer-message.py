@@ -1811,7 +1811,6 @@ def _supervisor_took(row, named, taker):
     import dispatch_seat_handover as handover
     from peer_read_context import PeerReadContext
     if (_same_transfer_session(named, taker) or row.get("producer_binding")
-            or any(str(ref).startswith("peer-watch:") for ref in row.get("refs") or ())
             or _parked_recipient(named, row.get("created")) is not named):
         return False
     way = handover.seat_way(named["session_id"], named["harness"], read_context=PeerReadContext(compact_lineage=True))
@@ -1823,7 +1822,7 @@ def _peer_request():
     return peer_request
 
 
-def pending_delivery_binding(row, *, include_acked=False, read_context=None, asker=None):
+def pending_delivery_binding(row, *, read_context=None, asker=None):
     """The current delivery binding without changing the immutable transfer target.
 
     ``read_context`` is the calling scan's (``_pending_rows``): every request row it reads follows
@@ -1832,17 +1831,6 @@ def pending_delivery_binding(row, *, include_acked=False, read_context=None, ask
     """
     if not isinstance(row, dict):
         return None
-    watch_refs = [str(ref)[len("peer-watch:"):]
-                  for ref in row.get("refs") or ()
-                  if isinstance(ref, str) and ref.startswith("peer-watch:")]
-    if watch_refs:
-        try:
-            import dispatch_seat_handover as handover
-            binding = handover.watch_delivery_binding(
-                watch_refs, include_acked=include_acked)
-        except Exception:
-            return None
-        return binding
     if any(ref.startswith("peer-request:") for ref in row.get("refs") or () if isinstance(ref, str)):
         # A request's current receiver is its exact session, or the successor that
         # Hearting's lineage confirms. An unconfirmed read keeps the original.
@@ -2765,9 +2753,9 @@ def _add_index_hints(pending, path, harness, session_id, rows, sent):
         _atomic_index_write(path, dict(payload, complete=False, **lists))
 
 
-# The refs of the rows whose recipient follows the session: a request (and its answers) and a
-# steward-watch result (`pending_delivery_binding`). A letter waits for the end of the one it names.
-_FOLLOWING_MARKERS = (b"peer-watch:", b"peer-request:")
+# The refs of the rows whose recipient follows the session: a request (and its answers)
+# (`pending_delivery_binding`). A letter waits for the end of the one it names.
+_FOLLOWING_MARKERS = (b"peer-request:",)
 
 
 def carry_listed_rows(predecessor, successor):
@@ -3111,7 +3099,6 @@ def _handed_to(row, recipient):
     named = row.get("bound_to") or row["to"]
     if (not _valid_transfer_endpoint(recipient) or not _valid_transfer_endpoint(named)
             or _same_transfer_session(recipient, named)
-            or any(str(ref).startswith("peer-watch:") for ref in row.get("refs") or ())
             or _parked_recipient(named, row.get("created")) is not named
             # A request goes with its seat by its own record; only a supervisor is noted on the row.
             or any(str(ref).startswith("peer-request:") for ref in row.get("refs") or ())
@@ -3349,12 +3336,10 @@ def _scan_markers(recipient, sender):
     """Bytes of which every row a filtered scan can return contains at least one.
 
     A row names its sender in ``from`` and its recipient in ``to`` or
-    ``bound_to``; only a steward-watch notice can reach a confirmed successor
-    whose id it does not carry, and such a row always carries a
-    ``peer-watch:`` ref. A peer-request row reaches its recipient the same
-    way — through the request lineage's confirmed successor — and always
-    carries a ``peer-request:`` ref, so both markers make a recipient scan
-    read those rows in full and let the lineage follow decide. ``None``
+    ``bound_to``; only a peer-request row can reach a confirmed successor
+    whose id it does not carry, and it always carries a ``peer-request:``
+    ref, so that marker makes a recipient scan read those rows in full and
+    let the lineage follow decide. ``None``
     (scan every row in full) when an endpoint has no plain session id to
     look for.
     """
@@ -3379,7 +3364,7 @@ _SCAN_MARKER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}")
 def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=False, received_match=None,
                   deadline=None, ref=None, indexed_candidates=False, index_seed=None, later=None, body=None):
     """Retained rows for ``recipient``/``sender`` (every row when neither is given),
-    or only the rows whose ``refs`` carry ``ref`` (a ``peer-watch:<id>`` settle).
+    or only the rows whose ``refs`` carry ``ref``.
     One the runner closed as undeliverable is listed for its sender, not for its recipient.
 
     ``deadline`` (a ``time.monotonic()`` value) bounds a hook boundary's scan:
@@ -3470,7 +3455,7 @@ def _pending_rows(*, recipient=None, sender=None, read_context=None, strict=Fals
     ended = {}
     duties = None if later is None else _message_duties()
     # A well-formed row that names neither endpoint cannot match this filtered
-    # scan, so it skips the full validation (transfer records, watch handover)
+    # scan, so it skips the full validation (transfer records, a seat that went on)
     # that cost most of a prompt once hundreds of live rows had accumulated.
     # Malformed rows still take the full read below, which quarantines them.
     markers = None if strict else _scan_markers(recipient, sender)
@@ -3567,23 +3552,11 @@ def _same_transfer_session(left, right):
             and all(left.get(key) == right.get(key) for key in ("harness", "session_id")))
 
 
-def _is_self_watch_notice(row):
-    """A peer-watch receipt queued to the steward itself: sender == recipient.
-
-    Such a row's overdue sender notice would be a second message about the
-    same event to the same window, so both sender-notice paths skip it; its
-    own delivery and retry are untouched. A watch ref addressed elsewhere, or
-    a self message without a watch ref, keeps the ordinary sender notice.
-    """
-    if not isinstance(row, dict) or not _same_transfer_session(row.get("from"), row.get("to")):
-        return False
-    if not usable_session_id((row.get("from") or {}).get("session_id")):
-        return False
-    refs = row.get("refs")
-    if not isinstance(refs, (list, tuple)):
-        return False
-    return any(isinstance(ref, str) and ref.startswith("peer-watch:")
-               and ref[len("peer-watch:")] for ref in refs)
+def _old_watch_notice(row):
+    """What the observer of a release of up to v4.198 left waiting for its own steward, so sent by that session to itself:
+    it gets no "not delivered" notice."""
+    return bool((row.get("from") or {}).get("session_id")) and _same_transfer_session(row["from"], row.get("to")) and any(
+        str(ref).startswith("peer-watch:") and str(ref) != "peer-watch:" for ref in row.get("refs") or ())
 
 
 def _raw_pending_row(path):
@@ -4745,7 +4718,7 @@ def _deliver_pending_codex_row(ref, *, timeout, start_interrupted, before_submit
         recipient = pending_delivery_recipient(row)
         if recipient != initial_recipient:
             return {"status": "unverified", "reason": "peer-recipient-changed"}
-        delivery_binding = pending_delivery_binding(row, include_acked=True)
+        delivery_binding = pending_delivery_binding(row)
         if row["state"] == "received":
             _observe_continue_receipt(recipient or {}, ref)
             _ack_registered_delivery(row)
@@ -5038,7 +5011,7 @@ def _parse_peer_trailer_core(text, recipient=None, *, include_ref=False):
                             and (pending is None or not isinstance(transfer_refs, list)
                                  or transfer_refs == pending_refs)):
                         current = pending_delivery_binding(
-                            pending or {"to": target, "refs": refs}, include_acked=True, asker=recipient)
+                            pending or {"to": target, "refs": refs}, asker=recipient)
                         target_matches = bool(current and _same_transfer_session(
                             current.get("recipient"), recipient))
             elif _valid_pane_bound_endpoint(target) or _unresolved_target(target):
@@ -5199,7 +5172,7 @@ def _exact_alias_body_is_unreadable(text, recipient):
         refs = transfer.get("refs")
         if isinstance(refs, list) and all(isinstance(item, str) for item in refs):
             binding = pending_delivery_binding(
-                {"to": target, "refs": refs}, include_acked=True)
+                {"to": target, "refs": refs})
             target_matches = bool(binding and _same_transfer_session(
                 binding.get("recipient"), recipient))
     if not target_matches:
@@ -5309,7 +5282,7 @@ def _validated_native_history_receipt(ref, row, recipient, binding, provenance,
     if transfer is None:
         return None
     bound_recipient = (binding or {}).get("recipient") or {}
-    current_binding = pending_delivery_binding(row, include_acked=True)
+    current_binding = pending_delivery_binding(row)
     if (provenance not in {"validated-codex-native-history-v1",
                            "validated-opencode-native-history-v1"}
             or not isinstance(actual_message_id, str) or not actual_message_id
@@ -5372,7 +5345,7 @@ def recover_missing_pending_receipt(ref, intent, *, roots=None, read_context=Non
     if any(sender.get(key) != transfer_sender.get(key) for key in ("harness", "session_id")):
         return None
     binding = pending_delivery_binding(
-        {"to": target, "refs": refs}, include_acked=True)
+        {"to": target, "refs": refs})
     if binding is None:
         return None
     effective = binding.get("recipient") or {}
@@ -5424,7 +5397,7 @@ def _validated_pending_receiver_proof(row, *, roots=None):
     transfer, _refs = _validated_pending_transfer(ref, row, roots=roots)
     if transfer is None:
         return None
-    binding = pending_delivery_binding(row, include_acked=True)
+    binding = pending_delivery_binding(row)
     recipient = binding.get("recipient") if isinstance(binding, dict) else None
     if not isinstance(recipient, dict):
         return None
@@ -5511,43 +5484,8 @@ def _validated_missing_pending_receiver_proof(message):
     return dict(saved)
 
 
-def _acknowledge_watch_transport_locked(row):
-    ref = row.get("ref") if isinstance(row, dict) else None
-    if (not isinstance(ref, str) or not re.fullmatch(r"[0-9a-f]{32}", ref)
-            or row.get("state") != "received"
-            or row.get("receipt") != "watch-receipt-displayed"):
-        return False
-    transfer, refs = _validated_pending_transfer(ref, row)
-    if transfer is None:
-        return False
-    watch_ids = [item[len("peer-watch:"):]
-                 for item in refs if item.startswith("peer-watch:")]
-    binding = pending_delivery_binding(row, include_acked=True)
-    if (not watch_ids or not isinstance(binding, dict)
-            or [watch.get("watch_id") for watch in binding.get("watches", [])
-                if isinstance(watch, dict)] != watch_ids
-            or (row.get("watch_receipt_binding") is not None
-                and row.get("watch_receipt_binding") != binding)):
-        return False
-    try:
-        from peer_obligations import ObligationStore
-        store = ObligationStore()
-        duty_ids = ["message-" + ref]
-        for item in refs:
-            if item.startswith("delay-notice:"):
-                original_ref = item[len("delay-notice:"):]
-                if re.fullmatch(r"[0-9a-f]{32}", original_ref):
-                    duty_ids.append("delay-" + original_ref)
-        applied = False
-        for duty_id in duty_ids:
-            applied = store.settle_message_transport(duty_id, row, binding) or applied
-        return applied
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
-        return False
-
-
 def acknowledge_message_obligations(received, *, pending_lock_held=False):
-    """Apply a verified body receipt or durable watch transport ACK to duties."""
+    """Apply a verified body receipt to duties."""
     if not isinstance(received, dict):
         return False
     ref = received.get("ref") if isinstance(received, dict) else None
@@ -5571,8 +5509,6 @@ def acknowledge_message_obligations(received, *, pending_lock_held=False):
             for key in ("ref", "body_sha256", "from", "to", "refs", "receipt", "actual_message_id"):
                 if key in received and current.get(key) != received.get(key):
                     return False
-        if current.get("receipt") == "watch-receipt-displayed":
-            return _acknowledge_watch_transport_locked(current)
         proof = live_missing_proof or _validated_pending_receiver_proof(current)
         recipient = proof.get("effective_recipient") if isinstance(proof, dict) else None
         if not isinstance(proof, dict) or not isinstance(recipient, dict):
@@ -5675,16 +5611,13 @@ def cancel_message_obligation(ref, *, duty_id, expected_revision, identity,
                         return "inflight"
                 except (OSError, ValueError, TypeError):
                     return "inflight"
-            watch_refs = [item for item in current.get("refs") or ()
-                          if isinstance(item, str) and item.startswith("peer-watch:")]
-            recipient_binding = pending_delivery_binding(current, include_acked=True)
-            if (recipient_binding is None and not watch_refs
+            recipient_binding = pending_delivery_binding(current)
+            if (recipient_binding is None
                     and (_valid_pane_bound_endpoint(current.get("to") or {})
                          or evidence.get("kind") == "recipient-never-found")):
                 recipient_binding = {"recipient": dict(current["to"]), "watches": []}
             saved_binding = evidence.get("recipient_binding")
             if (recipient_binding is None
-                    or (watch_refs and not isinstance(saved_binding, dict))
                     or (saved_binding is not None and saved_binding != recipient_binding)):
                 return "changed"
             effective = recipient_binding.get("recipient") or {}
@@ -5785,7 +5718,7 @@ def _ordinary_receiver_guidance():
 
 
 def _exact_receiver_evidence(ref, transfer, pending, recipient, *, roots=None):
-    """Bind the validated original body to the receiver and current watch generation."""
+    """Bind the validated original body to the receiver."""
     if (not isinstance(transfer, dict) or transfer.get("message_id") != ref
             or type(transfer.get("schema_version")) is not int
             or transfer.get("schema_version") != 1
@@ -5806,7 +5739,7 @@ def _exact_receiver_evidence(ref, transfer, pending, recipient, *, roots=None):
             return None
         refs = transfer_refs
     target = transfer.get("to") or {}
-    binding = pending_delivery_binding(pending or {"to": target, "refs": refs}, include_acked=True, asker=recipient)
+    binding = pending_delivery_binding(pending or {"to": target, "refs": refs}, asker=recipient)
     if not isinstance(binding, dict):
         return None
     effective = binding.get("recipient") or {}
@@ -6255,65 +6188,6 @@ def commit_receiver_guidance(entries):
         pass
 
 
-def _ack_watch_refs(pending, recipient, carrier):
-    for watch_ref in (pending or {}).get("refs") or ():
-        if not isinstance(watch_ref, str) or not watch_ref.startswith("peer-watch:"):
-            continue
-        try:
-            import dispatch_seat_handover as handover
-            handover.acknowledge_watch(
-                watch_ref[len("peer-watch:"):], recipient.get("harness"),
-                recipient.get("session_id"), carrier)
-        except Exception:  # noqa: BLE001 - the same watch remains visible for its carrier
-            pass
-
-
-def settle_watch_transfers(watch_id, harness, sid):
-    """Record transport settlement only for a durable ACK by the current holder."""
-    try:
-        import dispatch_seat_handover as handover
-        ref = f"peer-watch:{watch_id}"
-        settled = False
-        # Only rows naming this watch: a full validation of every live row per
-        # ACK cost over a second each on the prompt path.
-        for row in list(_pending_rows(ref=ref)):
-            if ref not in (row.get("refs") or ()):
-                continue
-            with pending_lock(row["ref"]):
-                current = _read_pending(row["ref"])
-                transfer, refs = _validated_pending_transfer(row["ref"], current)
-                watch_ids = ([item[len("peer-watch:"):]
-                              for item in refs if item.startswith("peer-watch:")]
-                             if refs is not None else [])
-                if (transfer is None or watch_id not in watch_ids):
-                    continue
-                binding = pending_delivery_binding(current, include_acked=True)
-                recipient = binding.get("recipient") if isinstance(binding, dict) else None
-                if (not isinstance(recipient, dict)
-                        or recipient.get("harness") != harness
-                        or recipient.get("session_id") != sid):
-                    continue
-                with handover.watch_delivery_binding_lock(binding) as current_binding:
-                    if (not current_binding
-                            or not handover.watch_acknowledgements_valid(binding)):
-                        continue
-                    if current.get("state") == "received":
-                        if current.get("receipt") != "watch-receipt-displayed":
-                            continue
-                        received = current
-                    else:
-                        received = dict(current, state="received", text=None, rpc_claim=None,
-                                        receipt="watch-receipt-displayed",
-                                        watch_receipt_binding=binding,
-                                        received_at=time.time())
-                        _save_pending(received)
-                _ack_registered_delivery(received, message_obligation=False)
-                settled = True
-        return settled
-    except Exception:  # noqa: BLE001 - unresolved transfers remain visible to their normal carrier
-        return False
-
-
 def _note_received_peer(text, recipient, received_at=None):
     """Keep the original (for a handoff) and the display line of a peer message this session has just received.
 
@@ -6393,7 +6267,7 @@ def _opencode_transport_owns_receipt(row, recipient):
             or (row.get("receipt") not in _OPENCODE_TRANSPORT_RECEIPTS
                 and not row.get("actual_message_id"))):
         return False
-    binding = pending_delivery_binding(row, include_acked=row.get("state") == "received")
+    binding = pending_delivery_binding(row)
     return isinstance(binding, dict) and _same_transfer_session(binding.get("recipient"), recipient)
 
 
@@ -6534,9 +6408,7 @@ def _receive_peer_message(text, recipient, project="", *, summary_text="", wait_
                 from peer_obligations import ObligationStore
                 from shared_readiness import wake_runner
                 wake_runner(ObligationStore().root)
-            _ack_watch_refs(received, recipient, "peer-message-exact-ref")
         else:
-            # Preserve both the immutable target and the effective watch holder.
             received = {"ref": ref, "state": "received",
                         "body_sha256": transfer.get("body_sha256"),
                         "from": transfer.get("from"), "to": transfer.get("to"),
@@ -6544,7 +6416,6 @@ def _receive_peer_message(text, recipient, project="", *, summary_text="", wait_
                         "received_at": received_at,
                         "exact_receiver_receipt": proof}
             _ack_registered_delivery(received)
-            _ack_watch_refs(received, recipient, "peer-message-exact-ref")
         return 0
 
 
@@ -6904,8 +6775,7 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
         except (TypeError, ValueError):
             continue
         if (row["state"] not in {"pending", "queued", "unverified"} or row.get("sender_notice_at")
-                or _is_self_watch_notice(row)
-                or any(row["from"].get(k) != recipient[k] for k in ("harness", "session_id"))
+                or _old_watch_notice(row) or any(row["from"].get(k) != recipient[k] for k in ("harness", "session_id"))
                 or not math.isfinite(age) or age < 3600):
             continue
         if expired():
@@ -6917,7 +6787,6 @@ def emit_peer_context(recipient, event=None, *, extra_context="", stream=None,
                 current = _read_pending(row["ref"])
                 if (not current or current["state"] == "received" or _delivery_settled(current)
                         or current.get("sender_notice_at")
-                        or _is_self_watch_notice(current)
                         or any(current["from"].get(k) != recipient[k] for k in ("harness", "session_id"))):
                     continue
                 # The courier takes this same lock when it claims the notice.
@@ -7169,7 +7038,7 @@ def cmd_pending(args):
     ref = claim_ref or queued_ref or resuming_ref or received_ref
     with pending_lock(ref):
         row = _read_pending(ref)
-        binding = (pending_delivery_binding(row, include_acked=True)
+        binding = (pending_delivery_binding(row)
                    if row and (received_ref or row.get("state") == "received")
                    else pending_delivery_binding(row))
         if (not row or not binding
@@ -7448,11 +7317,17 @@ _SEAT_UNRESOLVED = object()
 def _first_to_leave(targets):
     """The entries of a marker over its limit, the first to drop in front: sessions proved to have ended, then the
     rest, oldest first. (12-30: a day of short windows pushed out the two that a steward still had. One that went on
-    to another server is not known to have ended, though nothing holds it here.)"""
+    to another server is not known to have ended, though nothing holds it here; one that a /clear or a handoff
+    continued has ended only when the session it went on to has.)"""
+    import dispatch_seat_handover as handover
     from human_gate_observation import _session_liveness_probe
     state = _session_liveness_probe()
-    return sorted(targets, key=lambda k: (state(targets[k].get("harness"), targets[k].get("session_id")) != "ended",
-                                          targets[k].get("ts") or ""))
+
+    def ended(entry):
+        harness, sid = entry.get("harness"), entry.get("session_id")
+        end = handover.resolve_recipient("steward-target", harness=harness, session=sid) if sid else None
+        return state(*((end.harness, end.session_id) if end and end.state == "confirmed" else (harness, sid))) == "ended"
+    return sorted(targets, key=lambda k: (not ended(targets[k]), targets[k].get("ts") or ""))
 
 
 def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=None,
@@ -7468,11 +7343,8 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     The existing grant lock serializes the census and marker write. ``steward_seat`` is the caller's already-proven seat (a dict with
     its ``key``, or None for none) when the caller proved it itself, as `watch` and `wait`
     do without asking Herdr about other panes; left out, the shared resolver proves it.
-    ``admit`` (optional) is asked under the grant lock; False writes nothing (`refused`), and a
-    list of entry keys (or of the entries a role it holds carries) moves those entries into this one
-    (it inherits their `start_ts` and `ts`): a target re-armed or continued after a /clear, not a new choice.
-    ``chosen``: the time such a target was chosen when no entry is left to carry it (a re-arm: its watch's `armed_ts`);
-    without such a list, the time a choice was made before now (a `wait`: as it began), never older than an entry it renews.
+    ``admit`` (optional) is asked under the grant lock; False writes nothing (`refused`).
+    ``chosen``: the time a choice was made before now (a `wait`: as it began), never older than an entry it renews.
     ``same`` (optional, asked under the grant lock): whether an entry under another ID is this target's (an old ID a
     person's /clear left: `peer-steward`'s Fleet rule); such an entry is renewed under this ID as a launch entry is.
     Returns ``{"status": granted|extended|limited|refused|
@@ -7481,7 +7353,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
               "limit": None, "reason": None}
     if not session_id or source not in _STEWARD_SOURCES:
         return result
-    seat, absorbed, chose = None, [], []  # `chose`: the take-back of a new target's waiting notice, joined after the locks
+    seat, chose = None, []  # `chose`: the take-back of a new target's waiting notice, joined after the locks
     path = steward_marker_path(harness, session_id)
 
     def renews(entry):
@@ -7511,8 +7383,7 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
             data["repository"] = repository
         targets = kept_targets(data)
         key = to.get("session_id") or to.get("name") or "-"
-        previous_entries = [targets.get(key), *(targets.pop(k) for k in absorbed if isinstance(k, str) and k != key and k in targets),
-                            *(k for k in absorbed if isinstance(k, dict))]
+        previous_entries = [targets.get(key)]
         if to.get("session_id"):
             # A later SID completes the name-only entry `start` wrote under its name (as before) or for the same window
             # (`_window`: as recorded, as seen in the session's environment), keeping its record; a dead launch: a reused pane.
@@ -7537,11 +7408,9 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                     break
         if start_ts is missing and source == "start":
             start_ts = ts
-        # A target re-armed or continued (`admit` named its entries: a follow, a re-arm) keeps the time it was chosen;
-        # one chosen earlier than now (a `wait` answered) takes that time, never older than an entry it renews.
-        times = [e["ts"] for e in previous_entries if isinstance(e, dict) and e.get("ts")]
-        chosen_ts = ((times[0] if times else chosen or ts) if absorbed
-                     else max([chosen, *(t for t in times if isinstance(t, str))]) if chosen else ts)
+        # One chosen earlier than now (a `wait` answered) takes that time, never older than an entry it renews.
+        chosen_ts = max([chosen, *(entry["ts"] for entry in previous_entries if isinstance(entry, dict)
+                                   and isinstance(entry.get("ts"), str))]) if chosen else ts
         targets[key] = {"harness": to.get("harness"), "session_id": to.get("session_id"),
                          "name": to.get("name"), "kind": kind, "ts": chosen_ts, "source": source}
         if start_ts is not missing:
@@ -7589,11 +7458,9 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
     def decide_and_write():
         try:
             with _steward_grant_lock():
-                admitted = admit() if admit is not None else True
-                if not admitted:
+                if admit is not None and not admit():
                     result["reason"] = "admission-withdrawn"
                     return
-                absorbed[:] = admitted if isinstance(admitted, list) else []
                 try:
                     with open(path, encoding="utf-8") as fh:
                         marker = json.load(fh)
@@ -7609,8 +7476,8 @@ def grant_steward(harness, session_id, to, kind, ts, source=None, *, target_cwd=
                     return
                 repository = None
                 try:
-                    # Native registry rows only: a grant made while arming a watch or wait asks Herdr
-                    # nothing (a /clear follow reads Fleet's screen once before it: `peer-steward._live_keys`).
+                    # Native registry rows only: a grant made by a watch or wait asks Herdr
+                    # nothing.
                     rows = fleet._registry_sessions()
                     repository = fleet.repository_for_session(harness, session_id, sessions=rows)
                     if repository is None:
@@ -8314,10 +8181,10 @@ def _write_steward_lifetime(harness, session_id, *, ended=None, process=None):
 
 
 def observe_steward_end(harness, session_id, *, reason):
-    """Short lifecycle receipt; the normal check settles watches and duty.
+    """Short lifecycle receipt; the normal check settles the duty.
 
     Clear/compact keep their existing seat succession. No census, model call,
-    role scan or watch walk belongs in a ten-second native end hook. Every session
+    role scan belongs in a ten-second native end hook. Every session
     of the three harnesses says its end here: each keeps it in its own ledger, and
     one that holds a role on its marker too.
     """
@@ -8400,12 +8267,12 @@ def steward_session_end_proof(harness, session_id, *, observation=None):
     return "ended"
 
 
-def release_closed_session(harness, session_id, *, reason, settle_watch=None):
+def release_closed_session(harness, session_id, *, reason):
     """Settle a closed holder; natural exit retains resumable role history.
 
     Explicit retire/clear let go of the roles it is the holder of,
-    its marker when no role of it remains, the steward-check duty of a role it released,
-    and the watches it supervised. One routine for retire, a confirmed ``/clear`` and a
+    its marker when no role of it remains, and the steward-check duty of a role it released.
+    One routine for retire, a confirmed ``/clear`` and a
     confirmed lost window.
 
     Only relations this session *holds* are revoked; a role already handed to a
@@ -8414,9 +8281,7 @@ def release_closed_session(harness, session_id, *, reason, settle_watch=None):
     registered for the successor. A relation failure is reported as
     ``roles="unresolved"`` and the rest still runs. ``OSError`` propagates so the
     caller can retry the whole (idempotent) routine."""
-    import dispatch_seat_handover as handover
-
-    summary = {"roles": 0, "marker": "absent", "watches": 0, "skipped": 0}
+    summary = {"roles": 0, "marker": "absent"}
     natural_end = reason == "session-ended"
     selected = 0
     if natural_end:
@@ -8441,18 +8306,6 @@ def release_closed_session(harness, session_id, *, reason, settle_watch=None):
                     summary["marker"] = "absent"
     if selected or natural_end:
         _steward_check("settle_session", harness, session_id, reason=reason)
-    state_root = str(peer_state_root())
-    for watch in handover.resolved_watch_references(harness=harness, sid=session_id):
-        if str(watch.get("storage_root")) != state_root:
-            summary["skipped"] += 1
-            continue
-        if settle_watch is None:
-            # Loaded only when a watch is there to settle; most closed sessions supervise none.
-            settle_watch = _peer_steward_module().settle_steward_exited_watch
-        if settle_watch(watch["watch_id"]):
-            summary["watches"] += 1
-        else:
-            summary["skipped"] += 1
     return summary
 
 

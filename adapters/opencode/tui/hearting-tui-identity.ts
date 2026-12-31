@@ -5,7 +5,8 @@
 // verifies that record against the same process lifecycle (pid + start) and
 // the exact session id before its own SDK check; this entry publishes no
 // identity report, no peer write, no client calls. It only asks the shared pane
-// projector for this TUI's own header when the selection moves and on idle. Routes without
+// projector for this TUI's own header when the selection moves and on idle. On V2 it also
+// shows the server plugin's short notices for the selected session as toasts. Routes without
 // a selected session (home, custom, unknown) and teardown remove the record,
 // so a blank home never claims an identity. Teardown clears the selected
 // session's Fleet wait and record, but dispose also runs for plugin
@@ -36,6 +37,8 @@ const REFRESH_EVENTS = ["session.created", "session.deleted", "tui.session.selec
   "session.next.prompted", "message.updated", "session.status", "session.idle"]
 const V2_TURN_ENDS = ["session.execution.succeeded", "session.execution.failed",
   "session.execution.interrupted"]
+// Plugin RPC event of hearting-guards.js (V2): { sessionID, message, variant, duration }.
+const NOTICE_EVENT = "rpc.hearting.notice"
 
 function cleanSid(value) {
   if (typeof value !== "string" || !value || value.length > 256 || /[\x00-\x1f\x7f]/.test(value)) return null
@@ -410,10 +413,14 @@ function setup(api) {
       const event = message && message.details
       if (event && V2_TURN_ENDS.includes(event.type)) {
         projectOnIdle("session.idle", { properties: event.data }, selectedSid(api))
+      } else if (event && event.type === NOTICE_EVENT) {
+        // One service hosts every window: only the one on that session shows it.
+        const { sessionID, message, variant, duration } = event.data
+        if (sessionID === selectedSid(api)) api.ui.toast.show({ message, variant, duration })
       }
     }))
   } catch {
-    // Without the data stream only a selection move projects the header.
+    // Without the data stream only a selection move projects the header, and no notice shows.
   }
   const poll = setInterval(refresh, 100)
   poll.unref?.()

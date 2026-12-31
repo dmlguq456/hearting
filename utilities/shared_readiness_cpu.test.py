@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Matched production-entry carrier and peer-watch readiness measurements.
+"""Matched production-entry carrier readiness measurements.
 
 This module is the measurement harness imported by
 ``shared_readiness_cpu_fixture.test.py``. It uses the supplied baseline source
 and a content-bound candidate copy, real registered pending work, real carrier
-and ``__watch-run`` entry points, and the existing obligation runner.  Only the
-Herdr CLI and its local observation endpoint are faked.
+entry points, and the existing obligation runner.
 """
 
 from __future__ import annotations
@@ -15,7 +14,6 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 
 import contextlib
 import argparse
-import fcntl
 import hashlib
 import json
 import math
@@ -26,7 +24,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import statistics
 from pathlib import PurePosixPath
@@ -41,7 +38,7 @@ SAMPLE_INTERVAL = 0.05
 TARGET_BYTES = 28 * 1024 * 1024
 CARRIER_DEADLINE = 36.0
 PENDING_ATTEMPTS = 15
-PRODUCTION_CLASSES = {"carrier", "readiness-helper", "peer-watch", "shared-runner"}
+PRODUCTION_CLASSES = {"carrier", "readiness-helper", "shared-runner"}
 
 
 def _proc_stat(pid):
@@ -70,19 +67,14 @@ def _cmdline(pid):
 
 def _role(pid, argv):
     joined = " ".join(argv)
-    base = os.path.basename(argv[0]) if argv else ""
     if pid == os.getpid():
         return "fixture-driver"
     if "--carrier-child" in argv:
         return "carrier"
     if "dispatch-attempt-ready.py" in joined:
         return "readiness-helper"
-    if "peer-steward.py" in joined and "__watch-run" in argv:
-        return "peer-watch"
     if "peer-steward.py" in joined and "__obligation-runner" in argv:
         return "shared-runner"
-    if base == "herdr" or "/fakebin/herdr" in joined:
-        return "fixture-cli"
     if "fixture-bound-worker" in joined:
         return "bound-worker"
     return "fixture-process"
@@ -373,7 +365,7 @@ def _measure(seed_pid, *, seconds=None, ready=None, prepare=None, timeout=None,
             "already-reaped child counters across the retained process tree; it "
             "counts live-to-reaped transfer once. Per-class own and reaped-child "
             "deltas are separate counters and must not be added together. The "
-            "fixture-driver counter includes sampler coordination and fake endpoint "
+            "fixture-driver counter includes sampler coordination "
             "threads and is reported separately from production-entry classes."
         ),
     }
@@ -601,8 +593,7 @@ def _clean_environment(base=None):
     return env
 
 
-def _fixture_env(source, data_root, state_root, jobs, case_root, *, fake_bin=None,
-                 endpoint=None, targets=None, steward_session=None):
+def _fixture_env(source, data_root, state_root, jobs, case_root):
     env = _clean_environment()
     home = Path(case_root) / "home"
     for directory in (home / ".config", home / ".local" / "share",
@@ -622,15 +613,6 @@ def _fixture_env(source, data_root, state_root, jobs, case_root, *, fake_bin=Non
         "AGENT_CLAUDE_REWAKE_INTERVAL_SECONDS": "5",
         "AGENT_CLAUDE_REWAKE_MAX_SECONDS": str(int(CARRIER_DEADLINE)),
     })
-    if endpoint is not None:
-        env["HERDR_SOCKET_PATH"] = str(endpoint.path)
-        env["AGENT_HERDR_SESSION"] = "default"
-        target_map = {row["target"]: row for row in (targets or {}).values()}
-        env["FAKE_HERDR_TARGETS"] = json.dumps(target_map, sort_keys=True)
-        env["FIXTURE_HERDR_LOG"] = str(Path(case_root) / "herdr.log")
-        env["PATH"] = str(fake_bin) + os.pathsep + env.get("PATH", "")
-    if steward_session:
-        env["CLAUDE_CODE_SESSION_ID"] = steward_session
     return env
 
 
@@ -886,95 +868,13 @@ def _carrier_post_window(consumer, final_window):
     }
 
 
-class FixtureObservationEndpoint:
-    """Pipe-backed runner snapshots and fixture-only watcher wake signals."""
-
-    def __init__(self, path, target_records):
-        self.path = Path(path)
-        self.target_records = target_records
-        self.lock = threading.Lock()
-        self.watchers = []
-        self.snapshot_path = self.path.with_suffix(".snapshots.jsonl")
-        self.event_deliveries = 0
-        self.snapshot_census = []
-        self.wake_deliveries = 0
-
-    def register_watchers(self, processes):
-        with self.lock:
-            self.watchers = list(processes)
-
-    def publish_unrelated(self):
-        with self.lock:
-            watchers = list(self.watchers)
-        delivered = 0
-        for row in watchers:
-            process = row["process"]
-            if process.poll() is not None:
-                continue
-            try:
-                os.kill(process.pid, signal.SIGUSR1)
-                delivered += 1
-            except (OSError, ProcessLookupError):
-                continue
-        with self.lock:
-            self.event_deliveries += delivered
-            self.wake_deliveries += delivered
-        return delivered
-
-    def evidence(self):
-        with self.lock:
-            watchers = list(self.watchers)
-            deliveries = self.event_deliveries
-        try:
-            census = [json.loads(line) for line in self.snapshot_path.read_text(
-                encoding="utf-8").splitlines() if line.strip()]
-        except (OSError, ValueError):
-            census = []
-        records = []
-        for row in self.target_records.values():
-            shell = _proc_stat(row["shell_pid"])
-            workers = []
-            for pid in row["worker_pids"]:
-                item = _proc_stat(pid)
-                index = row["worker_pids"].index(pid)
-                expected_start = row["worker_starts"][index]
-                workers.append({"pid": pid, "start": item["start"] if item else None,
-                                "expected_start": expected_start,
-                                "birth_valid": bool(item and item["start"] == expected_start),
-                                "live": bool(item)})
-            records.append({"target": row["target"], "session_id": row["session_id"],
-                            "pane": row["pane"], "shell_pid": row["shell_pid"],
-                            "shell_start": row["shell_start"],
-                            "shell_birth_valid": bool(shell and shell["start"] == row["shell_start"]),
-                            "bound_process_births": workers})
-        names = sorted({agent["name"] for item in census
-                        for agent in item.get("agents", [])})
-        fixture_names = sorted({row["target"] for row in self.target_records.values()})
-        samples = (census[:1] if len(census) <= 1 else [census[0], census[-1]])
-        return {"request_counts": {"events.subscribe": 0,
-                                    "session.snapshot": len(census)},
-                "active_watchers": sum(row["process"].poll() is None for row in watchers),
-                "unrelated_event_deliveries": deliveries,
-                "unrelated_event_transport": "test-only SIGUSR1 wake surrogate",
-                "intended_agents": records, "fixture_target_names": fixture_names,
-                "runner_observed_agent_names": names,
-                "snapshot_census_count": len(census),
-                "snapshot_census_samples": samples}
-
-    def close(self):
-        return {"socket_bind_used": False,
-                "transport": "pipe-backed runner snapshot; watcher wake signal",
-                "ok": True}
-
-
 _RUNNER_BOOTSTRAP = r'''import fcntl, importlib.util, json, os, sys, time, traceback
 from pathlib import Path
 from types import SimpleNamespace
 
 source = Path(sys.argv[1]).resolve()
 state_root = Path(sys.argv[2]).resolve()
-snapshot_path = Path(sys.argv[3])
-ready_fd = int(sys.argv[4])
+ready_fd = int(sys.argv[3])
 sys.path.insert(0, str(source / "utilities"))
 try:
     module_path = source / "utilities" / "peer-steward.py"
@@ -1005,48 +905,8 @@ try:
     if sys.stdin.buffer.readline().strip() != b"go":
         raise RuntimeError("fixture runner start signal missing")
 
-    class PipeObservationTransport:
-        def __init__(self):
-            self.read_fd, self.write_fd = os.pipe()
-            os.set_blocking(self.read_fd, False)
-            os.set_blocking(self.write_fd, False)
-
-        def fileno(self):
-            return self.read_fd if self.read_fd >= 0 else None
-
-        def observe(self):
-            while self.read_fd >= 0:
-                try:
-                    if not os.read(self.read_fd, 4096):
-                        break
-                except BlockingIOError:
-                    break
-                except OSError:
-                    break
-            target_map = json.loads(os.environ.get("FAKE_HERDR_TARGETS", "{}"))
-            agents = [{"agent": "claude", "agent_session": {"value": row["session_id"]},
-                       "agent_status": "idle", "name": row["target"],
-                       "pane_id": row["pane"]} for row in target_map.values()]
-            with snapshot_path.open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps({"agents": agents}, sort_keys=True) + "\n")
-            return SimpleNamespace(agents=tuple(agents))
-
-        def close(self):
-            for name in ("read_fd", "write_fd"):
-                fd = getattr(self, name)
-                if fd >= 0:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
-                    setattr(self, name, -1)
-
-    transport = PipeObservationTransport()
-    getattr(module, "_RUNNER_READINESS_TRANSPORTS", {}).clear()
-    module._runner_readiness_transport = lambda _server, endpoint=None: transport
     code = module.cmd_obligation_runner(SimpleNamespace(
         lock_fd=lock_fd, state_root=state_root, service_current=None))
-    transport.close()
     os._exit(int(code or 0))
 except BaseException:
     traceback.print_exc()
@@ -1058,11 +918,11 @@ except BaseException:
 '''
 
 
-def _start_fixture_runner(source, state_root, endpoint, env, case_root):
+def _start_fixture_runner(source, state_root, env, case_root):
     ready_read, ready_write = os.pipe()
     log_path = Path(case_root) / "shared-runner.log"
     command = [sys.executable, "-c", _RUNNER_BOOTSTRAP, str(source),
-               str(state_root), str(endpoint.snapshot_path), str(ready_write),
+               str(state_root), str(ready_write),
                "__obligation-runner"]
     process = None
     with log_path.open("ab") as log_stream:
@@ -1087,7 +947,7 @@ def _start_fixture_runner(source, state_root, endpoint, env, case_root):
         except OSError:
             log_tail = "runner log unavailable"
         raise RuntimeError(
-            f"pipe-backed shared runner failed to lock its state root; "
+            f"shared runner failed to lock its state root; "
             f"ready={ready!r}; log_tail={log_tail}")
     return process
 
@@ -1104,7 +964,6 @@ def _write_legacy_attempt(jobs, attempt_id, status):
 def _measure_runner_readiness_stalls(source, data_root, case_root, *, sample_count=20):
     """Measure close-to-ready latency while the real runner blocks in its slow lane."""
     import importlib.util
-    from types import SimpleNamespace
 
     source = Path(source).resolve(strict=True)
     case_root = Path(case_root)
@@ -1114,7 +973,6 @@ def _measure_runner_readiness_stalls(source, data_root, case_root, *, sample_cou
     jobs = state_root / "jobs.log"
     stall_root = case_root / "slow-lane"
     stall_root.mkdir()
-    stall_runner_log = case_root / "stall-runner-snapshots.jsonl"
     env = _fixture_env(source, data_root, state_root, jobs, case_root)
     env["FIXTURE_RUNNER_STALL_ROOT"] = str(stall_root)
 
@@ -1138,9 +996,7 @@ def _measure_runner_readiness_stalls(source, data_root, case_root, *, sample_cou
         raw = []
         try:
             _write_legacy_attempt(jobs, "att-stall-00", "running")
-            endpoint = SimpleNamespace(snapshot_path=stall_runner_log)
-            process = _start_fixture_runner(
-                source, state_root, endpoint, env, case_root)
+            process = _start_fixture_runner(source, state_root, env, case_root)
             runner_stat = _proc_stat(process.pid)
             if runner_stat is None:
                 raise RuntimeError("actual obligation runner identity is unavailable")
@@ -1484,246 +1340,6 @@ print(json.dumps(payload))
 '''
 
 
-def _make_fake_herdr(fake_bin):
-    fake_bin = Path(fake_bin)
-    fake_bin.mkdir(parents=True, exist_ok=True)
-    path = fake_bin / "herdr"
-    path.write_text(_FAKE_HERDR, encoding="utf-8")
-    path.chmod(0o755)
-    return path
-
-
-def _write_atomic(path, value):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name("." + path.name + ".tmp")
-    with temporary.open("w", encoding="utf-8") as stream:
-        json.dump(value, stream, sort_keys=True)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
-
-
-def _watch_observer_argv(watch_id, arm, lock_fd, current):
-    agent, steward = arm["agent"], arm["steward"]
-    argv = [
-        "__watch-run", "--watch-id", watch_id, "--target", arm["target"],
-        "--server", arm["server"], "--expected-harness", agent["harness"],
-        "--expected-session-id", agent["session_id"], "--expected-pane", agent["pane"],
-        "--steward-harness", steward["harness"], "--steward-session-id", steward["session_id"],
-        "--steward-project", steward["project"], "--armed-ts", arm["armed_ts"],
-        "--rearm-count", "1", "--lock-fd", str(lock_fd), "--until", "idle",
-        "--timeout", str(arm["timeout"]), "--service-current", str(current),
-    ]
-    return argv
-
-
-def _spawn_watchers(source, data_root, state_root, jobs, case_root, endpoint,
-                    target_records, watch_specs):
-    fake_bin = Path(case_root) / "fakebin"
-    _make_fake_herdr(fake_bin)
-    processes = []
-    watch_root = Path(state_root) / "peer-watches"
-    watch_root.mkdir(parents=True, exist_ok=True)
-    current = Path(data_root) / "current"
-    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-    for index, target_key in enumerate(watch_specs):
-        record = target_records[target_key]
-        watch_id = f"{index + 1:016x}"
-        steward_sid = f"sid-steward-{index + 1:02d}"
-        armed = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        arm = {
-            "schema_version": 1, "watch_id": watch_id, "target": record["target"],
-            "until": ["idle"], "timeout": 600_000,
-            "deadline": {"requested_ms": 600_000, "wall_deadline": time.time() + 600,
-                         "monotonic_deadline": time.monotonic() + 600, "boot_id": boot},
-            "refs": [], "server": "default", "armed_ts": armed,
-            "agent": {"harness": "claude", "session_id": record["session_id"],
-                      "name": record["target"], "pane": record["pane"]},
-            "steward": {"harness": "codex", "session_id": steward_sid,
-                        "project": str(source)},
-            "observer_protocol": 2, "observer_generation": 1, "rearm_count": 0,
-            "watcher": {},
-            "foreground_identity": {"pid": record["worker_pids"][0],
-                                    "start": _proc_stat(record["worker_pids"][0])["start"],
-                                    "shell_pid": record["shell_pid"],
-                                    "shell_start": record["shell_start"]},
-            "pane_identity": {"shell_pid": record["shell_pid"],
-                              "shell_start": record["shell_start"]},
-        }
-        arm_path = watch_root / f"{watch_id}.json"
-        lock_path = watch_root / f"{watch_id}.lock"
-        log_path = watch_root / f"{watch_id}.log"
-        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _write_atomic(arm_path, arm)
-        argv = _watch_observer_argv(watch_id, arm, lock_fd, current)
-        log_fd = os.open(log_path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
-        env = _fixture_env(source, data_root, state_root, jobs, case_root,
-                           fake_bin=fake_bin, endpoint=endpoint,
-                           targets=target_records, steward_session=steward_sid)
-        try:
-            process = subprocess.Popen(
-                [sys.executable, str(Path(source) / "utilities" / "peer-steward.py"), *argv],
-                cwd=str(watch_root), env=env, stdin=subprocess.DEVNULL,
-                stdout=log_fd, stderr=subprocess.STDOUT, close_fds=True,
-                pass_fds=(lock_fd,), start_new_session=True)
-        finally:
-            os.close(log_fd)
-            os.close(lock_fd)
-        arm["watcher"] = {"pid": process.pid,
-                          "pid_start": _proc_stat(process.pid)["start"]}
-        _write_atomic(arm_path, arm)
-        processes.append({"process": process, "watch_id": watch_id,
-                          "target": record["target"], "arm_path": arm_path,
-                          "observation_path": watch_root / f"{watch_id}.observation.json",
-                          "receipt_path": watch_root / f"{watch_id}.receipt.json",
-                          "log_path": log_path, "steward_session": steward_sid})
-    if processes:
-        ensure_env = _fixture_env(source, data_root, state_root, jobs, case_root,
-                                  fake_bin=fake_bin, endpoint=endpoint,
-                                  targets=target_records)
-        ensure = subprocess.run(
-            [sys.executable, str(Path(source) / "utilities" / "peer-steward.py"),
-             "__ensure-obligations", "--lifecycle-root", str(source)],
-            cwd=str(source), env=ensure_env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=20,
-            check=False)
-        if ensure.returncode != 0:
-            raise RuntimeError(f"existing obligation runner setup failed: {ensure.stdout[-1500:]}")
-    return processes, fake_bin
-
-
-def _watch_pending(processes):
-    observations = []
-    for row in processes:
-        if row["process"].poll() is not None:
-            return False
-        observation = _read_json(row["observation_path"])
-        native = (observation or {}).get("native_wait") or {}
-        if (not observation or observation.get("state") != "pending"
-                or observation.get("reason") != "bound-registered-work-pending"
-                or native.get("state") != "result"
-                or native.get("agent_state") not in {"idle", "done"}):
-            return False
-        if row["receipt_path"].exists():
-            return False
-        observations.append(observation)
-    return len(observations) == len(processes)
-
-
-def _watch_diagnostics(processes):
-    return [{"watch_id": row["watch_id"], "target": row["target"],
-             "returncode": row["process"].poll(),
-             "observation": _read_json(row["observation_path"]),
-             "receipt": _read_json(row["receipt_path"]),
-             "log_tail": (row["log_path"].read_text(errors="replace")[-1200:]
-                          if row["log_path"].exists() else "")}
-            for row in processes]
-
-
-def _run_watch_case(source, candidate, jobs, data_root, case_root,
-                    target_records, watch_specs):
-    case_root = Path(case_root)
-    source_jobs = Path(jobs)
-    state_root = case_root / "peer-state"
-    state_root.mkdir(parents=True)
-    jobs = state_root / "jobs.log"
-    workload_digest = _hash_file(source_jobs)
-    shutil.copyfile(source_jobs, jobs)
-    if _hash_file(jobs) != workload_digest:
-        raise AssertionError("peer-watch case did not receive the canonical workload bytes")
-    endpoint = FixtureObservationEndpoint(case_root / "herdr.sock", target_records)
-    processes = []
-    fake_bin = None
-    runner_process = None
-    try:
-        def launch():
-            nonlocal processes, fake_bin, runner_process
-            fake_bin = Path(case_root) / "fakebin"
-            _make_fake_herdr(fake_bin)
-            runner_env = _fixture_env(
-                source, data_root, state_root, jobs, case_root, fake_bin=fake_bin,
-                endpoint=endpoint, targets=target_records, steward_session="sid-runner")
-            runner_process = _start_fixture_runner(
-                source, state_root, endpoint, runner_env, case_root)
-            processes, fake_bin = _spawn_watchers(
-                source, data_root, state_root, jobs, case_root, endpoint,
-                target_records, watch_specs)
-            endpoint.register_watchers(processes)
-            runner_process.stdin.write(b"go\n")
-            runner_process.stdin.flush()
-
-        try:
-            cold = _measure(os.getpid(), ready=lambda: _watch_pending(processes),
-                            prepare=launch, timeout=45, state_root=state_root)
-        except TimeoutError as exc:
-            detail = {"watchers": _watch_diagnostics(processes),
-                      "endpoint": endpoint.evidence()}
-            raise TimeoutError(
-                f"{exc}; watcher_diagnostics={json.dumps(detail, sort_keys=True)}") from exc
-        if endpoint.evidence()["active_watchers"] < len(processes):
-            raise AssertionError("not all production watchers remained alive after readiness pending")
-        warm = _measure(os.getpid(), seconds=DEFAULT_WINDOW, state_root=state_root)
-        delivered = endpoint.publish_unrelated()
-        unrelated = _measure(os.getpid(), seconds=DEFAULT_WINDOW, state_root=state_root)
-        if delivered < len(processes):
-            raise AssertionError(f"unrelated event did not reach every watcher: {delivered}")
-        if not _watch_pending(processes):
-            raise AssertionError(f"unrelated event changed a pending watch: {_watch_diagnostics(processes)}")
-        observations = [_read_json(row["observation_path"]) for row in processes]
-        census = endpoint.evidence()
-        expected_targets = sorted({target_records[key]["target"] for key in watch_specs})
-        fixture_targets = census["fixture_target_names"]
-        runner_targets = set(census["runner_observed_agent_names"])
-        if not set(expected_targets).issubset(set(fixture_targets)):
-            raise AssertionError(f"pipe-backed runner fixture omitted intended targets: {census}")
-        if candidate and (census["snapshot_census_count"] < 1
-                          or not set(expected_targets).issubset(runner_targets)):
-            raise AssertionError(f"candidate runner did not observe the intended target census: {census}")
-        if not all(row["shell_birth_valid"]
-                   and all(worker["birth_valid"] for worker in row["bound_process_births"])
-                   for row in census["intended_agents"]):
-            raise AssertionError(f"endpoint census has invalid process birth evidence: {census}")
-        return {
-            "watch_count": len(watch_specs),
-            "jobs_path": str(jobs),
-            "initial_workload_sha256": workload_digest,
-            "watch_target_shape": ("one target" if len(set(watch_specs)) == 1 else
-                                   "five same-target watches plus one separate-target isolation control"),
-            "cold_start": cold,
-            "warm_unchanged_12s": warm,
-            "unrelated_event_12s": unrelated,
-            "branch_evidence": {
-                "native_result_idle_pending": True,
-                "native_wait_states": [row["native_wait"] for row in observations],
-                "watch_ids": [row["watch_id"] for row in processes],
-                "steward_sessions": [row["steward_session"] for row in processes],
-                "distinct_watch_ids": len({row["watch_id"] for row in processes}) == len(processes),
-                "distinct_steward_sessions": len({row["steward_session"] for row in processes}) == len(processes),
-                "endpoint_census": census,
-                "unrelated_event_transport": "test-only SIGUSR1 watcher wake; no Herdr Unix socket bind",
-                "unrelated_event_reached_watchers": delivered,
-                "receipts_created_while_registered_work_live": 0,
-                "observation_reason": [row["reason"] for row in observations],
-            },
-        }
-    finally:
-        cleanup = {"watchers": _terminate_processes(processes)}
-        for row in processes:
-            with contextlib.suppress(OSError):
-                row["arm_path"].unlink()
-        if runner_process is not None and runner_process.stdin is not None:
-            with contextlib.suppress(OSError):
-                runner_process.stdin.close()
-            cleanup["runner_process"] = _terminate_processes([runner_process])
-        else:
-            cleanup["runner_process"] = {"ok": True, "started": False}
-        cleanup["runner"] = _stop_state_runners(state_root)
-        cleanup["observation_endpoint"] = endpoint.close()
-        _record_fixture_cleanup(f"peer-watch/{case_root.name}", cleanup)
-
-
 def _content_fingerprint(root):
     root = Path(root).resolve()
     digest = hashlib.sha256()
@@ -1934,19 +1550,6 @@ def _make_attempt_row(attempt_id, session_id, process_identity):
     return f"2026-10-20T00:00:01Z\trunning\t/repo\t/wt\tworker\t{pipe}"
 
 
-def _target_record(target, session_id, pane, shell_process, bound_processes):
-    shell_stat = _proc_stat(shell_process.pid)
-    if shell_stat is None:
-        raise RuntimeError("target shell process exited during fixture setup")
-    return {
-        "target": target, "session_id": session_id, "pane": pane,
-        "shell_pid": shell_process.pid, "shell_start": shell_stat["start"],
-        "worker_pids": [row["process"].pid for row in bound_processes],
-        "worker_starts": [row["identity"]["pid_start"] for row in bound_processes],
-        "worker_argv": [row["argv"] for row in bound_processes],
-    }
-
-
 def _prepare_jobs(root):
     processes = []
     target_a_rows = []
@@ -1964,23 +1567,10 @@ def _prepare_jobs(root):
     target_b_processes = [{"process": target_b_process, "identity": identity_b,
                            "argv": argv_b, "attempt_id": target_b_attempt}]
     target_b_rows = [_make_attempt_row(target_b_attempt, "sid-target-b", identity_b)]
-    shell_a = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(900) # fixture-shell-a"],
-                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, start_new_session=True)
-    shell_b = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(900) # fixture-shell-b"],
-                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, start_new_session=True)
-    processes.extend((shell_a, shell_b))
-    target_records = {
-        "a": _target_record("fixture-target-a", "sid-target-a", "w1:p9", shell_a,
-                            target_a_processes),
-        "b": _target_record("fixture-target-b", "sid-target-b", "w1:p10", shell_b,
-                            target_b_processes),
-    }
     all_rows = target_a_rows + target_b_rows
     jobs_path = Path(root) / "dispatch" / "jobs.log"
     workload = _write_jobs(jobs_path, TARGET_BYTES, all_rows)
-    return processes, jobs_path, workload, target_records, target_a_processes
+    return processes, jobs_path, workload
 
 
 def _cleanup_support(processes):
@@ -2006,7 +1596,7 @@ def run_measurements(baseline_root, evidence_dir):
 
     with tempfile.TemporaryDirectory(prefix="hcpu-") as temp_name:
         root = Path(temp_name)
-        support, jobs, workload, target_records, target_workers = _prepare_jobs(root)
+        support, jobs, workload = _prepare_jobs(root)
         baseline_data, baseline_source = _copy_managed_source(
             baseline_root, root / "baseline-data")
         candidate_data, candidate_source = _copy_managed_source(
@@ -2021,7 +1611,7 @@ def run_measurements(baseline_root, evidence_dir):
                 "fingerprint": candidate_provenance,
             },
         }
-        matrix = {"carrier": {}, "peer_watch": {}}
+        matrix = {"carrier": {}}
         stall_matrix = {}
         density_matrix = {}
         try:
@@ -2036,19 +1626,8 @@ def run_measurements(baseline_root, evidence_dir):
                     # Restore exact initial workload bytes before the matched peer case.
                     _mutate_unrelated_row(jobs, workload, b"n")
 
-                for label, selected_targets in (
-                    ("one_same_target", ["a"]),
-                    ("five_same_target_plus_separate_control", ["a", "a", "a", "a", "a", "b"]),
-                ):
-                    case_root = root / side_name / "peer-watch" / label
-                    case_root.mkdir(parents=True)
-                    watch_result = _run_watch_case(
-                        side["source"], side["candidate"], jobs, side["data_root"],
-                        case_root, target_records, selected_targets)
-                    matrix["peer_watch"].setdefault(side_name, {})[label] = watch_result
-
             for side_name in sides:
-                for kind in ("carrier", "peer_watch"):
+                for kind in matrix:
                     for scenario in matrix[kind][side_name].values():
                         for window_name in ("cold_start", "warm_unchanged_12s"):
                             window = scenario[window_name]
@@ -2056,11 +1635,6 @@ def run_measurements(baseline_root, evidence_dir):
                                 raise AssertionError(f"missing inclusive CPU boundary: {side_name}/{kind}/{window_name}")
                         if scenario["unrelated_event_12s"]["elapsed_seconds"] < 11.5:
                             raise AssertionError("unrelated-event sample was shorter than the required 12-second window")
-                        if (kind == "peer_watch" and side_name == "candidate"
-                                and scenario["cold_start"]["classes"].get(
-                                    "shared-runner", {}).get("peak_processes", 0) < 1):
-                            raise AssertionError(
-                                "candidate peer cold window did not sample its detached shared runner")
             for side_name, side in sides.items():
                 stall_matrix[side_name] = _measure_runner_readiness_stalls(
                     side["source"], side["data_root"],
@@ -2130,7 +1704,7 @@ def _comparison_markdown(evidence):
         "",
         "Isolated production-entry measurements. RSS is simultaneous resident memory; CPU is the transfer-safe inclusive production-entry lineage delta. Fixture-driver CPU is separate in the JSON. Class own and reaped-child counters overlap after process reap and are not summed.",
         "",
-        "| Side | Workload | Case | Window | Peak processes (carrier/helper/watch/runner) | Production CPU (s) | Peak production RSS (MiB) | Shared runner peak |",
+        "| Side | Workload | Case | Window | Peak processes (carrier/helper/runner) | Production CPU (s) | Peak production RSS (MiB) | Shared runner peak |",
         "|---|---|---|---|---:|---:|---:|---:|",
     ]
     for workload_name, cases in evidence["matrix"].items():
@@ -2145,10 +1719,10 @@ def _comparison_markdown(evidence):
                     rss = window["simultaneous_total_rss_bytes"]["production_classes_peak"] / (1024 * 1024)
                     runner = classes.get("shared-runner", {}).get("peak_processes", 0)
                     peak_shape = "/".join(str(classes.get(role, {}).get("peak_processes", 0))
-                                           for role in ("carrier", "readiness-helper", "peer-watch", "shared-runner"))
+                                           for role in ("carrier", "readiness-helper", "shared-runner"))
                     cpu_text = f"{cpu:.3f}" if cpu is not None else "unknown"
                     rows.append(f"| {side} | {workload_name} | {case_name} | {label} | {peak_shape} | {cpu_text} | {rss:.1f} | {runner} |")
-    rows.extend(("", "The JSON preserves start/end/peak process counts and RSS, PID/start identities, per-PID raw counters, missing readings, reaped-child deltas, exact helper launch totals, endpoint census, and post-window carrier return timing.", ""))
+    rows.extend(("", "The JSON preserves start/end/peak process counts and RSS, PID/start identities, per-PID raw counters, missing readings, reaped-child deltas, exact helper launch totals, and post-window carrier return timing.", ""))
     stall = evidence.get("d1_slow_lane_readiness", {}).get("paired", {})
     rows.extend((
         "## Runner readiness during a blocked slow lane",
@@ -2201,7 +1775,7 @@ def main():
         self_checks = sampler_self_checks()
         print(json.dumps({"status": "sampler-self-checks-passed",
                           "self_checks": self_checks,
-                          "paired_manual_measurement": "skipped; use shared_readiness_acceptance.test.py with baseline/evidence inputs"},
+                          "paired_manual_measurement": "skipped; use shared_readiness_cpu_fixture.test.py with baseline/evidence inputs"},
                          sort_keys=True))
         return 0
     parser = argparse.ArgumentParser(description=__doc__)

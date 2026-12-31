@@ -3,12 +3,9 @@
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
-import contextlib
-import io
 import importlib.util
 import json
 from pathlib import Path
-from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -81,52 +78,6 @@ class StaleHolderTest(fixture.GrantFixture):
                 self.assertEqual({h['session_id']: (h['liveness'], h['counted']) for h in result['holders']},
                                  {old: old_state, shown: ('live', True), recent: ('unknown', False)})
                 self.assertEqual(result['counted'], 1)
-
-    def test_repeated_watch_directive_keeps_supported_carrier(self):
-        arm = {'watch_id':'0123456789abcdef', 'target':'claude:child', 'until':['idle'], 'wake':'hook'}
-        paths = SimpleNamespace(receipt=self.base/'receipt')
-        text = fixture.peer_steward._already_armed_line(arm['watch_id'], arm, paths)
-        self.assertIn('parent_next=end-turn', text)
-        self.assertNotIn('steward-line-does-not-arm', text)
-
-    def test_rearm_restores_observer_before_role_and_reports_current_identity(self):
-        ps = fixture.peer_steward
-        watch_id = '0123456789abcdef'
-        paths = ps._watch_paths(watch_id, ps._watch_root())
-        paths.arm.parent.mkdir(parents=True, exist_ok=True)
-        arm = {'watch_id':watch_id, 'target':'child', 'wake':'hook',
-               'watcher':{'pid':123,'pid_start':'old'}}
-        paths.arm.write_text(json.dumps(arm))
-        events=[]
-        def spawn(*args):
-            events.append('spawn')
-            paths.arm.write_text(json.dumps(dict(arm,watcher={'pid':456,'pid_start':'new'})))
-            return True
-        def restore(wid,current):
-            events.append('restore')
-            self.assertEqual(current['watcher']['pid'],456)
-        out=io.StringIO()
-        with mock.patch.object(ps,'_watcher_present',return_value=False), \
-             mock.patch.object(ps,'_spawn_watch_observer',side_effect=spawn), \
-             mock.patch.object(ps,'_restore_watch_role',side_effect=restore), \
-             contextlib.redirect_stdout(out):
-            self.assertEqual(ps.cmd_rearm(SimpleNamespace(watch_id=watch_id)),0)
-        self.assertEqual(events,['spawn','restore'])
-        self.assertIn('pid=456 pid_start=new',out.getvalue())
-
-    def test_taking_role_recovers_existing_watch_targets(self):
-        ps = fixture.peer_steward
-        self.session('owner', self.primary)
-        paths = ps._watch_paths('0123456789abcdef', ps._watch_root())
-        paths.arm.parent.mkdir(parents=True,exist_ok=True)
-        paths.arm.write_text(json.dumps({'watch_id':'0123456789abcdef', 'steward':{'session_id':'owner','harness':'claude'},'agent':{'harness':'codex','session_id':'child','name':'child','pane':'%2'},
-            'target':'codex:child','armed_ts':fixture.TS}))
-        with mock.patch.object(ps, '_current_session_identity', return_value=('owner','claude')), \
-             mock.patch.object(ps, '_ensure_steward_runner'):
-            self.assertEqual(ps.cmd_steward(SimpleNamespace(state='on')),0)
-        data=json.loads(fixture.peer_message.steward_marker_path('claude','owner').read_text())
-        self.assertIn('child',data['targets'])
-
 
 if __name__ == '__main__':
     unittest.main()

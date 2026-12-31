@@ -693,28 +693,25 @@ class ContextHookIndexTest(IndexTestCase):
         peer_message.emit_peer_context(self.target, stream=again)
         self.assertEqual(again.getvalue(), "")
 
-    def test_hour_old_self_watch_notice_gets_no_sender_warning(self):
-        # The steward's own peer-watch receipt (sender == recipient): the sender
-        # warning is a second notice about the same event, so the hook skips it
-        # and stamps nothing; the row stays pending for its own delivery.
-        watch_id = "b" * 16
-        _text, watch = peer_message.prepare_peer_message(
-            "[peer-steward] watch receipt", self.target, self.target, defer=True,
-            refs=["peer-watch:" + watch_id],
-            receipt="peer-steward-watch:" + watch_id)
+    def test_only_an_earlier_releases_own_watch_notice_is_an_old_watch_notice(self):
+        ref, letter = "peer-watch:" + "b" * 16, lambda to, refs: {"from": self.target, "to": to, "refs": refs}
+        self.assertTrue(peer_message._old_watch_notice(letter(self.target, [ref])))
+        for row in (letter(self.other, [ref]), letter(self.target, ["peer-watch:"]), letter(self.target, []),
+                    {"from": {}, "to": {}, "refs": [ref]}):
+            self.assertFalse(peer_message._old_watch_notice(row), row)
+
+    def test_hour_old_notice_of_an_earlier_releases_watch_gets_no_sender_warning(self):
+        _text, own = peer_message.prepare_peer_message(
+            "[peer-steward] watch receipt", self.target, self.target, defer=True, refs=["peer-watch:" + "b" * 16])
         peer_message.rebuild_recipient_index(self.dispatch_root, time_budget_s=60.0)
-        with peer_message.pending_lock(watch):
-            row = peer_message._read_pending(watch)
-            peer_message._save_pending(dict(row, created=time.time() - 7200))
-        out = io.StringIO()
-        peer_message.emit_peer_context(self.target, stream=out)
-        self.assertEqual(out.getvalue(), "")
-        after = peer_message._read_pending(watch)
-        self.assertEqual(after["state"], "pending")
-        self.assertNotIn("sender_notice_at", after)
-        again = io.StringIO()
-        peer_message.emit_peer_context(self.target, stream=again)
-        self.assertEqual(again.getvalue(), "")
+        with peer_message.pending_lock(own):
+            peer_message._save_pending(dict(peer_message._read_pending(own), created=time.time() - 7200))
+        for _again in range(2):
+            out = io.StringIO()
+            peer_message.emit_peer_context(self.target, stream=out)
+            self.assertEqual(out.getvalue(), "")
+        after = peer_message._read_pending(own)
+        self.assertEqual((after["state"], after.get("sender_notice_at")), ("pending", None))
 
     def test_indexed_read_returns_the_full_scans_rows_in_its_order(self):
         _text, inbound = self.pending("in", sender=self.other, recipient=self.target)
@@ -1440,10 +1437,10 @@ class BoundedScanTest(IndexTestCase):
     def test_ref_scan_returns_only_rows_carrying_the_ref(self):
         _text, other = self.pending("plain")
         _text, watched = peer_message.prepare_peer_message(
-            "[peer-steward] watch_id=abc123 state=idle", self.sender, self.recipient,
-            defer=True, refs=["peer-watch:abc123"])
+            "the one that carries it", self.sender, self.recipient,
+            defer=True, refs=["fixture-ref:abc123"])
         rows, validated = self._validated(
-            lambda: peer_message._pending_rows(ref="peer-watch:abc123"))
+            lambda: peer_message._pending_rows(ref="fixture-ref:abc123"))
         self.assertEqual([row["ref"] for row in rows], [watched])
         self.assertNotIn(other, validated)
 

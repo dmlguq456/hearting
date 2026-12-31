@@ -40,8 +40,6 @@ class CarrierCase(unittest.TestCase):
             os.environ.pop(key, None)
         self.roots = mock.patch.object(carrier, "_roots", return_value=[self.root])
         self.roots.start()
-        self.watches = mock.patch.object(carrier, "watch_receipts", return_value=(None, []))
-        self.watches.start()
         self.acked = []
         def acknowledge(sid, batches):
             self.acked.append(batches)
@@ -194,6 +192,29 @@ class StopTest(CarrierCase):
         self.assertIn("another session's report arrived",
                       carrier.nudge_text([{"kind": "peer-report", "required_action": "follow-through"}]))
 
+    def test_the_first_line_tells_the_person_what_is_still_open(self):
+        import notice_text
+        done = {"kind": "completion", "attempt_id": "att-1", "required_action": "complete-open"}
+        ask = {"kind": "peer-report", "required_action": "follow-through", "request": "rq-6813d5"}
+        sent = {"kind": "peer-report", "required_action": "follow-through"}
+        other = {"kind": "steward check", "required_action": "run-steward-check"}
+        for lang, opening, names in (
+                ("ko", "Hearting 알림 — 이 차례에 온 일이 아직 남아 있음: ",
+                 ("맡긴 일의 결과", "다른 창의 요청", "다른 창이 보낸 일", "할 일이 적힌 알림")),
+                ("en", "Hearting notice — Work that reached this turn is still open: ",
+                 ("the result of work this window gave out", "a request from another window",
+                  "work another window sent", "a notice that asks for something to be done"))):
+            with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": lang}):
+                for item, name in zip((done, ask, sent, other), names):
+                    text = carrier.nudge_text([item, item])
+                    self.assertEqual(text.partition("\n")[0], opening + name)
+                    # Under it stands the text as it was.
+                    self.assertTrue(notice_text.under_first_line(text).startswith(
+                        "[hearting] This turn received work that still names a next action, "
+                        "and no tool ran after it:\n- "), text)
+                self.assertEqual(carrier.nudge_text([done, ask]).partition("\n")[0],
+                                 opening + " · ".join(names[:2]))
+
     def test_peer_report_item_names_the_receiving_harness(self):
         import session_tidy
         with mock.patch.object(session_tidy, "_current_request_origin",
@@ -248,16 +269,6 @@ class StopTest(CarrierCase):
         os.environ["AGENT_DISPATCH_DEPTH"] = "1"
         with mock.patch.object(carrier, "collect", return_value=("RECEIPT", [(self.root, [completion()])])):
             self.assertEqual(self.run_stop(), [])
-
-    def test_watch_receipts_continue_the_turn(self):
-        module = mock.Mock()
-        row = {"watch_id": "w1", "state": "receipt", "receipt_state": "done", "agent": {}}
-        with mock.patch.object(carrier, "collect", return_value=("", [])), \
-                mock.patch.object(carrier, "watch_receipts", return_value=(module, [row])), \
-                mock.patch.object(carrier, "ack_watches") as ack_watches:
-            output = self.run_stop()
-        self.assertIn("watch_id=w1", output[0]["reason"])
-        ack_watches.assert_called_once()
 
 
 class PostToolTest(CarrierCase):
@@ -357,7 +368,6 @@ class BudgetAndMixedRootTest(unittest.TestCase):
         for key in WORKER_ENV:
             os.environ.pop(key, None)
         mock.patch.object(carrier, "_roots", return_value=[self.state]).start()
-        mock.patch.object(carrier, "watch_receipts", return_value=(None, [])).start()
 
     def tearDown(self):
         mock.patch.stopall()

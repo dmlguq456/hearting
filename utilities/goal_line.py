@@ -45,6 +45,7 @@ _PATH = re.compile(r"[^\s\"'`<>()\[\]{}「」『』,;:|*?=]+\.md(?![A-Za-z0-9_-]
 _NOT_DOING = re.compile(r"^\s*(?:[-*]\s+)?\**(?:안 할 것|하지 않을 것|not doing|non-goals|out of scope)\**\s*[:：]", re.I)
 _HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _BULLET = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+_QUOTED = re.compile(r"^\s*(?:>\s?)+")      # the marks of a Markdown quotation, not its words
 _OWNER = re.compile(r"(?:감독|supervisor|steward)\s*\[([0-9a-z]{1,8})\]", re.I)
 # The one status line, between the title and the first section: how it ended and that day, or the day it rests until. Any other
 # wording (a day it should be done by, a stop with no reason) is no status: a goal never ends by a line that cannot be read.
@@ -108,6 +109,7 @@ def _first_block(lines: list[str]) -> str:
     """The first bullet, or the first paragraph, of a section."""
     block: list[str] = []
     for line in lines:
+        line = _QUOTED.sub("", line)
         if not line.strip() or line.lstrip().startswith(("|", "```", "<!--")):
             if block:
                 break

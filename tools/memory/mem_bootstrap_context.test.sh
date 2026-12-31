@@ -127,10 +127,10 @@ boot --topic 'UNIT:QA/Code-Review' | grep -q "$lu"
 # a label match outranks a query match, and a query still fills the remainder
 boot --topic 'unit:qa/code-review' --query 'firstgroupmarker' > "$TMP/mixed.out"
 [ "$(grep -n "$lu" "$TMP/mixed.out" | head -1 | cut -d: -f1)" -lt "$(grep -n "$first" "$TMP/mixed.out" | head -1 | cut -d: -f1)" ]
-# caps: four bodies at most, 6144 bytes, and the explicit limit
+# caps: six bodies at most for this work's labelled records, 6144 bytes, and the explicit limit
 for n in 1 2 3 4 5 6; do add_a durable preference "caplabelmarker number $n." --topic 'field:cap' >/dev/null; done
 boot --topic 'field:cap' > "$TMP/captopic.out"
-[ "$(grep -c '^## \[' "$TMP/captopic.out")" -eq 4 ]
+[ "$(grep -c '^## \[' "$TMP/captopic.out")" -eq 6 ]
 [ "$(wc -c < "$TMP/captopic.out")" -le 6144 ]
 boot --topic 'field:cap' --limit 2 | grep -c '^## \[' | grep -qx 2
 add_a durable preference "$long_body" --topic 'field:long' >/dev/null
@@ -235,7 +235,7 @@ setdb "UPDATE records SET tags='[\"preference-origin:observed\"]' WHERE id IN (?
 setdb "UPDATE records SET strength=2 WHERE id=?" "$s1"
 boot --topic 'field:over' > "$TMP/over.out"
 [ "$(printf %s "$(cat "$TMP/over.out")" | wc -c)" -le 6144 ]
-[ "$(grep -c '^## \[' "$TMP/over.out")" -le 4 ]
+[ "$(grep -c '^## \[' "$TMP/over.out")" -le 6 ]
 grep -q "$s1" "$TMP/over.out"
 # the second short record is a title or, when the title lines are full, in the count line
 grep -q "$s2" "$TMP/over.out" || grep -Eq '^\(\+[0-9]+ more matching records not listed\)$' "$TMP/over.out"

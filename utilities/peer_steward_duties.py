@@ -15,17 +15,13 @@ import typing
 from pathlib import Path
 
 import peer_obligations
-import shared_readiness
 import dispatch_batch_obligations
 
 from peer_steward_base import (
     _codex_home_dir, _plain, peer_message,
 )
 
-from peer_steward_watch import (
-    _read_json, _steward_check_module, _watch_entries, _watch_paths, _watch_root,
-    _watch_selected_readiness_endpoint, _watcher_present,
-)
+from peer_steward_seat import _steward_check_module
 
 from peer_steward_status import (
     _blocking_screen, _peer_recipient_state,
@@ -34,48 +30,6 @@ from peer_steward_status import (
 from peer_steward_native import (
     _message_obligation_id,
 )
-
-
-def _watch_readiness_identity(arm, native_state):
-    if not isinstance(arm, dict):
-        return None
-    agent = arm.get("agent") or {}
-    pane_identity = arm.get("pane_identity") or arm.get("foreground_identity") or {}
-    server = arm.get("server") or "default"
-    session_id = agent.get("session_id") or ""
-    endpoint = _watch_selected_readiness_endpoint(arm, server)
-    if not endpoint:
-        return None
-    native = int(arm.get("observer_protocol", 0) or 0) >= 3
-    pid = agent.get("pid") if native else pane_identity.get("shell_pid")
-    start = agent.get("pid_start") if native else pane_identity.get("shell_start")
-    identity = shared_readiness.target_identity(
-        server=server, endpoint=str(endpoint), pane=agent.get("pane"),
-        harness=agent.get("harness"), session_id="" if session_id == "-" else session_id,
-        shell_pid=pid, shell_start=start, native_state=native_state,
-        purpose="completion")
-    if identity is not None:
-        return identity
-    return shared_readiness.legacy_target_identity(
-        server=server, endpoint=str(endpoint), pane=agent.get("pane"),
-        harness=agent.get("harness"), session_id="" if session_id == "-" else session_id,
-        native_state=native_state, purpose="completion")
-
-
-def _watch_readiness_pending(snapshot):
-    root = snapshot.get("watch_root") if isinstance(snapshot, dict) else None
-    entries = snapshot.get("watches") if isinstance(snapshot, dict) else None
-    for watch_id, arm in entries or ():
-        if not isinstance(arm, dict) or root is None:
-            continue
-        paths = _watch_paths(watch_id, root)
-        if paths.receipt.exists():
-            continue
-        observation = _read_json(paths.observation) or {}
-        native = observation.get("native_wait") or {}
-        if native.get("state") == "result" and native.get("agent_state") in {"idle", "done"}:
-            return True
-    return False
 
 
 def _settled_handoff_acceptance_duties(store):
@@ -132,82 +86,37 @@ def _runner_duty_signature(duties):
     return tuple(sorted(values))
 
 
-def _watch_reconciliation_needed(*, service_current=None, entries=None):
-    root = _watch_root()
-    for watch_id, arm in (_watch_entries(root) if entries is None else entries):
-        if not isinstance(arm, dict) or _watch_paths(watch_id, root).receipt.exists():
-            continue
-        if ((arm.get("steward") or {}).get("harness") == "claude"
-                and ("steward_seat" not in arm or arm.get("steward_seat") is None)):
-            return True
-        if not _watcher_present(arm) or service_current:
-            return True
-    return False
-
-
 def _external_obligation_snapshot():
     """Read external duty files once for one runner pass.
 
-    The contained arm and record values are scheduling inputs only. Watch and
-    batch mutation paths reread their exact current records before acting.
+    The contained record values are scheduling inputs only. Batch mutation paths
+    reread their exact current records before acting.
     """
-    try:
-        root = _watch_root()
-        watch_before = dispatch_batch_obligations._directory_stamp(root)
-        watches = tuple(_watch_entries(root))
-        watch_stamp = dispatch_batch_obligations._directory_stamp(root)
-        watch_cacheable = (watch_before is not None and watch_before == watch_stamp)
-    except Exception:
-        root, watches, watch_stamp, watch_cacheable = None, None, None, False
     try:
         batches = dispatch_batch_obligations.pending_observer_snapshot()
     except Exception:
         batches = {"signature": (("batch-state-unavailable",),), "paths_by_jobs": {}}
     jobs_stamps = {key: dispatch_batch_obligations._registry_stamp(Path(key))
                    for key in batches.get("roots_by_jobs", {})}
-    return {"watch_root": root, "watches": watches, "watch_stamp": watch_stamp,
-            "jobs_stamps": jobs_stamps,
-            "watch_cacheable": watch_cacheable, "batches": batches}
+    return {"jobs_stamps": jobs_stamps, "batches": batches}
 
 
 def _external_obligation_snapshot_unchanged(snapshot):
     """Cheaply validate the post-unlock read boundary before reusing a scan."""
-    if (not snapshot.get("watch_cacheable") or snapshot.get("watches") is None
-            or not snapshot.get("batches", {}).get("cacheable")):
-        return False
-    root = snapshot.get("watch_root")
-    if dispatch_batch_obligations._directory_stamp(root) != snapshot.get("watch_stamp"):
-        return False
-    batches = snapshot["batches"]
-    for key, path in batches.get("roots_by_jobs", {}).items():
-        if dispatch_batch_obligations._directory_stamp(path) != batches.get(
-                "root_stamps", {}).get(key):
-            return False
-    return True
+    batches = snapshot.get("batches", {})
+    return bool(batches.get("cacheable")) and all(
+        dispatch_batch_obligations._directory_stamp(path) == batches.get("root_stamps", {}).get(key)
+        for key, path in batches.get("roots_by_jobs", {}).items())
 
 
 def _external_obligation_signature(snapshot=None):
-    """Read pending watch/batch identities for the existing outer runner.
+    """Read pending batch identities for the existing outer runner.
 
     The signature exists only to keep that runner alive and reset its bounded
     backoff when external work changes. It is not delivery or mutation authority.
     """
     snapshot = _external_obligation_snapshot() if snapshot is None else snapshot
-    watches = []
-    try:
-        root = snapshot["watch_root"]
-        entries = snapshot["watches"]
-        if entries is None:
-            raise OSError("watch-state-unavailable")
-        for watch_id, arm in entries:
-            if _watch_paths(watch_id, root).receipt.exists():
-                continue
-            watcher = (arm or {}).get("watcher") or {}
-            watches.append((watch_id, watcher.get("pid"), watcher.get("pid_start")))
-    except Exception:
-        watches.append(("watch-state-unavailable",))
-    batches = snapshot["batches"]["signature"]
-    return tuple(sorted(watches)), batches
+    return (snapshot["batches"]["signature"],)
 
 
 def _obligation_retry_fingerprint(duty):

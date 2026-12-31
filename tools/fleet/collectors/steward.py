@@ -368,7 +368,7 @@ def _shell_window(harness, sid, pid):
 
 def row_keys(harness, rows, lineage=None):
     """``{session_id: (the IDs its row joins, its lineage's end then)}`` for ``harness``'s rows: what `own_row` reads.
-    With ``lineage`` (a `Lineage`) each row carries its end, read as the rows are (a /clear follow's screen); without one
+    With ``lineage`` (a `Lineage`) each row carries its end, read as the rows are; without one
     (the native registry's: each session by its current ID; the screen's for `target_aim`, which asks the lineage against
     its target alone) none."""
     return {row.session_id: ({sid for h, sid in _session_keys(row) if h == harness},

@@ -121,7 +121,7 @@ before planning, while a one-step direct change still runs.
 
 ## Can I use it without herdr, a NAS, GPUs, or an outside artifact tool?
 
-Yes; these are optional. Messages, requests, and watching between sessions run
+Yes; these are optional. Messages and requests between sessions, and looking after them, run
 on Hearting's own records and need neither herdr nor tmux, and neither does the
 panel. herdr or tmux is used to open and close peer windows, title panes, and
 carry question notifications; without either those are off (a desktop session
@@ -152,8 +152,7 @@ sends a **request**: it gets a number, the other session receives one short
 line and opens the body itself, sends partial reports while it works and a
 final report (or a rejection) when done, and each report wakes the session that
 asked. The asker can send a new revision or cancel. Both panels list the
-request in the route box until it closes. Short notes and watching (“tell me when [e8]
-finishes”) work the same way. None of this needs herdr or tmux.
+request in the route box until it closes. Short notes work the same way. None of this needs herdr or tmux.
 
 In a terminal with the panel, an idle session on any runtime is reached at
 once when its input is empty (typed text or an open menu makes it wait, and the sender

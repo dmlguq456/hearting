@@ -511,12 +511,12 @@ def _peer_obligation_strip(obligations=None, term_width=None, depth=0, in_card=F
     counts = {}
     for item in obligations or []:
         kind = item.get("kind")
-        if kind in {"message", "delay", "retire", "watch"}:
+        if kind in {"message", "delay", "retire"}:
             counts[kind] = counts.get(kind, 0) + 1
     if not counts:
         return []
     labels = (("message", "msg"), ("delay", "delay"),
-              ("retire", "retire"), ("watch", "watch"))
+              ("retire", "retire"))
     parts = [f"{label} {counts[kind]}" for kind, label in labels if counts.get(kind)]
     segs = [(_conn_indent(depth, in_card), None), ("↻ pending ", "lvl_y")]
     for index, part in enumerate(parts):

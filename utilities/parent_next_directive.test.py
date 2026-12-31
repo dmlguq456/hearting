@@ -19,7 +19,6 @@ import parent_next_directive as pnd  # noqa: E402
 
 
 ATTEMPT = "att-0123456789abcdef0123456789abcdef"
-WATCH = "4f35a133b4a50a94"
 WRAPPERS = (
     "adapters/claude/bin/dispatch-headless.py",
     "adapters/codex/bin/dispatch-headless.py",
@@ -213,92 +212,6 @@ class ParentNextTest(unittest.TestCase):
         self.assertEqual(
             pnd.parent_next("parent-runtime-supervised", ATTEMPT, agent_home=ROOT),
             (pnd.NEXT_END_TURN, "carrier-session-supervisor", ""),
-        )
-
-
-class StewardNextTest(unittest.TestCase):
-    def test_hook_wake_is_the_only_carrier(self):
-        self.assertEqual(
-            pnd.steward_next("hook", WATCH, agent_home=ROOT),
-            (pnd.NEXT_END_TURN, "carrier-steward-watch", ""),
-        )
-
-    def test_a_codex_queue_wake_is_a_carrier_on_the_armed_line_only(self):
-        self.assertEqual(
-            pnd.steward_next("queue", WATCH, agent_home=ROOT),
-            (pnd.NEXT_END_TURN, "carrier-steward-watch-codex-queue", ""),
-        )
-        action, reason, _command = pnd.steward_next("queue", WATCH, agent_home=ROOT,
-                                                    arms_hook=False)
-        self.assertEqual((action, reason), (pnd.NEXT_BOUNDED_WAIT, "steward-line-does-not-arm"))
-
-    def test_a_watch_without_a_carrier_waits_on_its_own_surface(self):
-        # `--wake none`, and `--wake auto` resolved outside a Claude session,
-        # both arm a watcher that no hook will ever deliver.
-        for wake in ("none", "", None, "auto", "invented"):
-            with self.subTest(wake=wake):
-                action, reason, command = pnd.steward_next(
-                    wake, WATCH, agent_home=ROOT
-                )
-                self.assertEqual(action, pnd.NEXT_BOUNDED_WAIT)
-                self.assertTrue(reason.startswith("steward-wake-"), reason)
-                self.assertEqual(
-                    command,
-                    f"python3 {ROOT}/utilities/peer-steward.py join {WATCH}"
-                    f" --timeout {pnd.WAIT_MAX_SECONDS * 1000}",
-                )
-                # Never the dispatch attempt wait: it takes no watch target.
-                self.assertNotIn("dispatch-wait", command)
-
-    def test_missing_watch_or_root_still_refuses_to_end_the_turn(self):
-        for watch_id in (None, "", "-"):
-            with self.subTest(watch_id=watch_id):
-                action, _, command = pnd.steward_next("none", watch_id, agent_home=ROOT)
-                self.assertEqual(action, pnd.NEXT_BOUNDED_WAIT)
-                self.assertEqual(command, "")
-        action, _, command = pnd.steward_next("none", WATCH)
-        self.assertEqual(action, pnd.NEXT_BOUNDED_WAIT)
-        self.assertEqual(command, "")
-
-    def test_a_line_that_arms_no_hook_never_claims_a_carrier(self):
-        """`rearm` prints from the session; no hook arms from that line."""
-        action, reason, command = pnd.steward_next(
-            "hook", WATCH, agent_home=ROOT, arms_hook=False
-        )
-        self.assertEqual(action, pnd.NEXT_BOUNDED_WAIT)
-        self.assertEqual(reason, "steward-line-does-not-arm")
-        self.assertIn(f"peer-steward.py join {WATCH}", command)
-
-    def test_every_steward_wait_command_is_bounded(self):
-        """herdr waits forever without `--timeout`; `bounded-wait` must bind."""
-        for wake, arms in (("none", True), ("hook", False), ("auto", True)):
-            with self.subTest(wake=wake, arms_hook=arms):
-                _, _, command = pnd.steward_next(
-                    wake, WATCH, agent_home=ROOT, arms_hook=arms
-                )
-                self.assertIn(f"--timeout {pnd.WAIT_MAX_SECONDS * 1000}", command)
-
-    def test_an_explicit_watch_timeout_is_carried_into_the_command(self):
-        _, _, command = pnd.steward_next(
-            "none", WATCH, agent_home=ROOT, timeout_ms=90_000
-        )
-        # The join outlives the watch's own deadline by the declared margin.
-        self.assertTrue(
-            command.endswith(f"--timeout {90_000 + pnd.JOIN_SLACK_MS}"), command
-        )
-        _, _, capped = pnd.steward_next(
-            "none", WATCH, agent_home=ROOT, timeout_ms=21_540_000
-        )
-        self.assertTrue(
-            capped.endswith(f"--timeout {pnd.WAIT_MAX_SECONDS * 1000}"), capped
-        )
-
-    def test_steward_fields_render_inline(self):
-        text = pnd.steward_fields("hook", WATCH, agent_home=ROOT)
-        self.assertEqual(
-            text,
-            "parent_next=end-turn parent_next_reason=carrier-steward-watch "
-            "parent_next_command=-",
         )
 
 

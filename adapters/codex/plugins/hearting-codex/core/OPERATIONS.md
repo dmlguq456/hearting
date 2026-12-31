@@ -1604,13 +1604,12 @@ from a lower stale value being written again.
 ### §5.10a. Completion Delivery (model-visible contract)
 
 The parent carries one field, not the carrier taxonomy: every launch receipt that
-spawned a child, and every steward line that reports an armed watch, ends with
+spawned a child ends with
 `parent_next=end-turn` (a runtime carrier owns the wake — end the turn, start no
 wait, poll, re-arm, or recap) or `parent_next=bounded-wait` with the exact bounded
 `parent_next_command` to run once. An absent directive is not `end-turn`; never
 filter launch stdout. `compose --start` also saves the receipt and prints its
-`receipt_file`; when a hook omits `parent_next`, that file holds it. `parent_next` names the reader's next action; a watch wake
-is observation, not a stage result (§5.14 S3). Completion names the next authorized
+`receipt_file`; when a hook omits `parent_next`, that file holds it. `parent_next` names the reader's next action. Completion names the next authorized
 action; normal success
 requires no harvest. For new registered owners, the completion controller also
 closes the workflow and route and finalizes the exact cycle (its completion record).
@@ -3209,7 +3208,7 @@ The default remains off; Codex keeps native queue delivery.
 | Who runs the route? | its dispatch depth 1 `owner`, which coordinates dispatch depth 2 stages. |
 | Who keeps the owner alive and carries its input and results? | the runtime supervisor, a process rather than a session (§5.10a, §5.12). |
 | Who receives the result now? | the single `effective_parent`: the registered parent, or the last confirmed same-seat successor after a handover, or the session a `request --route` handed that route to (its next turns register there). |
-| Who only observes? | a `watch` holder (Fleet ⚑ shows the steward relation); observation settles no stage result (S3). |
+| Who only observes? | a session with the other on its supervised list (`start`, `watch`; Fleet ⚑ shows the relation); observation settles no stage result (S3). |
 | Who approves? | the person; the session that received the answer writes the release/approval record (S5). |
 | Who may perform parent-only route actions? | `route_authority.owns`: only the current `effective_parent` (the registered parent before handover); sending `correct` is not parent-only unless the route was handed on (§5.10a). |
 
@@ -3217,10 +3216,10 @@ Six invariants govern the role:
 
 An already valid steward relation follows a confirmed same-seat session handover through
 the existing seat ledger; an accepted handoff, to a new session in the same seat or to a
-window already open, moves it into that successor's own marker and carries its open watches
-on from their armed baseline, because every handoff closes its predecessor. A peer message
+window already open, moves it into that successor's own marker,
+because every handoff closes its predecessor. A peer message
 or request is no handoff and moves neither. The ledger preserves the original explicit/watch/start evidence,
-its generation and exact target, and any unresolved watch identity while resolving the
+its generation and exact target while resolving the
 current holder and recipient from the confirmed successor chain. Registered parent,
 receipt, signature and storage identities remain anchored to their original
 registration. Ordinary messages, cards, registered bindings and Fleet display
@@ -3236,8 +3235,7 @@ Storage filenames are not role identities: canonical seat, exact edge/snapshot,
 origin and holder (including harness), marker and targets agree before
 mirrors collapse. Historical release uses its canonical ledger, actor and
 transition at that point; a colliding generation or ambiguous alias grants no
-release or adoption authority by enumeration order. An unresolved accepted
-watch remains a separate duty. Unknown or interrupted
+release or adoption authority by enumeration order. Unknown or interrupted
 adoption stays pending. F-100c-2's existing evidence rule remains in force; SD-147 entry
 admission is a separate, dormant contract and is not part of same-seat continuity.
 
@@ -3247,8 +3245,8 @@ new hook event, per-session process, cron or ledger. It is registered by the sha
 grant, by the holder's own role comparison in `__ensure-obligations` (which all three
 lifecycle bridges already call), and once when the runner starts. `steward on` also
 starts the shared runner at once; other grants reach it through the same bridges (for
-Claude, the Stop at the end of the granting turn) or a watcher's completion, so with no
-runner running a Codex or OpenCode watch/start grant can wait for the next lifecycle
+Claude, the Stop at the end of the granting turn), and `watch` starts it itself, so with no
+runner running a Codex or OpenCode `start` grant can wait for the next lifecycle
 event. When the configured
 interval (`steward.check_interval_seconds`, default 7200, range 600..86400) has
 elapsed since the last check or delivery, the runner creates one request through the
@@ -3304,8 +3302,7 @@ flag through the ordinary `steward off` path; while that state is unchanged the 
 point produces no model turn. A session that closed through an ordinary path lets go of
 what it held at that moment: a retire that finished (`normal-exit`, `target-already-gone`),
 a confirmed same-seat `/clear` (for what the successor did not take over), and a window
-a steward-check pass saw gone. The last one needs the seat's pane, taken from a watch arm
-of that holder, to be absent from a complete pane census while no evidence says the
+a steward-check pass saw gone. The last one needs the seat's pane to be absent from a complete pane census while no evidence says the
 session still lives; unknown liveness alone releases nothing, and a pane now holding another
 session does not count as absence. A steward-check pass also applies a confirmed
 same-seat `/clear` the start hook missed: the role's own seat ledger holds the holder's
@@ -3343,29 +3340,21 @@ SessionEnd and OpenCode's session.deleted write a short end receipt into that ex
 marker, and the same notice leaves its row on any session's own ledger; clear/compact write none and keep seat succession. Codex's existing TUI exit
 observer records the same receipt when its proven frontend exits, without waiting for
 the shared daemon to unload the thread. The normal steward check consumes the receipt
-and uses `release_closed_session` to settle watches and duty, retaining role history.
+and uses `release_closed_session` to settle the duty, retaining role history.
 The calling session's existing lifecycle reconciliation clears its end receipt on resume
-and reactivates its duty. A watch that ended only with a closed process, the target's or the
-steward's, goes on by itself once both sessions are open again, in whatever window or server,
-while the steward still names the target. Explicit off, retire and confirmed clear retain their release
+and reactivates its duty. Explicit off, retire and confirmed clear retain their release
 semantics. A successful grant or self reconciliation also retains an exact native
 process birth, fenced by host, boot and PID namespace, in the marker. Its confirmed
 death or a later boot on the same host proves exit even when native session files have
 vanished. An unreadable or foreign process context stays unknown. No age threshold,
 new poller, cleanup command or setting is introduced.
-A watch whose supervisor ended or whose target was replaced ends with its receipt before it is re-armed,
-without the herdr socket: the supervisor's end comes from the same session proof or from
-its seat pane missing in a complete CLI pane census, the target's from that census or the
-confirmed lineage. Proof of end follows
+Proof of end follows
 each harness's declared session-ownership proof: no live Claude process in any config home claims the session (native registry, exact statusline tap or launch arguments, a nested PID namespace by its own pid; with `--fork-session` the one `--session-id` value is the launch claim, not the resumed source, and Hearting's session-shell wrapper adds no claim of its own while its direct native child with the same arguments and PID namespace holds a native registry record; Claude Code's background supervisor whose `daemon.lock` names its pid and start claims every session its `jobs/` records name while `jobs/` and its roster keep the known 2.1.323 layout (a missing `jobs/`, an unknown entry or a roster worker without a job proves no empty state), its `--bg-spare` claims none while its claim socket and spare directory show it waiting, both checked again when the census closes with the jobs read after the spares, and its `--bg-pty-host` adds no claim while its direct child running the same command is confirmed or such a waiting spare) while the session exists in the native history or transcripts, or its registry process has exited, or the only live claim on it is an old tap or launch argument of a process whose own native session is its confirmed same-harness tidy successor (complete census not needed),
 no live Codex process holds the session's stored rollout open, and no live OpenCode
 client shows the session while no running OpenCode runtime can be running it; an
 incomplete observation (another PID namespace, an unreadable process or connection
 table) proves nothing.
-A repeated watch and rearm restore the existing target relation without creating
-another watch. Taking the role also fills in this session's pending watches.
-Their next-action directive uses the same supported wake carrier as the first
-arm. An unresolved target remains visible as unknown in the steward check.
+A repeated `watch` renews the existing target relation without a second entry. An unresolved target remains visible as unknown in the steward check.
 A target whose own window `start`, `watch` or `wait` recorded (pane and the server it
 was seen on) is no longer listed once a complete census of that server, read on that
 server alone, confirms the pane is gone and the session is not live elsewhere; an
@@ -3485,8 +3474,7 @@ without typing. `peer-steward retire` takes a tmux pane or that name and sends
 the same one normal exit action through the same guarded input, then waits
 through the bounded runtime-record wait for the original shell. OpenCode on
 tmux has no turn record, so retire types nothing into it there. `watch` takes a
-tmux pane too: its observer reads the runtime's own session record, not Herdr's
-events. tmux pane ids are unique per server only, so a pane travels as
+tmux pane too, found by the runtime's own session record. tmux pane ids are unique per server only, so a pane travels as
 `%N@<socket>`: a bare `%N` given to `peer-steward prompt`, `wait` or `watch` means
 the caller's own server, and a seat key includes the server. cmux's
 documented API reports no surface process or terminal, so Hearting does not
@@ -3653,7 +3641,7 @@ intermediate parent to launch new work while the handover chain is readable.
 An owner's terminal row and an acknowledged completion message do not close its
 route. Its verified open route still passes to the successor until the route's
 outcome is committed; an acknowledged message is never delivered again.
-For parent-related watch readiness, a running attempt or open result delivery
+For parent-related readiness, a running attempt or open result delivery
 remains pending.
 An exact ACK or explicit no-delivery decision makes the committed outcome ready
 without waiting for route closure. Missing or unreadable delivery evidence stays
@@ -3695,23 +3683,22 @@ Include the sender's role at the time and state whether the message is queued, r
 or the work itself is complete; those are
 different facts, and the bound recipient remains the exact (harness, session_id).
 
-**S3** no polling — watching is a checked steward watch (`utilities/peer-steward.py watch`
-→ a detached watcher, separate from the session's lifetime, that waits for the existing
-obligation runner's native session record and leaves a disk receipt; no new poller), a
+**S3** no polling — nothing waits for another window's turn to end. What a peer finished
+comes as its own report on the request; `utilities/peer-steward.py watch` puts the window on the
+supervised list, which brings the news that it closed and the periodic steward check above. Else use a
 bounded foreground `utilities/peer-steward.py wait`, a one-shot idle-notify subscription
 (Claude `notify_when_idle`, secondary), or a registered continuation supervisor/monitor.
 `ListAgents` loops, "is it done yet?" messages, sleep loops, and periodic recaps are
-forbidden for completion watching. The role-bound periodic steward check above is a
+forbidden for completion watching. The role-bound periodic steward check is a
 separate obligation, not completion watching. Foreground launch and retirement observations
-use a fixed monotonic deadline without renewing it or retrying a launch. A wait,
-watch, or subscription is observation, not a §0.6 continuation; a
+use a fixed monotonic deadline without renewing it or retrying a launch. A wait, a list entry
+or a subscription is observation, not a §0.6 continuation; a
 tracked workflow's obligation is unchanged.
 
 **Backgrounding `wait` is not a completion-detection path.** A background
-Bash `wait` lives only as long as the session's tool task. Completion
-detection is `watch`: the watcher outlives the session, the receipt outlives the watcher,
-and the wake is the adapter carrier's job. The registered owner attempt's `asyncRewake`
-rule is a different surface and still applies only to the exact owner attempt the
+Bash `wait` lives only as long as the session's tool task. Ask for the work with a `request`:
+its report comes back by itself (requests, below). The registered owner attempt's `asyncRewake`
+rule is a different surface and applies only to the exact owner attempt the
 registry binds to the session.
 
 **S4** observed evidence — a claim follows §5.12's standard: PID identity, sentinel/exit
@@ -3856,22 +3843,12 @@ Unknown, stale or ambiguous identities keep their original binding.
 Normal reconciliation may validate a historical pending row whose state is
 `received` and receipt is `exact-peer-ref` even when it predates the derived
 receiver-proof field. It rechecks the immutable transfer ref, body digest,
-sender, target, and current confirmed watch holder/generation under the existing
-mutation locks. For old version-1 transfers without `refs`, it uses the refs
+sender and target under the existing mutation locks. For old version-1 transfers without `refs`, it uses the refs
 from that validated pending row. Native-history receipt still requires the
 trusted callback's matching actual native message ID and verified pending row.
 Only exact receiver evidence from the peer-ref or native-history paths
 establishes body receipt; missing-pending recovery retains its exact receiver
 provenance and original-transfer digest.
-
-The current watch holder's durable ACK settles only the watch notice's ordinary
-transport duty. `cmd_ack` revalidates the holder and ACK before the existing
-settlement path marks the pending row `received` with
-`watch-receipt-displayed`. Normal reconciliation rechecks the exact watch
-binding, generation, and durable ACK under the seat lock, then closes that
-transport duty with `delivery=not-required` and no body-receipt result. This
-does not acknowledge reading or consuming the original message body, and the
-existing registered-delivery and native-continuation callbacks remain active.
 
 An external shell may have no sender session: `unknown`/empty and null sender
 fields mean an unattributed sender, not an invalid message. Its sealed ref/body
@@ -4054,11 +4031,7 @@ observation that the original recipient is gone. The cancellation closes that
 delivery attempt; it does not claim receipt or success, and it preserves the
 transfer and its evidence. Missing or unreadable rows, incomplete observations,
 unresolved identities, live claims, and still-live original recipients remain
-unknown. A watch-bound transfer retains its original ref, body digest, and
-recipient as immutable identity while delivery follows the confirmed current
-watch holder. The holder and the watch's recorded handover lineage are checked
-again under the existing seat lock through the message-duty write; a stale
-observation cannot acknowledge or cancel a successor. A later exact-ref receipt
+unknown. A later exact-ref receipt
 still records delivery against the same duty without reopening a cancelled
 attempt. Missing-pending recovery accepts only a notice written by the validated
 exact-ref receiver, bound to that original transfer-body digest and effective
@@ -4142,8 +4115,7 @@ reads one steward per target: the newest same-repository start/watch/explicit
 evidence wins (else the newest exact foreign start/watch), with a stable identity tie-break. A session's watch of the
 same-repository steward that started it is reply-wait communication, not
 steward-role evidence. The common lookup excludes that reverse watch after
-resolving the start's exact/name/alias identities; the watch record and its actual
-wait/wake behavior stay intact. Each target entry retains its first `start_ts`
+resolving the start's exact/name/alias identities; the marker entry stays. Each target entry retains its first `start_ts`
 through later watch/explicit updates and name-only-to-SID completion, so the
 common lookup can still identify the launcher after the latest evidence changes.
 Existing `source=start` entries remain readable without migration.
@@ -4361,11 +4333,11 @@ command of this server's registry: what is left to fix is given as new work ther
 back is told here as before. Three things of registered work still keep the window: work that runs, or
 may, and a result nobody read, where the session is told of neither, and a result that cannot be read.
 Who supervises whom goes along between two windows that are both on the other server after a move, whichever
-of them went first: the steward's flag, its list and its watches for the end of a turn are there before the
+of them went first: the steward's flag and its list are there before the
 windows open, and none of it stays here. The other server needs a release that takes them; until it holds
 them they stay here, the last lines say so, and the same command brings them. Supervision whose other window
 stays (an OpenCode window too) is kept here and named, in the preview and at the end: requests and reports go
-between the servers, a watch does not, and it goes on once both windows are on one server again.
+between the servers, and supervision goes on once both windows are on one server again.
 The next thing a moved window is told carries one line, once, that it came, from where and when: its
 conversation ends with the move still to come. No turn is opened for it.
 The new server watches the runs its windows are told about (`resource-observers`).
@@ -4574,46 +4546,41 @@ carrier and booking checks. The memory handoff channel is pull-only (next prompt
 `UserPromptSubmit` candidate or `mem recall`), so it is not a wake path either.
 The primary
 completion-report path is the
-detached watch receipt plus the adapter wake (the watching side reads screen/disk
-directly); `SendMessage` is secondary.
+peer's own `report` on the request; `SendMessage` is secondary.
 
-**Detached watch (model-visible).** `peer-steward.py watch <target>` returns one typed
-`state=armed` line carrying the next-action field `parent_next` (§5.10a).
-The exact session obligation remains stored when a bounded observer times out or exits;
-the existing startup/reconnect path replaces only that observer under its existing claim.
-The obligation runner reads native session status once per existing pass, and when it is woken
-between passes, and wakes matching observers. After a pass it rests as long as that pass took,
-at most 30 seconds (5 from when an armed watch's result waits on bound work); a new duty or
+**Supervised list (model-visible).** `peer-steward.py watch <target>` puts one session on the caller's
+supervised list, prints one `state=listed` line (`state=already-listed` for one that was on it) and what
+tells of the target from then on, and ends. It starts no process and leaves no record of its own.
+`unwatch` takes the target off. When a window on the list closes, its open steward is told once (one that closes
+within seconds of being listed, before the runner has seen it, shows in the next steward check), by the
+shared obligation runner, from the native sessions each pass reads anyway; a conversation that goes on in
+another window or on another server has not closed, and a window the steward retired itself is told by that
+`retire`. `--until`, `--timeout`, `--wake` and `--ref` of earlier releases are taken and named on the line
+(`ignored=…`): nothing waits for a turn to end. `status` lists this session's messages still on their way.
+An observer that a release of up to v4.198 left running is asked to end when the new runner starts; its
+files under `peer-watches/` are read by nothing any more, and its observation file goes with it.
+
+After a pass the obligation runner rests as long as that pass took,
+at most 30 seconds; a new duty or
 completion record wakes it, and a wake inside that rest runs the new duty, the completions
 recorded since the pass, notices and the messages of running sessions without a whole pass.
 After a pass that changed nothing it goes on answering wakes for three times as long as it
 worked, still at most 30 seconds. Past the pass's own length it then looks every two seconds, woken or
-not, for what only a pass starts, and starts one when it comes up: an execution, a watcher, a
+not, for what only a pass starts, and starts one when it comes up: an execution, a
 completion courier or a job's wait hook that ended, a registry row or a question written, a session
 opened or closed, a seat that went on, a new duty, or a new release. An open retire, a first input,
 a message kept behind an interrupted Codex turn, or a question or job's end that its session could
 not take yet keeps the shorter rest, and no rest goes past the time something is to be tried again.
 A message or a job's end whose recipient does not run on this server is tried again when a session
 opens or closes, a seat goes on, a supervisor is named or its own records change, by the first pass
-after its hour or its thirty days, else within a minute. A meaningful idle/done, blocked, confirmed end, or confirmed successor result
-writes one receipt; working, unreadable, and unknown states write none. `join`/`status`/`ack`
-report the stored duty and observation; a fulfilled duty allows a new watch. A pane is only a
-location hint, not identity. Shared readiness remains target-bound and cannot settle a watch
-by itself. Unknown observations remain pending and reconnect through the same watch id.
-A target with no session id cannot arm a new watch (`target-session-unresolved`). The
-location is the window value the target's own native process carries (`HERDR_PANE_ID` or
-`TMUX_PANE`), however its window was opened. A target with none that runs inside the
-Hearting session shell, when that shell reads its turn, is located by that shell window
-(`shell:<owner>`, which no Herdr or tmux call reads; the watch stays on the session it was armed for);
-otherwise it cannot arm a watch (`watch-target-window-unknown`). A
-protocol-2 arm without native PID birth remains unknown; the observer does not adopt the
-first session later reported in that pane. `prompt` and `retire` keep their existing
+after its hour or its thirty days, else within a minute.
+
+A pane is only a location hint, not identity. A target with no session id cannot be listed
+(`target-session-unresolved`). `prompt` and `retire` keep their existing
 native-turn and screen guards for a pane that has no session yet. A message cancelled
 because its recipient session provably ended is not delivered again if that session is
-reopened. Watch and the steward check link targets in the caller's own Claude home; a
+reopened. `watch` and the steward check link targets in the caller's own Claude home; a
 session under another `CLAUDE_CONFIG_DIR` is not linked.
-Watcher, lock, receipt, and available wake carriers are runtime-owned
-(`core/ADAPTATION.md §7.3`).
 
 Realization (Claude, measured): sending `SendMessage` fires; `PostToolUse(SendMessage)`
 writes one `peer_message_v1` record before the send completes; it lands in the ledger,
@@ -4632,11 +4599,10 @@ shift+tab cycle has no bypass step), so the launch-time flag is the only determi
 
 Probes P-1 through P-5 (Codex `queue` reachability, idle republish, the OpenCode message queue and
 two on a carrier since removed) are closed by decision: those capabilities are not implemented.
-The two probes that remain — P-6 (does herdr detect an
-OpenCode agent and does `herdr agent wait` return for it) and P-7 (does a Codex steward
-actually recover a detached-watch receipt on its next turn, with no wake carrier) — land their
-receipts at `spec/stage-dispatch/_internal/research/peer-session-probe/P-<n>.md`; no
-adapter claims a working Codex-steward or OpenCode realization until its receipt exists.
+The probe that remains — P-6 (does herdr detect an
+OpenCode agent and does `herdr agent wait` return for it) — lands its
+receipt at `spec/stage-dispatch/_internal/research/peer-session-probe/P-<n>.md`; no
+adapter claims a working OpenCode realization until it exists.
 
 The typed handoff producer seals its exact `hearting run session_tidy handoff accept <ref>`
 command in the transmitted body, including a long card's bounded envelope and
@@ -4695,14 +4661,7 @@ session and grants no execution or owner authority. Clear checks OpenCode's
 current process-bound selection before using the pane record, and an older
 delayed start callback cannot replace a later session on that seat.
 
-Watch observers settle their existing duty only after a complete snapshot on
-the exact endpoint confirms pane absence or a changed session identity, or
-after a completed retire. Pane events are wake and invalidation evidence; they
-do not directly establish pane status or terminal state. The terminal receipt
-is written under the existing watch lock before observer exit, and
-ensure/reconnect checks that receipt before starting a process. A transport
-error, timeout, incomplete census, or unknown identity keeps the observation
-pending. The Herdr 0.9.5 API exposes pane events and session snapshots, but no
+The Herdr 0.9.5 API exposes pane events and session snapshots, but no
 public event sequence or replay cursor. `events_lost` is an unrestricted
 `error.code` in the API error envelope, not an event variant. After an event,
 drain the subscription and publish only a fresh complete snapshot. If event
