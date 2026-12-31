@@ -169,10 +169,9 @@ class SessionNameNumber(unittest.TestCase):
             self.assertTrue(session_shell.publish_binding(value))
         self.assertEqual(session_shell.exact_binding(harness, sid), (value, ""))
 
-    def attached_addresses(self, tag):
+    def attached_address(self, tag):
         peer, _ = peer_address.resolve(f"[{tag}]")
-        shell, _ = session_shell.resolve_target(f"[{tag}]")
-        return peer and peer["session_id"], shell and shell["sid"]
+        return peer and peer["session_id"]
 
     def fleet_pass(self, *rows):
         """One Fleet pass: the row join (#1849 merge), then the shared number assignment."""
@@ -187,11 +186,8 @@ class SessionNameNumber(unittest.TestCase):
         session_tags.assign_observed("claude", sid, pid=child.pid, proc_start=sr._proc_start(child.pid))
 
     def address(self, tag):
-        """Who a remembered ``[xx]`` reaches: a peer message, and the session shell's target."""
+        """Who a remembered ``[xx]`` reaches by a peer message."""
         found, _ = peer_address.resolve("[%s]" % tag)
-        with mock.patch.object(session_shell, "exact_binding", lambda harness, sid: ((harness, sid), None)):
-            shell, _ = session_shell.resolve_target("[%s]" % tag)
-        self.assertEqual(shell, found and (found["harness"], found["session_id"]))
         return found and found["session_id"]
 
     def rows(self):
@@ -602,7 +598,7 @@ class SessionNameNumber(unittest.TestCase):
                 with self.stale_census(reaffirm_x):
                     self.fleet_pass(self.row("p", NEW, harness=harness))
                 self.assertEqual(session_tags.assigned_tag(harness, NEW), "ab")
-                self.assertEqual(self.attached_addresses("ab"), (NEW, NEW))
+                self.assertEqual(self.attached_address("ab"), NEW)
 
                 seat = session_tidy.Seat("pane", "fixture-seat", pane="w:seat")
                 session_tidy._append_ledger_entry(seat, {"event": "succession", "source": "tidy-clear",
@@ -611,7 +607,7 @@ class SessionNameNumber(unittest.TestCase):
                 self.bind("p", EARLIER, harness=harness)
                 self.assertNotIn((harness, NEW), self.rows())
                 self.assertEqual(session_tags.assigned_tag(harness, EARLIER), "ab")
-                self.assertEqual(self.attached_addresses("ab"), (EARLIER, EARLIER))
+                self.assertEqual(self.attached_address("ab"), EARLIER)
 
     def test_a_start_time_from_another_record_does_not_retire_a_live_session(self):
         self.spawn("q", "--resume", OLD)
@@ -675,7 +671,7 @@ class SessionNameNumber(unittest.TestCase):
                     self.assertEqual(session_tags.assigned_tag("claude", OLD), "72")
                     self.assertNotEqual(session_tags.assigned_tag("claude", NEW), "72")
                     if evidence == "user-with-binding":
-                        self.assertEqual(self.attached_addresses("72"), (OLD, OLD))
+                        self.assertEqual(self.attached_address("72"), OLD)
 
     def test_a_live_binding_preserves_the_predecessor_even_with_one_named_process(self):
         self.fresh()
@@ -690,7 +686,7 @@ class SessionNameNumber(unittest.TestCase):
         session_tags.assign([])
         self.assertEqual(session_tags.assigned_tag("claude", OLD), "72")
         self.assertNotEqual(session_tags.assigned_tag("claude", NEW), "72")
-        self.assertEqual(self.attached_addresses("72"), (OLD, OLD))
+        self.assertEqual(self.attached_address("72"), OLD)
 
     def test_a_held_number_taken_back_keeps_the_earlier_number_too(self):
         self.resumed_on_a_new_name()

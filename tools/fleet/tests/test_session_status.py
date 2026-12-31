@@ -202,13 +202,18 @@ def unsafe(line):
     return [char for char in line if unicodedata.category(char) == "Cc" or char in "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"]
 
 
+def popup_rows(view, status, width):
+    """The popup's body as the shell puts it together: Fleet's lines, then the document."""
+    return session_status.popup_head_rows(status, width) + session_status.popup_doc(view, width)[0]
+
+
 class PopupTest(StatusTest):
     def status(self):
         return {"campaigns": [{"campaign": "alpha", "line": "알파 작업 중.", "doc_age": "1h ago"}], "next": "둘"}
 
     def test_top_lines_then_an_empty_row_then_the_whole_document(self):
         self.campaign("alpha", body=DOC.format(name="alpha") + TABLE + "\n최근 마감: rt-0123456789abcdef 끝\n")
-        rows = session_status.popup_rows(self.read(self.route(1, "alpha")), self.status(), 60)
+        rows = popup_rows(self.read(self.route(1, "alpha")), self.status(), 60)
         lines = [text(row) for row in rows]
         self.assertEqual(lines[0].strip(), "alpha: 알파 작업 중.")
         self.assertTrue(lines[1].strip().startswith("next:") and lines[1].rstrip().endswith("둘"))
@@ -234,7 +239,7 @@ class PopupTest(StatusTest):
         view = self.read(self.route(1, "alpha"))
         self.assertTrue(view["has_doc"])
         self.assertTrue(view["path"].endswith("2026-11-10_alpha/campaign.md"))
-        lines = [text(row) for row in session_status.popup_rows(view, self.status(), 60)]
+        lines = [text(row) for row in popup_rows(view, self.status(), 60)]
         shown = "\n".join(lines)
         for part in ("하는 중", "최근에 끝난 것", "무언가를 고침", "앞서 끝난 기록 12개는 접어 둠."):
             self.assertIn(part, shown)
@@ -245,17 +250,17 @@ class PopupTest(StatusTest):
     def test_the_top_lines_without_a_campaign_document_are_the_four_line_block(self):
         self.campaign("alpha")
         status = {"routes": 2, "questions": 1, "done": None, "changed": "3h"}
-        lines = [text(row) for row in session_status.popup_rows(self.read(self.route(1, "alpha")), status, 80)]
+        lines = [text(row) for row in popup_rows(self.read(self.route(1, "alpha")), status, 80)]
         self.assertEqual([line.split()[0] for line in lines[:4]], ["status:", "decide:", "next:", "changed:"])
         self.assertEqual(lines[4], "")
 
     def test_no_document_says_so_with_the_place_and_nothing_else(self):
         self.campaign("alpha", doc=False)
         view = self.read(self.route(1, "alpha"))
-        lines = [text(row) for row in session_status.popup_rows(view, {"routes": 1, "changed": "3h"}, 80)]
+        lines = [text(row) for row in popup_rows(view, {"routes": 1, "changed": "3h"}, 80)]
         self.assertEqual(lines[-1], "현황 문서 없음. · campaigns/2026-11-10_alpha/현황.md")
         self.assertEqual(lines[-2], "")
-        lone = [text(row) for row in session_status.popup_rows(self.read(), None, 80)]
+        lone = [text(row) for row in popup_rows(self.read(), None, 80)]
         self.assertEqual(lone, ["현황 문서 없음."])           # no campaign known: no place; Fleet's word once
 
     def test_a_document_over_64_kib_is_read_to_64_kib_and_its_torn_line_dropped(self):
@@ -263,7 +268,7 @@ class PopupTest(StatusTest):
         self.assertGreater(len(body.encode("utf-8")), session_status.READ_LIMIT)
         self.campaign("alpha", body=body)
         view = self.read(self.route(1, "alpha"))
-        rows = session_status.popup_rows(view, self.status(), 100)
+        rows = popup_rows(view, self.status(), 100)
         lines = [text(row) for row in rows]
         self.assertEqual(lines[-1], "… 64 KiB")
         self.assertEqual(rows[-1], [("… 64 KiB", "dim")])
@@ -276,7 +281,7 @@ class PopupTest(StatusTest):
 
     def test_a_small_document_has_no_cut_line(self):
         self.campaign("alpha")
-        rows = session_status.popup_rows(self.read(self.route(1, "alpha")), self.status(), 60)
+        rows = popup_rows(self.read(self.route(1, "alpha")), self.status(), 60)
         self.assertNotIn("… 64 KiB", [text(row) for row in rows])
 
     def test_no_control_character_or_direction_override_reaches_any_row(self):
@@ -286,16 +291,16 @@ class PopupTest(StatusTest):
         view = self.read(self.route(1, "alpha"))
         status = {"campaigns": [{"campaign": "al" + NASTY, "line": "줄 " + NASTY, "doc_age": "1h ago"}], "next": "다음 " + NASTY}
         for width in (20, 40, 80):
-            rows = session_status.popup_rows(view, status, width)
+            rows = popup_rows(view, status, width)
             self.assertTrue([line for line in map(text, rows) if "제목" in line or "칸" in line])
             for row in rows:
                 self.assertEqual(unsafe(text(row)), [], (width, text(row)))
                 self.assertLessEqual(cell_width(text(row)), width, (width, text(row)))
-        self.assertIn("\u200d", "".join(text(row) for row in session_status.popup_rows(view, status, 80)))  # the emoji joiner stays
+        self.assertIn("\u200d", "".join(text(row) for row in popup_rows(view, status, 80)))  # the emoji joiner stays
         # and the place a missing document would stand
         self.campaign("gamma", doc=False)
         slotted = dict(self.read(self.route(2, "gamma")), slot="campaigns/g" + NASTY + "/현황.md")
-        for row in session_status.popup_rows(dict(slotted, has_doc=False, path=""), status, 60):
+        for row in popup_rows(dict(slotted, has_doc=False, path=""), status, 60):
             self.assertEqual(unsafe(text(row)), [])
             self.assertLessEqual(cell_width(text(row)), 60)
 
@@ -305,7 +310,7 @@ class PopupTest(StatusTest):
         view = self.read(self.route(1, "alpha"))
         self.assertTrue(view["has_doc"])
         for status in ({}, None):
-            lines = [text(row) for row in session_status.popup_rows(view, status, 80)]
+            lines = [text(row) for row in popup_rows(view, status, 80)]
             self.assertNotIn("현황 문서 없음.", [line.strip() for line in lines])
             self.assertEqual(lines[0], "큰 문서")
         # Fleet's own page still says it when it holds nothing
@@ -319,7 +324,7 @@ class PopupTest(StatusTest):
         self.campaign("alpha", body=DOC.format(name="alpha") + TABLE + "```\n" + "x" * 300 + "\n```\n")
         view = self.read(self.route(1, "alpha"))
         for width in range(20, 117):
-            for row in session_status.popup_rows(view, self.status(), width):
+            for row in popup_rows(view, self.status(), width):
                 self.assertLessEqual(cell_width(text(row)), width, (width, text(row)))
 
 
@@ -350,81 +355,49 @@ CAMPAIGN = """<!-- hearting:campaign-document v1 -->
 
 
 class GroupsTest(StatusTest):
-    """11-20: the document's lists (``parse_groups`` / ``read_groups``) are kept for the popup's coming list; the panel's value does not read them."""
+    """How the popup's list reads a document's headings (``_group_kind``); the panel's value does not read the document."""
 
-    def kinds(self, text_):
-        return [(g["kind"], g["count"], g["items"]) for g in session_status.parse_groups(text_)]
-
-    def test_the_four_lists_of_a_campaign_document_in_the_panels_order(self):
-        groups = session_status.parse_groups(CAMPAIGN)
-        self.assertEqual([g["kind"] for g in groups], ["running", "waiting", "done", "next"])
-        self.assertEqual([g["name"] for g in groups], ["하는 중", "기다리는 것", "최근에 끝난 것", "나중에 할 것"])
-        self.assertEqual([g["count"] for g in groups], [2, 2, 2, 1])
-        # The note in parentheses is no title; a title keeps what the document wrote.
-        self.assertEqual(groups[0]["items"], ["시험용 작업 가 · 기록 2", "시험용 작업 나 · #1801"])
-        self.assertEqual(groups[2]["items"][1], "11-18 시험용 끝난 일 둘 · #1788 · v4.60.1")
-
-    def test_the_wait_list_with_nothing_under_it_is_a_count_of_zero_and_other_empty_lists_are_left_out(self):
-        text_ = "# t\n\n## 결정 기다리는 것\n지금 없음\n\n## 하는 중\n\n## 끝난 일\n- 하나\n"
-        self.assertEqual(self.kinds(text_), [("waiting", 0, []), ("done", 1, ["하나"])])
+    def groups(self, text_):
+        return [(g["name"], g["items"]) for g in session_status.parse_listing(text_.splitlines())["groups"]]
 
     def test_both_heading_name_sets_of_the_campaign_document_read_as_the_same_four_groups(self):
-        """The document's maker has not settled the names yet: each name of a pair reads as the same group, whatever the order in the file."""
-        old = ("# t\n\n## 결정 기다리는 것\n- 질문 하나\n\n## 하는 중\n- 일 하나\n\n## 끝난 일\n- 11-19 끝남 하나 · #1790\n\n## 예정\n- 나중 하나\n")
-        new = ("# t\n\n## 하는 중\n- 일 하나\n\n## 기다리는 것\n- 질문 하나\n\n## 최근에 끝난 것\n- 11-19 끝남 하나 · #1790\n\n## 나중에 할 것\n- 나중 하나\n")
-        shuffled = ("# t\n\n## 나중에 할 것\n- 나중 하나\n\n## 최근에 끝난 것\n- 11-19 끝남 하나 · #1790\n\n## 기다리는 것\n- 질문 하나\n\n## 하는 중\n- 일 하나\n")
-        want = [("running", 1, ["일 하나"]), ("waiting", 1, ["질문 하나"]), ("done", 1, ["11-19 끝남 하나 · #1790"]), ("next", 1, ["나중 하나"])]
-        for text_ in (old, new, shuffled):
-            self.assertEqual(self.kinds(text_), want, text_)
-        # A line that is no bullet is a note, not a job; a lone `예정` missing is no group.
-        notes = "# t\n\n## 기다리는 것\n질문판 기준 10:00\n지금 없음.\n\n## 하는 중\n- 일 하나\n6시간 넘게 움직임 없는 열린 일 32개는 접어 둠.\n"
-        self.assertEqual(self.kinds(notes), [("running", 1, ["일 하나"]), ("waiting", 0, [])])
-
-    def test_a_hand_written_page_gives_what_it_can_and_a_page_without_lists_gives_none(self):
-        self.assertEqual(self.kinds(DOC.format(name="x")), [("waiting", 1, ["하나"]), ("next", 1, ["둘"])])
-        self.assertEqual(session_status.parse_groups("# 제목\n\n그냥 글\n\n## 판\n- 항목\n"), [])
-        self.assertEqual(session_status.parse_groups(""), [])
-        # A record of what was decided is no list of work; nested bullets are no title of their own.
-        self.assertEqual(self.kinds("# t\n\n## 결정 기록\n- 지난 결정\n\n## 하는 중\n- 하나\n  - 안쪽\n"), [("running", 1, ["하나"])])
-
-    def test_titles_are_capped_and_terminal_safe(self):
-        body = "# t\n\n## 끝난 일\n" + "".join("- 줄 %d\n" % n for n in range(40)) + "- 긴 줄 " + "가" * 500 + "\n"
-        done = session_status.parse_groups(body)[0]
-        self.assertEqual((done["count"], len(done["items"])), (41, session_status.GROUP_ITEMS))
-        longest = session_status.parse_groups("# t\n\n## 끝난 일\n- 긴 줄 " + "가" * 500 + "\x1b[31m\n")[0]["items"][0]
-        self.assertLessEqual(len(longest), session_status.GROUP_TITLE)
-        self.assertNotIn("\x1b", longest)
+        """The document's maker has not settled the names yet: each name of a pair reads as the same group."""
+        for kind, names in (("waiting", ("결정 기다리는 것", "기다리는 것")), ("running", ("하는 중",)),
+                            ("done", ("끝난 일", "최근에 끝난 것")), ("next", ("예정", "나중에 할 것"))):
+            for name in names:
+                self.assertEqual(session_status._group_kind(name), kind, name)
+        # A record of what was decided is no list of work; nested bullets are no item of their own.
+        self.assertIsNone(session_status._group_kind("결정 기록"))
+        self.assertEqual(self.groups("# t\n\n## 하는 중\n- 하나\n  - 안쪽\n"), [("하는 중", ["하나"])])
 
     def test_a_heading_is_read_by_how_it_begins_and_a_code_fence_is_no_list(self):
         """Hand-written pages (the review's counter-examples): a word inside a heading names no list, and a fence holds no heading and no job."""
         for heading in ("Definition of Done", "Not done yet", "Context: what we are doing", "How to do the release", "CI 기다리는 PR", "Where to look next",
                         "Backlog (to do later)", "Work done so far"):
-            self.assertEqual(self.kinds("# t\n\n## %s\n- 하나\n- 둘\n" % heading), [], heading)
+            self.assertIsNone(session_status._group_kind(heading), heading)
         # The words the near spellings begin with still read, in either case, with a word after them.
         for heading, kind in (("Done", "done"), ("Next steps", "next"), ("To do", "next"), ("TODO", "next"), ("In progress", "running"),
                               ("Doing now", "running"), ("Waiting on you", "waiting"), ("Decisions needed", "waiting"), ("다음에 할 일", "next")):
-            self.assertEqual(self.kinds("# t\n\n## %s\n- 하나\n" % heading), [(kind, 1, ["하나"])], heading)
+            self.assertEqual(session_status._group_kind(heading), kind, heading)
         # A number or a picture before the words is not part of the name (closure review 3), and the counter-examples stay counter-examples behind them.
         for heading, kind in (("1. 하는 중", "running"), ("2) 결정 필요", "waiting"), ("⏳ 하는 중", "running"), ("🔴 결정 필요", "waiting"),
                               ("3. ✅ 끝난 일", "done"), ("[예정]", "next"), ("4. Next steps", "next"), ("🔴 In progress", "running")):
-            self.assertEqual(self.kinds("# t\n\n## %s\n- 하나\n" % heading), [(kind, 1, ["하나"])], heading)
+            self.assertEqual(session_status._group_kind(heading), kind, heading)
         for heading in ("1. Definition of Done", "⏳ Not done yet", "2) Context: what we are doing", "🔴 How to do the release", "3. CI 기다리는 PR"):
-            self.assertEqual(self.kinds("# t\n\n## %s\n- 하나\n- 둘\n" % heading), [], heading)
+            self.assertIsNone(session_status._group_kind(heading), heading)
         # A line in a code fence is no job, and a heading in one starts nothing.
         fenced = "# t\n\n## 하는 중\n- 일 하나\n```\n- code line\n## 끝난 일\n- not a job\n```\n- 일 둘\n"
-        self.assertEqual(self.kinds(fenced), [("running", 2, ["일 하나", "일 둘"])])
+        self.assertEqual(self.groups(fenced), [("하는 중", ["일 하나", "일 둘"])])
 
     def test_the_comment_marker_line_belongs_to_no_group(self):
         """The campaign document's first line is an HTML comment marker; it is no heading and no job, whatever follows it."""
         doc = "<!-- hearting:campaign-document v1 -->\n# t\n\n## 하는 중\n- 일 하나\n"
-        groups = session_status.parse_groups(doc)
-        self.assertEqual([(g["kind"], g["count"], g["items"]) for g in groups], [("running", 1, ["일 하나"])])
+        self.assertEqual(self.groups(doc), [("하는 중", ["일 하나"])])
 
     def test_the_value_does_not_read_the_document_and_carries_no_groups(self):
         """11-20 (the panel has the button alone): the value is the document's place, title and age; the panel's refresh never opens the document."""
         folder2 = self.campaign("beta", body=CAMPAIGN)
-        with mock.patch.object(session_status, "read_text", side_effect=AssertionError("the value read the document")), \
-                mock.patch.object(session_status, "read_groups", side_effect=AssertionError("the value read the groups")):
+        with mock.patch.object(session_status, "read_text", side_effect=AssertionError("the value read the document")):
             view = self.read(self.route(2, "beta"))
         self.assertTrue(view["has_doc"])
         self.assertNotIn("groups", view)
@@ -437,17 +410,13 @@ class GroupsTest(StatusTest):
         self.assertNotEqual(again["age"], "")
         self.assertNotIn("groups", again)
 
-    def test_a_campaign_md_document_is_read_by_name_and_read_groups_gives_its_lists(self):
+    def test_a_campaign_md_document_is_read_by_name_and_its_list_reads(self):
         self.campaign("alpha", body=CAMPAIGN, name="campaign.md")
         view = self.read(self.route(1, "alpha"))
         self.assertTrue(view["has_doc"])
         self.assertTrue(view["path"].endswith("2026-11-10_alpha/campaign.md"), view["path"])
-        self.assertEqual([g["kind"] for g in session_status.read_groups(view["path"])], ["running", "waiting", "done", "next"])
-
-    def test_read_groups_gives_none_for_a_document_that_cannot_be_read(self):
-        self.assertEqual(session_status.read_groups(str(self.root / "nowhere.md")), [])
-        self.campaign("alpha", doc=False)
-        self.assertNotIn("groups", self.read(self.route(1, "alpha")))
+        lines, _cut = session_status.read_text(view["path"])
+        self.assertEqual([g["name"] for g in session_status.parse_listing(lines)["groups"]], ["하는 중", "끝난 일", "예정"])
 
 
 # -- 11-21: the popup's list screen (design C; 11-22: no question among it) ---------------------------------------------
@@ -553,7 +522,7 @@ class ListTest(StatusTest):
         lines = shown(old)
         for word in ("기다리는", "첫 질문", "둘째 질문", "질문판", "!"):
             self.assertFalse([line for line in lines if word in line], word)
-        whole = "\n".join(text(row) for row in session_status.popup_doc_rows(view, 92))
+        whole = "\n".join(text(row) for row in session_status.popup_doc(view, 92)[0])
         self.assertIn("기다리는 것", whole)
         self.assertIn("결정: 첫 질문의 첫 줄", whole)                       # `full document ›` is the page as it is
         self.assertIn("질문판 기준 11:01", whole)
@@ -706,11 +675,11 @@ class ListTest(StatusTest):
         view = self.page()
         rows, listing = session_status.popup_doc(view, 80, NOW)
         self.assertIsNone(listing)                                                   # the document read whole is the rows it always had
-        self.assertEqual(rows, session_status.popup_doc_rows(view, 80))
+        self.assertEqual(rows, session_status.popup_doc(view, 80)[0])
         with mock.patch.object(session_status, "listing_entries", side_effect=AssertionError("a list was made")), \
                 mock.patch.object(session_status, "parse_listing", side_effect=AssertionError("a list was read")):
             session_status.popup_doc(view, 80, NOW)
-            session_status.popup_doc_rows(view, 80)
+            session_status.popup_doc(view, 80)[0]
 
     def test_a_very_long_title_and_one_line_are_folded_to_two_rows_with_the_rest_marked(self):
         body = GENERATED.replace("# 시험용 캠페인", "# " + "제목 " * 80).replace("시험용 한 줄.", "요약 " * 120)
@@ -773,7 +742,7 @@ class ListTest(StatusTest):
             lines = body.splitlines()
             expected = [[(session_status.transcript.clean(t), k) for t, k in row] for row in session_status.transcript.doc_rows(lines, 80)]
             self.assertEqual(rows, expected)
-            self.assertEqual(rows, session_status.popup_doc_rows(view, 80))
+            self.assertEqual(rows, session_status.popup_doc(view, 80)[0])
 
     def test_no_document_an_unreadable_one_and_a_cut_one_keep_their_screens(self):
         self.campaign("beta", doc=False)
@@ -783,7 +752,7 @@ class ListTest(StatusTest):
         view = self.page()
         with mock.patch.object(session_status, "read_text", return_value=(None, False)):
             self.assertEqual(session_status.popup_doc(view, 80, NOW), (None, None))
-            self.assertIsNone(session_status.popup_doc_rows(view, 80))
+            self.assertIsNone(session_status.popup_doc(view, 80)[0])
         big = GENERATED + "".join("- 하나 %05d 가나다라마바사아자차\n" % n for n in range(6000))
         view = self.page(big)
         rows, listing = session_status.popup_doc(view, 80, NOW, want_list=True)

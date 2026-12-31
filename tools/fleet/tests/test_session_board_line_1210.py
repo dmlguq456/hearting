@@ -73,6 +73,11 @@ RULE = HEAD + """# 메모판
 OLD = HEAD + "# 메모판\n\n## 마감\n- A\n  a 자세한 줄\n- B\n\n## 차례\n- C\n"
 
 
+def change_line(root, key, raw, more, words, link=None, cwd=None):
+    """The popup's `change` (``_change_line``): the item pointed at by its key, line and detail lines."""
+    return session_board._change_line(root, {"key": key, "raw": raw, "more": more}, words, link, cwd, False)
+
+
 class Folder(unittest.TestCase):
     """A project (a git checkout) with its artifact root and the reports a link may name."""
 
@@ -334,7 +339,7 @@ class ReviewOf2239(Folder):
             self.assertEqual((answer["ok"], answer["reason"]), (False, "changed"))
             json.dumps(answer, ensure_ascii=False).encode("utf-8")
         raw = self.found("마감", "A")
-        self.assertEqual(session_board.change_line(str(self.root), raw["key"], raw["raw"], raw["more"], "new\udcff")["reason"], "control")
+        self.assertEqual(change_line(str(self.root), raw["key"], raw["raw"], raw["more"], "new\udcff")["reason"], "control")
         self.assertEqual(self.board.read_bytes(), before)
         # An emoji (a pair), ZWJ and ZWNJ stay taken.
         self.assertIsNone(session_board.refused_char("가족 \U0001F468‍\U0001F469‍\U0001F467 ‌"))

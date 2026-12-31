@@ -726,8 +726,9 @@ def _read_outside_raw_data(root: Path, prescan: Any, *,
     import worker_bootstrap
     if worker_bootstrap.raw_data_dir_resolution(root, "")[1] in ("not-configured", "setting-invalid", "overlap"):
         return None
-    project = worker_bootstrap.raw_data_project_dir(root, worker_bootstrap.raw_data_root_setting())
-    folder = worker_bootstrap.cycle_raw_data_dir(project, root, prescan.directory)
+    places = [(project, worker_bootstrap.cycle_raw_data_dir(project, root, prescan.directory))
+              for project in worker_bootstrap.raw_data_project_dirs(root, worker_bootstrap.raw_data_root_setting())]
+    project, folder = next((place for place in places if os.path.lexists(place[1])), places[-1])
     if not folder:
         return None
     now = time.monotonic()

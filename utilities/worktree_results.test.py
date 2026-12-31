@@ -1435,6 +1435,45 @@ class RunRecords(Case):
         self.assertEqual(work_start.work_folder_gone(str(path), self.jobs), said)
 
 
+class BesideAssets(Case):
+    """The repository is `<home>/code/project` beside `<home>/assets/`."""
+
+    def setUp(self):
+        super().setUp()
+        self.old_place = self.raw / "project" / "worktrees"
+        home = self.root / "Speech"
+        (home / "code").mkdir(parents=True)
+        (home / "assets").mkdir()
+        self.fx.repo.rename(home / "code/project")
+        self.fx.repo, self.fx.wt_root = home / "code/project", home / "code/project-wt"
+        self.raw = home / "assets/raw"
+
+    def test_results_go_below_assets_and_the_old_path_finds_them(self):
+        path = self.tree("exp")
+        before, weight = self.hashes(path), str(path / "top.pth")
+        self.sweep()
+        self.assertFalse(path.exists())
+        self.assertEqual(self.hashes(self.place("exp")), before)
+        self.assertEqual(RESULTS.results_of(path), self.place("exp"))
+        self.assertEqual(RESULTS.moved_path(weight), str(self.place("exp") / "top.pth"))
+        self.assertFalse(self.old_place.exists())
+        self.old_place.parent.mkdir(exist_ok=True)              # results of before `assets/`, not moved there yet
+        self.place("exp").parent.rename(self.old_place)
+        self.assertEqual(RESULTS.moved_path(weight), str(self.old_place / "exp/top.pth"))
+
+    def test_a_pass_cut_off_before_the_first_folder_is_made_is_taken_over(self):
+        path = self.tree("exp")
+        before = self.hashes(path)
+        with mock.patch.object(RESULTS, "_open_place", side_effect=KeyboardInterrupt), \
+                contextlib.suppress(KeyboardInterrupt):
+            self.sweep()
+        self.assertEqual(self.hashes(path), before)
+        with mock.patch.object(RESULTS, "_claim_may_live", return_value=False):
+            out = self.sweep()
+        self.assertFalse(path.exists(), out)
+        self.assertEqual(self.hashes(self.place("exp")), before)
+
+
 class Preview(Case):
     def test_the_preview_names_what_the_pass_then_does_and_writes_nothing(self):
         trees = {name: self.tree(name, merged=name == "merged") for name in ("exp", "merged", "secret", "dirty")}

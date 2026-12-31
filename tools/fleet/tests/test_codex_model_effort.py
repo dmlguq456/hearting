@@ -22,10 +22,8 @@ class CodexModelEffortTest(unittest.TestCase):
     SECOND = "22222222-2222-2222-2222-222222222222"
 
     def setUp(self):
-        codex._CFG.update(ts=0.0, model=None, effort=None)
         codex._TURN_CONTEXT_CACHE.clear()
         codex._SUBAGENT_INDEX.clear()
-        codex._TITLE_INDEX.update(stamp=None, map={})
 
     def _rollout(self, home, sid, contexts=(), trailing=()):
         directory = os.path.join(home, "sessions", "2026", "08", "29")

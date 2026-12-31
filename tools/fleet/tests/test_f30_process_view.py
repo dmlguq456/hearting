@@ -328,7 +328,7 @@ class RenderContentTest(ProcessViewEnv):
         # `liveness="idle"` depth-2 job to represent a finished stage, which is a state
         # production can never actually produce. The real production shape of "every node
         # done" is `jobs=[]` — the route survives ONLY through `node_evidence` (each entry
-        # carries `route_file`, per the code-test-driven `_scan_route_nodes` fix), exactly like
+        # carries `route_file`, per the code-test-driven `_scan_registry_evidence` fix), exactly like
         # this cycle's own record once every stage worker's registry row went terminal.
         dispatch.collect.last_route_nodes = {
             _REAL_RID: {n: {"status": "done", "slug": "x", "ts": None, "note": None,
@@ -367,7 +367,7 @@ class RenderContentTest(ProcessViewEnv):
         `covered_slugs` only ever looked at LIVE jobs and stayed empty here, so the conductor's
         bare slug re-entered the degrade pool and rendered a SECOND, contradicting card
         ("no route record") right next to its own real record card. `parent` in the terminal
-        node_evidence (dispatch.py's `_scan_route_nodes`, same shape defect 1 added `route_file`
+        node_evidence (dispatch.py's `_scan_registry_evidence`, same shape defect 1 added `route_file`
         to) is what lets `covered_slugs` find it without a live child."""
         dispatch.collect.last_route_nodes = {
             _REAL_RID: {"plan": {"status": "done", "slug": "v10-conductor-plan", "ts": None,

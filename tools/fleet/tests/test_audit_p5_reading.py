@@ -93,20 +93,16 @@ class ReadingTest(unittest.TestCase):
             for show_all in (False, True):
                 render.set_show_all(show_all)
                 for width in (80, 100, 168):
-                    row = render._plain(render._gpu_work_row(entry, width))
                     strip = "\n".join(render._plain(x) for x in render._gpu_work_strip([entry], width))
-                    for text in (row, strip):
-                        self.assertIn("AMI_8ch_varying_0_3spk_v3", text)
-                        self.assertNotIn(label, text)
-                        self.assertNotIn("미등록", text)
-                    self.assertLessEqual(render._dw(row), width)
+                    self.assertIn("AMI_8ch_varying_0_3spk_v3", strip)
+                    self.assertNotIn(label, strip)
+                    self.assertNotIn("미등록", strip)
             with mock.patch.object(fleet, "_collect_memory", return_value=None), \
                  mock.patch.object(fleet, "_collect_governor", return_value=None):
                 payload = json.loads(fleet._snapshot_json([], [], compute_host_snapshot=snapshot))
             self.assertEqual(payload["unregistered_gpu"][0]["owner_label"], label)
             self.assertEqual(payload["compute_hosts"]["hosts"], snapshot["hosts"])
             entry["owner_label"] = "[4d]"
-            self.assertIn("[4d]", render._plain(render._gpu_work_row(entry, 168)))
             self.assertIn("[4d]", "\n".join(render._plain(x) for x in render._gpu_work_strip([entry], 168)))
 
     def test_r5_process_header_names_work_project_and_fleet(self):

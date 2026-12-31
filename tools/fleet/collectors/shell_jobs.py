@@ -2165,16 +2165,6 @@ def _observer_context():
                                         pid_ns.value, mount_ns.value))
 
 
-def _pid_namespace(pid):
-    observation = _observe_proc_value(pid, "pid_namespace")
-    return observation.value if observation.state == "observed" else None
-
-
-def _proc_start(pid):
-    observation = _observe_proc_value(pid, "start")
-    return observation.value if observation.state == "observed" else None
-
-
 def _fd_is_writer(pid, output_path):
     try:
         target = os.stat(output_path)
@@ -2411,40 +2401,6 @@ def observe_jobs(jobs, *, now=None, parent_pid=None, parent_start=None, attempt_
                             current_execution_reason=None,
                             current_execution_at=now)
     return visible
-
-
-def shell_job_strip_label(job):
-    """Compact, safe display text shared by interactive and dispatch rows."""
-    command = job.get("command_display") or job.get("command") or "command unavailable"
-    status = ("exit %s" % job["exit_code"] if job.get("exit_code") is not None
-              else "complete" if job.get("lifecycle_state") == "completed"
-              else "alive" if job.get("process_state") == "alive"
-              else "process dead" if job.get("process_state") == "dead"
-              else "live ?")
-    background = ("confirmed" if job.get("background_state") == "confirmed" else "unknown")
-    parts = [command, "background " + background]
-    started = valid_epoch(job.get("started_at"))
-    if started is not None:
-        try:
-            parts.append("start " + time.strftime("%H:%M", time.localtime(started)))
-        except (OverflowError, OSError, ValueError):
-            parts.append("start ?")
-    else:
-        parts.append("start ?")
-    elapsed = job.get("elapsed_s")
-    if isinstance(elapsed, int) and not isinstance(elapsed, bool):
-        parts.append("%ds" % elapsed if elapsed < 60 else "%dm" % (elapsed // 60))
-    parts.append(status)
-    if job.get("quiet_suspected") and job.get("lifecycle_state") != "completed":
-        parts.append("quiet ≥10m?")
-    elif job.get("output_coverage") == "sampled":
-        parts.append("output sampled")
-    elif job.get("output_coverage") == "unavailable":
-        parts.append("output ?")
-    elif job.get("last_output_at") is not None:
-        parts.append("output sampled" if job.get("output_coverage") == "sampled"
-                     else "output observed")
-    return " · ".join(parts)
 
 
 PANEL_SHELL_ROWS = 12

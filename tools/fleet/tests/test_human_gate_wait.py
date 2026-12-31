@@ -17,12 +17,14 @@ UTILITIES = Path(__file__).resolve().parents[3] / "utilities"
 if str(UTILITIES) not in sys.path:
     sys.path.insert(0, str(UTILITIES))
 from fleet import interaction as native_interaction  # noqa: E402
-from fleet import render, route_chain  # noqa: E402
+from fleet import render  # noqa: E402
 from fleet import collectors  # noqa: E402
-from fleet.collectors import interaction as interaction_collector  # noqa: E402
 from fleet.collectors import procscan  # noqa: E402
 from fleet.model import Session, classify_session  # noqa: E402
 from fleet.render import _interaction_badge  # noqa: E402
+import dispatch_seat_handover  # noqa: E402
+import human_gate_observation  # noqa: E402
+import human_wait_state  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[3] / "utilities"))  # split_module_fixture
 from split_module_fixture import patch_split  # noqa: E402
 
@@ -61,12 +63,12 @@ GATE = "frame-review"
 
 
 class HumanGateEndToEndTest(unittest.TestCase):
-    """Real collect_all -> liveness -> public JSON -> card path.
+    """Real answer-wait producer -> collect_all -> liveness -> public JSON -> card path.
 
     Only process scanning, harness enrichers (their external transcripts), the
-    herdr query and the usage cache are replaced; the ledger reader, the route
-    loader, the shared answer validator, the session join and the classifier run
-    as shipped.
+    herdr query, the usage cache and the Codex rollout scan are replaced; the
+    registry and ledger readers, the route loader, the shared answer validator,
+    the session join and the classifier run as shipped.
     """
 
     def setUp(self):
@@ -170,10 +172,15 @@ class HumanGateEndToEndTest(unittest.TestCase):
         path.write_text(json.dumps(record), encoding="utf-8")
         return {"record": record, "path": path, "artifact_root": artifact_root, "round": 0}
 
-    def compose(self, route, harness, sid, ts, event="compose"):
-        line = route_chain.build_line(route["record"], event=event, harness=harness, session_id=sid,
-                                      route_file=route["path"], now=ts)
-        self.assertTrue(route_chain.append(harness, sid, line))
+    def register(self, route, harness, sid, ts):
+        """The route's registry row: the session that answers for it is its registered parent."""
+        record = route["record"]
+        meta = ",".join("%s=%s" % item for item in (
+            ("attempt_id", "att-" + record["route_id"]), ("worker_type", "owner"), ("dispatch_depth", "1"),
+            ("route_id", record["route_id"]), ("route_hash", record["route_hash"]),
+            ("route_file", route["path"]), ("parent_sid", sid), ("parent_harness", harness)))
+        with self.jobs.open("a", encoding="utf-8") as handle:
+            handle.write("\t".join((self.iso(ts), "open", "repo", str(self.base / "work"), "owner", meta)) + "\n")
 
     def ledger(self, route):
         record = route["record"]
@@ -238,30 +245,16 @@ class HumanGateEndToEndTest(unittest.TestCase):
 
     # -- observation ------------------------------------------------------
     def snapshot(self):
-        # Fleet collection is cache-only. Seed the private projection from the
-        # fixture's exact route-chain/journal observations as a producer would.
+        # Fleet collection is cache-only: the answer-wait producer writes the projection first.
         sessions = self._scan()
         collectors.apply_session_aliases(sessions)
-        interaction_collector.enrich_human_gates(sessions, jobs_path=str(self.jobs), now=self.now)
-        items, by_session = [], {}
-        for session in sessions:
-            for observation in session.interaction_observations:
-                item_id = "S2:test:%s:%s:%d" % (session.harness, session.session_id,
-                                                  int(observation["waiting_since"] * 1000))
-                items.append({"id": item_id, "source": "S2", "kind": observation["kind"],
-                              "since": observation["waiting_since"], "question": None,
-                              "owner": {"harness": session.harness,
-                                        "session_id": session.session_id},
-                              "attribution": "lineage"})
-                by_session.setdefault((session.harness, session.session_id), []).append(item_id)
-        import human_wait_state
-        human_wait_state.publish_cache({"items": items, "by_session": by_session,
-            "total": len(items), "stale_total": 0, "unattributed": [], "health": [],
-            "observed_at": self.now, "complete": True})
+        with mock.patch.object(human_gate_observation, "_codex_rollout_waits",
+                               return_value={"complete": True, "pending": {}}):
+            result = human_gate_observation.read_answer_waits(
+                jobs_paths=[self.jobs], sessions=sessions, now=self.now)
+        self.assertTrue(human_wait_state.publish_cache(result))
         snap = collectors.collect_all(jobs_path=str(self.jobs))
-        failures = {key: value for key, value in snap.observations.items()
-                    if key.startswith("human-gates") and value.get("state") == "failed"}
-        self.assertEqual(failures, {})
+        self.assertNotIn("answer-waits", snap.observations)
         return snap
 
     def find(self, snap, harness, sid):
@@ -306,7 +299,7 @@ class HumanGateEndToEndTest(unittest.TestCase):
     def waiting_route(self, harness, sid="sid-parent-0001", extra_questions=(), **session_kwargs):
         self.add_session(harness, sid, **session_kwargs)
         route = self.make_route(harness)
-        self.compose(route, harness, sid, self.now - 1000)
+        self.register(route, harness, sid, self.now - 1000)
         self.raise_gate(route, self.now - 900, extra_questions)
         return route, sid
 
@@ -381,13 +374,6 @@ class HumanGateEndToEndTest(unittest.TestCase):
         self.record_valid_answer(route)
         self.assert_quiet("claude", sid)
 
-    def test_a_worker_row_alone_does_not_clear_or_hold_a_wait(self):
-        route, sid = self.waiting_route("codex", sid="sid-worker-0010", child=True)
-        snap = self.snapshot()
-        worker = self.find(snap, "codex", sid)
-        self.assertEqual(worker.interaction_observations, [])
-        self.assertNotIn("answer needed", " ".join(self.card(worker)))
-
     def test_previous_round_answer_does_not_answer_the_new_round(self):
         route, sid = self.waiting_route("opencode")
         self.record_valid_answer(route)
@@ -446,25 +432,28 @@ class HumanGateEndToEndTest(unittest.TestCase):
             self.assertIn("answer needed", text)
         self.assertEqual(session.liveness, "blocked")
 
-    def handover(self, harness, *, started_at, receiver_visible=True, alias=False):
+    def handover(self, harness, *, alias=False):
+        """A wait whose registered parent's seat was handed over: the lineage names the receiver."""
         composer, receiver = "sid-%s-composer" % harness, "sid-%s-receiver" % harness
         self.add_session(harness, composer)
         shown = receiver
         if alias:
             shown = "sid-%s-resumed" % harness
             self.aliases[(harness, self.processes[len(self.rows) % len(self.processes)].pid)] = [receiver]
-        if receiver_visible:
-            self.add_session(harness, shown)
+        self.add_session(harness, shown)
         route = self.make_route(harness)
-        self.compose(route, harness, composer, self.now - 1000)
-        self.compose(route, harness, receiver, started_at, event="start")
+        self.register(route, harness, composer, self.now - 1000)
         self.raise_gate(route, self.now - 900)
+        for name, value in (("effective_parent", receiver), ("effective_parent_harness", harness)):
+            patch = mock.patch.object(dispatch_seat_handover, name, return_value=value)
+            patch.start()
+            self.addCleanup(patch.stop)
         return route, composer, shown
 
-    def test_gate_raised_after_a_handover_belongs_to_the_receiving_session(self):
+    def test_a_handed_over_wait_belongs_to_the_receiving_session(self):
         for harness in ("claude", "codex", "opencode"):
             with self.subTest(harness):
-                route, composer, receiver = self.handover(harness, started_at=self.now - 950)
+                route, composer, receiver = self.handover(harness)
                 self.assert_quiet(harness, composer)
                 self.assert_waiting(harness, receiver)
                 self.record_valid_answer(route)
@@ -472,18 +461,14 @@ class HumanGateEndToEndTest(unittest.TestCase):
                 self.assert_quiet(harness, receiver)
                 self.rows.clear()
 
-    def test_gate_raised_before_the_receiver_started_stays_with_the_composer(self):
-        route, composer, receiver = self.handover("claude", started_at=self.now - 800)
-        self.assert_waiting("claude", composer)
-        self.assert_quiet("claude", receiver)
-
-    def test_receiver_that_is_not_visible_leaves_the_gate_with_the_composer(self):
-        route, composer, _receiver = self.handover("codex", started_at=self.now - 950,
-                                                   receiver_visible=False)
-        self.assert_waiting("codex", composer)
+    def test_another_session_without_a_handover_does_not_take_the_wait(self):
+        route, sid = self.waiting_route("claude", sid="sid-claude-composer")
+        self.add_session("claude", "sid-claude-other")
+        self.assert_waiting("claude", sid)
+        self.assert_quiet("claude", "sid-claude-other")
 
     def test_receiver_known_by_a_resume_alias_gets_the_gate(self):
-        route, composer, shown = self.handover("claude", started_at=self.now - 950, alias=True)
+        route, composer, shown = self.handover("claude", alias=True)
         self.assertTrue(shown.endswith("resumed"))
         self.assert_quiet("claude", composer)
         self.assert_waiting("claude", shown)

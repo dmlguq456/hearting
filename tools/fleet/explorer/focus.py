@@ -30,12 +30,6 @@ _MAX_CYCLE_FILES = 2048
 _DONE_DUTY_STATES = frozenset(("complete", "cancelled"))
 
 
-def harness_abbr(value):
-    value = str(value or "").lower()
-    return {"claude": "CL", "codex": "CX", "opencode": "OC"}.get(
-        value, "?" if not value else value[:2].upper())
-
-
 def _get(value, key, default=None):
     if value is None:
         return default
@@ -246,16 +240,6 @@ def _load_cycles(rows, routes, artifact_root, cache):
                 cycles[_get(record, "cycle_id")] = record
                 pending.discard(_get(record, "route_id"))
     return cycles
-
-
-def _gate(record, route_id, node, state_roots, route_module):
-    if route_module.gate_mark(record, node, state_roots=state_roots):
-        return "passed"
-    if isinstance(record, dict) and record.get("schema_version") == 2:
-        for root in state_roots:
-            if os.path.exists(os.path.join(root, "completion", route_id, node + ".json")):
-                return "hold"                  # a marker exists but does not prove the gate
-    return None
 
 
 def _normalize_duty(record, session_id, now):
@@ -1541,19 +1525,6 @@ class SelectionReader:
                            events=tuple(result.get("events", ())),
                            source_records=result.get("source_records", {}),
                            health=Health("success", time.time()), request=request)
-
-
-def status_text(health, now=None):
-    """The one line shown for a region fed by the pump: reading, no success yet, or last-good age."""
-    now = time.time() if now is None else now
-    if health.state == "loading":
-        return "읽는 중"
-    if health.state == "failed":
-        return "성공 기록 없음" + (f" · {health.error}" if health.error else "")
-    if health.state == "stale":
-        age = int(max(0, now - health.last_success_at)) if health.last_success_at else 0
-        return f"직전 값 {age}초 전" + (f" · {health.error}" if health.error else "")
-    return ""
 
 
 class SelectionPump:

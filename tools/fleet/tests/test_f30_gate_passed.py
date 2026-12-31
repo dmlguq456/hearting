@@ -32,7 +32,7 @@ _TOOLS_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__f
 if _TOOLS_DIR not in sys.path:
     sys.path.insert(0, _TOOLS_DIR)
 
-from fleet import route                     # noqa: E402
+from fleet import projection, route         # noqa: E402
 from fleet import render                    # noqa: E402
 
 _FIXDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
@@ -427,12 +427,10 @@ class BuildViewsGatePassedTest(GateMarkBase):
              mock.patch("builtins.open", side_effect=AssertionError("build_views touched the fs")):
             self._view({self.route_id: {"plan": True}})
 
-    def test_collect_views_resolves_marks(self):
-        with mock.patch.dict(os.environ, {"AGENT_HOME": self.home}), \
-             mock.patch.object(route, "resolve_records",
-                               return_value={self.route_id: self.record}):
-            views = route.collect_views([], {}, now=1_000_000.0)
-        self.assertEqual([n["gate_passed"] for n in views[0]["nodes"]], [True] * 4)
+    def test_the_projection_view_resolves_marks(self):
+        with mock.patch.dict(os.environ, {"AGENT_HOME": self.home}):
+            view = projection._record_view(self.record, self.route_id, [], now=1_000_000.0)
+        self.assertEqual([n["gate_passed"] for n in view["nodes"]], [True] * 4)
 
     def test_heuristic_view_has_no_nodes_to_mark(self):
         # v16: renamed "heuristic" -> "unknown" for an unresolved explicit route (Step 1.2.3).
