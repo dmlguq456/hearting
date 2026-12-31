@@ -575,8 +575,10 @@ class Terminal:
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
         self.slave_name = os.ttyname(slave)
+        # A terminal's job takes Ctrl-C; a run started as a background job would hand down SIG_IGN.
         self.child = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave, env=env,
-                                      close_fds=True, start_new_session=True)
+                                      close_fds=True, start_new_session=True,
+                                      preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
         os.close(slave)
         os.set_blocking(master, False)
         self.master = master

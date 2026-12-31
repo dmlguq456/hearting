@@ -51,10 +51,13 @@ class PermissionProfileTest(unittest.TestCase):
     def setUp(self):
         # Codex's built-in :workspace profile makes /tmp and the launch
         # TMPDIR writable. Keep these sibling fixtures under the checkout so
-        # native denial checks measure the named profile's read-only rules.
-        self.checkout_root = Path(__file__).resolve().parents[1]
+        # native denial checks measure the named profile's read-only rules,
+        # and under /var/tmp when the checkout itself is under /tmp.
+        self.fixture_parent = Path(__file__).resolve().parents[1]
+        if Path("/tmp").resolve() in self.fixture_parent.parents:
+            self.fixture_parent = Path("/var/tmp").resolve()
         self.temp = tempfile.TemporaryDirectory(
-            prefix=".hearting-codex-git-", dir=self.checkout_root)
+            prefix=".hearting-codex-git-", dir=self.fixture_parent)
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
         # Native Codex runs and the git commits it drives can leave a child
@@ -69,13 +72,16 @@ class PermissionProfileTest(unittest.TestCase):
         for path in (self.artifact, self.dispatch_state, self.agent_home):
             path.mkdir(mode=0o700)
         self.git_safety_env = {
-            "GIT_CEILING_DIRECTORIES": str(self.checkout_root),
+            "GIT_CEILING_DIRECTORIES": str(self.fixture_parent),
             "LC_ALL": "C",
-            "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_COUNT": "3",
             "GIT_CONFIG_KEY_0": "safe.directory",
             "GIT_CONFIG_VALUE_0": str(self.repo),
             "GIT_CONFIG_KEY_1": "safe.directory",
             "GIT_CONFIG_VALUE_1": str(self.wt),
+            # A network share can own new files under another uid.
+            "GIT_CONFIG_KEY_2": "safe.directory",
+            "GIT_CONFIG_VALUE_2": str(self.base / "sibling"),
         }
         # Profile builders inherit this environment. Git and native Codex
         # invocations with an explicit environment use the same settings.
@@ -137,7 +143,7 @@ class PermissionProfileTest(unittest.TestCase):
         def check_git_ceiling(command, **kwargs):
             self.assertEqual(command[0], "git")
             env = os.environ if kwargs.get("env") is None else kwargs["env"]
-            self.assertEqual(env.get("GIT_CEILING_DIRECTORIES"), str(self.checkout_root))
+            self.assertEqual(env.get("GIT_CEILING_DIRECTORIES"), str(self.fixture_parent))
             return run(command, **kwargs)
 
         for build in (self.profile, self.owner_profile):
@@ -331,8 +337,8 @@ class PermissionProfileTest(unittest.TestCase):
         probe = self.base / "probe.py"
         probe.write_text('''from pathlib import Path
 import os,subprocess,sys
-wt,repo,checkout=map(Path,sys.argv[1:])
-assert os.environ.get('GIT_CEILING_DIRECTORIES') == str(checkout), os.environ.get('GIT_CEILING_DIRECTORIES')
+wt,repo,ceiling=map(Path,sys.argv[1:])
+assert os.environ.get('GIT_CEILING_DIRECTORIES') == str(ceiling), os.environ.get('GIT_CEILING_DIRECTORIES')
 (wt/'source.txt').write_text('worker edit\\n')
 subprocess.run(['git','add','source.txt'],cwd=wt,check=True)
 subprocess.run(['git','commit','-qm','worker commit'],cwd=wt,check=True)
@@ -346,7 +352,7 @@ for path in [repo/'.git/config',repo/'.git/hooks/pre-commit',repo/'source.txt',w
         config_bytes = (self.repo / ".git/config").read_bytes()
         result = subprocess.run(["codex", "sandbox", "-P", profiles.PROFILE_NAME,
             "-C", str(self.wt), *profiles.config_arguments(self.profile()), "--",
-            "python3", str(probe), str(self.wt), str(self.repo), str(self.checkout_root)],
+            "python3", str(probe), str(self.wt), str(self.repo), str(self.fixture_parent)],
             env=self.env, text=True, capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.git("log", "-1", "--format=%s", cwd=self.wt), "worker commit")

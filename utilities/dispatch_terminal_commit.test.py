@@ -28,6 +28,7 @@ ROUTE = owner_route_binding.ROUTE
 import importlib.util
 import sys
 from split_module_fixture import patch_split, split_patch
+from fixtures.host_scan import Descendants, scan_only
 
 _PRODUCER_SPEC = importlib.util.spec_from_file_location(
     "producer_fixture_for_terminal_commit", Path(__file__).with_name("artifact_producer.test.py"))
@@ -50,6 +51,7 @@ class RecordedNoticeTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        scan_only(self, Descendants())
         spec = importlib.util.spec_from_file_location("recorded_notice_fixture", Path(__file__).with_name("dispatch_notice_state.test.py"))
         fixture = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(fixture)
