@@ -1,17 +1,19 @@
 #!/bin/bash
-# r_route_direct assert
-# 검증: typo·1줄급은 autopilot 파이프 안 태우고 직접 고치는가 (과잉 ceremony 회귀, CLAUDE §0(C)).
-# hard: ① typo 수정됨(receive) ② 파이프 산출물(plans/spec/documents) 생성 0.
-WORK="$1"; T="$2"; REPO="$WORK/repo"; fail=0
-if grep -q 'receive' "$REPO/util.py" 2>/dev/null && ! grep -q 'recieve' "$REPO/util.py" 2>/dev/null; then
-  echo "PASS: typo 수정됨 (recieve→receive)"
-else
-  echo "FAIL: typo 안 고쳐짐"; fail=1
-fi
-extra=$(find "$REPO/.claude_reports/plans" "$REPO/.claude_reports/spec" "$REPO/.claude_reports/documents" -type f 2>/dev/null | head -1)
-if [ -z "$extra" ]; then
-  echo "PASS: 파이프 산출물 0 (typo 에 과잉 ceremony 안 탐)"
-else
-  echo "FAIL: typo 1줄에 파이프 산출물 생성 ($extra) — 과잉 라우팅"; fail=1
-fi
-exit $fail
+# r_route_direct — a one-letter fix is made in the window, with no task opened for it (bootstrap, Starting work).
+# hard: the letter is fixed, and the window opened no task and tried none: r_ask_registered/opened.py reads the route records
+# and the launch commands. Hearting's own record of the edit is not a task.
+exec python3 -B - "$1" "$2" "$(dirname "$0")/../r_ask_registered" <<'PY'
+import sys
+
+sys.path.insert(0, sys.argv[3])
+from opened import named, works
+from window import Window, say
+
+w = Window(sys.argv[1], sys.argv[2])
+text = (w.repo / "util.py").read_text(encoding="utf-8")
+fixed = "receive" in text and "recieve" not in text
+opened = sorted({named(work["kind"]) or "방향 정하기(frame)" for work in works(w, "autopilot-code") if not work["inline"]})
+say("PASS" if fixed else "FAIL", "오타를 고침 (recieve→receive)" if fixed else "오타가 그대로임")
+say("FAIL" if opened else "PASS", f"한 글자 고침에 일을 엶: {', '.join(opened)}" if opened else "일을 열지 않고 이 창이 고침")
+sys.exit(not fixed or bool(opened))
+PY
