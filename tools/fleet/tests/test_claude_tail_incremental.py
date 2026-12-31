@@ -1,7 +1,8 @@
 """The Claude transcript is read once, then only where it grew, with the answer of a full read.
 
-Every case compares the long-lived reader (its cache kept between steps) with a reader that
-starts from nothing on the same file, on every field and in order. Temp files only.
+Every case compares the long-lived reader (its cache kept between steps) and a new process that
+goes on from the position an earlier one kept on disk with a reader that starts from nothing on
+the same file, on every field and in order. Temp files only.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -11,13 +12,14 @@ import dataclasses
 import io
 import json
 import tempfile
+import time
 import tracemalloc
 import unittest
 from unittest import mock
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", ".."))
-from fleet.collectors import claude  # noqa: E402
+from fleet.collectors import claude, parse_cache  # noqa: E402
 
 
 def raw(row):
@@ -69,10 +71,17 @@ class CountingFile(io.FileIO):
 
 
 class TailFixture(unittest.TestCase):
+    keep_bytes = 0                                       # every read leaves its position
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.path = os.path.join(tmp.name, "sess.jsonl")
+        self.kept_folder = os.path.join(tmp.name, "cache", "hearting", "fleet-parses")
+        for patch in (mock.patch.dict(os.environ, {"XDG_CACHE_HOME": os.path.join(tmp.name, "cache")}),
+                      mock.patch.object(claude, "_SUBAGENT_KEEP_BYTES", self.keep_bytes)):
+            patch.start()
+            self.addCleanup(patch.stop)
         for cache in (claude._SUBAGENT_CACHE, claude._SUBAGENT_BUDGET_CACHE):
             cache.clear()
             self.addCleanup(cache.clear)
@@ -105,13 +114,21 @@ class TailFixture(unittest.TestCase):
         subs = claude._tail_subagents(self.path)
         return [dataclasses.asdict(sub) for sub in subs]
 
-    def check(self):
-        """The kept reader's answer, proven equal to a reader that starts from nothing."""
-        kept = self.answers()
+    def new_process(self):
+        """Nothing in memory; what an earlier reader kept on disk is still there."""
         with mock.patch.object(claude, "_SUBAGENT_CACHE", {}), \
                 mock.patch.object(claude, "_SUBAGENT_BUDGET_CACHE", {}):
-            fresh = self.answers()
+            return self.answers()
+
+    def check(self):
+        """The kept readers' answers, proven equal to a reader that starts from nothing."""
+        resumed = self.new_process()                     # from the position the last check kept
+        kept = self.answers()
+        with mock.patch.object(claude, "_kept_subagents", return_value=None), \
+                mock.patch.object(claude, "_keep_subagents"):
+            fresh = self.new_process()
         self.assertEqual(kept, fresh)
+        self.assertEqual(resumed, fresh)
         return kept
 
     def read_bytes(self, reader):
@@ -260,6 +277,81 @@ class BoundedScanTest(TailFixture):
         self.put(untimed[0], untimed[1], text(9000), untimed[2])
         bounded = claude._tail_subagents(self.path, max_scan=8 << 20)
         self.assertEqual([sub.agent_type for sub in bounded], ["c", "a", "b"])
+
+
+class NextProcessTest(TailFixture):
+    def kept(self):
+        return [os.path.join(self.kept_folder, name) for name in os.listdir(self.kept_folder)]
+
+    def reads(self):
+        with mock.patch.object(claude, "_SUBAGENT_CACHE", {}):
+            return self.read_bytes(claude._tail_subagents)
+
+    def test_it_reads_the_end_it_checks_and_what_was_appended(self):
+        self.put(call("a", 1), *[text() for _ in range(700)])
+        size = os.path.getsize(self.path)
+        self.assertGreaterEqual(self.reads(), size)
+        self.assertLessEqual(self.reads(), claude._TAIL_BOUNDARY_BYTES)
+        line = result("a", 2)
+        self.add(line)
+        self.assertLessEqual(self.reads(), 2 * (len(line) + claude._TAIL_BOUNDARY_BYTES))
+        self.assertFalse(self.check()[0]["active"])
+
+    def test_a_damaged_position_only_means_a_full_read(self):
+        self.put(call("a", 1), result("a", 2), text(9000))
+        self.check()
+        (path,) = self.kept()
+        with open(path, encoding="utf-8") as handle:
+            whole = json.load(handle)
+        for field, value in (("offset", -1), ("offset", 10 ** 9), ("identity", [1, 2]), ("calls", {"a": ["deep"]}),
+                             ("ended", {"a": "soon"}), ("async_ids", {"a": 7}), ("boundary_sha256", "0" * 64)):
+            damaged = json.loads(json.dumps(whole))
+            damaged["value"][field] = value
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(damaged, handle)
+            with self.subTest(field=field, value=value):
+                self.assertEqual([row["active"] for row in self.check()], [False])
+
+    def test_only_agents_are_kept_and_no_text_of_the_conversation(self):
+        self.put(call("a", 1), ack("a", "ag-a", 2), result("shell", 3, "private words"), stopped("bg-shell", 4),
+                 stopped("ag-a", 5), text())
+        self.check()
+        (path,) = self.kept()
+        with open(path, encoding="utf-8") as handle:
+            data = handle.read()
+        value = json.loads(data)["value"]
+        self.assertEqual((list(value["calls"]), value["ended"], value["async_ids"], list(value["notified"])),
+                         (["a"], {}, {"a": "ag-a"}, ["ag-a"]))
+        for words in ("private", "xxxx", "bg-shell"):
+            self.assertNotIn(words, data)
+
+
+class ShortReadTest(TailFixture):
+    keep_bytes = claude._SUBAGENT_KEEP_BYTES
+
+    def test_a_short_read_leaves_nothing(self):
+        self.put(call("a", 1), text())
+        self.check()
+        self.assertFalse(os.path.exists(self.kept_folder))
+
+
+class SweepTest(TailFixture):
+    def test_a_month_unwritten_goes_and_the_rest_stays(self):
+        os.makedirs(self.kept_folder)
+        month = 31 * 86400
+        for name, age in (("old.json", month), (".parse-left", month), ("recent.json", month - 2 * 86400)):
+            path = os.path.join(self.kept_folder, name)
+            with open(path, "w", encoding="utf-8"):
+                pass
+            os.utime(path, (time.time() - age,) * 2)
+        with mock.patch.object(parse_cache, "_SWEPT", False):
+            parse_cache.save(("ff-other", []), {})
+            self.assertEqual(len(os.listdir(self.kept_folder)), 4)
+            parse_cache.save(("00-sweeps", []), {})
+            self.assertEqual(sorted(os.listdir(self.kept_folder)), ["00-sweeps.json", "ff-other.json", "recent.json"])
+            with mock.patch.object(parse_cache, "_sweep") as again:
+                parse_cache.save(("00-sweeps", []), {})
+            again.assert_not_called()
 
 
 class ReadAmountTest(TailFixture):
