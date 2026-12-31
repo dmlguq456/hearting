@@ -693,6 +693,13 @@ class ContextHookIndexTest(IndexTestCase):
         peer_message.emit_peer_context(self.target, stream=again)
         self.assertEqual(again.getvalue(), "")
 
+    def test_only_an_earlier_releases_own_watch_notice_is_an_old_watch_notice(self):
+        ref, letter = "peer-watch:" + "b" * 16, lambda to, refs: {"from": self.target, "to": to, "refs": refs}
+        self.assertTrue(peer_message._old_watch_notice(letter(self.target, [ref])))
+        for row in (letter(self.other, [ref]), letter(self.target, ["peer-watch:"]), letter(self.target, []),
+                    {"from": {}, "to": {}, "refs": [ref]}):
+            self.assertFalse(peer_message._old_watch_notice(row), row)
+
     def test_hour_old_notice_of_an_earlier_releases_watch_gets_no_sender_warning(self):
         _text, own = peer_message.prepare_peer_message(
             "[peer-steward] watch receipt", self.target, self.target, defer=True, refs=["peer-watch:" + "b" * 16])

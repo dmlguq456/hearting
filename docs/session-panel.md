@@ -288,7 +288,8 @@ A message you sent that has not gone into the other window reads the same in `ME
 `hearting run peer-steward prompt <session> --body-file <file>`; reply text
 addressed to another session in a conversation reaches nobody. **Looking after a session**
 (`hearting run peer-steward watch <session>`) puts it on this session's list: this session is told once
-when that window closes, and every two hours what each listed session is doing. None of these needs herdr
+when that window closes (one that closes within seconds of being listed shows in the next check), and every two hours what
+each listed session is doing. None of these needs herdr
 or tmux.
 
 How an idle session is reached differs by runtime

@@ -4554,13 +4554,14 @@ peer's own `report` on the request; `SendMessage` is secondary.
 **Supervised list (model-visible).** `peer-steward.py watch <target>` puts one session on the caller's
 supervised list, prints one `state=listed` line (`state=already-listed` for one that was on it) and what
 tells of the target from then on, and ends. It starts no process and leaves no record of its own.
-`unwatch` takes the target off. A window on the list that closes is told to its open steward once, by the
+`unwatch` takes the target off. When a window on the list closes, its open steward is told once (one that closes
+within seconds of being listed, before the runner has seen it, shows in the next steward check), by the
 shared obligation runner, from the native sessions each pass reads anyway; a conversation that goes on in
 another window or on another server has not closed, and a window the steward retired itself is told by that
 `retire`. `--until`, `--timeout`, `--wake` and `--ref` of earlier releases are taken and named on the line
 (`ignored=…`): nothing waits for a turn to end. `status` lists this session's messages still on their way.
 An observer that a release of up to v4.198 left running is asked to end when the new runner starts; its
-files under `peer-watches/` stay as they are and nothing reads them.
+files under `peer-watches/` are read by nothing any more, and its observation file goes with it.
 
 After a pass the obligation runner rests as long as that pass took,
 at most 30 seconds; a new duty or

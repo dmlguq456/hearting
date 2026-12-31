@@ -304,5 +304,3 @@ def _codex_location_menu(lines):
 def _selected_jobs_path():
     """Return the selected dispatch registry used by all readiness authority."""
     return resolve_dispatch_state_root(resolve_agent_home()) / "jobs.log"
-
-

@@ -239,5 +239,3 @@ def receipt_lines(
 ) -> list[str]:
     """The three receipt lines, in the order every adapter prints them."""
     return _lines(parent_next(delivery, attempt_id, agent_home=agent_home))
-
-
