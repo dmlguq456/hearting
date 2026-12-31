@@ -6,13 +6,15 @@ import math
 import os
 from pathlib import Path
 import tempfile
+import time
 
 
 # Parser and projection sources invalidate derived results across installed
 # releases. Shell-job cursors themselves are process-local and are never stored
 # in this cache, which remains metadata-only for bounded attempt parses. Codex
-# lifecycle cursors may be stored as identity and boundary digests only: ids,
-# offsets and timestamps, never transcript text or an unfinished line.
+# lifecycle and Claude sub-agent cursors may be stored as identity and boundary
+# digests only: ids, offsets and timestamps, never transcript text or an
+# unfinished line.
 _VERSION_HASH = hashlib.sha256()
 for _name in ("dispatch.py", "codex.py", "claude.py", "opencode.py", "shell_jobs.py"):
     _path = Path(__file__).with_name(_name)
@@ -85,12 +87,34 @@ def _valid_codex_lifecycle(parser, value):
             and len({item[0] for item in value["pending"]}) == len(value["pending"]))
 
 
+def _valid_time(value):
+    return value is None or (isinstance(value, (int, float)) and not isinstance(value, bool)
+                             and math.isfinite(value))
+
+
+def _valid_subagents(value):
+    fields = ("identity", "offset", "boundary_sha256", "calls", "ended", "async_ids", "notified")
+    return (value.keys() == set(fields)
+            and isinstance(value["identity"], list) and len(value["identity"]) == 5
+            and all(_natural(part) for part in value["identity"])
+            and _natural(value["offset"]) and _sha256_hex(value["boundary_sha256"])
+            and all(isinstance(value[field], dict) for field in fields[3:])
+            and all(isinstance(call, list) and len(call) == 2
+                    and (call[0] is None or isinstance(call[0], str)) and _valid_time(call[1])
+                    for call in value["calls"].values())
+            and all(_text(agent) for agent in value["async_ids"].values())
+            and all(_valid_time(at) for field in ("ended", "notified")
+                    for at in value[field].values()))
+
+
 def _valid_value(parser, value):
     """A valid JSON object may still be a damaged parse result."""
     if not isinstance(value, dict):
         return False
     if parser in ("codex-lifecycle-cursor", "codex-lifecycle-exact"):
         return _valid_codex_lifecycle(parser, value)
+    if parser == "claude-subagents-cursor":
+        return _valid_subagents(value)
     if parser == "codex-attempt":
         if not {"token_usage", "thread_id", "thread_ambiguity", "activity", "exec_tool"} <= value.keys():
             return False
@@ -138,13 +162,34 @@ def load(cache_key):
         return None
 
 
-def save(cache_key, value, source, stamp):
-    """Publish only if the source stayed unchanged while being parsed."""
+_UNUSED_S = 30 * 86400
+_SWEPT = False
+
+
+def _sweep(directory):
+    """Drop what nothing has written for a month: every attempt leaves a file here for good, and
+    one still wanted is parsed again. Once per process, and only from about one save in 256."""
+    global _SWEPT
+    _SWEPT = True
+    before = time.time() - _UNUSED_S
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            try:
+                if entry.stat(follow_symlinks=False).st_mtime < before:
+                    os.unlink(entry.path)
+            except OSError:
+                pass
+
+
+def save(cache_key, value, source=None, stamp=None):
+    """Publish only if the source stayed unchanged while being parsed. A cursor passes no
+    source: it speaks for the bytes before its offset, whatever was appended since."""
     temp = None
     try:
-        st = os.stat(source)
-        if (st.st_mtime_ns, st.st_size, st.st_dev, st.st_ino) != stamp:
-            return
+        if source is not None:
+            st = os.stat(source)
+            if (st.st_mtime_ns, st.st_size, st.st_dev, st.st_ino) != stamp:
+                return
         directory = _directory()
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd, temp = tempfile.mkstemp(prefix=".parse-", dir=directory)
@@ -154,6 +199,8 @@ def save(cache_key, value, source, stamp):
             json.dump({"signature": signature, "value": value}, stream,
                       ensure_ascii=False, separators=(",", ":"))
         os.replace(temp, directory / (locator + ".json"))
+        if locator.startswith("00") and not _SWEPT:
+            _sweep(directory)
     except (OSError, TypeError, ValueError):
         pass
     finally:

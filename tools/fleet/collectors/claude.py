@@ -13,12 +13,14 @@ continuity before loading any telemetry. Liveness reads only that identity's tra
 falling back to the matching registry's statusUpdatedAt.
 """
 import datetime
+import hashlib
 import json
 import math
 import os
 import re
 import sys
 
+from . import parse_cache
 from . import procscan
 from .. import session_registry
 from ..model import ContextEvidence, SubAgent
@@ -135,7 +137,7 @@ def _ts_to_epoch(ts):
         return None
 
 
-_SUBAGENT_LINE_MARKS = (b"tool_use", b"tool_result", b"task-notification")
+_RESULT_CALL_ID_RE = re.compile(rb'"tool_use_id"\s*:\s*"([^"\\]+)"')
 
 
 class _SubagentPairs:
@@ -149,12 +151,21 @@ class _SubagentPairs:
                                                                  # tool_result (완료 시각) or None
         self.async_ids = dict(prior.async_ids) if prior else {}  # tool_use_id -> background agentId
                                                                  # (launch ack seen, not completion)
-        self.notified = dict(prior.notified) if prior else {}    # agentId -> epoch of its stop
-                                                                 # notification or None
+        self.notified = dict(prior.notified) if prior else {}    # agentId of async_ids -> epoch of
+                                                                 # its stop notification or None
+
+    def wants(self, raw):
+        """Whether a raw line can change the pairing. Nearly every line that names a tool is
+        another tool's call or result, and decoding those was most of a first read's cost."""
+        if b"task-notification" in raw or b'"Agent"' in raw or b'"Task"' in raw:
+            return True
+        return bool(self.calls) and b"tool_result" in raw and any(
+            tid.decode("utf-8", "replace") in self.calls for tid in _RESULT_CALL_ID_RE.findall(raw))
 
     def feed(self, ln):
         if "task-notification" in ln and "<task-id>" in ln:
-            ids = _TASK_NOTIF_ID_RE.findall(ln)
+            launched = set(self.async_ids.values())     # a background shell command notifies too
+            ids = [aid for aid in _TASK_NOTIF_ID_RE.findall(ln) if aid in launched]
             if ids:
                 try:
                     ts = _ts_to_epoch(json.loads(ln).get("timestamp"))
@@ -213,6 +224,46 @@ class _SubagentPairs:
         return sorted(subs.values(), key=lambda sa: sa.started_at or 0, reverse=True)
 
 
+# A read at least this long leaves where it stopped for the next process, in the parse cache
+# the other collectors use; a shorter one costs less to repeat than to keep.
+_SUBAGENT_KEEP_BYTES = 4 * 1024 * 1024
+
+
+def _subagent_cursor_key(path):
+    return parse_cache.key("claude-subagents-cursor", path, "cursor-v1", _TAIL_BOUNDARY_BYTES)
+
+
+def _keep_subagents(path, cursor, pairs):
+    parse_cache.save(_subagent_cursor_key(path), {
+        "identity": list(cursor.identity), "offset": cursor.offset,
+        "boundary_sha256": hashlib.sha256(cursor.boundary).hexdigest(),
+        "calls": {tid: list(call) for tid, call in pairs.calls.items()},
+        "ended": pairs.ended, "async_ids": pairs.async_ids, "notified": pairs.notified})
+
+
+def _kept_subagents(path):
+    """The `_SUBAGENT_CACHE` entry an earlier process left, when the bytes before its offset
+    still match; `_TailCursor.resume` then judges it like this process's own."""
+    value = parse_cache.load(_subagent_cursor_key(path))
+    if value is None:
+        return None
+    offset = value["offset"]
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, offset - _TAIL_BOUNDARY_BYTES))
+            boundary = f.read(min(offset, _TAIL_BOUNDARY_BYTES))
+    except OSError:
+        return None
+    if hashlib.sha256(boundary).hexdigest() != value["boundary_sha256"]:
+        return None
+    pairs = _SubagentPairs()
+    pairs.calls = {tid: tuple(call) for tid, call in value["calls"].items()}
+    pairs.ended, pairs.async_ids, pairs.notified = (
+        value["ended"], value["async_ids"], value["notified"])
+    cursor = _TailCursor(tuple(value["identity"]), offset, boundary)
+    return (cursor.identity, pairs.rows(path), cursor, pairs)
+
+
 def _tail_subagents(path, chunk=8192, max_scan=None):
     """Sub-agent rows from Task/Agent tool_use/tool_result pairing (prd.md:292 Claude source,
     `isSidechain: true` marks the spawned sub-agent's own turns; the pairing itself lives
@@ -222,7 +273,8 @@ def _tail_subagents(path, chunk=8192, max_scan=None):
     The whole file is read once, line by line, and after that only what was appended
     (`_TailCursor`): a live session's transcript reaches 1GB and changes on every tick, and
     reading it whole each time took 8GB of memory. A line still being written is left for
-    the next read.
+    the next read. A new process goes on from where an earlier one stopped
+    (`_kept_subagents`), so opening Fleet does not read those gigabytes again.
 
     ``max_scan`` bounds the read to the file's last bytes instead and keeps no cursor; it
     grows backward in windows (chunk, ×8 each step). Same guarantee there (R3-1): if a
@@ -249,18 +301,22 @@ def _tail_subagents(path, chunk=8192, max_scan=None):
     except OSError:
         return None
     key = path if max_scan is None else (path, max_scan)
-    cached = _SUBAGENT_CACHE.get(key)
+    cached = _SUBAGENT_CACHE.get(key) or (_kept_subagents(path) if max_scan is None else None)
     if cached and cached[0] == _file_identity(st):
+        _SUBAGENT_CACHE[key] = cached
         return cached[1]
     try:
         with open(path, "rb") as f:
             if max_scan is None:
                 cursor = _TailCursor.resume(f, cached and cached[2])
                 pairs = _SubagentPairs(cached[3] if cursor.offset else None)
+                start = cursor.offset
                 for raw in cursor.lines(f):
-                    if any(mark in raw for mark in _SUBAGENT_LINE_MARKS):
+                    if pairs.wants(raw):
                         pairs.feed(raw.decode("utf-8", "replace"))
                 entry = (cursor.identity, pairs.rows(path), cursor, pairs)
+                if cursor.offset - start >= _SUBAGENT_KEEP_BYTES:
+                    _keep_subagents(path, cursor, pairs)
             else:
                 pairs = _SubagentPairs()
                 limit = min(st.st_size, max_scan)
