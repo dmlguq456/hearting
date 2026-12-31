@@ -2748,6 +2748,22 @@ class U11ArtifactStateTest(unittest.TestCase):
             facts={"terminal": {"state": "absent"}, "kind": "silent"}).allowed)
 
 
+class ReplacementResultTableTest(unittest.TestCase):
+    def test_only_its_own_death_or_no_result_lets_an_attempt_be_replaced(self):
+        """The envelope an attempt left is its death only for the kind it died of; any other result is settled first."""
+        for kind, state, failure, allowed in (
+                ("runtime", "absent", "", True), ("runtime", "invalid", "runtime", True), ("runtime", "invalid", "auth", True),
+                ("stopped", "invalid", "runtime", True), ("capacity", "invalid", "capacity", True),
+                ("frame-capacity", "invalid", "capacity", True),
+                ("runtime", "invalid", "capacity", False), ("runtime", "invalid", "contract-violation", False),
+                ("runtime", "valid", "pass", False), ("capacity", "invalid", "runtime", False),
+                ("silent", "invalid", "runtime", False)):
+            with self.subTest(kind=kind, state=state, failure=failure):
+                choice = RA.decide_continuation(action="replacement-result",
+                    facts={"terminal": {"state": state, "failure_class": failure}, "kind": kind})
+                self.assertEqual((choice.allowed, choice.next_action), (allowed, "start" if allowed else "settle"))
+
+
 class U11CompletionStateTest(unittest.TestCase):
     def test_sealed_settled_owner_is_complete(self):
         """A sealed envelope whose settlement observation finished without error is complete (no extra proof flag)."""

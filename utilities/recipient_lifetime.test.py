@@ -727,6 +727,12 @@ class RecipientLifetimeTest(unittest.TestCase):
                 census = RecipientCensus(lineage=self._chain({"sid-old": "sid-new"}))
                 self.assertEqual(census.state("claude", "sid-old"), "alive")
 
+    def test_the_claude_census_says_nothing_of_another_harness(self):
+        census = RecipientCensus()
+        census._host_result = (True, {"sid"}, set())
+        self.assertEqual([census.state(harness, "sid") for harness in ("claude", "codex", "opencode")],
+                         ["alive", "unknown", "unknown"])
+
     def test_plain_set_holders_never_use_lineage(self):
         with mock.patch.object(claude_process_identity, "claude_session_census",
                                return_value=(False, {"sid-old"}, {"x"})):
