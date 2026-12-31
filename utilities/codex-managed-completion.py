@@ -587,10 +587,12 @@ class NoticeWatcher:
                 if (queue_result.get("status") == "queued"
                         and not queue_result.get("already_pending") and submission_recorded):
                     try:
+                        item_id = queue_result.get("queued_submission_id")
                         pending_delivery.record_send(
                             self.root, storage_key, claimed["delivery_id"],
                             source="codex-native-queue-notice-accepted",
-                            event_id=str(queue_result.get("queued_submission_id") or claimed["delivery_id"]),
+                            event_id=(codex_queue_delivery.queued_text_evidence(target, item_id, body)
+                                      if item_id else claimed["delivery_id"]),
                             expected_identity=original_identity)
                     except (pending_delivery.PendingDeliveryError, OSError):
                         pass  # Timing is evidence, never delivery or execution authority.
@@ -682,6 +684,9 @@ class NoticeWatcher:
                         claim_owner=self.owner, reason="supervision-resolved",
                         expected_identity=pending_delivery.received_ack_identity(
                             resolved, storage_key, resolved["delivery_id"]))
+                    if getattr(self.args, "queue_socket", None):
+                        codex_queue_delivery.retire_resolved_notice(
+                            self.root, storage_key, resolved["delivery_id"], path=self.args.queue_socket)
                 except (ValueError, pending_delivery.PendingDeliveryError):
                     pass
                 return

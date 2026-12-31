@@ -517,6 +517,12 @@ application.
   item and does not change the ACK result. ACK and queue deletion are not atomic,
   so a crash or concurrent queue consumption can still leave an at-least-once
   duplicate; this cleanup does not claim exactly-once delivery.
+- A supervision notice closed as resolved (`supervision-resolved`) may still wait
+  in that queue. Whoever closes it removes, once and best-effort, only the item
+  the queue accepted for that record, and only while its text is still the text
+  that was sent; the thread's queue is listed to see it. A consumed, edited,
+  unidentified, or undeletable item stays, the closure stands, and nothing
+  retries. Gate and ordinary notices and completions are not touched by this.
 - An interrupted parent is restarted with `thread/queue/start` only for one
   unambiguous pending Hearting item. Human-only queues are untouched. A refusal
   remains pending and visible for recovery; the sidecar never calls

@@ -4333,6 +4333,102 @@ class NoticeWatcherIdentityTest(unittest.TestCase):
         path = module.pending_delivery.record_path(self.root, sid, record["delivery_id"])
         return module, watcher, path, sid, target, meta
 
+    def test_a_resolved_stop_does_not_arrive_from_the_queue_it_was_waiting_in(self):
+        """12-31: the job had ended at 09:03, the notice was closed as resolved at 09:08, and its queued
+        text still opened a turn at 09:28."""
+        import codex_queue_delivery
+        import codex_queue_dispatch
+        import dispatch_session_sweep as sweep
+        cases = (
+            # closer, what happened to the queued item, whether it may still arrive
+            ("sweep", "waiting", False),
+            ("watcher", "waiting", False),
+            ("sweep", "consumed", True),           # already read: nothing to take back
+            ("sweep", "edited", True),             # a person's words in it are theirs
+            ("sweep", "delete-refused", True),
+            ("sweep", "delete-failed", True),
+            ("sweep", "unreadable-queue", True),
+            ("sweep", "no-item-id", True),         # the queue never named what it accepted
+        )
+        for closer, state, arrives in cases:
+            with self.subTest(closer=closer, state=state):
+                self.tearDown()
+                self.setUp()
+                module, watcher, path, sid, target, meta = self.notice()
+                pending = module.pending_delivery
+                mine = {"id": "item-person", "clientUserMessageId": "person-message",
+                        "input": [{"type": "text", "text": "my own words"}]}
+                other = {"id": "item-other", "clientUserMessageId": "delivery-" + "9" * 64,
+                         "input": [{"type": "text", "text": "another notice"}]}
+                queue, history, deletes = [mine, other], {}, []
+
+                def rpc(_path, method, params, **_kwargs):
+                    self.assertEqual(params["threadId"], target)
+                    if method == "thread/queue/list":
+                        if state == "unreadable-queue" and closed:
+                            raise codex_queue_delivery.QueueDeliveryError("queue-endpoint-unavailable")
+                        return {"data": list(queue)}
+                    if method == "thread/queue/add":
+                        item = {"id": "item-notice", "clientUserMessageId": params["clientUserMessageId"],
+                                "input": params["input"]}
+                        queue.append(item)
+                        return {"queuedSubmission": {} if state == "no-item-id" else item}
+                    if method == "thread/queue/delete":
+                        deletes.append(params["queuedSubmissionId"])
+                        if state == "delete-failed":
+                            raise codex_queue_delivery.QueueDeliveryError("queue-websocket-timeout", ambiguous=True)
+                        if state == "delete-refused":
+                            return {"deleted": False}
+                        kept = [item for item in queue if item["id"] != params["queuedSubmissionId"]]
+                        deleted = len(kept) < len(queue)
+                        queue[:] = kept
+                        return {"deleted": deleted}
+                    return {"data": [{"id": "turn-working", "status": "inProgress"}]}
+
+                def turn_ends():
+                    for item in queue:
+                        history[item["clientUserMessageId"]] = item["input"][0]["text"]
+                    queue.clear()
+
+                def consumed(_path, _thread, client_id, **_kwargs):
+                    return ({"id": "turn-read", "status": "completed"} if client_id in history else None)
+
+                closed = False
+                with mock.patch.object(codex_queue_delivery, "_rpc", side_effect=rpc), \
+                     mock.patch.object(codex_queue_delivery, "_known_consumed", side_effect=consumed), \
+                     mock.patch.object(codex_queue_dispatch, "resolve_queue_socket",
+                                       return_value=watcher.args.queue_socket):
+                    watcher._one(path)
+                    self.assertEqual([item["clientUserMessageId"] for item in queue][2:], [path.stem],
+                                     list(watcher.errors))
+                    if state == "edited":
+                        queue[2] = dict(queue[2], input=[{"type": "text", "text":
+                                        queue[2]["input"][0]["text"] + "\nand please also check the logs"}])
+                    # The job the notice was about ends while the notice still waits.
+                    row = self.jobs.read_text().rstrip("\n").replace("\topen\t", "\tdone\t")
+                    self.jobs.write_text(row + ",execution_surface=registered-headless,launch_claimed=1,"
+                                         "launch_outcome=reaped-before-publish,failure_class=pass,"
+                                         "note=completed-marker\n")
+                    if state == "consumed":
+                        turn_ends()
+                    closed = True
+                    later = time.monotonic_ns() + int(400 * 1e9)
+                    if closer == "sweep":
+                        self.assertEqual(sweep.sweep_deliver(
+                            self.root, "codex-native-queue", sid, now_ns=later)[0], [])
+                    else:
+                        self.change(path, claim_deadline_ns=time.monotonic_ns() - 1)
+                        pending.reclaim(self.root, sid, path.stem, now_ns=time.monotonic_ns())
+                        watcher._one(path)
+                    record = pending.read(self.root, sid, path.stem)
+                    self.assertEqual((record["state"], record.get("expiry_reason")),
+                                     ("rejected", "supervision-resolved"), list(watcher.errors))
+                    turn_ends()
+                self.assertEqual(path.stem in history, arrives)
+                self.assertIn("person-message", history)
+                self.assertIn(other["clientUserMessageId"], history)
+                self.assertLessEqual(len(deletes), 1)   # one try, never a second
+
     def ordinary(self, sid, *, label="ordinary"):
         """A route-free notice of ``sid``, with the duty the runner carries it by."""
         meta = self.parent_row(sid, harness="codex", index=len(list(self.root.glob("rt-canonical-*.json"))))
