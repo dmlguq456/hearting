@@ -634,7 +634,7 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   일단 별도로 두고 라우팅만 GOAL아래에 두도록 개편하자. SHELL은 백로그로 두고"): where this window has goals, each is a heading and the boxes of its own routes
   (`DIRECT`, `DISPATCH`, and a route's direction check in its line's place) stand under it as they are drawn anywhere (a box's count is what stands
   in it, an empty box is not drawn). A heading is `GOAL` (green and bold while a route runs under it, dim otherwise), the goal
-  document's end state in bold on up to two rows, the supervisor's number its title names (`[74]`) at the right end, and one dim row of the person's
+  document's end state in bold on up to two rows, the number of the window that has it (`[74]`) at the right end, and one dim row of the person's
   words (`「…」`). The other windows that launched work for the goal in the last day have no row in the panel: they are the top row of the goal's popup
   (below), `지난 하루에 함께 일한 창  [83] [5a]` (`Also worked on it in the last day`), the latest first, each number in its harness's color; short of cells
   the words shorten first (`함께 일한 창`), then the last numbers are counted (`+2`); the one that set it is on the heading already. Routes of no goal stand under
@@ -651,7 +651,9 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   A window that took a seat on is read as the window before it (12-29, the person: "인계를 해도 패널에 뜨는건 다 안넘어온 느낌인데?"): what the
   earlier one launched until it handed the seat on counts for the one that holds the seat now (`dispatch_seat_handover.seats_moved`, from the
   lineage the panel already read), and so does the goal its number set. The title keeps its number (`감독 [98]`); the heading shows the number of the window
-  that has the goal now, and the earlier window has neither, but for a route of it still in its boxes. What it launches later is its own. A number that
+  that has the goal now (12-31: with its color the same on every panel, judged by all the work ever launched for the goal, whichever folder it was launched from; a title
+  with no number shows the window that launched work for it first; the title's number stands without a color where its window is gone, and none until the registry was read whole or
+  where nobody is known), and the earlier window has neither, but for a route of it still in its boxes. What it launches later is its own. A number that
   another window was given since does not bring it the goal: the number counts for a window whose seat launched work for the goal or that had the number
   before anybody did; else the goal stands where the seats that worked on it went, and where none went on it is nobody's, unless the
   conversation with the number had begun before that work (a window that came back; the first line of its timeline tells). One route handed over (`source=assign`) takes no goal along,
@@ -666,7 +668,8 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   row; then, `SHELL` and `SCHEDULED` having given theirs, the still goals' rows but one that counts them (`멈춘 목표 4 ›`, a press lists them); then the boxes' own steps. A window of the routes takes
   the running ones first, whichever goal they stand under, each goal's lower border counting its own hidden ones. An own goal keeps its one row to
   the last, and one whose running routes no box shows says how many run (`도는 2`). A press on a heading opens it in a
-  popup (`GOAL`, no section of the ←→ cycle): who else worked on it, the work that finished for it in the last seven days, a row each, and the document whole.
+  popup (`GOAL`, no section of the ←→ cycle): who else worked on it, the work that finished for it in the last seven days, a row each, what a window did itself (`--shape direct`, read from its route's
+  outcome: no registry row tells of it) among what was launched, and the document whole. Such work moves a goal as launched work does.
   **Direction check box** (12-16, the person: "사용자와 직접 토론하는 라우팅도 있잖아? 그건 작업에 떠야할거고", "토론은 그냥 프롬프트 창에서 해도 상관없지?"):
   a framed route's direction check (`frame-review`) stands above the route boxes in the discussions' box, `╭─ 1 DISCUSSION ── 답 필요 ›─╮`:
   `⇄ <title>`, `frame · 물을 것 N` with the route's time, and, only while a question of that route is answered in this window, `◑ 답 필요:

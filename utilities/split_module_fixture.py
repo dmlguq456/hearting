@@ -25,7 +25,7 @@ def split_parts(module):
     A part is a loaded module named `<stem>_*` (`-` in the stem read as `_`;
     for a package module, the last name component) whose docstring says
     "Split out of `<stem>.py`"; other modules with a common prefix (for example
-    `artifact_locator_amendment` beside `artifact_locator`) are not parts.
+    `artifact_campaign_documents` beside `artifact_campaign`) are not parts.
     Only names and docstrings are read -- never the filesystem, which a test
     may have patched (for example `os.readlink`) while it enters a patch.
     """

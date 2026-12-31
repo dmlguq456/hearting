@@ -359,12 +359,10 @@ def retire_stale_closure(route_file):
         return None
     from datetime import datetime, timezone
     stamp=datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    # The suffix stays `.outcome.json`. Five scanners filter on exactly that
-    # (`fleet_cutover_gate.route_bookkeeping`, `route_status`'s diagnostics,
-    # `artifact_cutover`'s route population, `artifact_lifecycle`,
-    # `artifact_resplit`), so a `.superseded-<ts>.json` tail made a retired
-    # closure read as an open route, as a malformed record, and as
-    # `migrate-residue` — which would relocate the very history this keeps.
+    # The suffix stays `.outcome.json`. Scanners filter on exactly that
+    # (`route_status`'s diagnostics, `artifact_lifecycle`), so a
+    # `.superseded-<ts>.json` tail made a retired closure read as an open
+    # route and as a malformed record.
     # `<route_id>.superseded-<ts>.outcome.json` cannot collide with a real
     # `outcome_path()`: no route file `<route_id>.superseded-<ts>.json` exists.
     base=route_file.stem

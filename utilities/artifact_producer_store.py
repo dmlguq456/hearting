@@ -69,8 +69,7 @@ ALGORITHM_VERSION = "w7c-producer/v1"
 OK, BLOCKED, USAGE = 0, 65, 64
 
 # D-86: the one-line hint attached to a legacy-top-level-write-denied result.
-# The `reason` token itself (compared verbatim by fleet_cutover_gate's
-# negative probe) never changes; this hint rides in a separate field/detail.
+# The `reason` token itself (callers compare it verbatim) never changes; this hint rides in a separate field/detail.
 LEGACY_WRITE_HINT = ("run `artifact_producer.py begin --route <route file>` first; if begin already ran, "
                      "export its --env-file output (AGENT_ARTIFACT_*) into this shell, then retry")
 

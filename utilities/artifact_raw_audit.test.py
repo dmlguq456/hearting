@@ -1555,6 +1555,25 @@ class CliTests(Fixture):
         self.assertEqual(result["summary"]["movable"], 1)
         self.assertFalse(self.db.exists())
 
+    def test_move_list_without_db_root_names_the_place_each_project_uses(self):
+        flat, nested = self.zoo / "ProjA/.claude_reports", self.tmp / "Speech/code/repo-a/.agent_reports"
+        (self.tmp / "Speech/assets").mkdir(parents=True)
+        inner = "experiments/s/runs/r/ckpt/m.npz"
+        for root in (flat, nested):
+            self.put(root, inner, b"w" * 50)
+        hosts = self.put(self.tmp, "hosts.yaml", f"raw_data_root: {self.db}\n".encode())
+        roots = ["--root", str(flat), "--root", str(nested)]
+        outs = ["--raw-out", str(self.raw_out), "--report-out", str(self.report_out), "--large-file-bytes", "10"]
+        with mock.patch.dict(os.environ, {"COMPUTE_HOSTS_CONFIG": str(hosts)}):
+            self.assertEqual(A.main(["scan", *roots, *outs, "--recent-seconds", "0"]), 0)
+            self.assertEqual(A.main(["hash", *outs]), 0)
+            for given, there in (([], self.tmp / "Speech/assets/raw/repo-a"), (["--db-root", str(self.db)], self.db / "repo-a")):
+                self.assertEqual(A.main(["move-list", *roots, *outs, "--recent-seconds", "0", *given]), 0)
+                rows = json.loads((self.report_out / "move-list.json").read_text())["rows"]
+                self.assertEqual({row["destination"] for row in rows}, {str(self.db / "ProjA" / inner), str(there / inner)})
+            inside = self.tmp / "Speech/assets/raw/repo-a/out"
+            self.assertEqual(A.main(["move-list", *roots, "--raw-out", str(inside), "--report-out", str(inside)]), 2)
+
     def test_remote_compare_prefix_makes_a_listing_comparable_and_a_wrong_count_is_refused(self):
         def gz(name, text):
             path = self.tmp / name

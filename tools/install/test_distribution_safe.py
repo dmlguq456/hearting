@@ -1399,6 +1399,8 @@ class ManagedRuntimeAdoptionTest(unittest.TestCase):
         """The plist v4.105.2 and earlier wrote, with an environment of its own."""
         value = self._launch_agent()
         value["ProcessType"] = "Background"
+        del value["StartCalendarInterval"]
+        value["StartInterval"] = 86400
         value["EnvironmentVariables"] = {**value["EnvironmentVariables"], "MARK": "kept"}
         payload = plistlib.dumps(value, fmt=plistlib.FMT_XML, sort_keys=True)
         distribution._launch_agent_path().write_bytes(payload)
@@ -1411,7 +1413,9 @@ class ManagedRuntimeAdoptionTest(unittest.TestCase):
         agent = self._launch_agent()
         self.assertEqual(agent["ProcessType"], "Standard")
         self.assertEqual(agent["ProgramArguments"][-2:], ["update", "--auto"])
-        self.assertEqual((agent["StartInterval"], agent["RunAtLoad"]), (86400, False))
+        # By the clock, so a check missed in sleep runs at the next wake.
+        self.assertEqual((agent["StartCalendarInterval"], agent["RunAtLoad"]), ({"Hour": 10, "Minute": 0}, False))
+        self.assertNotIn("StartInterval", agent)
 
     def test_an_update_run_by_hand_moves_an_older_launch_agent_and_registers_it_again(self) -> None:
         calls = self._on_macos_with_daily_check()
@@ -1420,6 +1424,7 @@ class ManagedRuntimeAdoptionTest(unittest.TestCase):
         self.assertEqual(result["timer_refresh"]["status"], "refreshed", result["timer_refresh"])
         agent = self._launch_agent()
         self.assertEqual(agent["ProcessType"], "Standard")
+        self.assertEqual((agent.get("StartInterval"), agent["StartCalendarInterval"]), (None, {"Hour": 10, "Minute": 0}))
         # Like the systemd service, the baked environment and arguments stay.
         self.assertEqual(agent["EnvironmentVariables"]["MARK"], "kept")
         self.assertEqual(calls, [("launchctl", "bootout"), ("launchctl", "bootstrap")])

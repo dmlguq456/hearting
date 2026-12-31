@@ -59,9 +59,9 @@ def is_boundary_file(path, text, tree):
     # differently-scoped repo convention: `# destructive-ok: reason=...;
     # boundary=...` annotates one proven-safe os.unlink/os.remove call, not a
     # whole CLI's flag surface (see tools/install/codex_launcher.py:358,
-    # tools/install/user_model_config.py:35, utilities/artifact_restore_sealed.py:596,
-    # utilities/peer-steward.py:211 -- none of which own an actual destructive
-    # flag). Reusing it here would misclassify those 4 unrelated files as
+    # tools/install/user_model_config.py:35, utilities/peer-steward.py:211 --
+    # none of which own an actual destructive
+    # flag). Reusing it here would misclassify those 3 unrelated files as
     # boundary CLIs by plain substring collision. No file in this slice's
     # fixed_files needs the fallback (every one is caught by FLAG_RE below),
     # so it is dropped rather than guessed at; see dev log for the reported gap.

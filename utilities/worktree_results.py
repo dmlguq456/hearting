@@ -1,8 +1,8 @@
 """The results a removed worktree leaves: where they go, how they get there, how they are found again.
 
 `worktree-cleanup.py` removes a `<repository>-wt/<name>` once nothing uses it. What git ignores there and no
-tool can rebuild (trained weights, logs) moves to `<raw_data_root>/<project>/worktrees/<name>/`, each file at
-the path it had in the worktree, and one record beside it (`moved-worktree.json`) says where it came from.
+tool can rebuild (trained weights, logs) moves to `worktrees/<name>/` in the project's raw data folder, each
+file at the path it had in the worktree, and one record beside it (`moved-worktree.json`) says where it came from.
 
 A result is in at least one of the two places at every moment. On one file system each entry is renamed. On
 another it is copied, read back and compared, and the worktree's own copy goes only with the folder. The record
@@ -77,10 +77,11 @@ def looks_secret(name: str, *, folder: bool = False) -> bool:
                                and _SECRET_WORD.search(name) is not None))
 
 
-def _place(primary: Path, name: str, setting: str) -> Path:
+def _places(primary: Path, name: str, setting: str) -> list[Path]:
+    """The first is where results go; older ones may still be in another."""
     from artifact_root_selection import select_artifact_root
-    from worker_bootstrap import raw_data_project_dir
-    return raw_data_project_dir(select_artifact_root(primary), setting) / FOLDER / name
+    from worker_bootstrap import raw_data_project_dirs
+    return [folder / FOLDER / name for folder in raw_data_project_dirs(select_artifact_root(primary), setting)]
 
 
 def place_for(worktree: Path, primary: Path) -> Path:
@@ -90,7 +91,7 @@ def place_for(worktree: Path, primary: Path) -> Path:
     reason = raw_data_dir_resolution(select_artifact_root(primary), "", source_root=worktree)[1]
     if reason != "configured":
         raise StaysError(f"raw-data-root-{reason}")
-    return _place(primary, worktree.name, raw_data_root_setting())
+    return _places(primary, worktree.name, raw_data_root_setting())[0]
 
 
 def _walk(worktree: Path, entries: list[str]) -> dict[str, list[dict]]:
@@ -447,6 +448,8 @@ def move(made: Plan, held: Claim, *, primary: Path, branch: str, head: str) -> M
         "recreate": recreate_command(primary, made.worktree, branch, head),
         "entries": made.entries, "folder_times": times, "files": made.files}
     moved = Moved(made, record, held)
+    with contextlib.suppress(OSError):  # `assets/raw` may be new; `_left` takes a missing root for a missing disk
+        made.place.parent.parent.parent.mkdir(exist_ok=True)
     held.moving_to(made.place)
     try:
         _open_place(made.place, record)
@@ -602,13 +605,13 @@ def results_of(worktree) -> Path | None:
     setting = raw_data_root_setting()
     if not setting:
         return None
-    try:
-        place = _place(worktree.parent.with_name(beside[:-len("-wt")]), worktree.name, setting)
-        info = os.stat(place / RECORD)
-    except (OSError, RuntimeError, ValueError):
-        return None
-    origin = _cached_origin(str(place / RECORD), (info.st_ino, info.st_size, info.st_mtime_ns))
-    return place if origin == str(worktree) else None
+    with contextlib.suppress(OSError, RuntimeError, ValueError):
+        for place in _places(worktree.parent.with_name(beside[:-len("-wt")]), worktree.name, setting):
+            with contextlib.suppress(FileNotFoundError):
+                info = os.stat(place / RECORD)
+                if _cached_origin(str(place / RECORD), (info.st_ino, info.st_size, info.st_mtime_ns)) == str(worktree):
+                    return place
+    return None
 
 
 def removal(worktree, audit: Path) -> dict | None:

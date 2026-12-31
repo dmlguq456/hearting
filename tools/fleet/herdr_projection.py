@@ -1024,7 +1024,7 @@ def _waiting(harness, session_id, held, waits):
         return False
 
 
-def _metadata_command(herdr, harness, session_id, pane, *, display_relations=False, held=None):
+def _metadata_command(herdr, harness, session_id, pane, *, display_relations=False, held=None, waits=None):
     """``held``: the session a viewer pane shows (its conversation sent to the background); the
     header then names that session — its number and title — and keeps the window's steward mark."""
     shown_id = held or session_id
@@ -1037,7 +1037,7 @@ def _metadata_command(herdr, harness, session_id, pane, *, display_relations=Fal
     agent, shown_title = compose(harness, shown_id, title=custom_title or title, steward=steward,
                                  label=label, display_relations=display_relations)
     try:
-        if _waiting(harness, session_id, held, _wait_view()):
+        if _waiting(harness, session_id, held, _wait_view() if waits is None else waits):
             shown_title = _human_waits().ui_translator()("wait.title") + " " + shown_title
     except Exception:
         pass
@@ -1115,6 +1115,51 @@ def panel_metadata_command(herdr, pane, harness, sid, values, questions):
 
 
 _PANEL_LAST = None  # one process-local publication, never a durable state store
+_TITLE_LAST = None  # likewise, of the title
+
+
+def _peer_steward():
+    """The peer tool, whose join of a pane and its session peer discovery and effects use."""
+    import importlib.util
+    name = "_hearting_panel_peer_steward"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            name, Path(__file__).resolve().parents[2] / "utilities" / "peer-steward.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
+def follow_wait(binding, waits, *, held=None, pane_id=None):
+    """Send the window's title again when its answer-wait mark is to come or go.
+
+    The hooks that write the title run only while the window talks, so a wait that ends elsewhere left its mark there.
+    The shell calls this with each drawing: ``waits`` is the wait view it drew from, ``held`` the session it shows.
+    """
+    global _TITLE_LAST
+    try:
+        pane = pane_id or os.environ.get("HERDR_PANE_ID")
+        harness, sid = binding.get("harness"), binding.get("sid")
+        # (a view with no question fields says nothing about a wait)
+        if (is_worker() or not pane or _is_tmux_pane(pane) or harness not in HARNESSES or not sid
+                or "by_session" not in waits):
+            return
+        held = held if harness == "claude" and held != sid else None
+        wanted = pane, sid, held, _waiting(harness, sid, held, waits)
+        herdr = shutil.which("herdr")
+        if wanted == _TITLE_LAST or not herdr:
+            return
+        current, reason = _peer_steward()._pane_shell_binding_result(pane, harness, sid, expected=binding)
+        if current is None or reason:
+            return
+        observed = {}
+        _send_projection(_metadata_command(herdr, harness, sid, pane, display_relations=True, held=held,
+                                           waits=waits), observed)
+        if observed.get("metadata_report") == "exit0":
+            _TITLE_LAST = wanted
+    except Exception:
+        pass
 
 
 def project_panel(binding, values, questions, *, pane_id=None):
@@ -1154,15 +1199,7 @@ def project_panel(binding, values, questions, *, pane_id=None):
             return True
         # Reuse the same join as peer discovery and effects, including independent
         # inner-PID conflicts. Neither a displayed SID nor metadata is authority.
-        import importlib.util
-        name = "_hearting_panel_peer_steward"
-        if name not in sys.modules:
-            spec = importlib.util.spec_from_file_location(
-                name, Path(__file__).resolve().parents[2] / "utilities" / "peer-steward.py")
-            module = importlib.util.module_from_spec(spec)
-            sys.modules[name] = module
-            spec.loader.exec_module(module)
-        current, reason = sys.modules[name]._pane_shell_binding_result(
+        current, reason = _peer_steward()._pane_shell_binding_result(
             pane, harness, sid, expected=binding,
             server=os.environ.get("HERDR_SOCKET_PATH") or None)
         if current is None or reason:

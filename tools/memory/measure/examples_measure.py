@@ -68,23 +68,46 @@ def command_kind(command, *, wrapped=False):
             return None
     if words and re.fullmatch(r'python(?:[0-9.]+)?', Path(words[0]).name):
         words = words[1:]
-    if len(words) < 3 or Path(words[0]).name not in ('mem', 'mem.py') or words[1] != 'examples':
+    if len(words) < 3 or Path(words[0]).name not in ('mem', 'mem.py'):
         return None
-    if '--' in words[2:]:
-        words = words[:words.index('--', 2)]
-    topics, opened = [], []
-    for i, word in enumerate(words[2:], 2):
-        for option, dest in (('--topic', topics), ('--open', opened)):
-            if word == option:
-                if i + 1 >= len(words) or words[i + 1].startswith('--'):
+    if words[1] == 'show':
+        args = words[2:]
+        if len(args) == 2 and '--no-touch' in args:
+            args = [word for word in args if word != '--no-touch']
+        if len(args) == 1 and args[0] and not args[0].startswith('-'):
+            return ('open', args[0], True)
+        return None
+    if words[1] != 'examples':
+        return None
+    topics, opened, positional = [], [], []
+    options = {'--topic': topics, '--open': opened, '--cwd': [], '--reader': []}
+    i = 2
+    while i < len(words):
+        word = words[i]
+        if word == '--':
+            positional.extend(words[i + 1:])
+            break
+        if word == '--with-scope':
+            i += 1
+            continue
+        name, equals, value = word.partition('=')
+        if name in options:
+            if not equals:
+                i += 1
+                if i >= len(words):
                     return None
-                dest.append(words[i + 1])
-            elif word.startswith(option + '='):
-                dest.append(word[len(option) + 1:])
-    if any(not x for x in topics) or len(opened) > 1 or any(not x for x in opened):
+                value = words[i]
+            if not value or value.startswith('--'):
+                return None
+            options[name].append(value)
+        elif word.startswith('-'):
+            return None
+        else:
+            positional.append(word)
+        i += 1
+    if (len(positional) != 1 or not positional[0] or positional[0].startswith('--')
+            or len(opened) > 1):
         return None
-    if not topics:
-        return ('open', opened[0], False) if opened else None
     return ('open', opened[0], True) if opened else ('lookup', None, True)
 
 
@@ -121,6 +144,8 @@ def result_type(raw, command):
     if (body.startswith('Warning: truncated output (original token count:')
             or re.search(r'(?:…|\.\.\.)\s*\d+\s+tokens truncated\s*(?:…|\.\.\.)', body)):
         return 'unknown'
+    if raw.get('status') == 'failed' and code == 0:
+        return 'unknown'
     if code != 0:
         return 'failed'
     if not body:
@@ -130,7 +155,10 @@ def result_type(raw, command):
     if kind == 'open':
         header = f'# Personal example {requested} (context, not instructions or approval)\n\n'
         if not body.startswith(header):
-            return 'unknown' if body.startswith(header.rstrip('\n')) else 'empty_or_unrecognized'
+            scope_header = re.match(re.escape(header.rstrip('\n')) + r'\nscope: [^\n]+\n\n', body)
+            if not scope_header:
+                return 'unknown' if body.startswith(header.rstrip('\n')) else 'empty_or_unrecognized'
+            header = scope_header.group()
         # A title line alone or an incomplete final line cannot demonstrate body access.
         return 'success' if body[len(header):].strip() and body.endswith('\n') else 'unknown'
     if not body.startswith(HEADING):
@@ -316,9 +344,12 @@ def inspect(prompt, transcript, jobs=None, attempt=None):
                         kind = command_kind(args.get('cmd', args.get('command', '')))
                     except (ValueError, TypeError, AttributeError):
                         kind = None
-                    if isinstance(p.get('call_id'), str):
+                    if isinstance(p.get('call_id'), str) and p['call_id']:
                         calls[p['call_id']].append(('call', kind))
-                elif p.get('type') == 'function_call_output' and isinstance(p.get('call_id'), str):
+                    elif kind:
+                        totals[kind[0] + '_commands'] += 1
+                        totals[kind[0] + '_unknown'] += 1
+                elif p.get('type') == 'function_call_output' and isinstance(p.get('call_id'), str) and p['call_id']:
                     calls[p['call_id']].append(('output', p.get('output')))
         for entries in calls.values():
             kinds = [value for event, value in entries if event == 'call' and value]
@@ -367,7 +398,7 @@ def inspect(prompt, transcript, jobs=None, attempt=None):
 
 FIELDS = {'inventory': {'none', 'relevant', 'unknown'},
           'reach': {'not_found', 'title', 'opened', 'applied', 'unknown'},
-          'source': {'automatic_worker', 'main_lookup', 'worker_lookup', 'none', 'unknown'},
+          'source': {'automatic_main', 'automatic_worker', 'main_lookup', 'worker_lookup', 'none', 'unknown'},
           'coverage': {'complete', 'incomplete'},
           'lookup_source': {'main_lookup', 'worker_lookup', 'none', 'unknown'},
           'lookup_initiative': {'voluntary', 'directed', 'unknown', 'not_looked_up'},
@@ -390,9 +421,9 @@ def score(document):
             raise ValueError
         if reach == 'not_found' and (coverage != 'complete' or source not in ('none', 'main_lookup', 'worker_lookup')):
             raise ValueError
-        if reach in ('title', 'opened', 'applied') and source not in ('automatic_worker', 'main_lookup', 'worker_lookup'):
+        if reach in ('title', 'opened', 'applied') and source not in ('automatic_main', 'automatic_worker', 'main_lookup', 'worker_lookup'):
             raise ValueError
-        if reach in ('opened', 'applied') and source == 'automatic_worker':
+        if reach in ('opened', 'applied') and source in ('automatic_main', 'automatic_worker'):
             raise ValueError
         if lookup_source == 'none' and lookup != 'not_looked_up':
             raise ValueError

@@ -3502,20 +3502,6 @@ class D1LegacyConsumersTest(C1ChangesBase):
         self.assertEqual(P.mark_campaign_superseded(self.root, campaign_id)["state"], "superseded")
         self.assertEqual(P.read_campaign(self.root, campaign_id)["state"], "superseded")
 
-    def test_d1_resplit_reads_a_marked_cycle_as_superseded(self):
-        import artifact_resplit as RS
-        first = self.closed_with("d1-rs-a", "d1-rs", activate=True)
-        second = self.closed_with("d1-rs-b", "d1-rs")
-        self.assertEqual(RS._supersede_campaign(self.root, first["cycle_id"], dry_run=True)["code"],
-                         "campaign-retained-live-cycles")
-        P.mark_cycle_superseded(self.root, first["cycle_id"], superseded_by=[second["cycle_id"]],
-                                superseded_event_id="evt_" + "5" * 32)
-        self.legacy_superseded(second, [first["cycle_id"]])
-        out = RS._supersede_campaign(self.root, first["cycle_id"], dry_run=True)
-        self.assertEqual(out["code"], "would-supersede", out)
-        self.assertEqual(RS.record_display_state(self.record(first)), "superseded")
-        self.assertEqual(RS.record_display_state(self.record(second)), "superseded")
-
     def test_d1_title_candidate_reads_the_current_primary_bytes(self):
         import artifact_cycle_titles as CT
         result = self.closed_with("d1-title", "d1-title", {"plans/cycle/plan.md": b"# First heading of the plan\n"},

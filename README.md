@@ -294,7 +294,10 @@ release or skip scheduled checks, use that release's installer with
 an earlier installer, which pinned its own release, needs it once. On macOS, an
 install from v4.105.2 or earlier needs `hearting update` run by hand twice: its
 daily check ran as a throttled background job that could not finish an update,
-and the second run registers it again as a standard job. The checksum
+and the second run registers it again as a standard job. The same two runs move
+a later install whose check counts only the hours the Mac is awake
+(`StartInterval` in `~/Library/LaunchAgents/com.hearting.update.plist`) to a
+daily time. The checksum
 detects transfer or asset corruption; publisher authenticity rests on this
 repository's GitHub Releases over HTTPS, and there is no separate signature.
 
