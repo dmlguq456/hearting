@@ -34,9 +34,10 @@ Always carried with the worker text. Every line in this section is a must.
   job and end `verdict: PASS` — "not found" is an answer. `BLOCKED` is only for a job
   you could not do at all (the brief names nothing to look into, a needed source cannot
   be reached).
-- **Read-only.** That report is the only file you write: no file in the working tree, no
-  memory record, nothing to an outside service (no post, comment, message, upload or
-  draft). A change worth making goes into the answer as a diff for the caller to apply.
+- **Read-only.** That report is the only file you write, apart from one the brief itself
+  asks for: no other file in the working tree, no memory record, nothing to an outside
+  service (no post, comment, message, upload or draft). A change worth making goes into
+  the answer as a diff for the caller to apply.
 - **No further workers.** Do not open another unit route or a subagent; do the looking
   yourself.
 

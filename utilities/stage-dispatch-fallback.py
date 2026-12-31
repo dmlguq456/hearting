@@ -1639,15 +1639,19 @@ def attempt_identity(args: argparse.Namespace, route: dict, node: dict, row: dic
 
 
 def request_attempt_identity(attempt_id, prior_rows, *, jobs, task):
-    """Reuse a slug while keeping a changed assignment's claim stable."""
-    previous = next((row for row in prior_rows if row.get("attempt_id") == attempt_id), None)
-    if previous is None or not new_owner_request(previous, jobs=jobs, task=task):
-        return attempt_id
-    payload = {"assignment_of": attempt_id, "task": " ".join(task.split())}
-    digest = hashlib.sha256(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    return "att-" + digest[:48]
+    """Reuse a slug while keeping a new assignment's claim stable.
+
+    A stage started again after its worker's own FAIL or BLOCKED is new work
+    (`retry_predecessor`), so it takes the next free name even when the words are the same.
+    """
+    rows = {row.get("attempt_id"): row for row in prior_rows}
+    while attempt_id in rows and new_owner_request(rows[attempt_id], jobs=jobs, task=task, after_result=True):
+        payload = {"assignment_of": attempt_id, "task": " ".join((task or "").split())}
+        digest = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        attempt_id = "att-" + digest[:48]
+    return attempt_id
 
 
 def semantic_continuation_identity(route, node, parent_attempt_id, predecessor_id):
@@ -3032,7 +3036,7 @@ def _dispatch(observation: "LAUNCH_TUPLE.ReportOnlyObservation") -> int:
                 if semantic_predecessor:
                     attempt_id = semantic_continuation_identity(
                         route, node, args.parent_attempt_id, semantic_predecessor["attempt_id"])
-                if request_task is not None:
+                if not DISPATCH_NODE.REVIEW_ROUND_CAP.is_round_capped_node(node):
                     attempt_id = request_attempt_identity(
                         attempt_id, prior_rows, jobs=args.jobs, task=request_task)
                 if args.automatic_retry_of and attempt_id == args.automatic_retry_of:
