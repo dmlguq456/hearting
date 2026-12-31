@@ -960,7 +960,7 @@ def main():
   # (`complete_subsession_stage` reads the manifest, finds nothing, and the
   # chain stalls with the slice's work already done). Observed in W7G.
   #
-  # Batch admission seals the manifest after registration and before starting the slices.
+  # Batch admission and a one-slice retry both seal the manifest after registration, before any start.
   manifest=load_chain_manifest(registry.path,a.session_chain_id)
   pointer=chain_manifest_pointer_path(registry.path,a.session_chain_id)
   sealed=None
