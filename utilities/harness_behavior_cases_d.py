@@ -74,12 +74,8 @@ print(json.dumps({"records": rows}))
 """
 
 SOCKET_CODE = r"""
-from codex_queue_dispatch import queue_endpoint_present, resolve_queue_socket
-try:
-    present = queue_endpoint_present()
-except Exception as exc:  # an older tree has no helper
-    present = "unknown: %s" % type(exc).__name__
-print(json.dumps({"socket": str(resolve_queue_socket()), "present": present}))
+from codex_queue_dispatch import resolve_queue_socket
+print(json.dumps({"socket": str(resolve_queue_socket()), "present": resolve_queue_socket().exists()}))
 """
 
 
