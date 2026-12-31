@@ -86,7 +86,7 @@ class ClosedWindowQuestionTest(unittest.TestCase):
     def sent(self, harness, sid):
         return [(row["id"], row["sent"]) for row in self.board(harness, sid) if row.get("request_state") == "submitted"]
 
-    def answer(self, harness, sid, signal, revision=None, value=CHOICES[0]):
+    def answer(self, harness, sid, signal, revision=None, value=CHOICES[0], **extra):
         """The person picks ``value`` in this window's panel, on the question as that panel shows it."""
         if revision is None:
             (row,) = [row for row in self.board(harness, sid) if row["id"] == signal["id"]]
@@ -94,7 +94,7 @@ class ClosedWindowQuestionTest(unittest.TestCase):
         window = {"schema": shell.SCHEMA, "harness": harness, "sid": sid, "incarnation": "f" * 32, "native_pid": 21,
                   "native_start": "1", "host_pid": 22, "host_start": "2", "socket": "/x.sock"}
         return shell._block_answer(window, {"question_id": signal["id"], "revision": revision,
-                                            "answers": {"message-response": [value]}})
+                                            "answers": {"message-response": [value]}, **extra})
 
     def source(self, signal):
         return waits._read(waits._signal_path(signal))
@@ -127,7 +127,7 @@ class ClosedWindowQuestionTest(unittest.TestCase):
                     self.assertEqual(self.board(took, "B")[0]["asker"],
                                      {"harness": asked, "session_id": "A", "window": "42"})
 
-                    out = self.answer(took, "B", signal)
+                    out = self.answer(took, "B", signal, via={"opened": "row", "picked": False, "after_ms": 1200, "keys": "\r"})
                     self.assertEqual((out["ok"], out.get("state")), (True, "submitted"), out)
                     for _published in ("at once", "by the next pass"):
                         self.assertEqual((self.shown(took, "B"), self.board("claude", "C")), ([], []), _published)
@@ -144,6 +144,9 @@ class ClosedWindowQuestionTest(unittest.TestCase):
                     source = self.source(signal)
                     self.assertEqual((source["lifecycle"], source["completion"]["answer"], source["completion"]["actor"]),
                                      ("answered", CHOICES[0], "fleet"))
+                    # The record says which window answered and how; no key is kept.
+                    self.assertEqual(source["completion"]["via"],
+                                     {"harness": took, "session_id": "B", "opened": "row", "picked": False, "after_ms": 1200})
                     self.look_again()
                     self.assertEqual((self.board(took, "B"), self.board("claude", "C")), ([], []))
                     with contextlib.suppress(StopIteration):
