@@ -264,9 +264,10 @@ class OneCountTest(Case):
 
     def setUp(self):
         super().setUp()
+        day = datetime.date.today()                                     # (an installed job leaves the list eight days after its day)
         self.file.write_text("# Backlog\n갱신 2026-12-23 09:00\n\n## c1\n### Kept\n- Left one\n  kind: fix\n  date: 2026-12-20\n  state: ready\n"
-                             "- Installed one\n  installed: 2026-12-23 v1\n  kind: fix\n  date: 2026-12-22\n  state: discuss\n  priority: 1\n  source: the person\n"
-                             "### Gone\n- Installed two\n  installed: 2026-12-23 v1\n  kind: task\n  source: the user's words\n", encoding="utf-8")
+                             f"- Installed one\n  installed: {day} v1\n  kind: fix\n  date: 2026-12-22\n  state: discuss\n  priority: 1\n  source: the person\n"
+                             f"### Gone\n- Installed two\n  installed: {day} v1\n  kind: task\n  source: the user's words\n", encoding="utf-8")
         from fleet import session_status
         import session_shell
         self.status, self.shell = session_status, session_shell
