@@ -794,9 +794,9 @@ class WaitTest(_TmpRootMixin, unittest.TestCase):
 def _agent_start_cmd(run_mock):
     """The `herdr agent start …` argv among every herdr call the wrapper makes.
 
-    `start` now also asks herdr about the pane and re-establishes the launcher ingress in
-    it, so "the last call" is no longer the launch. Selecting by what the call IS keeps
-    these assertions about the launch instead of about call ordering.
+    `start` also asks herdr about the pane, so "the last call" is no longer the launch.
+    Selecting by what the call IS keeps these assertions about the launch instead of
+    about call ordering.
     """
     for call in run_mock.call_args_list:
         argv = call[0][0]

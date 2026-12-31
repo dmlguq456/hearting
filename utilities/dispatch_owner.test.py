@@ -1488,7 +1488,7 @@ class DispatchOwnerTests(unittest.TestCase):
                                                        {"AGENT_DISPATCH_CALLER_HARNESS": "claude"}), str(canonical))
             with self.assertRaises(OWNER.OwnerError):
                 OWNER._authoritative_jobs({"--jobs": str(other)}, {"AGENT_DISPATCH_CALLER_HARNESS": "claude"})
-        # an unmanaged codex caller keeps the previous behaviour
+        # a codex caller keeps the previous behaviour
         self.assertEqual(OWNER._authoritative_jobs({"--jobs": str(other)},
                                                    {"AGENT_DISPATCH_CALLER_HARNESS": "codex"}), str(other))
 
@@ -1527,8 +1527,7 @@ class DispatchOwnerTests(unittest.TestCase):
         with mock.patch.object(OWNER, "_canonical_jobs", return_value=str(self.home / "not-yet" / "jobs.log")):
             self.assertEqual(OWNER._authoritative_jobs({}, {"AGENT_DISPATCH_CALLER_HARNESS": "claude"}), "")
         self.assertIn("symlink", OWNER.hint_for("canonical-registry-unusable"))
-        # the same symlink is fine for an unmanaged codex caller, and a managed codex
-        # parent still accepts its realpath alias
+        # the same symlink is fine for a codex caller
         self.assertEqual(OWNER._authoritative_jobs({}, {"AGENT_DISPATCH_CALLER_HARNESS": "codex",
                                                         "AGENT_DISPATCH_JOBS": str(alias)}), str(alias))
 

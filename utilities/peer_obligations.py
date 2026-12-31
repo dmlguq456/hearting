@@ -420,8 +420,8 @@ def _user_service_environment(environ):
     replaced (followed through nested workers and mixed harnesses by each home's
     manifest), or to the native default when that is the default; a home the
     user chose is kept. The worker markers and the identity variables that make
-    the runner look like a worker (role, dispatch, the harness session ids and
-    the managed control socket) stay with the worker; any other environment is
+    the runner look like a worker (role, dispatch and the harness session ids)
+    stay with the worker; any other environment is
     returned unchanged (``None`` keeps meaning "inherit this process's
     environment").
     """

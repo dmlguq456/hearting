@@ -938,7 +938,7 @@ class CodexSD78CompletionDelivery(unittest.TestCase):
             self.assertEqual(WH.resolve_completion_delivery(owner(completion_delivery="poll")), "one-shot")
             self.assertEqual(WH.resolve_completion_delivery(owner(completion_delivery="poll", intensity="strong")),
                              "poll-fallback")
-    
+
     def test_non_owner_and_depth_two_keep_one_shot_completion(self):
         for overrides in (dict(dispatch_depth=2), dict(worker_type="stage"),
                           dict(worker_type="review", dispatch_depth=2)):

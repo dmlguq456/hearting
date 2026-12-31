@@ -1234,9 +1234,8 @@ def caller_identity(environ=None) -> tuple[str, str]:
 def default_parent_session_id(environ=None) -> str | None:
     env = os.environ if environ is None else environ
     # A directly running interactive host is the authority for its own TUI
-    # thread. Managed entry used to export a second parent id after observing
-    # an App Server sibling, which could override the real Codex thread and
-    # strand every completion. Preserve the explicit binding only for nested
+    # thread: a second exported parent id could override the real Codex thread
+    # and strand every completion. Preserve the explicit binding only for nested
     # workers, whose environment marks that dispatch boundary.
     if env.get("AGENT_DISPATCH_CHILD") != "1":
         native_session = caller_identity(env)[1]

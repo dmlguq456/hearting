@@ -2387,7 +2387,7 @@ def _installed_registry_paths():
     An activated harness install roots its agent home at `<runtime-home>/.harness/`
     (docs/INSTALL_LAYOUT.md activation record), so that install's SD-49 canonical registry
     is `<runtime-home>/.harness/dispatch/jobs.log`, NOT the maintainer checkout's
-    `<agent-home>/.dispatch/jobs.log`. A managed Codex parent therefore registers its
+    `<agent-home>/.dispatch/jobs.log`. A Codex parent of that install registers its
     dispatch children under ~/.codex/.harness/; without reading these, fleet reports
     jobs=0 and — because the worker session row is hidden as a dispatch child
     (collectors/__init__.py:_mark_dispatch_child_sessions) — the whole dispatch

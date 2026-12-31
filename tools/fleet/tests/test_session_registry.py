@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Cross-harness session registry (F-26b, plan.md §7.1/§7.4) — B-8.
 
-Covers: session_registry.py reader/writer contract, its claude.py/codex.py/opencode.py
-consumers (B-3/B-4/B-5), the managed Codex launch lifecycle that writes it
-(B-2a/B-2b/B-2c), and the four display-bug fixes (B-6).
+Covers: session_registry.py reader contract, its claude.py/opencode.py consumers
+(B-3/B-5), and the display-bug fixes (B-6).
 """
 from __future__ import annotations
 import os, sys  # noqa: E401
