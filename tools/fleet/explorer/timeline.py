@@ -34,6 +34,7 @@ import time
 from pathlib import Path
 
 from .. import titles
+from ..mdescape import unmarked
 
 HARNESSES = ("claude", "codex", "opencode")
 GENERATIONS = 8               # earlier generations followed through the handover/succession edge
@@ -632,7 +633,7 @@ def _answered_rows(harness, sid, questions_of=None):
             continue
         if words := str(done.get("answer") or "").strip():
             yield {"id": "a:" + qid, "at": float(done["at"]), "text": words,
-                   "asked": _line(next((line for line in str(row.get("question") or "").splitlines() if line.strip()), ""), 240)}
+                   "asked": unmarked(_line(next((line for line in str(row.get("question") or "").splitlines() if line.strip()), ""), 240))}
 
 
 def _prompt_words(harness, prompt):

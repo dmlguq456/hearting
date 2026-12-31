@@ -32,3 +32,8 @@ def protect(text):
 
 def restore(text):
     return text.translate(_BACK)
+
+
+def unmarked(text):
+    """``text`` without the marks of bold and code: a one-line row draws plain words."""
+    return text.replace("**", "").replace("`", "")

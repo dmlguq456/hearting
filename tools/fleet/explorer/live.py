@@ -790,13 +790,14 @@ def _chain_title(nodes, rid):
 
 def _route_subject(rid, record, view, owner, result, chain_nodes):
     """Consume existing route-bound subject sources; never generate or prettify a slug."""
+    from ..mdescape import unmarked
     from ..work_titles import readable
     locators = {_text(_get(item, "slug")) for item in (record, view, owner)} - {None}
     locators |= {readable(value) for value in locators}
 
     def subject(value):
-        value = _text(value)
-        return value if value and value.strip() and value not in locators else None
+        value = unmarked(_text(value) or "")
+        return value if value.strip() and value not in locators else None
 
     recorded = subject(_get(result, "name")) if _get(result, "route_id") in (None, rid) else None
     recorded = recorded or subject(_chain_title(chain_nodes, rid))

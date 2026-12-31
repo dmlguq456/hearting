@@ -46,6 +46,7 @@ class LegReadersTest(unittest.TestCase):
         for text, title in (('Intent: Fit the short model again\nWhy: the first run stopped\n', 'Fit the short model again'),
                             ('**의도**: 짧은 모델을 다시 맞춘다\n', '짧은 모델을 다시 맞춘다'),
                             ('Intent:\n\nFit the short model again\n', 'Fit the short model again'),
+                            ('Intent: Fit `short_a` **first**\n', 'Fit short_a first'),
                             ('Note: keep the seed\n', 'Note: keep the seed'), ('\n', None)):
             with self.subTest(text=text):
                 record = {'route_id': 'rt-fixture', 'work_request': {'text': text}}

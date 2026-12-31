@@ -78,6 +78,11 @@ class Words(unittest.TestCase):
         first, second = timeline.said("claude", SID, most=2)
         self.assertEqual((first["asked"], "asked" in second), ("[감독] 무엇을 할까요?", False))
 
+    def test_what_was_asked_reads_without_the_marks_of_bold_and_code(self):
+        self.questions[SID] = answered(NOW - 200, "`a`는 그대로", asked="**하나만 여쭙겠습니다. `a`를 돌릴까요?** 급하지 않습니다")
+        row, = timeline.said("claude", SID, most=1)
+        self.assertEqual((row["asked"], row["text"]), ("하나만 여쭙겠습니다. a를 돌릴까요? 급하지 않습니다", "`a`는 그대로"))   # the person's own words stay
+
     def test_an_unknown_window_or_a_broken_record_says_nothing(self):
         self.assertEqual(self.said(), [])
         self.assertEqual(timeline.said("claude", "../x", most=3), [])
