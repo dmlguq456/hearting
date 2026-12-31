@@ -323,13 +323,19 @@ class Draft:
         self.run = run
         self.index = self.git(worktree, "ls-files", "--stage", "-z").stdout
         base = self.git(worktree, "ls-tree", "-r", "-z", head).stdout
-        members = [row.split("\t", 1) for row in chain(self.index.split("\0"), base.split("\0")) if row]
+        index, base = ([row.split("\t", 1) for row in text.split("\0") if row] for text in (self.index, base))
+        members = index + base
         # `--force` skips git's own refusal of a worktree that holds a submodule's repository.
         if (gitdir / "modules").exists() or any(meta.startswith("160000 ") for meta, _path in members):
             raise StaysError("submodule")
         if any(meta.rsplit(" ", 1)[-1] in {"1", "2", "3"} for meta, _path in members):
             raise StaysError("unmerged-index")
+        added = {path for meta, path in index if not meta.startswith("120000 ")} - {path for _meta, path in base}
+        _require_plain_names({"path": path} for path in sorted(added))
         self.paths = sorted({path for _meta, path in members}.union(tracked, untracked))
+        # Where git does not look at the executable bit, only a new file's copy keeps it.
+        modes = self.git(worktree, "config", "--type=bool", "--default=true", "--get", "core.fileMode").stdout
+        self.modes = set(untracked if modes.strip() == "false" else self.paths)
         stamps = [item.lstat().st_mtime_ns for item in (worktree, gitdir / "HEAD", gitdir / "index")]
         for path in tracked:
             item = worktree / path
@@ -370,7 +376,7 @@ class Draft:
             elif stat.S_ISLNK(info.st_mode):
                 yield ("link", os.readlink(path))
             elif stat.S_ISREG(info.st_mode):
-                yield ("file", bool(info.st_mode & stat.S_IXUSR), _digest(path))
+                yield ("file", rel in self.modes and bool(info.st_mode & stat.S_IXUSR), _digest(path))
             elif stat.S_ISDIR(info.st_mode):
                 yield ("directory",)
             else:
@@ -789,12 +795,13 @@ def removal(worktree, audit: Path) -> dict | None:
         with contextlib.suppress(ValueError, AttributeError):
             row = json.loads(line)
             if row.get("action") == "removed" and row.get("worktree") == str(worktree):
-                if row.get("results_to") == results or row.get("at", "")[:19] < since:
+                if record and (row.get("results_to") or row.get("at", "")[:19] < since):
                     break  # the row of the record's own removal, or an older one
                 return {"recreate": recreate_command(row["primary_worktree"], worktree, row["branch"], row["head"]),
                         "results": results}
-    return {key: record[key] for key in ("recreate", "restore") if key in record} | {"results": results} \
-        if record else None
+    # The archive may have moved with its raw data folder since the record was written.
+    restore = {"restore": _restore_command(place, Path(worktree), record["head"])} if record.get("restore") else {}
+    return {"recreate": record["recreate"], "results": results} | restore if record else None
 
 
 def moved_path(path: str) -> str:

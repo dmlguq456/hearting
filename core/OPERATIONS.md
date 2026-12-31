@@ -1389,7 +1389,7 @@ A legacy hash collision is diagnostic
      pass put the results back first. Nothing else does, so a worktree made again
      under the same name and the earlier results stay as they are.
    - **Ignored results move before the worktree goes.** Results go to
-     `<raw_data_root>/<project>/worktrees/<name>/` at
+     `worktrees/<name>/` in the project's raw data folder (CONVENTIONS), each at
      the path it had: renamed on one file system, otherwise copied and compared
      by size and SHA-256 before the original goes with the folder.
      `moved-worktree.json` there names the worktree, branch, commit, time and
@@ -1399,8 +1399,9 @@ A legacy hash collision is diagnostic
      `raw_data_root` for results, the place is taken, a new or ignored file that
      would move has a name that looks like a secret (including `env` and names
      starting with `env.`) or lies in a nested repository, an unsupported file
-     type is inside, or there are more than 100,000 files. Links, tracked files
-     and build output that goes with the checkout are not judged as secrets.
+     type is inside, or there are more than 100,000 files. A file that was
+     staged but never committed is new too. Links, committed files and build
+     output that goes with the checkout are not judged as secrets.
      A `node_modules/` beside a tracked `package.json` with a tracked lock file
      there or in a folder above, or one its package manager marked as filled from
      a lock file tracked beside it, `*.tsbuildinfo` files, `*.egg-info/`, `.next/`
@@ -1447,7 +1448,8 @@ A legacy hash collision is diagnostic
      changes, and the new files at their original relative paths, beside any
      ignored results, which stay there. The checkout stays intact while cleanup
      replays the changes and new files in a temporary checkout and compares Git
-     status, index and file contents. Cleanup uses a single `git worktree remove --force` for this
+     status, index, file contents and, for new files and where `core.fileMode`
+     is on, the executable bit. Cleanup uses a single `git worktree remove --force` for this
      verified case after rechecking the original checkout. Other removals use
      the ordinary clean check. Hidden tracked files, submodules and new files
      with secret-looking names keep a dirty worktree. The move record and work

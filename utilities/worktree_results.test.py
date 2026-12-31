@@ -142,8 +142,6 @@ class Case(unittest.TestCase):
         if reason:
             self.assertIn(reason, out)
 
-
-class Goes(Case):
     def dirty_tree(self, name="draft", days=15):
         path = self.tree(name, results=False, days=days)
         git = lambda *args: run(["git", "-C", str(path), *args])
@@ -192,6 +190,8 @@ class Goes(Case):
             run(["sh", "-c", command])
         return self.draft_state(path)
 
+
+class Goes(Case):
     def test_stale_dirty_worktree_is_previewed_removed_and_restored_exactly(self):
         path = self.dirty_tree()
         before = self.draft_state(path)
@@ -262,6 +262,43 @@ class Goes(Case):
         out = self.sweep()
         self.assertEqual([path.exists() for path in (clean, dirty, kept)], [False, False, True], out)
         self.assertIn("stays=nested-repository: out/standalone/.git", out)
+
+    def test_an_executable_bit_git_does_not_look_at_does_not_hold_a_folder(self):
+        run(["git", "-C", str(self.fx.repo), "config", "core.fileMode", "false"])
+        path = self.dirty_tree()  # its tracked "script" differs in that bit only
+        (path / "drafts" / "tool").write_text("new\n")
+        (path / "drafts" / "tool").chmod(0o755)
+        self.make_old(path, "drafts/tool")
+        status, index, contents = self.draft_state(path)
+        self.assertNotIn("script", status)
+        self.age(path, 15)
+        out = self.sweep()
+        self.assertFalse(path.exists(), out)
+        contents["script"] = (0, contents["script"][1])
+        self.assertEqual(self.restored(path), (status, index, contents))
+        self.assertTrue((path / "drafts" / "tool").stat().st_mode & 0o100)
+
+    def test_a_secret_looking_file_that_was_only_staged_holds_a_folder(self):
+        staged, linked, committed = (self.dirty_tree(name) for name in ("staged-env", "linked-env", "committed-env"))
+        git = lambda path, *args: run(["git", "-C", str(path), *args])
+        (staged / ".env.local").write_text("fixture only\n")
+        (linked / ".env.local").symlink_to("/nowhere/.env.local")
+        (committed / ".env.local").write_text("fixture only\n")
+        for path in (staged, linked, committed):
+            git(path, "add", ".env.local")
+        git(committed, "commit", "-qm", "settings", "--", ".env.local")
+        (committed / ".env.local").write_text("edited fixture\n")
+        for path in (staged, linked, committed):
+            self.make_old(path, ".env.local")
+        before = {path: self.draft_state(path) for path in (linked, committed)}
+        for path in before:
+            self.age(path, 15)
+        out = self.sweep()
+        self.assertEqual([path.exists() for path in (staged, linked, committed)], [True, False, False], out)
+        self.assertIn("stays=secret-looking-file: .env.local", out)
+        for path, state in before.items():
+            self.assertEqual(self.restored(path), state)
+        self.assertEqual(os.readlink(linked / ".env.local"), "/nowhere/.env.local")
 
     def test_ignored_results_are_not_copied_into_the_checkout_that_verifies(self):
         path = self.dirty_tree()
@@ -1460,6 +1497,28 @@ class BesideAssets(Case):
         self.old_place.parent.mkdir(exist_ok=True)              # results of before `assets/`, not moved there yet
         self.place("exp").parent.rename(self.old_place)
         self.assertEqual(RESULTS.moved_path(weight), str(self.old_place / "exp/top.pth"))
+
+    def test_uncommitted_changes_go_below_assets_and_are_found_in_the_old_place_too(self):
+        from work_start import work_folder_gone
+        path = self.dirty_tree()
+        before = self.draft_state(path)
+        self.age(path, 15)
+        out = self.sweep()
+        self.assertFalse(path.exists(), out)
+        self.assertTrue((self.place(path.name) / RESULTS.DRAFT).is_file())
+        self.assertFalse(self.old_place.exists())
+        record = json.loads((self.place(path.name) / RESULTS.RECORD).read_text())
+        self.assertIn(str(self.place(path.name) / RESULTS.DRAFT), record["restore"])
+        self.assertIn(record["restore"], work_folder_gone(path, self.jobs))
+        self.assertEqual(self.restored(path), before)
+        run(["git", "-C", str(self.fx.repo), "worktree", "remove", "--force", str(path)])
+        self.old_place.parent.mkdir(exist_ok=True)
+        self.place(path.name).parent.rename(self.old_place)
+        found = RESULTS.removal(path, self.fx.audit)
+        self.assertEqual(found["results"], str(self.old_place / path.name))
+        for command in (found["recreate"], found["restore"]):
+            run(["sh", "-c", command])
+        self.assertEqual(self.draft_state(path), before)
 
     def test_a_pass_cut_off_before_the_first_folder_is_made_is_taken_over(self):
         path = self.tree("exp")
