@@ -168,6 +168,13 @@ record notes that it did or was refused; not answered, a later hand-over tells
 it. Cairn never replaces an ID, so nothing is guessed: another folder in that
 place, or a record without `folder` (made before this was kept), is left alone.
 An inbox takes none of it.
+
+A question may say which handed pages it is about (`questions ask --about`).
+How it stands (asked, answered, withdrawn) then goes to Cairn with the command
+`told` (`cairn.told/v1`), one for each registration, each time the whole of it
+(`told`, a process of its own that `human_wait_state` starts). It goes only
+when `contracts` names it and Cairn has received the page, and never through an
+inbox. It checks nothing off there: that is the person's alone.
 """
 from __future__ import annotations
 
@@ -206,8 +213,9 @@ ORIGIN_SCHEMA = 'cairn.registration-origin/v1'
 CONTRACTS_SCHEMA = 'cairn.contracts/v1'     # the answer's schema; `cairn contracts` itself takes no request
 LISTED_SCHEMA = 'cairn.listed/v1'
 REACHED_SCHEMA = 'cairn.reached/v1'
+TOLD_SCHEMA = 'cairn.told/v1'
 COMMANDS = {SCHEMA: 'register', ARRIVAL_SCHEMA: 'arrival', ORIGIN_SCHEMA: 'origin',     # what each request is for
-            CONTRACTS_SCHEMA: 'contracts', LISTED_SCHEMA: 'listed', REACHED_SCHEMA: 'reached'}
+            CONTRACTS_SCHEMA: 'contracts', LISTED_SCHEMA: 'listed', REACHED_SCHEMA: 'reached', TOLD_SCHEMA: 'told'}
 # The keys that say which way a setting goes; any other key is the person's and stays when the way is written again.
 WAY_KEYS = ('cairn_command', 'cli_path', 'server_root', 'inbox_path', 'host', 'cairn_server')
 CONTRACTS_SECONDS = 10.0
@@ -217,6 +225,9 @@ TRIAL_SECONDS = 60.0                        # the trial's copy to another server
 TRIAL_KEY = 'hearting-connect-check'        # the trial's own project
 REACHED_SECONDS = 4.0                       # `--status` waits no longer to learn what reached the laptop
 REACHED_MAX = 100                           # registrations in one `reached` question
+TOLD_SECONDS = 10.0                         # how one question stands, told of one page, its busy retries included
+TELLING_SECONDS = 120                       # the process that tells (`told`) ends by then, whatever it waits for
+MAX_ANSWER = 200                            # characters of an answer that go to Cairn
 APP_ON_SECONDS = 600                        # the laptop's Cairn app counts as on when it asked this recently
 RECORD_SCHEMA = 'hearting-cairn-registration/v1'
 KINDS = ('document', 'drawing', 'research', 'design', 'image', 'logo', 'screenshot', 'report', 'data', 'other')
@@ -2594,6 +2605,10 @@ class Turn:
                 and (bundle.get('asked') or {}).get('kind', 'document') in ('document', 'other')
                 and Path(bundle['entry']).suffix.lower() in ('.html', '.htm', '.md')):
             lines.append(self.t('show.cairn.kind_unsaid'))
+        # The question that asks for it says so with `--about`: the command as it is to be run.
+        if (bundle.get('token') in self.own and self.inbox is None and info.get('state') in ('accepted', 'pending')
+                and (bundle.get('asked') or {}).get('ask') in ('select', 'approve')):
+            lines.append(self.t('show.cairn.ask_about', id=bundle['id']))
         return [x for x in lines if x]
 
     def head_lines(self) -> list[str]:
@@ -2794,6 +2809,25 @@ def _reached_answers(reply: dict) -> dict[str, dict]:
                                       'at': item.get('at') if _ms(item.get('at')) is not None else None,
                                       'laptop_seen_at': seen}
             for item in items if item.get('status') in ('arrived', 'waiting', 'not-coming', 'unknown')}
+
+
+def question_words(row: dict, state: str, since: float) -> dict:
+    """The `question` of a `cairn.told/v1` request: how a question (its `human_wait_state` row) stands, all of it.
+
+    No answer goes of a secret question, nor of one without choices that the next words typed in its window ended:
+    whether those were its answer is not known.
+    """
+    words = {'id': row['id'], 'state': state, 'asked_at': _utc(int(row['since'] * 1000))}
+    if state != 'asked':
+        words['ended_at'] = _utc(int(since * 1000))
+        if state == 'answered':
+            end, asked = row.get('completion') or {}, row['detail']['questions'][0]
+            typed = end.get('actor') == 'direct'
+            words['where'] = 'panel' if end.get('actor') == 'fleet' else 'session'
+            answer = None if asked.get('is_secret') or typed and not asked['choices'] else \
+                _clip(' — '.join(filter(None, (end.get('answer'), end.get('note')))), MAX_ANSWER)
+            words.update({'answer': answer} if answer else {})
+    return words
 
 
 def turn_on(command: str) -> str | None:
@@ -3230,6 +3264,50 @@ def send_on(lock: int, state: Path, artifact_id: str, rid: str) -> int:
     return 0
 
 
+def told(lock: int) -> int:
+    """What `human_wait_state` started: Cairn hears how the questions about handed pages stand (`cairn.told/v1`).
+
+    It holds their lock (`lock`) and lets go of it by ending. What Cairn took is noted on the question; what it did
+    not (it does not answer, does not know the contract yet, has not received the page) stays owed for a later one.
+    """
+    import human_wait_state as waits
+
+    def time_is_up(*_):
+        raise _CutOff       # what one call left for Cairn to read goes with it
+
+    os.set_inheritable(lock, False)
+    signal.signal(signal.SIGALRM, time_is_up)
+    signal.alarm(TELLING_SECONDS)
+    turn, tried, takes = Turn(show_state(), dry=True), set(), None
+    if turn.store is None or turn.inbox is not None:
+        return 0
+    way = _asking(turn.setting)
+    # What came to be owed meanwhile found this one running and started none: it goes too.
+    while owed := [one for one in waits.owed_to_cairn() if waits.owed_key(one) not in tried]:
+        for row, state, page in owed:
+            tried.add(waits.owed_key((row, state, page)))
+            rid = page['registration_id']
+            try:
+                received = (turn.store.read(page['artifact_id'], rid) or {}).get('state') == 'accepted'
+            except Deferred:
+                received = False
+            if not received:
+                continue
+            if takes is None:
+                takes = TOLD_SCHEMA in contracts(way).get('accepts', ())
+            if not takes:
+                return 0
+            got = exchange(way, 'told', {'schema': TOLD_SCHEMA, 'registration_id': rid,
+                                         'question': question_words(row, state, waits.stands_since(row))}, TOLD_SECONDS)
+            why = _unanswered(got)
+            if why and why not in ('rejected', 'error', 'unreadable'):      # these are of this one alone
+                return 0
+            if not why and got['reply'].get('ok') is True and got['reply'].get('registration_id') == rid:
+                unknown = str(got['reply'].get('status')).startswith('unknown')
+                waits.note_told(row, page, 'unknown' if unknown else state)
+    return 0
+
+
 class _Refused(ValueError):
     """What arrived is not one whole copy as its own manifest says it is."""
 
@@ -3255,8 +3333,8 @@ def _unpack(stream, folder: Path) -> dict:
     The request comes first, then the manifest, then the files. Raises on a
     link or anything else that is no regular file, a path that leaves
     `reading/`, a file the manifest does not have or has with other bytes, one
-    that is missing, and more than MAX_BYTES. A notice (`arrival`, `origin`) and a question (`contracts`, `listed`,
-    `reached`) are their request alone.
+    that is missing, and more than MAX_BYTES. A notice (`arrival`, `origin`, `told`) and a question (`contracts`,
+    `listed`, `reached`) are their request alone.
     """
     with tarfile.open(fileobj=stream, mode='r|', bufsize=1 << 20) as archive:
         def listed(name: str) -> dict:
@@ -3268,8 +3346,7 @@ def _unpack(stream, folder: Path) -> dict:
             return json.loads(text)
 
         request = listed(REQUEST)
-        alone = (ARRIVAL_SCHEMA, ORIGIN_SCHEMA, CONTRACTS_SCHEMA, LISTED_SCHEMA, REACHED_SCHEMA)
-        rows = {} if request['schema'] in alone else \
+        rows = {} if request['schema'] in COMMANDS and request['schema'] != SCHEMA else \
             {f"{READING}/{row['path']}": row for row in listed(MANIFEST)['files']}
         if any({'', '.', '..'} & set(name.split('/')) for name in rows) \
                 or any(type(row['bytes']) is not int or row['bytes'] < 0 for row in rows.values()) \
@@ -3332,7 +3409,7 @@ def arrive() -> int:
             command = COMMANDS[request['schema']]
             asked, rid = (None, '') if command == 'contracts' else \
                 (folder / REQUEST, '' if command == 'reached' else request['registration_id'])
-            way = _asking(setting) if command in ('contracts', 'listed', 'reached') else setting
+            way = _asking(setting) if command in ('contracts', 'listed', 'reached', 'told') else setting
             result = call(way, asked, rid, CALL_SECONDS, command, hear,
                           _trial_environment() if _is_trial(request) else None)
             answer = {'reason': result['reason']} if result.get('reason') in ('launch', 'timeout') else \
@@ -3352,6 +3429,8 @@ def main(argv: list[str]) -> int:
         return arrive()
     if argv[:1] == ['__send'] and len(argv) == 5:
         return send_on(int(argv[1]), Path(argv[2]), argv[3], argv[4])
+    if argv[:1] == ['__told'] and len(argv) == 2:
+        return told(int(argv[1]))
     print('cairn_register: a part of `hearting show`; it has no command of its own', file=sys.stderr)
     return 2
 

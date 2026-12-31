@@ -8138,6 +8138,10 @@
    "en": "Please choose one of the options.",
    "ko": "시안 가운데 하나를 골라 주세요."
   },
+  "show.cairn.ask_about": {
+   "en": "Ask the person about it with this, so its card in Cairn can say they answered in the session: hearting run questions ask \"<question>\" --choice \"<first choice>\" --choice \"<second choice>\" --recommend 1 --about {id}",
+   "ko": "이것을 여쭐 때는 이 명령으로 올리세요. 그래야 케언의 카드가 세션에서 답하신 것을 압니다: hearting run questions ask \"<질문>\" --choice \"<선지 하나>\" --choice \"<선지 둘>\" --recommend 1 --about {id}"
+  },
   "show.cairn.blocked_since": {
    "en": "a folder of it was blocked after it was placed (`blocked_folders`); what was placed is not taken back",
    "ko": "놓은 뒤에 막을 폴더가 됨(`blocked_folders`). 놓은 것은 거둬들이지 않음"

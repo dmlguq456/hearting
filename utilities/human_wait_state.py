@@ -576,20 +576,33 @@ def _write_message(signal, fresh=None):
             return
         rows.update((value["id"], value) for value in added)
 
-        def ended_at(row):
-            end = row.get("completion") or row.get("closed")
-            at = end.get("at") if isinstance(end, dict) else None
-            return at if isinstance(at, (int, float)) else row["since"]
         # The newest ended rows by when they ended; one whose decision record is still owed
-        # (``_queue_message_decision``) stays until it is queued.
+        # (``_queue_message_decision``) stays until it is queued, one Cairn has yet to hear of until it has.
         ended = sorted((row for row in rows.values() if row.get("lifecycle") != "open"),
-                       key=lambda row: (ended_at(row), row["id"]))
+                       key=lambda row: (stands_since(row), row["id"]))
         for row in ended[:-_TERMINAL_QUESTIONS_KEPT]:
             completion = row.get("completion") or {}
-            if not completion.get("answer") or completion.get("decision_queued"):
+            if (not completion.get("answer") or completion.get("decision_queued")) and not _owed_to_cairn(row):
                 del rows[row["id"]]
         _write(path, {"schema_version": 1, "source": "S4-questions", "harness": signal["harness"],
                       "session_id": signal["session_id"], "questions": rows})
+
+
+def stands_since(row):
+    """When this question came to stand as it does: when it ended, else when it was asked."""
+    end = row.get("completion") or row.get("closed")
+    at = end.get("at") if isinstance(end, dict) else None
+    return at if isinstance(at, (int, float)) else row["since"]
+
+
+def _amend_message(signal, change):
+    """``change(row)`` on this question's row as it stands now, under its seat lock."""
+    import session_tidy as tidy
+    with tidy.seat_lock(signal["seat_key"]):
+        current = _read(_signal_path(signal))
+        if current and current.get("id") == signal["id"]:
+            change(current)
+            _write_message(current)
 
 
 def _question_key(record):
@@ -1047,7 +1060,7 @@ def _message_detail(item):
 
 def register_message(harness, session_id, seat, text, *, sequence, choices=(),
                      recommended=None, secret=False, cwd=None, incarnation=None, replace=None,
-                     descriptions=None, multi=False):
+                     descriptions=None, multi=False, about=None):
     """Register one explicit question on the caller's current prompt, without waiting.
 
     A different question is added beside this session's other open ones under its own id; it
@@ -1057,10 +1070,12 @@ def register_message(harness, session_id, seat, text, *, sequence, choices=(),
     draft comes. ``replace`` is accepted and has no effect (an earlier release replaced).
     `descriptions` (`{choice value: words}`, optional) are the words the board draws under those
     choices (`choice_descriptions`); they count toward the record's size and are never part of an answer.
-    `multi`: several of the choices may be chosen (``_message_detail``)."""
+    `multi`: several of the choices may be chosen (``_message_detail``).
+    `about`: the handed pages it is about (``page_delivery.registrations_of``), kept on its row and no part of its
+    id; the same question still open takes those it did not have."""
     return register_messages(harness, session_id, seat, [
         {"text": text, "choices": choices, "recommended": recommended, "secret": secret,
-         "descriptions": descriptions, "multi": bool(multi)}], sequence=sequence, cwd=cwd,
+         "descriptions": descriptions, "multi": bool(multi), "about": about}], sequence=sequence, cwd=cwd,
         incarnation=incarnation)[0]
 
 
@@ -1120,6 +1135,8 @@ def register_messages(harness, session_id, seat, items, *, sequence, cwd=None, i
                  "lifecycle": "open", "cwd": str(cwd or os.getcwd()), "incarnation": incarnation}
         if origin:
             value["origin"] = origin
+        if item.get("about"):
+            value["about"] = list(item["about"])
         values.append(value)
     if number := _window_number(harness, session_id):
         for value in values:
@@ -1150,6 +1167,12 @@ def register_messages(harness, session_id, seat, items, *, sequence, cwd=None, i
             if not same:
                 rows[value["id"]] = same = value
                 added.append(value)
+            elif same.get("lifecycle") == "open":
+                had = {page["registration_id"] for page in same.get("about", ())}
+                more = [page for page in value.get("about", ()) if page["registration_id"] not in had]
+                if more:
+                    same["about"] = [*same.get("about", ()), *more]
+                    added.append(same)
             found.append(same)
         return added
 
@@ -1960,33 +1983,100 @@ def _queue_message_decision(signal):
             origin={"kind": "message-question", "harness": signal["harness"],
                                          "session_id": signal["session_id"], "request_id": signal["id"]}))
         if saved:
-            import session_tidy as tidy
-            with tidy.seat_lock(signal["seat_key"]):
-                current = _read(_signal_path(signal))
-                if current and current.get("id") == signal["id"] and current.get("completion"):
-                    current["completion"]["decision_queued"] = True
-                    _write_message(current)
+            _amend_message(signal, lambda row: row["completion"].update(decision_queued=True))
     except Exception:
         pass  # Memory never reverses the accepted answer; normal reads can retry.
 
 
+# What a question about handed pages (`questions ask --about`) has yet to tell Cairn (`cairn_register.told`): how it
+# stands, for a week from then, and what did not go no sooner than five minutes after it was last tried.
+_CAIRN_STATES = {"open": "asked", "answered": "answered", "cancelled": "withdrawn"}
+CAIRN_AGAIN_SECONDS = 300.0
+CAIRN_GIVES_UP_SECONDS = 7 * 86400.0
+
+
+def _owed_to_cairn(row):
+    """``[(row, its state, page)]`` for each page it is about that Cairn has not heard this state of."""
+    state = _CAIRN_STATES.get(row.get("lifecycle"))
+    if not row.get("about") or not state or time.time() - stands_since(row) > CAIRN_GIVES_UP_SECONDS:
+        return []
+    return [(row, state, page) for page in row["about"] if page.get("told") not in (state, "unknown")]
+
+
+def owed_to_cairn():
+    """The same of every session's questions, whoever holds them now."""
+    return [owed for path in _question_files() for row in (_read_questions_file(path) or {}).values()
+            for owed in _owed_to_cairn(row)]
+
+
+def note_told(row, page, state):
+    """Cairn heard ``state`` of this question for this page (``unknown``: it has no such page, and is told no more)."""
+    def change(current):
+        for kept in current.get("about") or ():
+            if kept["registration_id"] == page["registration_id"]:
+                kept["told"] = state
+    _amend_message(row, change)
+
+
+def owed_key(owed):
+    row, state, page = owed
+    return " ".join((row["id"], page["registration_id"], state))
+
+
+def _tell_cairn(owed):
+    """Start the one process that tells Cairn, and wait for nothing of it.
+
+    It holds ``cairn-told.lock`` as long as it runs, so there is one at a time. The file says when each thing owed
+    was last tried: something new goes at once, the rest together once their time has come, whatever ended the last try."""
+    try:
+        fd = os.open(state_root() / "cairn-told.lock", os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                tried = dict(json.loads(os.pread(fd, _CACHE_MAX_BYTES, 0)))
+            except (ValueError, TypeError):
+                tried = {}
+            now = time.time()
+
+            def due(listed):
+                return any(not 0 <= now - tried.get(owed_key(one), 0) < CAIRN_AGAIN_SECONDS for one in listed)
+            # (read again under the lock: the process that just let go of it may have told this very thing)
+            if not due(owed) or not due(owed := owed_to_cairn()):
+                return
+            os.ftruncate(fd, 0)
+            os.pwrite(fd, json.dumps({owed_key(one): now for one in owed}).encode(), 0)
+            end_with_test(subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve().with_name("cairn_register.py")), "__told", str(fd)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=state_root(),
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, start_new_session=True, pass_fds=(fd,)))
+        finally:
+            os.close(fd)
+    except (OSError, subprocess.SubprocessError):       # one is telling now, or it cannot start: a later pass looks again
+        pass
+
+
 def flush_message_decisions():
-    """Normal receiver/hook boundary, after their seat and peer locks are released."""
+    """Normal receiver/hook boundary, after their seat and peer locks are released: answers go to memory, and how a
+    question about a handed page stands goes to Cairn."""
     try:
         paths = tuple(state_root().glob("*.json"))
     except OSError:
         return
+    owed = []
     for path in paths:
         if path.name.endswith(_QUESTIONS_SUFFIX):
             for signal in (_read_questions_file(path) or {}).values():
                 if signal.get("completion"):
                     _queue_message_decision(signal)
+                owed += _owed_to_cairn(signal)
             continue
         if not re.fullmatch(r"[0-9a-f]{64}", path.stem):
             continue
         signal = _read(path)
         if signal and signal.get("completion"):
             _queue_message_decision(signal)
+    if owed:
+        _tell_cairn(owed)
 
 
 def _submit_message(envelope, portable, action_id, *, answer_attachment=None, recorded_by=None, taken_by=None):

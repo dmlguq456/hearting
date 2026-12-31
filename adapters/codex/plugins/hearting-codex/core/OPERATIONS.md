@@ -3752,7 +3752,10 @@ text only), and the delivery to the session that holds the question shows both; 
 unchanged. What is to be chosen is registered with `--choice`, not listed in the question's
 text; what a choice means may go under its name with `--choice-description N=WORDS` (11-27,
 optional, 1-based). A single native question call registers its options' descriptions the same
-way; those words are drawn only and are no part of any answer. Existing question IDs, seat addresses and answer bindings remain valid;
+way; those words are drawn only and are no part of any answer. A question about a page handed over with
+`hearting show` names it with `--about <id or name>` (12-31), and where Cairn is set up, how the question stands
+goes there (`core/ARTIFACT_META.md`, "A question about a handed page"); nothing is linked by a guess.
+Existing question IDs, seat addresses and answer bindings remain valid;
 legacy seat-only sources are read only for their matching session. The exact
 consumed receipt remains distinct from native gate approval. A queued answer or
 ordinary peer notice closes neither kind of wait. Direct input closes a message

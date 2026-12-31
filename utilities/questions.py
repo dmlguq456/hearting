@@ -30,6 +30,12 @@ person gave that never reached this session does not hold the close; the output 
 (12-11): ``answer ID --choice 1 --choice 3`` sends them, as the panel's popup and Fleet do,
 and so do several numbers typed in the session ("1,3", "1 3").
 
+``hearting run questions ask TEXT --about 3b9d8c8e`` says which page handed over with
+``hearting show`` the question is about, by its id or name (repeat for several). Where Cairn is
+set up, how the question stands goes there (``cairn_register.told``), so the page's card can say
+it was answered in the session. A page that is not found leaves the question unasked; without a
+Cairn setting the question is asked as ever and nothing is sent.
+
 ``hearting run questions answer ID ...`` sends the person's chosen answer through the
 same selected-request path Fleet uses (``human_wait_state.submit_selected_response``):
 S2 releases the route gate, S3 continues the blocked owner with a correction, S1 Codex
@@ -622,6 +628,24 @@ def _close(args):
     return 0 if result["state"] == "cancelled" else 1
 
 
+def _registrations(refs):
+    """The Cairn registrations of the handed pages ``--about`` names; one that is not found is a ValueError."""
+    if not refs:
+        return None
+    import page_delivery
+    try:
+        return page_delivery.registrations_of(refs)
+    except page_delivery.ShowError as exc:
+        raise ValueError("--about " + str(exc)) from None
+
+
+def _tell(item_id):
+    """What this command changed of a question about a handed page goes to Cairn now, not only at the next hook;
+    nobody waits for it."""
+    if item_id.startswith("S4:") and (HWS._find_message(item_id) or {}).get("about"):
+        HWS.flush_message_decisions()
+
+
 def _ask(args):
     import session_tidy as tidy
     try:
@@ -639,11 +663,13 @@ def _ask(args):
         value = HWS.register_message(harness, sid, seat, text,
             sequence=tidy.read_prompt_seq(seat), choices=args.choice or (),
             recommended=recommended if len(recommended) > 1 else recommended[0] if recommended else None,
-            secret=args.secret, incarnation=incarnation, multi=args.multi,
+            secret=args.secret, incarnation=incarnation, multi=args.multi, about=_registrations(args.about),
             descriptions=_choice_description_args(args.choice or (), args.choice_description or ()))
     except (OSError, ValueError, RuntimeError) as exc:
         print("questions: " + str(exc), file=sys.stderr)
         return 2
+    if args.about:
+        _tell(value["id"])
     # This very registration may already have ended at this prompt (closed, or answered): say its
     # end, never "waiting for an answer". A later prompt opens a new id.
     ended = value["lifecycle"] != "open"
@@ -677,6 +703,10 @@ def main(argv=None):
                      help="the recommended choice's number (1-based; with --multi, repeat for several)")
     ask.add_argument("--multi", action="store_true",
                      help="several of the choices may be chosen (needs --choice)")
+    ask.add_argument("--about", action="append", metavar="PAGE",
+                     help="the page handed over with `hearting show` that this question is about: its id (as in "
+                          "[3b9d8c8e]) or name (repeat for several). Where Cairn is set up, its card there can then "
+                          "say that the question was answered in the session")
     ask.add_argument("--secret", action="store_true")
     ask.add_argument("--json", action="store_true")
     answer = sub.add_parser("answer", allow_abbrev=False,
@@ -705,9 +735,10 @@ def main(argv=None):
         return _ask(args)
     if args.command == "answer":
         args.recorder = _recorder()
-        return _answer(args)
-    if args.command == "close":
-        return _close(args)
+    if args.command in ("answer", "close"):
+        code = _answer(args) if args.command == "answer" else _close(args)
+        _tell(args.id)
+        return code
     return _list(args)
 
 
