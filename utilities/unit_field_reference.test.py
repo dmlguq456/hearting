@@ -6,7 +6,9 @@ a unit whose `## 참고` keys sections by field (`### 참고 — <field>`) keeps
 that field's sections only. An unknown field (None) renders the body as written, as before; `other`
 carries no fundamentals. The three harnesses share the one render, in a stage's bootstrap and in a
 unit route's first instruction. An owner that makes the route's work itself has no unit text: its first
-instruction carries the same fundamentals after four lines on keeping what exists.
+instruction carries the same fundamentals after four lines on keeping what exists. A session that starts
+`docs` work itself (`compose --shape direct`) reads the first of them, and the user's rules for the field, in
+the start's own reply.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -106,7 +108,7 @@ class FieldReferenceSelectionTest(unittest.TestCase):
     def test_a_field_with_no_section_of_its_own_gets_the_common_reference_and_its_fundamentals(self):
         docs = W.unit_persona_body(ROOT, "qa/code-review", "docs")
         self.assertIn("## 갈래의 기본 — docs", docs)
-        self.assertIn("- The reader comes first.", docs)
+        self.assertIn("- The reader comes first: the first page tells someone new to the work what it is", docs)
         self.assertNotIn("### 참고 — code", docs)
         self.assertNotIn("PyTorch", docs)
         self.assertIn("**Scope and cost**", docs)
@@ -824,6 +826,65 @@ class UserDecisionsTest(unittest.TestCase):
         team = argparse.Namespace(worker_type="owner", route_node=None, route_file=self.route(self.STAGE),
                                   owner_route_binding=None, worktree=str(root), unit="_kernel/owner")
         self.assertNotIn("USER-DECISIONS", W.owner_route_steps_prompt(team, {}) + W.worker_decisions_prompt(team))
+
+
+class DirectDocsStart(unittest.TestCase):
+    """What `compose --start --shape direct` prints for `docs` work, and that no other field's reply moves."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix="direct-docs-"))
+        cls.addClassCleanup(shutil.rmtree, cls.tmp, ignore_errors=True)
+        cls.env = {**os.environ, "HOME": str(cls.tmp / "home"), "XDG_STATE_HOME": str(cls.tmp / "state"),
+                   "MEM_STORE": str(cls.tmp / "mem"), "MEM_EXCHANGE_AUTO": "0", "LANG": "ko_KR.UTF-8"}
+        for name in ("home", "state", "mem"):
+            (cls.tmp / name).mkdir(mode=0o700)
+        for rule in ("보고서의 표에는 칸마다 단위를 적고, 단위가 다른 값은 한 칸에 섞지 않는다.",
+                     "그림에는 무엇을 견주는지 알 수 있는 제목을 달고, 축 이름을 줄이지 않는다.",
+                     "발표 자료의 마지막 장에는 정할 것을 하나만 적고 나머지는 앞 장으로 옮긴다."):
+            subprocess.run([sys.executable, str(ROOT / "tools/memory/mem.py"), "add", "durable", "preference", rule,
+                            "--scope", "global", "--headline", rule, "--topic", "field:docs"],
+                           env=cls.env, cwd=cls.tmp, check=True, capture_output=True, timeout=60)
+
+    def reply(self, field, **env):
+        folder = Path(tempfile.mkdtemp(dir=self.tmp))
+        (folder / "task.txt").write_text("Intent: 글 하나.\nDone: 파일 하나.\n", encoding="utf-8")
+        done = subprocess.run([sys.executable, str(ROOT / "utilities/capability-route.py"), "compose", "--start", "--shape",
+                               "direct", "--field", field, "--slug", "same", "--campaign-key", "same", "--prompt-file", "task.txt"],
+                              env={**self.env, **env}, cwd=folder, capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return json.loads(done.stdout.splitlines()[0]), done.stderr
+
+    def test_a_docs_start_carries_the_first_fundamental_and_two_rule_titles(self):
+        receipt, card = self.reply("docs")
+        lines = card.splitlines()[-4:-1]    # just above the `next:` line
+        self.assertIn(W.field_fundamentals(ROOT, "docs")[0], lines[0], card)
+        self.assertEqual([line.count("`mem show ") for line in lines], [0, 1, 1])
+        self.assertEqual(card.count("`mem show "), 2)
+        self.assertNotIn("pre_execution_answers", receipt)    # the lines take their place
+        self.assertEqual(receipt["required_action"], "execute-inline")
+
+    def test_an_unreadable_memory_leaves_only_its_titles_out(self):
+        receipt, card = self.reply("docs", MEM_STORE=str(self.tmp / "none"))
+        self.assertIn(W.field_fundamentals(ROOT, "docs")[0], card)
+        self.assertNotIn("`mem show ", card)
+        self.assertEqual(receipt["state"], "inline")
+
+    def test_another_field_keeps_its_reply(self):
+        for field in ("plan", "admin"):
+            receipt, card = self.reply(field)
+            self.assertNotIn("roles/fields/", card, field)
+            self.assertNotIn("`mem show ", card, field)
+            self.assertIn("pre_execution_answers", receipt, field)
+
+    def test_only_rules_with_the_label_are_named_and_a_body_line_stands_for_a_missing_title(self):
+        block = ("# Saved preferences\n## [durable/preference] a_1 (global) · matched: field:docs · direct\n  첫 줄이다.\n"
+                 "# Also matching\n- [durable/preference] b_2 모두의 규칙 · matched: audience:all · direct\n"
+                 "- [durable/preference] c_3 문서 규칙 · matched: field:docs\n- [durable/preference] d_4 넘친 것 · matched: field:docs\n")
+        with mock.patch.object(W, "_read_memory", return_value=block):
+            self.assertEqual(W.rule_titles("field:docs", self.tmp, 2), [("a_1", "첫 줄이다."), ("c_3", "문서 규칙")])
+        with mock.patch.object(W, "_read_memory", return_value=""):
+            self.assertEqual(W.rule_titles("field:docs", self.tmp, 2), [])
 
 
 if __name__ == "__main__":

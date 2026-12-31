@@ -207,7 +207,7 @@ from capability_route_scope import (  # noqa: F401
     _bind_entry_execution_scope, _CAMPAIGN_ROWS_UNSET, _compose_campaign_line,
     _project_entry_scope_nodes, compose_campaign_hint, COMPOSE_CAMPAIGN_LIST_CAP,
     compose_campaign_default, compose_campaign_selection, compose_campaign_summaries, compose_card,
-    result_path,
+    direct_docs_lines, result_path,
     compose_decision_lines, compose_default_slug, compose_observations, compose_omission_lines,
     compose_resolve_campaign_key, COMPOSE_SLUG_WORDS, cwd_campaign_keys,
     CWD_CAMPAIGN_KEYS_SHOWN, CWD_CAMPAIGN_SCAN_ROUTES, declared_start_approvals,
@@ -2477,6 +2477,7 @@ def main():
         except Exception:
             pass  # supplementary evidence never owns starting the workflow
         start_notice = ""
+        docs_lines = direct_docs_lines(route)
         if a.start:
             from work_start import start_work
             jobs=Path(a.jobs or _compose_default_jobs())
@@ -2503,7 +2504,10 @@ def main():
             except Exception:  # supplemental display cannot affect a completed start
                 pass
             from start_receipt import stdout_result
-            print(json.dumps(stdout_result(started),ensure_ascii=False),flush=True)
+            shown=stdout_result(started)
+            if docs_lines:  # these lines take the place of the answers no direct document work acts on
+                shown={key:value for key,value in shown.items() if key!="pre_execution_answers"}
+            print(json.dumps(shown,ensure_ascii=False),flush=True)
         # Bookkeeping runs after the work has started: the start does not depend on it (the sweep
         # never closes this route, and a cycle it seals is never the one this route begins or continues).
         _route_autoclose(artifact_root,"compose",route)
@@ -2518,7 +2522,7 @@ def main():
         print(start_notice or compose_card(route, _plan_for_card, _plan_source_for_card, owner_harness=owner_pin,
                            campaign_selection=_campaign_for_card, include_decisions=not a.start,
                            non_git_decision=non_git_decision,
-                           launches=started.get("launches") if a.start else None),file=sys.stderr)
+                           launches=started.get("launches") if a.start else None),*docs_lines,sep="\n",file=sys.stderr)
         if a.start:
             from start_receipt import print_next_line
             print_next_line(started, jobs=jobs)

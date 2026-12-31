@@ -8,7 +8,7 @@ Docs is the work of writing something for a reader: a paper, a report, or the ma
 
 ## Fundamentals (not dropped)
 
-- The reader comes first. — Settle the reader, the purpose, and the scope first; they decide the structure and the words. [1–4]
+- The reader comes first: the first page tells someone new to the work what it is, why it is being done, and what to know before reading. — Settle these before writing; they decide the structure and the words. A set form comes first. [1–4]
 - Write the big things first. — Work on the structure and the argument first, then the sentences, then the proofreading. [1–4]
 - Write in plain words. — Short words, short clauses, the active voice. [1–4]
 - Do not trust your own writing alone. — Step outside the author's eyes: let time pass, read it aloud, or have a colleague read it. [1–4]
@@ -30,7 +30,7 @@ The numbers after each line are the sources the field survey cites for this grou
 1. Google Technical Writing One, Documents — https://developers.google.com/tech-writing/one/documents (survey card S2)
 2. Google Technical Writing Two, Self-editing and Organizing large documents — https://developers.google.com/tech-writing/two/editing , https://developers.google.com/tech-writing/two/large-docs (cards S3, W1)
 3. UNC Writing Center, Revising Drafts — https://writingcenter.unc.edu/tips-and-tools/revising-drafts/ (card S4)
-4. digital.gov and plainlanguage.gov, plain language guidelines — https://digital.gov/guides/plain-language/writing , https://www.plainlanguage.gov/guidelines/ (cards S9, W2)
+4. digital.gov and plainlanguage.gov, plain language guidelines — https://digital.gov/guides/plain-language/writing , https://digital.gov/guides/plain-language/principles/organize (cards S9, W2)
 
 ## To change this page
 
