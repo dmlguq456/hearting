@@ -314,7 +314,6 @@ class PrivateTmuxScenesTest(unittest.TestCase):
             command = shlex.join([sys.executable, str(SHELL / "entry.py"), "claude", sys.executable, str(case / "native.py")])
             tm("new-session", "-d", "-s", "qi", "-x", "54", "-y", "30", "-c", str(case / "project"), command)
             server = int(tm("display-message", "-p", "#{pid}").strip())
-            birth = Path(f"/proc/{server}/stat").read_text().rsplit(") ", 1)[1].split()[19]
 
             def screen(cursor=False):
                 rows = tm("capture-pane", "-p", "-t", "qi:0.0").splitlines()
@@ -477,12 +476,7 @@ class PrivateTmuxScenesTest(unittest.TestCase):
                     self.assertEqual(received()[native:], b"", name + ": nothing of it reached the native")
                 send("\x04")
             finally:
-                try:
-                    stat = Path(f"/proc/{server}/stat").read_text().rsplit(") ", 1)[1].split()
-                    if stat[19] == birth:
-                        os.kill(server, signal.SIGTERM)
-                except FileNotFoundError:
-                    pass
+                harness.end_window(server, case / "config")
 
 
 if __name__ == "__main__":
