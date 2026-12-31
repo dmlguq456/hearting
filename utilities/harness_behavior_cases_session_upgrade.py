@@ -11,6 +11,7 @@ model and private tmux server.  Nothing here touches the operator's HOME.
 ``session-upgrade``            idle session; install release B; same native PID, new host
 ``session-upgrade-scrollback`` the same with 3 screens of output; L1/L3 digests before/after
 ``session-upgrade-draft``      a draft is in the composer: the switch waits, then happens
+``session-upgrade-old-draft``  a draft no key has touched for long: the switch happens, the draft goes on
 ``session-upgrade-turn``       a turn is running: the switch waits, then happens
 ``session-upgrade-question``   the question the session asked is open in its answer popup (``not-produced`` if it never opens)
 ``session-upgrade-page``       a popup the panel opens to be read (SAID) is open (``not-produced`` if it never opens)
@@ -805,6 +806,31 @@ class DraftScenario(SessionUpgradeScenario):
                 run.tui.key("BSpace")
 
 
+class OldDraftScenario(SessionUpgradeScenario):
+    name = "session-upgrade-old-draft"
+    summary = "A draft no key has touched for long: the switch happens with it standing, and the next keys go on after it."
+    LEFT = "SCENARIO-UPGRADE-LEFT "
+
+    def prepare(self, run):
+        run.home.env["HEARTING_SHELL_DRAFT_REST_MS"] = "8000"     # ten minutes in the product
+        super().prepare(run)
+
+    def first_turn(self, run) -> bool:
+        if not super().first_turn(run):
+            return False
+        _tmux(run.tui, "send-keys", "-t", "scenario", "-l", self.LEFT)
+        return bool(wait_for(lambda: self.LEFT.strip() in run.tui.screen(), 10))
+
+    def drive(self, run):
+        verdict = super().drive(run)
+        kept = any(self.LEFT + KEY_TEXT in r["text"] for r in run.main_requests())
+        run.evidence["upgrade"]["draft_kept"] = kept
+        if verdict == "pass" and not kept:
+            run.note("the draft did not go on after the switch")
+            return "fail"
+        return verdict
+
+
 class TurnScenario(SessionUpgradeScenario):
     name = "session-upgrade-turn"
     summary = ("A turn is running (the model's reply is held): the switch waits, the turn keeps "
@@ -1251,7 +1277,7 @@ def argv_native(base, run) -> list[str]:
     return base._native_argv(run.harness, run.binary)
 
 
-SCENARIOS = (SessionUpgradeScenario, ScrollbackScenario, DraftScenario, TurnScenario,
+SCENARIOS = (SessionUpgradeScenario, ScrollbackScenario, DraftScenario, OldDraftScenario, TurnScenario,
              QuestionScenario, PageScenario, DeliveryScenario, FailScenario, FailOldScenario,
              RouteResumeScenario)
 
