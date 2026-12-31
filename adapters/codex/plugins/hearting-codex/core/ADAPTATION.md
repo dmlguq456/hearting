@@ -870,15 +870,14 @@ documented hook outputs, through `adapters/codex/hooks/turn-carrier.py` and the 
 | a turn that ends while records are owed is woken again by the still-armed async hook | `Stop` `decision: block` continues the same turn with the owed records; Codex then runs `Stop` again with `stop_hook_active=true` |
 | Claude `Stop` (`peer-message-record.py stop`) with the same rule and per-turn state, keyed by Claude's `prompt_id` | once per turn, when the turn received a record whose required action is more than reading or reporting to the person (or a peer message whose sealed transfer the shared `prompt_origin` verifies for this thread arrived as its prompt — on Claude also a sealed peer body shown as hook context — and whose kind in the one table `peer_request.message_kind` asks for work: a sealed request or follow-up, a sealed handoff card, or a first line `[요청 rq-…]`, `[handoff]` or `[gate]` (a long message's sealed preview line when its original cannot be read then); a quoted `(peer-from: …)` is not one, nor a `[report]`/`[notice]`, which only needs reading, nor an untagged ordinary message, which the turn's own reply answers; an answer that is needed is asked with `peer-steward request`) and nothing acted on it, `Stop` continues the turn with that required action; the model may end with a one-line reason. A completion counts as acted on only when a later tool names its attempt (or route) handle; a record with no handle, when any tool ran after it |
 
-The carrier renders only records the bridge may ACK and each at most once per turn, so a
+The carrier ACKs what it showed and shows each record once, so a
 continuation always ends. Its output is never cut: it chooses the leading records (a sealed
 batch as one unit) whose rendering fits the 8000-character budget whole, ACKs only those,
-and hands the rest back pending for the next boundary. A completion without an exact running
-native turn is not claimed and stays with the native queue and the next prompt exactly as
-before; a notice in the same state root, which needs no turn binding, is still carried. When
-the App Server socket does not exist at all, nothing else can reach the running turn: such a
-completion is shown in the turn once per session and left pending, not ACKed, so the prompt
-carrier still shows it at the next prompt. It
+and hands the rest back pending for the next boundary. The ACK also takes the record's waiting
+copy out of the native queue. The hook runs inside the turn, so the App Server is not asked
+about it: that service calls every unfinished turn of a thread it does not run itself
+`interrupted`, the one a window with its own profile runs now too. Whether such a turn runs is read
+from who holds its transcript open (`session_resume.codex_turn_runs`). It
 never waits, never parks, never blocks a tool, asks nothing, and adds no input; worker
 sessions are skipped. Per-turn state
 (tool count, records received, the one follow-through) lives under the dispatch state root in

@@ -159,6 +159,42 @@ class ResumeFactsTest(_ResumeFixture):
                     if name!='person-stopped':
                         self.assertLessEqual(self.notices.call_count-count,max(expected,int(name=='still-running')))
 
+    def test_a_turn_runs_while_whoever_began_it_holds_the_transcript(self):
+        """The shared service calls a turn it does not run itself interrupted, the one a window of its own runs now too."""
+        import subprocess, time
+        import session_resume as resume
+        sid='01a2ca44-0000-7000-8000-0000000000aa'
+        path=self.iso.root/'sessions/2026/12/31'/('rollout-2026-12-31T12-00-00-'+sid+'.jsonl')
+        path.parent.mkdir(parents=True); path.touch()
+        codex=self.iso.root/'codex'; codex.symlink_to(sys.executable)
+        cut=time.time()-60
+        with path.open('a') as held:
+            window=subprocess.Popen([str(codex),'-S','-c','import time; time.sleep(60)'],stdout=held)
+        self.addCleanup(window.wait); self.addCleanup(window.kill)
+        own=time.time()+0.5
+        at=lambda kind,when: {'type':'event_msg','timestamp':datetime.fromtimestamp(when,timezone.utc).isoformat(),'payload':{'type':kind}}
+        out=lambda when: {'type':'response_item','timestamp':at('',when)['timestamp'],'payload':{'type':'function_call_output'}}
+        time.sleep(0.6)
+        for name,rows,runs in (('its-own',[at('task_started',own)],True),
+                               ('its-own-long',[out(own),out(own)],True),          # the start is before the part that was read
+                               ('after-a-cut-one',[at('task_started',cut),at('task_started',own)],True),
+                               ('cut-before-it-opened',[at('task_started',cut),out(cut)],False),
+                               ('ended',[at('task_started',own),at('task_complete',own)],False),
+                               ('person-stopped',[at('task_started',own),at('turn_aborted',own)],False),
+                               ('nothing-said',[],False)):
+            path.write_text(''.join(json.dumps(row)+'\n' for row in rows))
+            count=self.notices.call_count
+            with self.subTest(name), mock.patch('tidy_transcripts.locate_transcript',return_value=path), \
+                 mock.patch('codex_queue_delivery._latest_turn_status',return_value='interrupted'):
+                self.assertEqual(resume.codex_turn_runs(sid),runs)
+                if name!='cut-before-it-opened':
+                    resume.codex_reopened(sid,{'pid':window.pid,'start':'7'},Path('/none'),cwd=str(self.cwd))
+                    self.assertEqual(self.notices.call_count,count)        # nothing was cut
+        window.kill(); window.wait()
+        path.write_text(json.dumps(at('task_started',own))+'\n')
+        with mock.patch('tidy_transcripts.locate_transcript',return_value=path):
+            self.assertFalse(resume.codex_turn_runs(sid))                  # nobody holds it: that one was cut too
+
     def test_opencode_uses_existing_exact_native_observation(self):
         import session_resume as resume
         for message,expected in [({'type':'assistant','completed':123},'completed'),
