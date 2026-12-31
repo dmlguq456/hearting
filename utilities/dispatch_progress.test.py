@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -32,7 +33,9 @@ class ProgressTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.base = Path(self.tmp.name)
         self.jobs = self.base / "jobs.log"; self.home = self.base / "home"
-        self.proc = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        # The watchdog stops a worker with SIGINT; a run started as a background job hands down SIG_IGN.
+        self.proc = subprocess.Popen(["sleep", "60"], start_new_session=True,
+                                     preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
         start = (Path("/proc") / str(self.proc.pid) / "stat").read_text().split()[21]
         self.proc_start = start
         self.pid_namespace = os.readlink("/proc/self/ns/pid")

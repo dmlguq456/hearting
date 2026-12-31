@@ -193,7 +193,10 @@ class NativeSkillDiscoveryTest(unittest.TestCase):
             user.write_text(skill_text("user-supplied", "user skill sentinel", "CODEX-USER"),
                             encoding="utf-8")
 
-            result = subprocess.run([binary, "debug", "prompt-input", "inspect skills"],
+            # Some Codex releases omit descriptions from the list by default;
+            # the description is what tells the native copy from the decoy.
+            result = subprocess.run([binary, "-c", "features.omit_skill_descriptions=false",
+                                     "debug", "prompt-input", "inspect skills"],
                                     cwd=repo, env=env, capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr[-2000:])
             messages = json.loads(result.stdout)

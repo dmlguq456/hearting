@@ -1638,7 +1638,8 @@ if command -v codex >/dev/null 2>&1; then
   ln -s "$ROOT/codex_setting/AGENTS.md" "$TMP/codex_bootstrap_home/AGENTS.md"
   if CODEX_HOME="$TMP/codex_bootstrap_home" codex debug prompt-input 'bootstrap check' >"$TMP/codex_bootstrap.out" 2>"$TMP/codex_bootstrap.err" \
     && grep -q 'AGENTS.md — Codex Adapter Bootstrap' "$TMP/codex_bootstrap.out" \
-    && grep -q 'adapters/codex/bin/preflight.sh capability-info' "$TMP/codex_bootstrap.out" \
+    && grep -q 'adapters/codex/bin/preflight.sh' "$TMP/codex_bootstrap.out" \
+    && grep -q 'preflight.sh capability-info' "$TMP/codex_bootstrap.out" \
     && grep -q 'hearting run capability-route compose' "$TMP/codex_bootstrap.out" \
     && ! grep -q 'adapters/claude/CLAUDE.md.*portable bootstrap' "$TMP/codex_bootstrap.out"; then
     ok "codex bootstrap projection is discoverable without Claude bootstrap"

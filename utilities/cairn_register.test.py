@@ -48,6 +48,9 @@ import page_delivery as D  # noqa: E402
 
 REAL_CLI = os.environ.get('HEARTING_REQUIRE_CAIRN_CLI', '')
 SOURCES = HERE.parent / '.agent_runtime'       # outside the test-source roots, ignored by git
+# The source pages live in the checkout, so a checkout under a temporary folder (/tmp and the like)
+# would make every one a temporary page: the suite counts only the other roots, `LAUNCH` alike.
+C.index_page.SCRATCH_ROOTS = tuple(r for r in C.index_page.SCRATCH_ROOTS if not f'{HERE.parent}/'.startswith(r))
 ROOT = os.geteuid() == 0                       # permissions do not stop root: those cases are skipped
 # The real `hearting show`, with this test's limits (one call, every waiting one
 # together, the pause before trying `busy` again) and, with `full`, a disk that
@@ -60,6 +63,8 @@ LAUNCH = r'''
 import errno, os, sys, time
 sys.path.insert(0, sys.argv[1])
 import cairn_register
+cairn_register.index_page.SCRATCH_ROOTS = tuple(
+    r for r in cairn_register.index_page.SCRATCH_ROOTS if not (os.path.dirname(sys.argv[1]) + '/').startswith(r))
 cairn_register.CALL_SECONDS = float(sys.argv[2])
 cairn_register.SWEEP_SECONDS = float(sys.argv[3])
 cairn_register.BUSY_PAUSES = (0.05, 0.05)

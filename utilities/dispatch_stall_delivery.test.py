@@ -27,6 +27,7 @@ import peer_session_fixture  # noqa: E402  (the mocked `agent list` is the live-
 peer_session_fixture.install(peer_steward)
 
 import dispatch_contract
+from fixtures.host_scan import Descendants, scan_only  # noqa: E402
 import dispatch_pending_delivery as pending
 import dispatch_supervision as supervision
 import peer_obligations
@@ -42,6 +43,7 @@ class StallDeliveryLoopTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="stall-delivery-")
         self.addCleanup(self.tmp.cleanup)
+        scan_only(self, Descendants())
         self.root = Path(self.tmp.name)
         self.jobs = self.root / "jobs.log"
         self.attempt = "att-stall-loop"
