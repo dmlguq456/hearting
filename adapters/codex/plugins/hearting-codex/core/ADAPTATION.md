@@ -517,15 +517,6 @@ application.
   item and does not change the ACK result. ACK and queue deletion are not atomic,
   so a crash or concurrent queue consumption can still leave an at-least-once
   duplicate; this cleanup does not claim exactly-once delivery.
-- A supervision notice closed as resolved (`supervision-resolved`) may still wait
-  in that queue. Whoever closes it removes, once and best-effort, only the item
-  the queue accepted for that record, and only while its text is still the text
-  that was sent; the thread's queue is listed, no further than the page that
-  holds the item, to see it. A consumed, edited, unidentified, or undeletable
-  item stays, the closure stands, and nothing retries. The queue has no
-  conditional delete, so an edit saved between that read and the delete is lost
-  with the item. Gate and ordinary notices and completions are not touched by
-  this.
 - An interrupted parent is restarted with `thread/queue/start` only for one
   unambiguous pending Hearting item. Human-only queues are untouched. A refusal
   remains pending and visible for recovery; the sidecar never calls
@@ -1023,6 +1014,15 @@ the peer courier (`peer-steward` session-notice pass) leaves an unprepared notic
 while `thread/turns/list` reports the thread's latest turn `inProgress`, and queues it as
 before once the turn has ended. Under Herdr the courier no longer turns a mid-turn notice
 into the next automatic turn, and one notice never has two carriers.
+
+A supervision notice the queue never had waits in Hearting while that turn runs, so one
+that resolves meanwhile is never said. A queued item cannot be taken back for it: the
+queue lets a person edit a waiting item and deletes by id alone. Until the turn ends the
+completion observer does not queue it, the peer courier does not prompt it, and the
+`PostToolUse` carrier leaves it. At the turn boundary the in-turn carrier's `Stop` or the
+next send judges it again: a resolved one closes unsent, a current one is delivered. A
+turn that cannot be read counts as not running. A notice the queue already accepted stays
+there.
 
 The four differences the 2026-11-10 review left open were measured on the real TUIs
 (`notice-mid-turn`, `completion-mid-turn`, `completion-mid-turn-nosocket`,

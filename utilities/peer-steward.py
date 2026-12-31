@@ -8258,8 +8258,12 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
         if fresh_row is None:
             return _HELD_HERE
         row = fresh_row
-        if gate and recipient_harness == "codex" and _codex_turn_in_progress(recipient_sid):
-            return _HELD_HERE  # Its queue would show the question after this turn, answered or not; the rest that follows gets it.
+        if ((gate or record and (record.get("receipt") or {}).get("kind") == "supervision")
+                and recipient_harness == "codex" and _codex_turn_in_progress(recipient_sid)):
+            # A gate's queue would show the question after this turn, answered or not; the rest that
+            # follows gets it. A supervision notice may settle before the turn ends, so it is not
+            # put into the turn either.
+            return _HELD_HERE
         if recipient_harness == "claude" and (gate or not notice_id and row.status == "done"):
             # A Claude completion or gate is injected only through a resting shell. Anywhere
             # else the record stays pending: holding it under this 30 s claim would

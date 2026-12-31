@@ -434,9 +434,7 @@ def _rpc_timeout(timeout: float, deadline: float | None) -> float:
 
 def list_queue(path: Path, thread_id: str, *, timeout: float = 5.0,
                session: DeliverySession | None = None,
-               deadline: float | None = None,
-               stop_at: str | None = None) -> list[dict[str, Any]]:
-    """The thread's waiting items; with ``stop_at``, no page is read after the one that holds that item."""
+               deadline: float | None = None) -> list[dict[str, Any]]:
     if not thread_id:
         raise QueueDeliveryError("queue-thread-id-missing")
     cursor = None
@@ -453,7 +451,7 @@ def list_queue(path: Path, thread_id: str, *, timeout: float = 5.0,
             raise QueueDeliveryError("queue-list-response-invalid")
         values.extend(item for item in page if isinstance(item, dict))
         cursor = response.get("nextCursor")
-        if not cursor or stop_at and any(item.get("id") == stop_at for item in values):
+        if not cursor:
             return values
     raise QueueDeliveryError("queue-list-page-limit-exceeded")
 
@@ -645,54 +643,6 @@ def retire_acked_completion(root: Path, path: Path, thread_id: str, seed: dict |
                 deleted += 1
         return deleted > 0
     except Exception:  # noqa: BLE001 - retirement is advisory; preserve the ACK result.
-        return False
-
-
-def queued_text_evidence(thread_id: str, submission_id: str, text: str) -> str:
-    """Send evidence for the exact text a queue item was accepted with: a person can edit a waiting item."""
-    binding = json.dumps([thread_id, submission_id, text], separators=(",", ":"))
-    return "queue-text:" + hashlib.sha256(binding.encode("utf-8")).hexdigest()
-
-
-def retire_resolved_notice(root: Path, storage_key: str, delivery_id: str, *, path: Path | None = None) -> bool:
-    """Best-effort remove the waiting queue item of a supervision notice just closed as resolved.
-
-    Only the one item the queue accepted for this record goes, and only while its text is still the
-    text that was sent. Anything else -- read already, edited, unnamed, an RPC that fails -- stays as
-    it is. One try, no retry. The queue deletes by item ID alone, so an edit saved between the read
-    and the delete goes with the item.
-    """
-    import dispatch_pending_delivery as pending
-
-    try:
-        record = pending.read(root, storage_key, delivery_id)
-        if (record is None or record.get("recipient_kind") != "codex-native-queue"
-                or record.get("state") != "rejected" or record.get("expiry_reason") != "supervision-resolved"):
-            return False
-        fence = pending.read_submission_fence(root, storage_key, delivery_id) or {}
-        item_id, thread_id = fence.get("queue_submission_id"), fence.get("target_thread_id")
-        evidence = (record.get(pending.TIMESTAMP_PROVENANCE_FIELD) or {}).get("last_send_event_id")
-        if (fence.get("state") != "accepted" or not item_id or not str(evidence).startswith("queue-text:")
-                or fence.get("record_identity") not in (
-                    None, pending.received_ack_identity(record, storage_key, delivery_id))):
-            return False
-        if path is None:
-            from codex_queue_dispatch import resolve_queue_socket
-            path = resolve_queue_socket()
-        end = time.monotonic() + 1.5
-        with DeliverySession(path, timeout=1.0, deadline=end) as session:
-            # The queue has no single-item read: this one thread's queue is listed until that item shows.
-            items = [item for item in list_queue(path, thread_id, timeout=1.0, session=session, deadline=end,
-                                                 stop_at=item_id) if item.get("id") == item_id]
-            if len(items) != 1 or items[0].get("clientUserMessageId") != delivery_id:
-                return False
-            content = items[0].get("input")
-            text = content[0].get("text") if content else None
-            if (not isinstance(text, str) or not _peer_text_input(content, text)
-                    or queued_text_evidence(thread_id, item_id, text) != evidence):
-                return False
-            return delete_queue_item(path, thread_id, item_id, timeout=1.0, session=session, deadline=end)
-    except Exception:  # noqa: BLE001 - retirement is advisory; the resolved closure stands.
         return False
 
 

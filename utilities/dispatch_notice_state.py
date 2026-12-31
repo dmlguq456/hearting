@@ -709,12 +709,9 @@ def keep_claim(root, recipient, delivery_id, record, claim_owner, *, jobs=None, 
                     raise CompletionDeferred("native-receipt")
             project_parent_close(root, record, jobs=jobs)
             return True
-        supervision = record.get("receipt", {}).get("kind") == "supervision"
         pending.reject_claimed(root, recipient, delivery_id, claim_owner=claim_owner,
-                               reason="supervision-resolved" if supervision else "notice-obligation-resolved")
-        if supervision:  # Its text may still wait in the thread's queue and open a turn later.
-            from codex_queue_delivery import retire_resolved_notice
-            retire_resolved_notice(root, recipient, delivery_id)
+                               reason=("supervision-resolved" if record.get("receipt", {}).get("kind") == "supervision"
+                                       else "notice-obligation-resolved"))
     except CompletionDeferred:
         try:
             pending.release_claim(root, recipient, delivery_id, claim_owner=claim_owner)
