@@ -135,6 +135,18 @@ class LiveEpochHistory(Base):
         a["results"] = [{"epoch": 9, "value": 99, "metric": metric}]
         self.assertEqual([x["epoch"] for x in E._table_values(a, metric)], [9])
 
+    def test_a_training_run_still_observed_comes_before_a_later_run_that_ended(self):
+        root = self.make_root()
+        self.register(root, {"groups": [group_spec()], "conditions": [
+            {"display_name": "가", "group": "가상 모델 개선",
+             "refs": {"runs": [{"run_id": "train"}, {"run_id": "score", "row_id": "run"}]}}]})
+        self.write_run(root, "score", status="finished", started=NOW - 600, ended=NOW - 300, series={})
+        self.write_run(root, "train", started=NOW - 9000, at=NOW - 60)
+        row = self.cond(E.status(root, now=NOW), "가")
+        self.assertEqual((row["current_run"]["run_id"], row["run_status"], row["latest"]["epoch"]), ("train", "running", 12))
+        self.write_run(root, "train", started=NOW - 9000, at=NOW - 7200)      # its record only never learned that it stopped
+        self.assertEqual(self.cond(E.status(root, now=NOW), "가")["current_run"]["run_id"], "score")
+
     def test_existing_scored_column_priorities_remain(self):
         def points(values):
             return {(0, float(n), ""): {} for n in values}
@@ -150,6 +162,7 @@ class LiveEpochHistory(Base):
         a, b = history(75), history(79)
         self.assertTrue(set(range(5, 76, 5)).issubset(set(a) & set(b)))
         self.assertEqual((a[-1], b[-1]), (75, 79))
+        self.assertLessEqual(max(len(history(n)) for n in (20, 21, 50, 200, 999)), 21)   # a record of many metrics keeps them
 
     def test_equal_priority_columns_cover_the_run(self):
         cells = {"a": {(0, float(n), ""): {} for n in range(1, 51)}}
@@ -294,10 +307,13 @@ class Comparison(Base):
         return {"key": key, "epoch": epoch, "value": value, "nonfinite": nonfinite}
 
     def test_named_validation_splits_remain_distinct(self):
-        metric = {**METRIC, "split": "WSJ0-2mix cv 5,000"}
+        metric = {**METRIC, "split": "toy-2mix cv 5,000"}
         target = {"kind": "condition", "condition": "control"}
         group = group_spec(metric=metric, target=target)
         self.assertEqual(E.compare(group, self.point(), self.point(21), metric)["state"], "ok")
+        for name in ("cv셋 5,000개", "dev_clean", "CSS validation, loss 256"):
+            named = {**metric, "split": name}
+            self.assertEqual(E.compare(group_spec(metric=named, target=target), self.point(), self.point(21), named)["state"], "ok", name)
         different = {**metric, "split": "other dev"}
         self.assertEqual(E.compare(group, self.point(), self.point(21), different)["reason"], "split-mismatch")
         train = {**metric, "split": "training mean"}

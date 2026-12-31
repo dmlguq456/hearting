@@ -655,7 +655,7 @@ def compare(group: Optional[Mapping[str, Any]], cond_point: Optional[Mapping[str
         if mismatch:
             return result("not-comparable", mismatch, baseline=baseline)
     if declared_split and _split_name(declared_split) != "validation" and not re.search(
-            r"\b(?:cv|dev|valid|val|validation)\b", _fold(declared_split)):
+            r"(?<![a-z])(?:cv|dev|val|valid|validation)(?![a-z])", _fold(declared_split)):
         return result("not-comparable", "split-not-observed", baseline=baseline)
     if not fixed:
         epochs = (cond_point.get("epoch"), target_point.get("epoch"))
@@ -1403,7 +1403,9 @@ def _condition_status(root: Path, group: Optional[Mapping[str, Any]], cond: Mapp
     refs = _run_ref_keys(cond)
     views_for = [_record_view(root, {"run_id": r, "row_id": row}, now, key) for r, row in refs]
     readable = [v for v in views_for if v["readable"]]
-    current = (max(readable, key=lambda v: (v.get("started_at") is not None, v.get("started_at") or 0.0))
+    # A run still observed as running comes first: a scoring run started later may already have ended.
+    current = (max(readable, key=lambda v: (v["status"] == "running" and "observation-stale" not in v["anomalies"],
+                                            v.get("started_at") is not None, v.get("started_at") or 0.0))
                if readable else (views_for[-1] if views_for else None))
     others = [v["run_id"] for v in views_for if current is not None and v is not current]
     out: Dict[str, Any] = {

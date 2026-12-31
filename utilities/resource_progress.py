@@ -127,7 +127,7 @@ def metric_summary(samples, *, decision_metric=None, direction=None, baseline=No
         finite_points = [point for point in ordered if math.isfinite(point[1])]
         # Stable epoch multiples preserve common points between runs of different lengths.
         interval = 1
-        while len([point for point in finite_points if point[0] % interval == 0]) > 32:
+        while len([point for point in finite_points if point[0] % interval == 0]) > 20:
             magnitude = 10 ** int(math.floor(math.log10(interval)))
             interval = next(n * magnitude for n in (2, 5, 10) if n * magnitude > interval)
         kept = [point for point in finite_points if point[0] % interval == 0]

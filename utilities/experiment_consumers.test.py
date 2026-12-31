@@ -156,7 +156,7 @@ class Consumers(T.Base):
         for consumer in ("fleet", "notice", "leaderboard"):
             self.assertIn(NEW_A, texts[consumer], consumer)                      # the control carries its new name too
             self.assertNotIn(OLD_A, bare[consumer], consumer)
-        self.assertIn(f"| **{NEW_A}** 진행 중 |  |  | 20.00 |\n| **{NEW_B}** 진행 중 |  |  | 20.50 |", texts["leaderboard"])
+        self.assertIn(f"| **{NEW_A}** 진행 중 |  |  | – | 20.00 |\n| **{NEW_B}** 진행 중 |  |  | 19.50 | 20.50 |", texts["leaderboard"])
         self.assertIn(f"run-b (= {NEW_B})", texts["card"])                          # the bare run id got its name, the id stays
         self.assertEqual(texts["question-advice"], f"run-b={NEW_B}")
 
@@ -166,7 +166,7 @@ class Consumers(T.Base):
         row = next(r for r in board["groups"][0]["rows"] if r["name"] == NEW_B)
         self.assertEqual((row["comparison_state"], row["reason"], row["delta"]), ("not-comparable", "epoch-mismatch", None))
         reason = _reason_text("epoch-mismatch")
-        self.assertIn("| epoch 10 | 12 |", texts["leaderboard"])                 # two time points, two columns
+        self.assertIn("| epoch 9 | 10 | 12 |", texts["leaderboard"])             # every time point read, its own column
         self.assertNotIn("+0.5", texts["leaderboard"])
         for consumer in ("fleet", "notice"):
             self.assertIn(reason, texts[consumer], consumer)
