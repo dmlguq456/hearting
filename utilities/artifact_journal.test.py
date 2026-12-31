@@ -365,7 +365,7 @@ class CompletionTest(turns.EndToEndTest):
 
     row = turns.NativeWriteTest.row
 
-    def direct(self, slug, *, capability=None, mode=None, start=False):
+    def direct(self, slug, *, capability=None, mode=None, start=False, delivers=None):
         work = self.tmp / slug
         work.mkdir()
         (work / "task.md").write_text("Known scoped direct request " + slug)
@@ -373,8 +373,9 @@ class CompletionTest(turns.EndToEndTest):
         (work / "summary.md").write_text("Completed " + slug)
         env = turns.T._child_env(self.env, "claude", turns.SID)
         # A direct compose names its kind (or field); these fixtures record code work.
-        selection = (["--capability", capability, "--capability-mode", mode] if capability
+        selection = (["--capability", capability, *(["--capability-mode", mode] if mode else [])] if capability
                      else ["--capability", "autopilot-code"])
+        selection += ["--delivers", delivers] if delivers else []
         start_option = ["--start"] if start else []
         result = turns.T._run(turns.T._route_command("compose", *start_option, "--shape", "direct", *selection, "--cwd", str(self.repo),
             "--artifact-root", str(self.root), "--campaign-key", "journal-example", "--slug", slug,
@@ -385,6 +386,74 @@ class CompletionTest(turns.EndToEndTest):
         command = turns.T._route_command("finish", "--route", route_file, "--evidence", str(work / "evidence.md"),
                                          "--summary-file", str(work / "summary.md"))
         return route_file, work, env, command
+
+    def requested(self, slug, delivers, **kwargs):
+        """compose --start, the report written where the start says, then finish."""
+        route, work, env, command = self.direct(slug, capability="autopilot-research", start=True,
+                                                delivers=delivers, **kwargs)
+        started = P.prepare_route_artifact_env(Path(route), start=False, jobs=self.tmp / "jobs.log")
+        output = started["AGENT_ARTIFACT_OUTPUT_DIR"]
+        if output:
+            report = Path(output) / "research" / slug / "report.md"
+            report.parent.mkdir(parents=True)
+            report.write_text("# Report\n")
+            command[command.index("--evidence") + 1] = str(report)
+        made = turns.T._run(command, env, 60)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        return started, turns.T._last_json(made.stdout)
+
+    def journal_rows(self, route_id):
+        return [row for day in (self.root / "campaigns").glob("*/journals/*.md")
+                for row in J.read_day(day)["rows"] if row["route_id"] == route_id]
+
+    def test_a_requested_result_gets_its_own_sealed_cycle_and_other_direct_work_stays_in_the_journal(self):
+        (self.tmp / "jobs.log").write_text("")
+        started, receipt = self.requested("requested-report", "deliverable")
+        cycle = Path(started["AGENT_ARTIFACT_CYCLE_DIR"])
+        self.assertEqual(cycle.parent.parent, self.root / "campaigns")
+        self.assertTrue((cycle / "manifest.json").is_file())
+        self.assertTrue((cycle / "artifacts/research/requested-report/report.md").is_file())
+        record = P.read_cycle_record(self.root, receipt["cycle_id"])
+        self.assertEqual(record["state"], "sealed")
+        self.assertEqual(self.journal_rows(receipt["route_id"]), [])
+        for delivers in ("reference", None):
+            with self.subTest(delivers=delivers):
+                started, receipt = self.requested(f"note-{delivers}", delivers)
+                self.assertEqual(started["AGENT_ARTIFACT_CYCLE_ID"], "")
+                self.assertEqual(receipt["storage_kind"], "journal")
+                self.assertEqual(len(self.journal_rows(receipt["route_id"])), 1)
+        self.assertEqual(len(P.list_cycle_records(self.root)), 1)
+
+    def test_a_journal_an_earlier_release_started_finishes_in_the_journal(self):
+        (self.tmp / "jobs.log").write_text("")
+        route, work, env, command = self.direct("started-before", capability="autopilot-research",
+                                                delivers="deliverable")
+        real = P.load_route
+        with mock.patch.dict(os.environ, self.env), mock.patch.object(P, "load_route", side_effect=lambda *a:
+                {key: value for key, value in real(*a).items() if key != "delivers"}):
+            P.prepare_route_artifact_env(Path(route), start=True, jobs=self.tmp / "jobs.log", require_cycle=False)
+        with mock.patch.dict(os.environ, self.env):
+            again = P.prepare_route_artifact_env(Path(route), start=True, jobs=self.tmp / "jobs.log",
+                                                 require_cycle=False)
+        self.assertTrue(again.get("AGENT_ARTIFACT_JOURNAL"), again)
+        made = turns.T._run(command, env, 60)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        self.assertEqual(turns.T._last_json(made.stdout)["storage_kind"], "journal")
+        self.assertEqual(P.list_cycle_records(self.root), [])
+
+    def test_a_requested_result_opens_a_never_opened_root_and_a_refusing_root_keeps_its_journal(self):
+        (self.tmp / "jobs.log").write_text("")
+        legacy = self.root / "research/existing.md"
+        legacy.parent.mkdir(parents=True); legacy.write_bytes(b"existing legacy evidence\n")
+        self.env["AGENT_ARTIFACT_INACTIVE_FALLBACK"] = "deny"  # one of D-73's three refusals
+        _started, receipt = self.requested("refused-root", "deliverable")
+        self.assertEqual(receipt["storage_kind"], "journal")
+        self.assertFalse(P.cutover_path(self.root).exists())
+        del self.env["AGENT_ARTIFACT_INACTIVE_FALLBACK"]
+        started, receipt = self.requested("opened-root", "deliverable")
+        self.assertTrue(P.cutover_path(self.root).exists())
+        self.assertTrue((Path(started["AGENT_ARTIFACT_CYCLE_DIR"]) / "manifest.json").is_file())
+        self.assertEqual(legacy.read_bytes(), b"existing legacy evidence\n")
 
     def test_A01_explicit_directs_same_day_share_journal_and_keep_proofs(self):
         receipts = []

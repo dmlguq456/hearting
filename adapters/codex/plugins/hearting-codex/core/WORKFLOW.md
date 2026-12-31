@@ -1359,7 +1359,8 @@ The tiny-fix path has no agent-facing finish command; its recorder saves the evi
 Supply a readable, nonempty regular file anywhere, or an http(s) URL, and the
 final summary. A new small direct route records evidence in its campaign daily
 journal (CONVENTIONS “Small-work daily journal”), binding an immutable entry
-revision with a versioned receipt. Existing cycle-bound routes keep their cycle
+revision with a versioned receipt; one that delivers a requested result has a
+cycle instead. Existing cycle-bound routes keep their cycle
 proof. Shared-spec authoring and other cycle-requiring contracts retain logical
 cycles; small planned direct work links its journal entry to the request. For a cycle-bound route, finish
 records that evidence inside the route's own cycle (a
@@ -1907,7 +1908,7 @@ second campaign child or permission to write the frame's evidence. The common
 locator discovers those scopes from the verified decision binding. Compatible route
 continuations still use D-120; a different capability or intensity keeps a
 separate logical cycle. Small planned direct execution uses a journal entry
-linked to the request. Existing separate folders stay where they are.
+linked to the request unless it delivers a requested result. Existing separate folders stay where they are.
 
 ## 6.1. Cross-Project Continuity Layer
 
