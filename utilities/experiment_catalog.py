@@ -42,6 +42,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import artifact_admission as admission  # noqa: E402
 import artifact_history as H  # noqa: E402
 import artifact_lifecycle as lifecycle  # noqa: E402
+import artifact_locator  # noqa: E402
 import artifact_meta as meta  # noqa: E402
 import artifact_producer as producer  # noqa: E402
 import artifact_workflow_groups as W  # noqa: E402
@@ -1916,15 +1917,15 @@ def _value_parts(latest: Optional[Mapping[str, Any]], comparison: Optional[Mappi
 
 
 # ---------------------------------------------------------------------------
-# the results table and its words: one form for a conversation, a card, a notice and Fleet
+# the results table, and the words a card and a notice share with it
 # ---------------------------------------------------------------------------
 
 TABLE_COMMAND = "hearting run experiment_catalog leaderboard"
 REGISTER_COMMAND = "hearting run experiment_catalog register"
-# The conversation table is the Fleet LAB table narrowed the way a narrow screen narrows it: the first
-# columns of `lab_table.DROP_ORDER` leave first.  These two (observation age, time since progress)
-# count from the moment of the call, so with them the same catalog would print a new table each time.
-CHAT_DROPPED = 2
+TABLE_POINTS = 4         # time points one results table shows as columns
+TABLE_TEXT_CELLS = 80    # what changed, why, a run's job title: the first sentence, cut at this width
+TABLE_NAMES = 3          # names the "no value yet" line spells out, and recent jobs the last lines name
+TABLE_JOBS_COUNTED = 300  # unlinked runs up to which their jobs are counted (each record is opened)
 OTHER_NAMES_MAX = 3      # other names (aliases, former names) a words line gives one condition
 NOTICE_WORDS_BYTES = 240  # a notice's words line: one notice part stays within its 600 characters
 
@@ -1959,8 +1960,17 @@ def metric_text(metric: Optional[Mapping[str, Any]], *, short: bool = False) -> 
     return text + ("" if short else "".join(" · " + str(metric[k]) for k in ("split", "scoring") if metric.get(k)))
 
 
+def _fixed_base(target: Mapping[str, Any], unit: Optional[str], t: Callable[..., str]) -> str:
+    """`기준: fix 19.99%` for a fixed target; "" for any other."""
+    if target.get("kind") != "fixed" or _num(target.get("value")) is None:
+        return ""
+    value = _unit_text(target["value"], unit) if unit else _fmt(target["value"])
+    label = str(target.get("label") or "").strip()
+    return f"{t('fleet.lab.base')}: " + (f"{label} " if label and label != t("fleet.lab.base") else "") + value
+
+
 def metric_head(group: Mapping[str, Any], names: Mapping[str, Any], t: Callable[..., str], *, short: bool = False) -> str:
-    """The line above a results table: Fleet LAB's METRIC and BASE rows in one line, in their words.
+    """A card's and a notice's metric line: Fleet LAB's METRIC and BASE rows in one line, in their words.
 
     `지표: wer (%) ↓ · validation · AMI Dev · 기준: fix 19.99%`; `names` gives a control condition its
     name.  A metric or a baseline the catalog does not declare is said in Fleet's own words."""
@@ -1969,10 +1979,8 @@ def metric_head(group: Mapping[str, Any], names: Mapping[str, Any], t: Callable[
     parts = [f"{t('fleet.lab.metric')}: {text}" if text else t("fleet.lab.metric_missing")]
     target = group.get("target") if isinstance(group.get("target"), Mapping) else {}
     unit = metric.get("unit")
-    if target.get("kind") == "fixed" and _num(target.get("value")) is not None:
-        value = _unit_text(target["value"], unit) if unit else _fmt(target["value"])
-        label = str(target.get("label") or "").strip()
-        parts.append(f"{t('fleet.lab.base')}: " + (f"{label} " if label and label != t("fleet.lab.base") else "") + value)
+    if _fixed_base(target, unit, t):
+        parts.append(_fixed_base(target, unit, t))
     elif target.get("kind") == "condition":
         parts.append(f"{t('fleet.lab.base')}: " + t("fleet.lab.base_condition",
                                                       name=names.get(target.get("condition")) or t("experiment.unnamed")))
@@ -2031,32 +2039,6 @@ def words_line(texts: Sequence[str], terms: Sequence[Mapping[str, Any]], names: 
     return ""
 
 
-@contextlib.contextmanager
-def _screen_language(lang: Optional[str]):
-    """Fleet's words in `lang` for the duration: its one preference path (`FLEET_NOW_LANG`), restored after."""
-    if not lang:
-        yield
-        return
-    old = os.environ.get("FLEET_NOW_LANG")
-    os.environ["FLEET_NOW_LANG"] = lang
-    try:
-        yield
-    finally:
-        if old is None:
-            os.environ.pop("FLEET_NOW_LANG", None)
-        else:
-            os.environ["FLEET_NOW_LANG"] = old
-
-
-def _lab_table():
-    """Fleet's LAB table module: its `cells()`, column names and narrowing order are the table's form."""
-    tools = str(Path(__file__).resolve().parents[1] / "tools")
-    if tools not in sys.path:
-        sys.path.insert(0, tools)
-    from fleet.explorer import lab_table
-    return lab_table
-
-
 def notice_line(info: Mapping[str, Any], lang: Optional[str] = None) -> str:
     """The first line of an experiment notice: `name — goal; latest, versus the target`."""
     t = _translator(lang)
@@ -2066,7 +2048,7 @@ def notice_line(info: Mapping[str, Any], lang: Optional[str] = None) -> str:
 
 
 def notice_metric(info: Optional[Mapping[str, Any]], lang: Optional[str] = None, room: Optional[int] = None) -> str:
-    """The results table's metric line for a linked run's notice (`metric_head`), in at most `room`
+    """The metric line for a linked run's notice (`metric_head`), in at most `room`
     characters: the whole line, else without the split and scoring; "" without a name or room."""
     if not info or not info.get("name") or "metric" not in info:
         return ""
@@ -2080,7 +2062,7 @@ def notice_metric(info: Optional[Mapping[str, Any]], lang: Optional[str] = None,
 
 
 def notice_words(info: Optional[Mapping[str, Any]], room: int, lang: Optional[str] = None) -> str:
-    """The results table's words for a linked run's notice, in at most `room` characters (whole items)."""
+    """The catalog's words for a linked run's notice, in at most `room` characters (whole items)."""
     if not info or not info.get("name"):
         return ""
     t = _translator(lang)
@@ -2177,145 +2159,371 @@ def render_status(doc: Mapping[str, Any], lang: Optional[str] = None) -> str:
     return "\n".join(lines)
 
 
-def _leader_order(rows: Sequence[Mapping[str, Any]], direction: Optional[str]) -> List[Mapping[str, Any]]:
-    """Comparable rows first, the better latest value on top; the rest below in catalog order."""
-    ok = [r for r in rows if (r.get("comparison") or {}).get("state") == "ok" and (r.get("latest") or {}).get("value") is not None]
-    rest = [r for r in rows if r not in ok]
-    ok.sort(key=lambda r: r["latest"]["value"], reverse=direction != "min")  # stable: ties keep catalog order
-    return ok + rest
-
-
-def chat_columns() -> Tuple[str, ...]:
-    """The conversation table's columns: Fleet LAB's, less the first `CHAT_DROPPED` of its narrowing order."""
-    lab = _lab_table()
-    dropped = set(lab.DROP_ORDER[:CHAT_DROPPED])
-    return ("name",) + tuple(c for c in lab.COLUMNS if c not in dropped)
-
-
 def _md_cell(text: str) -> str:
     return str(text).replace("|", "\\|").replace("\n", " ")
 
 
-def render_leaderboard(doc: Mapping[str, Any], group: Optional[str] = None, fmt: str = "md",
-                       lang: Optional[str] = None, catalog_doc: Optional[Mapping[str, Any]] = None) -> str:
-    """The results table per group from a `status()` document, drawn as Fleet's LAB table draws it.
+def _first_sentence(text: Any) -> str:
+    """The first sentence of a text, without its closing period."""
+    first = re.split(r"(?<=[.!?。])\s|\n", str(text or "").strip(), maxsplit=1)[0]
+    return " ".join(first.split()).rstrip(".。")
 
-    Every cell is `lab_table.cells()` on the shared board (`experiment_board`), with Fleet's column words
-    (`fleet.lab.*`) and number form; the conversation form leaves out the columns a narrow screen drops
-    first (`chat_columns`).  Above each table: the group and goal, and the metric line (`metric_head`);
-    below it, a line per row that has a reason, and the catalog's words for what the table shows
-    (`words_line`; `catalog_doc`, the catalog itself, adds each condition's former names, which a status
-    document never carries).  Rows rank against the target (comparable rows first, the better value on top) and
-    groups are never mixed.  `fmt` is `md` (one block per group, no blank line inside, so it can be pasted
-    or quoted whole) or `tsv` (group name first, one header line).  The same catalog and run records
-    give the same table on every call."""
+
+def _short(text: Any) -> str:
+    """The first sentence, at most `TABLE_TEXT_CELLS` columns wide (`…` when cut)."""
+    tools = str(Path(__file__).resolve().parents[1] / "tools")
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    from fleet.explorer.grid import clip_cells
+    return clip_cells(_first_sentence(text), TABLE_TEXT_CELLS)
+
+
+def _table_values(row: Mapping[str, Any], metric: Mapping[str, Any]) -> List[Mapping[str, Any]]:
+    """What one condition's cells come from: its scored results.  A condition with none takes the latest
+    value its run record holds under the group's metric name (the run's own metric when the group
+    declares none); what that was measured on is not known, so it stays unsaid."""
+    if row.get("results"):
+        return list(row["results"])
+    latest = row.get("latest") or {}
+    if latest.get("value") is None and not latest.get("nonfinite"):
+        return []
+    if metric.get("key") and latest.get("key") != metric["key"]:
+        return []
+    declared = dict(metric) if metric.get("key") else {"key": latest.get("key")}
+    return [{"metric": declared, "value": latest.get("value"), "epoch": latest.get("epoch"),
+             "nonfinite": bool(latest.get("nonfinite"))}]
+
+
+def _method(row: Mapping[str, Any]) -> Tuple[Any, ...]:
+    """How a value was measured, one table each: metric, split, scoring, data, unit, direction."""
+    metric = row.get("metric") or {}
+    return (*_result_slot(row)[:4], _fold(metric.get("unit") or "").strip(), metric.get("direction") or "")
+
+
+def _column(row: Mapping[str, Any]) -> Tuple[int, float, str]:
+    """A value's time point in column order: epochs, then checkpoints without one, then neither
+    (values with neither share one column; the later measurement stands)."""
+    epoch, checkpoint = _time_point(row)
+    if epoch is not None:
+        return (0, epoch, checkpoint)
+    return (1, 0.0, checkpoint) if checkpoint else (2, 0.0, "")
+
+
+def _put_cell(cells: Dict[str, Dict[Tuple[int, float, str], Mapping[str, Any]]], cid: str,
+              row: Mapping[str, Any]) -> None:
+    points = cells.setdefault(cid, {})
+    old = points.get(_column(row))
+    if old is None or str(row.get("measured_at") or "") >= str(old.get("measured_at") or ""):
+        points[_column(row)] = row
+
+
+def _columns(cells: Mapping[str, Mapping[Tuple[int, float, str], Any]],
+             control: Optional[str] = None) -> List[Tuple[int, float, str]]:
+    """The latest time point, then those where another condition can be read beside the control, then
+    those the most conditions share (a later one first on a tie)."""
+    beside = set(cells.get(control) or ())
+    counts: Dict[Tuple[int, float, str], int] = {}
+    for points in cells.values():
+        for column in points:
+            counts[column] = counts.get(column, 0) + 1
+    numeric = [c for c in counts if c[0] == 0]
+    latest = max(numeric or counts, key=lambda c: (c[0], c[1], counts[c], c[2]))
+    rest = sorted((c for c in counts if c != latest), key=lambda c: (c in beside and counts[c] > 1, counts[c], c),
+                  reverse=True)
+    return sorted([latest, *rest[:TABLE_POINTS - 1]])
+
+
+def _row_rank(points: Mapping[Tuple[int, float, str], Mapping[str, Any]], columns: Sequence[Any],
+              direction: str) -> Tuple[int, int, float]:
+    """A value further along the shown time points comes first, then the better value there."""
+    for index in range(len(columns) - 1, -1, -1):
+        value = _num((points.get(columns[index]) or {}).get("value"))
+        if value is not None:
+            return (0, -index, value if direction == "min" else -value if direction == "max" else 0.0)
+    return (1, 0, 0.0)
+
+
+def _point_name(column: Tuple[int, float, str], row: Mapping[str, Any], epoch_word: bool) -> str:
+    """`epoch 10`, `20`, `30 <checkpoint>`, `<checkpoint>`; "" for a value with no time point."""
+    words = []
+    if column[0] == 0:
+        number = int(column[1]) if column[1] == int(column[1]) else column[1]
+        words.append(f"epoch {number}" if epoch_word else str(number))
+    if row.get("checkpoint"):
+        words.append(str(row["checkpoint"]).strip())
+    return " ".join(words)
+
+
+def _value_cell(row: Optional[Mapping[str, Any]], t: Callable[..., str]) -> str:
+    if row is None:
+        return "–"
+    value = _num(row.get("value"))
+    if value is not None:
+        return _fmt(value)
+    return t("fleet.lab.invalid") if row.get("nonfinite") else t("experiment.table.unmeasured")
+
+
+def _method_line(sample: Mapping[str, Any], with_split: bool, group: Mapping[str, Any],
+                 t: Callable[..., str]) -> str:
+    """`WER (%), lower is better · <data> · <scoring>`, the split only when it alone tells two tables
+    apart, and the group's fixed target on the tables it was declared for."""
+    metric = sample.get("metric") or {}
+    head = str(metric.get("key")) + (f" ({metric['unit']})" if metric.get("unit") else "")
+    if metric.get("direction") in DIRECTIONS:
+        head += ", " + t(f"experiment.direction.{metric['direction']}")
+    parts = [head]
+    if with_split and metric.get("split"):
+        parts.append(str(metric["split"]))
+    parts += [str(text) for text in (sample.get("measured_on"), metric.get("scoring")) if text]
+    declared = group.get("metric") or {}
+    target = group.get("target") or {}
+    if (metric.get("key") == declared.get("key")
+            and _fold(metric.get("unit") or "").strip() == _fold(declared.get("unit") or "").strip()
+            and all(not target.get(name) or normal(target[name]) == normal(metric.get(name) or "")
+                    for name, normal in (("split", _split_name), ("scoring", _fold)))):
+        base = _fixed_base(target, declared.get("unit"), t)
+        parts += [base] if base else []
+    return " · ".join(parts)
+
+
+def _group_sections(group: Mapping[str, Any], statuses: Mapping[str, Tuple[Mapping[str, Any], Mapping[str, Any]]],
+                    running: set, terms: Sequence[Mapping[str, Any]], t: Callable[..., str]) -> List[str]:
+    """One group as text: a section per way of measuring, the first under the group's goal and with
+    what changed and why."""
+    metric = group.get("metric") or {}
+    target = group.get("target") or {}
+    control = target.get("condition") if target.get("kind") == "condition" else None
+    ids = [row["id"] for row in group["conditions"]]
+    methods: Dict[Tuple[Any, ...], Tuple[Mapping[str, Any], Dict[str, Any]]] = {}
+    for cid in ids:
+        for value in _table_values(statuses[cid][0], metric):
+            _put_cell(methods.setdefault(_method(value), (value, {}))[1], cid, value)
+    if control in statuses and control not in ids:    # another group's control: only where measured alike
+        for value in _table_values(statuses[control][0], statuses[control][1].get("metric") or {}):
+            if _method(value) in methods:
+                _put_cell(methods[_method(value)][1], control, value)
+    # The group's own metric first, then the way the most conditions were measured.
+    ordered = sorted(methods, key=lambda m: (
+        m[0] != metric.get("key"), -sum(cid in methods[m][1] for cid in ids),
+        bool(metric.get("key")) and _declaration_mismatch(metric, methods[m][0].get("metric")) is not None))
+
+    def name_of(cid: str, bold: bool = False) -> str:
+        name = statuses[cid][0].get("display_name") or t("experiment.unnamed")
+        return (f"**{name}**" if bold else name) + (" " + t("fleet.lab.state.running") if cid in running else "")
+
+    title = _first_sentence(group.get("goal")) or group.get("display_name") or t("experiment.no_group")
+    valued = {cid for _sample, cells in methods.values() for cid in cells}
+    missing = sorted((cid for cid in ids if cid not in valued), key=lambda cid: cid not in running)
+    no_value = ""
+    if missing:
+        more = len(missing) - TABLE_NAMES
+        no_value = (f"- **{t('experiment.table.no_value')}** · " + ", ".join(name_of(c) for c in missing[:TABLE_NAMES])
+                    + (t("experiment.table.and_more", n=more) if more > 0 else ""))
+    sections: List[str] = []
+    first_order: List[str] = []
+    for index, method in enumerate(ordered):
+        sample, cells = methods[method]
+        columns = _columns(cells, control)
+        catalog_order = [cid for cid in ([control] if control in cells and control not in ids else []) + ids if cid in cells]
+        shown = sorted((cid for cid in catalog_order if any(c in cells[cid] for c in columns)), key=lambda cid: (
+            cid != control, first_order.index(cid) if cid in first_order else len(first_order),
+            _row_rank(cells[cid], columns, method[5])))
+        first_order = first_order or shown
+        samples = {c: next(cells[cid][c] for cid in cells if c in cells[cid]) for c in columns}
+        headers = [_point_name(c, samples[c], not i) or str(method[0]) for i, c in enumerate(columns)]
+        texts = [] if index else [t("experiment.table.changed"), t("experiment.table.why")]
+        lines = [] if index else [f"### {title}"]
+        split_only = any(other != method and (other[0], *other[2:]) == (method[0], *method[2:]) for other in ordered)
+        lines += [_method_line(sample, split_only, group, t),
+                  "| " + " | ".join(_md_cell(h) for h in [t("fleet.lab.col.name"), *texts, *headers]) + " |",
+                  "|" + "|".join(["---"] * (1 + len(texts)) + ["---:"] * len(headers)) + "|"]
+        for cid in shown:
+            row = statuses[cid][0]
+            values = [name_of(cid, bold=True)]
+            values += [] if index else [_short(row.get("changes")), _short(row.get("problem"))]
+            values += [_value_cell(cells[cid].get(c), t) for c in columns]
+            lines.append("| " + " | ".join(_md_cell(v) for v in values) + " |")
+        elsewhere = []
+        for cid in catalog_order:
+            if cid in shown:
+                continue
+            column = max(cells[cid])
+            value, point = _value_cell(cells[cid][column], t), _point_name(column, cells[cid][column], True)
+            elsewhere.append(f"{name_of(cid)}: " + (t("experiment.table.at", point=point, value=value) if point else value))
+        if elsewhere:
+            lines.append(f"- **{t('experiment.table.other_points')}** · " + " · ".join(elsewhere))
+        if not index and no_value:
+            lines.append(no_value)
+        words = words_line(lines, terms, [], [], t, signs=False)
+        if words:
+            lines.append("- " + words)
+        sections.append("\n".join(lines))
+    if not sections:
+        sections.append("\n".join([f"### {title}", no_value]))
+    return sections
+
+
+def _cycle_titles(root: Path, campaign: str, folders: Mapping[str, str]) -> Mapping[str, Any]:
+    """The cycles a campaign's `meta.json` describes.  The folder comes from the published campaign index,
+    not from `read_campaign_meta`, whose lookup walks every campaign (a second on a large root)."""
+    try:
+        doc = json.loads((root / "campaigns" / folders.get(campaign, campaign) / "meta.json").read_text(encoding="utf-8"))
+        return doc["cycles"] if doc.get("campaign_id") == campaign else {}
+    except (OSError, ValueError, UnicodeError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def _job_title(root: Path, run_id: str, record: Mapping[str, Any], folders: Mapping[str, str]) -> str:
+    """What the job that made a run was about: its title in the campaign's `meta.json`, else the first
+    sentence of its request's intent, else the run id."""
+    campaign, cycle = record.get("campaign_id"), record.get("cycle_id")
+    if isinstance(campaign, str) and isinstance(cycle, str):
+        row = _cycle_titles(root, campaign, folders).get(cycle)
+        title = row.get("title") if isinstance(row, Mapping) else None
+        if isinstance(title, str) and title:
+            return _short(title)
+    route = str(record.get("route_id") or "")
+    if re.fullmatch(r"rt-[0-9a-f]+", route):
+        try:
+            import work_intent
+            doc = json.loads((root / ".runtime" / "routes" / f"{route}.json").read_text(encoding="utf-8"))
+            intent = work_intent.draft(doc["work_request"]["text"]).get("intent") or ""
+            intent = re.sub(r"^#{1,6}\s+", "", work_intent.redact_secrets(intent))
+            if intent:
+                return _short(intent)
+        except Exception:  # noqa: BLE001 -- without a request the run id stands
+            pass
+    return run_id
+
+
+def _unlinked_lines(doc: Mapping[str, Any], t: Callable[..., str]) -> str:
+    """The runs no condition claims (by a link or a scored value): how many, and the latest jobs."""
+    if not doc.get("artifact_root"):
+        return ""
+    root = Path(doc["artifact_root"])
+    linked = set()
+    for group in doc.get("groups") or ():
+        for row in group.get("conditions") or ():
+            linked.add((row.get("current_run") or {}).get("run_id"))
+            linked.update((row.get("other_runs") or {}).get("run_ids") or ())
+            linked.update(value.get("run_id") for value in row.get("results") or ())
+    runs = [run_id for run_id in _list_runs(root) if run_id not in linked]
+    if not runs:
+        return ""
+    counted = len(runs) <= TABLE_JOBS_COUNTED
+    jobs: Dict[str, Tuple[str, Mapping[str, Any]]] = {}
+    for run_id in runs:
+        try:
+            record = rp.read_public_run_record(root, run_id) or {}
+        except Exception:  # noqa: BLE001 -- one broken record never hides the others
+            record = {}
+        jobs.setdefault(str(record.get("cycle_id") or record.get("route_id") or run_id), (run_id, record))
+        if not counted and len(jobs) >= TABLE_NAMES:
+            break
+    folders = artifact_locator.indexed_campaign_folders(root)
+    latest = [_job_title(root, run_id, record, folders) for run_id, record in list(jobs.values())[:TABLE_NAMES]]
+    few = t(f"experiment.table.few.{len(latest)}")
+    head = (t("experiment.table.unlinked", count=len(runs), jobs=len(jobs), few=few) if counted
+            else t("experiment.table.unlinked_uncounted", count=len(runs), few=few))
+    return "\n".join([head] + [f"- {title}" for title in latest])
+
+
+def render_leaderboard(doc: Mapping[str, Any], group: Optional[str] = None, lang: Optional[str] = None) -> str:
+    """Per group, what each condition changed, why, and what it scored, from a `status()` document.
+
+    A table holds values measured one way (`_method`), its columns time points; the control leads,
+    then the conditions measured furthest along.  Conditions with a value only at another point, or
+    none yet, are named under it, and the runs no condition claims are summed up by job.  Markdown that
+    pastes whole: only list lines follow a table without a blank line.  The same catalog and run
+    records give the same text on every call."""
     t = _translator(lang)
     catalog = doc.get("catalog") or {}
     if catalog.get("status") == "invalid":
         return t("experiment.leaderboard.unreadable", code=catalog.get("code") or "?")
-    import experiment_board
-    board = experiment_board.board(doc)
-    pairs = list(zip(doc.get("groups") or (), board.get("groups") or ()))
-    if group:
-        wanted = _fold(group)
-        pairs = [(g, b) for g, b in pairs if wanted in (_fold(g.get("id") or ""), _fold(g.get("display_name") or ""))]
-    pairs = [(g, b) for g, b in pairs if g.get("conditions")]
-    if not pairs:
+    groups = list(doc.get("groups") or ())
+    wanted = _fold(group) if group else None
+    chosen = [g for g in groups if g.get("conditions")
+              and (not group or wanted in (_fold(g.get("id") or ""), _fold(g.get("display_name") or "")))]
+    if not chosen:
         if catalog.get("status") == "missing":
             return t("experiment.leaderboard.missing", command=register_command(None, lang))
         return t("experiment.leaderboard.empty")
-    lab = _lab_table()
-    now = _ts(doc.get("generated_at"))
-    names = {row["id"]: row.get("display_name") for g in doc.get("groups") or () for row in g.get("conditions") or ()}
-    conds = _conditions_by_id(catalog_doc) if isinstance(catalog_doc, Mapping) else {}
-    columns = chat_columns()
-    out: List[str] = []
-    with _screen_language(lang):
-        headers = [lab._header(c) for c in columns]
-        for g, b in pairs:
-            metric = g.get("metric") or {}
-            by_id = {row.get("condition_id"): row for row in b.get("rows") or ()}
-            rows = [by_id[r["id"]] for r in _leader_order(g["conditions"], metric.get("direction")) if r["id"] in by_id]
-            table = [lab.cells(row, b, now) for row in rows]
-            name = g.get("display_name") or t("experiment.no_group")
-            if fmt == "tsv":
-                if not out:
-                    out.append("\t".join([t("experiment.leaderboard.col.group")] + headers))
-                out.extend("\t".join([name] + [cells[c][0].replace("\t", " ") for c in columns]) for cells in table)
-                continue
-            block = [f"### {name} — " + (t("experiment.goal", goal=g["goal"]) if g.get("goal") else t("fleet.lab.goal_missing")),
-                     metric_head(g, names, t),
-                     "| " + " | ".join(headers) + " |",
-                     "|" + "|".join("---" if c in ("name", "state") else "---:" for c in columns) + "|"]
-            block += ["| " + " | ".join(_md_cell(cells[c][0]) for c in columns) + " |" for cells in table]
-            reasons = [(cells["name"][0], lab.reason_text(row)) for row, cells in zip(rows, table)]
-            block += [f"- {who}: {why}" for who, why in reasons if why]
-            words = words_line(block, doc.get("terms") or [],
-                               [(r.get("display_name"), _other_names(conds.get(r["id"]) or r))
-                                for r in g["conditions"] if r.get("display_name")], [metric], t)
-            if words:
-                block.append("- " + words)
-            out.append("\n".join(block))
-    if fmt == "tsv":
-        return "\n".join(out)
-    tail = [t("experiment.leaderboard.note")]
-    unlinked = board.get("unlinked") or {}
-    if unlinked.get("count"):
-        ids = list(unlinked.get("run_ids") or ())[:3]
-        extra = int(unlinked["count"]) - len(ids)
-        tail.append(t("experiment.unlinked", count=unlinked["count"],
-                      ids=", ".join(ids) + (t("experiment.and_more", n=extra) if extra > 0 else "")))
-    return "\n\n".join(out + ["\n".join(tail)])
+    statuses = {row["id"]: (row, g) for g in groups for row in g.get("conditions") or ()}
+    running = {cid for cid, (row, _g) in statuses.items()    # an observation gone stale confirms nothing
+               if row.get("run_status") == "running" and "observation-stale" not in (row.get("anomalies") or ())}
+    out = [section for g in chosen for section in _group_sections(g, statuses, running, doc.get("terms") or [], t)]
+    tail = _unlinked_lines(doc, t)
+    return "\n\n".join(out + ([tail] if tail else []))
 
 
-REPORT_TABLES_CHARS = 1200
+REPORT_TABLES_CHARS = 6000
 
 
 def report_tables(text: str, limit: int = REPORT_TABLES_CHARS, lang: Optional[str] = None) -> str:
-    """The results tables a report carries as `leaderboard` printed them, whole blocks, at most `limit` characters.
+    """The results tables a report carries as `leaderboard` printed them, whole tables, at most `limit`
+    characters.
 
-    A block is found by its header row (Fleet's column words in either language) and runs from the group
-    line and metric line above it through the table and the reason and word lines below it.  Blocks are
-    joined without a blank line, a repeat is kept once, and a block that does not fit is counted, never
-    cut; "" when the report has none."""
+    A group is found by the header row of its first table (in either language); each of its tables runs
+    from the metric line through the list lines below it, under the group's heading.  They are joined
+    without a blank line (the summary is one block), a repeat is kept once, and a table that does not
+    fit is counted with the rest of its group, never cut; "" when the report has none."""
     if "|" not in (text or ""):
         return ""
     try:
-        lab = _lab_table()
-        heads = set()
-        for code in ("en", "ko"):
-            with _screen_language(code):
-                heads.add("| " + " | ".join(lab._header(c) for c in chat_columns()) + " |")
+        words = [_translator(code) for code in ("en", "ko")]
+        firsts = tuple(f"| {t('fleet.lab.col.name')} | {t('experiment.table.changed')} | {t('experiment.table.why')} |"
+                       for t in words)
+        names = tuple(f"| {t('fleet.lab.col.name')} |" for t in words)
         lines = [line.strip() for line in text.splitlines()]
-        blocks: List[str] = []
+
+        def line(at: int) -> str:
+            return lines[at] if 0 <= at < len(lines) else ""
+
+        def prose(at: int) -> bool:
+            return bool(line(at)) and not line(at).startswith(("|", "#", "-"))
+
+        def table_end(at: int) -> int:
+            while line(at).startswith("|"):
+                at += 1
+            while line(at).startswith("- "):
+                at += 1
+            return at
+
+        groups: List[List[str]] = []
         index = 0
         while index < len(lines):
-            if lines[index] not in heads or index + 1 >= len(lines) or not lines[index + 1].startswith("|"):
+            if not (line(index).startswith(firsts) and line(index + 1).startswith("|---")):
                 index += 1
                 continue
-            start = index
-            if start and lines[start - 1] and not lines[start - 1].startswith(("|", "#")):
-                start -= 1                          # the metric line
-            if start and lines[start - 1].startswith("### "):
-                start -= 1                          # the group and its goal
-            end = index
-            while end < len(lines) and lines[end].startswith("|"):
-                end += 1
-            while end < len(lines) and lines[end].startswith("- "):
-                end += 1
-            block = "\n".join(lines[start:end])
-            if block not in blocks:
-                blocks.append(block)
+            start = index - 1 if prose(index - 1) else index
+            head = [line(start - 1)] if line(start - 1).startswith("### ") else []
+            end = table_end(index)
+            sections = ["\n".join(head + lines[start:end])]
+            while True:     # the group's other ways of measuring: a metric line and name-and-values columns
+                at = end
+                while at < len(lines) and not lines[at]:
+                    at += 1
+                if not (prose(at) and line(at + 1).startswith(names)
+                        and re.fullmatch(r"\|---(\|---:)+\|", line(at + 2))):
+                    break
+                end = table_end(at + 1)
+                sections.append("\n".join(head + lines[at:end]))
+            groups.append(sections)
             index = end
         kept: List[str] = []
-        used = 0
-        for block in blocks:
-            if used + len(block) + 1 <= limit:
-                kept.append(block)
-                used += len(block) + 1
-        if len(kept) < len(blocks):
-            kept.append(_translator(lang)("experiment.tables_more", n=len(blocks) - len(kept)))
-        return "\n".join(kept) if blocks else ""
+        used = left = 0
+        for sections in groups:
+            for number, section in enumerate(sections):
+                if section in kept:
+                    continue
+                if used + len(section) + 1 > limit:
+                    left += len(sections) - number
+                    break
+                kept.append(section)
+                used += len(section) + 1
+        if left:
+            kept.append("- " + _translator(lang)("experiment.tables_more", n=left))
+        return "\n".join(kept)
     except Exception:  # noqa: BLE001 -- a summary is the same without it
         return ""
 
@@ -2376,9 +2584,10 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_parser("show", parents=[where], help="the catalog as written")
     st = sub.add_parser("status", parents=[where], help="catalog + public run records, read together")
     st.add_argument("--expect", action="append", default=[], metavar="NAME")
-    lb = sub.add_parser("leaderboard", parents=[where], help="a table per group, ordered against the target; never blocks")
+    lb = sub.add_parser("leaderboard", parents=[where],
+                        help="per group: what each condition changed, why, and what it scored; never blocks")
     lb.add_argument("--group", help="one group, by id or name")
-    lb.add_argument("--format", choices=("md", "tsv"), default="md")
+    lb.add_argument("--format", choices=("md",), default="md")
     sc = sub.add_parser("scan", parents=[where], help="internal names in a text that lack their catalog name; never blocks")
     sc.add_argument("--file", help="the text to read; `-` or nothing reads stdin")
     li = sub.add_parser("lint", parents=[where], help="warnings with their place; never blocks")
@@ -2530,12 +2739,7 @@ def _read_command(args: argparse.Namespace) -> int:
                   "terms": [], "groups": [], "waiting": [], "unlinked_runs": {"run_ids": [], "truncated": 0},
                   "warnings": [_warn("catalog-invalid", CATALOG_REL, code)]}
     if args.command == "leaderboard":
-        try:
-            read = (load(Path(report["artifact_root"]))
-                    if report.get("artifact_root") and report["catalog"]["status"] == "ok" else None)
-        except Exception:  # noqa: BLE001 -- the table is the same without the former names
-            read = None
-        print(render_leaderboard(report, args.group, args.format, args.lang, read.doc if read else None))
+        print(render_leaderboard(report, args.group, args.lang))
     elif args.command == "lint":
         _print({"catalog": report["catalog"], "warnings": report["warnings"]}) if args.json else \
             print(render_status({**report, "groups": [], "unlinked_runs": {"run_ids": [], "truncated": 0}}, args.lang))

@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """An experiment briefing reads the same everywhere: one table, one set of words, from the catalog.
 
-The results table `leaderboard` prints is Fleet's LAB table (its `cells()`, its column words, its
-number form), narrowed the way a narrow screen narrows it; the same catalog prints the same table on
-every call.  The catalog's words (terms, other names, the metric's unit, direction and baseline) reach
+The results table `leaderboard` prints says what each condition changed, why, and what it scored;
+the same catalog prints the same table on every call.  The catalog's words (terms, other names, the metric's unit, direction and baseline) reach
 the start context, the card guide, a notice's first line and the line under the table, only for what
 is shown.  A notice's keys follow the declared language and a worker's pasted table reaches its
-completion summary whole.  A project with no catalog yet is shown how to start one (advice only).
+completion summary whole, table by table.  A project with no catalog yet is shown how to start one (advice only).
 
 The catalog is synthetic (four conditions, two metrics, six terms, two former names) and lives in a
 `TemporaryDirectory` with its own HOME; nothing reads a real artifact root, model, tmux or network.
@@ -74,71 +73,32 @@ class Briefing(T.Base):
             self.write_run(self.root, run_id, key=key, series={key: series}, stagnation=HEALTHY)
 
     def table(self, lang="ko"):
-        return E.render_leaderboard(E.status(self.root, now=NOW), None, "md", lang, E.load(self.root).doc)
+        return E.render_leaderboard(E.status(self.root, now=NOW), None, lang)
 
     def block(self, text, group):
-        return next(b for b in text.split("\n\n") if b.startswith(f"### {group} "))
+        goal = next(row["goal"] for row in SPEC["groups"] if row["display_name"] == group)
+        return next(b for b in text.split("\n\n") if b.startswith(f"### {goal}\n"))
 
 
 class OneTable(Briefing):
-    def test_the_conversation_table_is_the_fleet_lab_table_narrowed_and_the_same_on_every_call(self):
-        from fleet.explorer import lab_table
-        from fleet.explorer.grid import CellGrid
+    def test_each_groups_table_carries_its_metric_line_values_and_the_terms_it_says(self):
         text = self.table()
         self.assertEqual(text, self.table())                                   # the same catalog, the same table
-        columns = E.chat_columns()
-        self.assertEqual(columns, ("name",) + tuple(c for c in lab_table.COLUMNS if c not in lab_table.DROP_ORDER[:2]))
-        board = B.board(E.status(self.root, now=NOW))
-        group = next(g for g in board["groups"] if g["name"] == REC)
-        block = self.block(text, REC).splitlines()
-        self.assertEqual(block[2], "| " + " | ".join(lab_table._header(c) for c in columns) + " |")
-        self.assertEqual(block[2], "| 조건 | 상태 | 진행 | 최근 | 최고 | 기준 | 차이 | 예상 |")
-        grid = CellGrid(200, 40)
-        lab_table.draw_lab(grid, board, 0, 200, 0, NOW)
-        fleet = "\n".join(grid.rows_text())
-        for row in group["rows"]:
-            cells = lab_table.cells(row, group, NOW)
-            line = "| " + " | ".join(cells[c][0] for c in columns) + " |"
-            self.assertIn(line, block)                                         # every cell is Fleet's own
-            for column in columns:
-                self.assertIn(cells[column][0], fleet)                         # and Fleet shows the same words
-        # (11-15: the shell panel's LAB rows, a third reading of these cells, left the panel.)
-        for header in (lab_table._header(c) for c in columns):
-            self.assertIn(header, fleet)
-        self.assertNotIn("%@", text)                                           # the unit is on the metric line, as in Fleet
-        self.assertIn("| mix2 long | 진행 중 | 12/40 ep | 11.60@12 | 11.60@12 | fix 12.00% | -0.4%p |", text)
-        english = self.table("en")
-        self.assertIn("| CONDITION | STATE | PROGRESS | LATEST | BEST | BASE | DIFF | EXPECT |", english)
-        self.assertEqual(os.environ["FLEET_NOW_LANG"], "Korean")                # the screen language is put back
-
-    def test_the_metric_line_is_fleets_metric_and_base_rows_in_one_line(self):
-        from fleet.explorer import lab_table
-        from fleet.explorer.grid import CellGrid
-        text = self.table()
-        self.assertEqual(self.block(text, REC).splitlines()[1], "지표: WER (%) ↓ · validation · toy-dev · 기준: fix 12.00%")
-        self.assertEqual(self.block(text, SEP).splitlines()[1], "지표: SDR (dB) ↑ · validation · toy-dev · 기준: "
-                         + lab_table.ui_text("fleet.lab.base_condition", name="기본 구성"))
-        grid = CellGrid(200, 40)
-        lab_table.draw_lab(grid, B.board(E.status(self.root, now=NOW)), 0, 200, 0, NOW)
-        fleet = "\n".join(grid.rows_text())
-        self.assertIn("WER (%) ↓ · validation · toy-dev", fleet)                # Fleet's METRIC row says the same
-        self.assertIn("fix 12.00%", fleet)
-
-    def test_the_words_line_says_only_what_the_table_shows_and_leads_old_names_to_the_current(self):
-        rec, sep = self.block(self.table(), REC), self.block(self.table(), SEP)
-        words = rec.splitlines()[-1]
-        self.assertTrue(words.startswith("- 낱말: ↓ 낮을수록 좋음 · %p 퍼센트포인트"), words)
-        for said in ("mix2 기본 → mix2 기준선", "L2x → mix2 long", "mix2: 두 화자를 섞은 합성 입력", "long: 학습 길이를 두 배로 늘림",
-                     "WER: 단어 오류율", "toy-dev: 합성 검증 세트 200문장"):
+        rec, sep = self.block(text, REC).splitlines(), self.block(text, SEP).splitlines()
+        self.assertEqual(rec[1], "WER (%), 낮을수록 좋음 · toy-dev · 기준: fix 12.00%")
+        self.assertEqual(sep[1], "SDR (dB), 높을수록 좋음 · toy-dev")           # a control is a row, not a line
+        self.assertEqual(rec[2], "| 조건 | 바꾼 점 | 왜 | epoch 12 |")
+        self.assertEqual(rec[4:6], ["| **mix2 long** 진행 중 |  |  | 11.60 |", "| **mix2 기준선** 진행 중 |  |  | 12.30 |"])
+        self.assertEqual(sep[4:6], ["| **기본 구성** 진행 중 |  |  | 8.25 |", "| **drop 0.3** 진행 중 |  |  | 9.05 |"])
+        self.assertIn("| CONDITION | CHANGE | WHY | epoch 12 |", self.table("en"))
+        words = rec[-1]
+        self.assertTrue(words.startswith("- 낱말: "), words)
+        for said in ("mix2: 두 화자를 섞은 합성 입력", "long: 학습 길이를 두 배로 늘림", "WER: 단어 오류율",
+                     "toy-dev: 합성 검증 세트 200문장"):
             self.assertIn(said, words)
-        for unsaid in ("drop:", "SDR:", "drop 켬"):
-            self.assertNotIn(unsaid, words)                                    # the other group's words stay there
-        self.assertIn("drop 켬 → drop 0.3", sep.splitlines()[-1])
-        self.assertIn("SDR: 신호 대 왜곡 비", sep.splitlines()[-1])
-        self.assertNotIn("%p 퍼센트포인트", sep)                                 # no %p value there, no %p word
-        self.assertEqual(E.resolve(E.load(self.root).doc, "drop 켬")["display_name"], "drop 0.3")   # the old name still finds it
-        for line in rec.splitlines()[4:-1]:
-            self.assertTrue(line.startswith("| "), line)                        # rows, then the words: no blank line inside
+        for unsaid in ("drop:", "SDR:", "→", "↓", "%p", "L2x"):
+            self.assertNotIn(unsaid, words)                                    # no other names and no sign words
+        self.assertIn("SDR: 신호 대 왜곡 비", sep[-1])
 
 
 class WordsEverywhere(Briefing):
@@ -231,6 +191,27 @@ class WorkerTable(Briefing):
             self.assertIn(self.block(table, group), summary)                    # each group's block, as printed
         plain = work_intent.completion_summary(route, str(self.base / "missing.md"))
         self.assertNotIn("| 조건 |", plain)
+
+    def test_a_groups_later_tables_ride_under_its_heading_and_a_table_that_does_not_fit_is_counted(self):
+        rows = [{"condition": name, "value": value, "epoch": 12, "measured_on": "합성 채점 세트"}
+                for name, value in (("mix2 기준선", 9.0), ("mix2 long", 8.0))]
+        E.run_write(self.root, lambda ctx: E.op_result(ctx, rows, "2026-12-31"), now=NOW + 3)
+        rows = [dict(row, metric={"scoring": "발화별"}) for row in rows]
+        E.run_write(self.root, lambda ctx: E.op_result(ctx, rows, "2026-12-31"), now=NOW + 4)
+        rec = self.block(self.table(), REC).splitlines()[0]
+        report = "## 결과\n\n" + self.table() + "\n\n다음 글.\n\n| 조건 | 비고 |\n|---|---|\n| 남의 표 | 빠짐 |\n"
+        kept = E.report_tables(report, lang="ko")
+        self.assertNotIn("\n\n", kept)
+        self.assertNotIn("남의 표", kept)
+        lines = kept.splitlines()
+        self.assertEqual(lines.count(rec), 2)                                   # the second table says whose it is
+        self.assertEqual(lines.count("| 조건 | epoch 12 |"), 1)
+        for at, line in enumerate(lines[1:], 1):
+            if not line.startswith(("|", "- ", "### ")):
+                self.assertTrue(lines[at - 1].startswith("### "), line)         # nothing is read as a table row
+        short = E.report_tables(report, limit=lines.index(rec, 1) and len("\n".join(lines[:lines.index(rec, 1)])) + 1, lang="ko")
+        self.assertEqual(short.splitlines()[-1], "- 결과 표 2개 더: 보고서에 있음")
+        self.assertNotIn("발화별", short)
 
 
 class NoCatalogYet(T.Base):
