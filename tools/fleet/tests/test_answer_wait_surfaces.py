@@ -878,7 +878,8 @@ class FleetQuestionActionTests(unittest.TestCase):
                                return_value=self.envelope(kind="approval", state="submitted")) as submit:
             ExplorerRuntime.execute_question_action(
                 ("questions.submit", self.ref, approval_response))
-        submit.assert_called_once_with(self.ref, approval_response, action_id=None)
+        submit.assert_called_once_with(self.ref, approval_response, action_id=None,
+                                       via={"opened": "fleet", "picked": True})
 
         state = self.state()
         with mock.patch.object(render, "_EXPLORER_STATE", state), \

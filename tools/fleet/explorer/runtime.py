@@ -1154,7 +1154,8 @@ class ExplorerRuntime:
                     return {"state": "unknown", "reason": "invalid selected response"}
                 # Its window may have closed since it was opened here.
                 seen = module.seen_from_no_window(ref)
-                result = seen if seen is not ref else method(ref, dict(effect[2]), action_id=None)
+                result = seen if seen is not ref else method(ref, dict(effect[2]), action_id=None,
+                                                             via={"opened": "fleet", "picked": True})
         except Exception:
             return {"state": "unknown", "reason": "selected request backend failed; use the native prompt"}
         if not isinstance(result, Mapping):

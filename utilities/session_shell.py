@@ -3284,12 +3284,16 @@ def _block_answer(binding, request):
                 else {"ok": False, "reason": "question-changed"})
     answers = request.get("answers")
     decision = request.get("decision")
+    how = request.get("via") if isinstance(request.get("via"), dict) else {}
     # Keep one command implementation for CLI, Fleet and block. No shell text,
     # second store, alternate send or optimistic receipt.
     out = io.StringIO()
     args = SimpleNamespace(id=wanted, choice=[], text=None, text_file=None,
                            decision=decision, answers_file=None, json=True,
-                           expected_revision=revision, expected_owner=dict(expected), taken_by=taken_by)
+                           expected_revision=revision, expected_owner=dict(expected), taken_by=taken_by,
+                           via={"harness": binding["harness"], "session_id": binding["sid"], **{
+                               key: how[key] for key, kind in (("opened", str), ("picked", bool), ("after_ms", int))
+                               if type(how.get(key)) is kind}})
     if binding["harness"] == "codex":
         args.answer_attachment = dict(binding)
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):

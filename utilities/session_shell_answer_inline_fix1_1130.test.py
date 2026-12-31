@@ -121,7 +121,8 @@ assert.match(f.detail(),/retained draft/);
 focus(f);
 focus(f);
 f.key('\r');
-assert.deepEqual(f.answers,[{question_id:'A',revision:'r1',answers:{field:['keep']}}]);
+assert.deepEqual(f.answers.map(({via,...sent})=>[sent,via.opened,via.picked]),
+  [[{question_id:'A',revision:'r1',answers:{field:['keep']}},'key',false]]);
 assert.deepEqual(f.native,['\r']);
 """)
 

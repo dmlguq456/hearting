@@ -1871,11 +1871,12 @@ function stewardRows(t,inner){
 }
 // Opening a popup (a press on its section, Ctrl+], ←→ inside one). The keys are its own from now on.
 // A route pressed on the panel (or entered from NOW) opens its page (`page`); a section name, Ctrl+] and ←→ open the table.
-function openPopup(name,open='',page=false){
+// `how` says which way a question popup came up (kept with the answer sent from it).
+function openPopup(name,open='',page=false,how='popup'){
   epoch++;empty=false;actionLines=[];resetTableInput();
   heldStop(name);
   // (11-28: a press on one row of the panel's question box opens on that row's question, `open`.)
-  if(name==='QUESTIONS'){table=null;block.enter(open);queueDisplay();return;}
+  if(name==='QUESTIONS'){table=null;block.enter(open,how);queueDisplay();return;}
   if(name==='STEWARD'){if(block.focused)block.leave();table=stewardTable();stewardAsk(table,'read');return;}
   const was=table,pageFirst=name==='ROUTE'&&page===true&&!!open;
   if(name==='GOAL'&&!open)open=was?.kind===name?was.open:'';      // (its own name on the popup's bottom line)
@@ -1947,7 +1948,7 @@ function closePopup(){
 // ←→: the next or previous section with something in it.
 function moveSection(delta){
   const names=sections(),at=Math.max(0,names.indexOf(table?table.kind:'QUESTIONS'));
-  openPopup(names[(at+delta+names.length)%names.length]);
+  openPopup(names[(at+delta+names.length)%names.length],'',false,'arrows');
 }
 // ↑↓ Tab: the routes popup unfolds the next route (Fleet's `▶`); the others read on a row at a time.
 function moveRow(delta){
@@ -2089,7 +2090,7 @@ function enterNow(t,queued=false){
   if(!m)return;
   if(m.go){
     const [where,...rest]=m.go.split(':');
-    if(where==='routes')openPopup('ROUTE',rest.join(':'),true);else if(where==='questions')openPopup('QUESTIONS');else if(where==='messages')openPopup('MESSAGES');
+    if(where==='routes')openPopup('ROUTE',rest.join(':'),true);else if(where==='questions')openPopup('QUESTIONS','',false,'now');else if(where==='messages')openPopup('MESSAGES');
     return;
   }
   if(m.read){t.listScroll=t.scroll;t.page=true;t.read=null;t.scroll=0;askTable();queueDisplay();}
@@ -2958,7 +2959,7 @@ function panelAction(action){
   if(action==='fold'||action==='unfold'){foldByHand(action==='fold');applyLayout();return;}
   // 11-15 (popup design E): a press on a section (its head or a row, beside or in the folded strip)
   // opens its popup over the window; nothing opens in place.
-  if(action==='question'||action.startsWith('question:')){openPopup('QUESTIONS',action.slice(9));return;}
+  if(action==='question'||action.startsWith('question:')){openPopup('QUESTIONS',action.slice(9),false,'row');return;}
   if(action==='steward'&&!settings){openPopup('STEWARD');return;}
   // 11-27: a press on the RESOURCES head opens its rows, or folds them again.
   if(action==='resources'&&!settings){resourcesOpen=!resourcesOpen;queueDisplay();return;}
@@ -3316,8 +3317,8 @@ function inputBytes(data) {
     // panel's fold (the keyboard's way to open a folded one), `f` Fleet. Ctrl+] closes it again.
     if(!paste&&!keyTail){
       const names=sections().filter(name=>name!=='QUESTIONS'&&name!=='NOW');
-      if(block.question)openPopup('QUESTIONS',panelViewNow().answerTarget);
-      else openPopup(names[0]||'QUESTIONS');
+      if(block.question)openPopup('QUESTIONS',panelViewNow().answerTarget,false,'key');
+      else openPopup(names[0]||'QUESTIONS',undefined,undefined,'key');
     }
     else{const literal=data.subarray(offset,offset+1);observeInput(literal);child.write(literal);}
     data=data.subarray(offset+1);

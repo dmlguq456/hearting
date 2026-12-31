@@ -1861,12 +1861,12 @@ def publish_registered_waits(items, *, owner_liveness=None):
 
 
 def _complete_message_locked(signal, text, actor, *, sequence, action_id=None, verified=False, answer_values=(),
-                             chosen=0):
+                             chosen=0, via=None):
     """Source seat lock held; completion is independent of the transport claim.
 
     ``chosen``: the first values are that many choices of a several-choice question (12-11); the
     record then keeps them all (``answers``; ``answer`` reads them joined) and a value after them as
-    its ``note``."""
+    its ``note``. ``via``: where and how the person answered (``submit_selected_response``)."""
     if (not isinstance(text, str) or not text.strip() or signal.get("lifecycle") != "open"
             or sequence < signal["sequence"]
             or not verified and message_holder(signal) != (signal["harness"], signal["session_id"])):
@@ -1878,7 +1878,7 @@ def _complete_message_locked(signal, text, actor, *, sequence, action_id=None, v
     if action_id is None and _message_claim_open(signal):
         return False
     completion = {"actor": actor, "action_id": action_id, "at": time.time(),
-                  "answer_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
+                  "answer_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), **({"via": via} if via else {})}
     if not signal["detail"]["questions"][0].get("is_secret"):
         if chosen and answer_values:
             completion["answers"] = list(answer_values[:chosen])
@@ -1954,7 +1954,8 @@ def complete_message_answer(receipt, recipient):
             _complete_message_locked(signal, text, "fleet", sequence=binding["sequence"],
                                      action_id=binding["action_id"], verified=True,
                                      answer_values=_message_answer_values(entry["response"]),
-                                     chosen=len(_message_picked(entry["response"]) or ()))
+                                     chosen=len(_message_picked(entry["response"]) or ()),
+                                     via=entry["response"].get("via"))
             entry = _selected_entry(envelope) or entry
         won = bool(exact and (signal.get("completion") or {}).get("action_id") == binding["action_id"])
         status = "applied" if won else (
@@ -2079,7 +2080,7 @@ def flush_message_decisions():
         _tell_cairn(owed)
 
 
-def _submit_message(envelope, portable, action_id, *, answer_attachment=None, recorded_by=None, taken_by=None):
+def _submit_message(envelope, portable, action_id, *, answer_attachment=None, recorded_by=None, taken_by=None, via=None):
     import session_tidy as tidy
     import session_notice as notice
     questions = (envelope.get("detail") or {}).get("questions") if isinstance(envelope.get("detail"), dict) else None
@@ -2098,6 +2099,8 @@ def _submit_message(envelope, portable, action_id, *, answer_attachment=None, re
         if observed != "ended":
             return _selected_invalid_response(envelope, ASKER_OPEN if observed == "live" else ASKER_UNVERIFIED)
         portable = {**portable, "taker": dict(zip(("harness", "session_id"), taken_by))}
+    if via:
+        portable = {**portable, "via": dict(via)}
     native = envelope["native_ref"]
     with tidy.seat_lock(native["seat_key"]):
         signal = _message_source(envelope)
@@ -2116,7 +2119,7 @@ def _submit_message(envelope, portable, action_id, *, answer_attachment=None, re
             try:
                 closed = _complete_message_locked(signal, text, "session", sequence=signal["sequence"],
                     action_id=action_id, verified=True, answer_values=_message_answer_values(portable),
-                    chosen=len(_message_picked(portable) or ()))
+                    chosen=len(_message_picked(portable) or ()), via=via)
             except (OSError, ValueError, TypeError, RuntimeError):
                 closed = False
             if closed:
@@ -6224,13 +6227,15 @@ def _opencode_submit(envelope, portable):
 
 
 def submit_selected_response(ref, response, *, action_id=None, answer_attachment=None, recorded_by=None,
-                             taken_by=None):
+                             taken_by=None, via=None):
     """Submit one explicit response to the exact live request; ambiguous delivery never retries.
 
     ``recorded_by`` is the ``(harness, session_id)`` whose own command records this answer, or None
     when unknown or a person picked it (Fleet, the panel). A message question recorded by the session
     that holds it is not delivered back to that session. ``taken_by`` is the ``(harness, session_id)`` of the
-    window whose panel answers a closed window's question (``open_to_every_window``): that window gets the answer."""
+    window whose panel answers a closed window's question (``open_to_every_window``): that window gets the answer.
+    ``via``: where a message question's answer came from and how (the window, how its popup opened, whether the
+    person picked it, how long it stood open; never the keys), kept in its ``completion``."""
     base, reason = _selected_base(ref)
     if base is None:
         return _selected_fallback(ref if _selected_identity(ref) is not None else None, reason)
@@ -6305,6 +6310,8 @@ def submit_selected_response(ref, response, *, action_id=None, answer_attachment
             options["recorded_by"] = recorded_by
         if taken_by is not None:
             options["taken_by"] = taken_by
+        if via:
+            options["via"] = via
         return _submit_message(current, portable, action_id, **options)
     options = {"answer_attachment": answer_attachment} if answer_attachment is not None else {}
     claimed, entry = _claim_selected_action(current, action_id, portable, **options)

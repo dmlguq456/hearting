@@ -518,6 +518,9 @@ def _answer(args):
     # The window that answers a closed window's question takes the answer.
     if taken_by is not None:
         options["taken_by"] = taken_by
+    via = getattr(args, "via", None) or recorder and {"harness": recorder[0], "session_id": recorder[1], "opened": "command"}
+    if via:
+        options["via"] = via
     result = HWS.submit_selected_response(ref, response, action_id=action_id, **options)
     result = result if isinstance(result, dict) else {}
     state = result.get("state") or "unknown"

@@ -31,6 +31,8 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
   // 11-28 (the person: "답 보냄의 내용을 누르면 그것과 관련된게 여전히 뜨게끔"): a sent answer's line pressed on the panel opens its
   // question and answer as they were when pressed, until another press or the popup closes.
   let viewing=null;
+  // How the popup was last opened (the host's word for it) and when: kept with the answer sent from it.
+  let opened={how:'',at:0};
   let decoder=new StringDecoder('utf8'),escape='',pasting=false,escapeTimer,skipTail=false,changeArmed=false,pasteCR=false,gapSeat=null,gapArmed=false;
   // 11-26 (review 1861): a paste whose bytes stop for a second has stalled. It is not over: what comes after is still
   // its text (a line break, a tab, an Esc of its own). Only a key pressed then (`oneKey` with nothing after it for
@@ -211,7 +213,8 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
   // (a receipt, a changed one), the first answerable one comes up instead.
   // 11-28: a press on one row of the panel's question box opens on that row's question (`open`, its `id@revision`):
   // a wait's own, else a sent answer's to read; any other press (`open` empty) as before.
-  function enter(open=''){
+  function enter(open='',how=''){
+    opened={how,at:Date.now()};
     focused=true;scroll=0;follow=true;answeredAt=0;escapedAt=0;viewing=null;
     const sent=open&&items.find(item=>key(item)===open&&phase(item)==='sent');
     if(sent){
@@ -541,10 +544,12 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
     const values=formValues(row,instead);
     if(writable(row)&&!values[id]){local.notice=text('empty','empty answer');changed();return;}
     if(!complete(row,values)){local.notice=text('complete','answer every field · Tab next');changed();return;}
+    // `picked`: the person chose or wrote every part themselves (a cursor of its own or words), not the default Enter sends.
+    const picked=(row.item.questions||[]).every(q=>local.cursor[q.id]>=0||!!(local.drafts[q.id]||'').trim()||several({item:row.item,question:q})&&!!(local.answers[q.id]||[]).length);
     busy=true;local.sending=true;local.notice='';changed();
     let sent=false;const started=moves;
     try{
-      const result=await answer({question_id:row.item.id,revision:row.item.revision,...(row.item.answer_kind==='decision'?{decision:values[id][0]}:{answers:values})});
+      const result=await answer({question_id:row.item.id,revision:row.item.revision,...(opened.how?{via:{opened:opened.how,picked,after_ms:Date.now()-opened.at}}:{}),...(row.item.answer_kind==='decision'?{decision:values[id][0]}:{answers:values})});
       if(['submitted','received','applied'].includes(result.state)){local.answers=values;local.drafts={};local.typing={};local.caret={};local.state=result.state;sent=true;local.sentAt=Date.now();}
       else{local.state=null;local.notice=result.reason==='action-pending'?text('action_pending','not sent · another action is running · Enter again'):result.reason==='question-changed'?text('changed','question changed · Tab next'):result.reason||text('unknown','unknown · check receipt');}
     }catch{local.state='unknown';local.notice=text('unknown','unknown · check receipt');}
