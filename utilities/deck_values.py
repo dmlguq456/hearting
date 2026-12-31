@@ -99,8 +99,8 @@ def compare(before, after):
     plain, different = lambda name: re.sub(r"\s", "", name), []
     for name, kind, outline, values in new:
         named = [old for old in known if kind != "line" != old[1] and plain(old[0]) == plain(name)]
-        nearest = min(((_differs(old, values), look != outline) for _, _, look, old in named or [old for old in known if old[1] == kind]),
-                      key=lambda one: (len(one[0]), one[1]), default=({}, False))[0]
+        named = named or [old for old in known if old[1] == kind and (old[3].get("text") != [] or values.get("text") == [])]
+        nearest = min(((_differs(old, values), look != outline) for _, _, look, old in named), key=lambda one: (len(one[0]), one[1]), default=({}, False))[0]
         different += [[name, nearest]] if nearest else []
     return {"original_slides": len(before), "kept_slides": len(kept), "new_slides": len(after) - len(kept), "compared": len(new), "different": different}
 

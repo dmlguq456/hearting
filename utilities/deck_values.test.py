@@ -364,6 +364,13 @@ class Inherited(Case):
         self.assertNotIn("18", told.replace(str(self.repo), "").partition("Draw what")[0])
         self.assertNotIn("text outside blocks", told)
 
+    def test_it_does_not_vouch_for_the_size_of_a_new_text(self):
+        own = (*deck.OWN[:2], self.TITLE + deck.OWN[2].partition("</p:sp>")[2])
+        deck.make(self.deck, own)
+        deck.make(self.tmp / "made.pptx", (*own, RIGHT + deck._shape(70, "미리 받은 주문만 해당", 40, 400, (880, 60), 40)))
+        found = V.compare(V.measure(self.deck), V.measure(self.tmp / "made.pptx"))
+        self.assertEqual(V.lines(found, KO), ["원본과 다른 도형 1/15 · 글자 32→40"])
+
     def test_a_plain_shape_without_a_size_still_shows_eighteen(self):
         plain = deck._shape(9, "하나", 40, 90, (108, 32), 12, "roundRect", 1.25).replace(' sz="1200"', "")
         self.assertEqual(self.found(plain), [["하나", {"text": [[12], [18]]}]])
