@@ -74,7 +74,7 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
   const writable=row=>!!row&&row.item.answer_kind!=='decision'&&(row.question.free_text===true||(row.question.free_text===undefined&&!choices(row).length));
   // 12-11 (the person: "복수선택 옵션도 가능하게", design 가): a question where several may be chosen. Each choice is
   // turned on and off (`[x]`/`[ ]`), Space the one the cursor stands on and a number its own; Enter sends those on,
-  // and with none on the cursor's one as a question of one does. Only here Space turns one on and off; a note
+  // and with none on and nothing written the cursor's one as a question of one does. Only here Space turns one on and off; a note
   // starts with any other character (and while it is written Space is a blank).
   const several=row=>!!row&&row.item.answer_kind!=='decision'&&row.question.multi===true&&choices(row).length>0;
   const measure=cellWidth|| (s=>[...s].reduce((n,c)=>n+(/\p{Mark}/u.test(c)?0:c.codePointAt(0)>=0x2e80?2:1),0));
@@ -643,10 +643,10 @@ module.exports=function({changed,answer,action,cellWidth,hold=()=>'',pasteIdle=P
       const chars=[...(local.drafts[id]||'')],at=caretAt(local,id);
       if(at>0&&chars[at-1]==='\\'){chars[at-1]='\n';local.drafts[id]=chars.join('');local.caret[id]=at;return;}
     }
-    // 12-11: several may be chosen: Enter sends those turned on; with none on, the cursor's one as below, sent only
+    // 12-11: several may be chosen: Enter sends those turned on; with none on and nothing written, the cursor's one, sent only
     // (a refused answer leaves what is on as it was; with no choice marked nothing is sent, as below).
     if(active(row)&&several(row)){
-      const instead=!(local.answers[id]||[]).length&&cursorOf(row)>=0?{[id]:value(choices(row)[cursorOf(row)])}:{};
+      const instead=!formValues(row)[id]&&cursorOf(row)>=0?{[id]:value(choices(row)[cursorOf(row)])}:{};
       local.notice='';
       if(!complete(row,formValues(row,instead))&&(row.item.questions||[]).length>1){move(1);return;}
       submit(instead);return;
