@@ -3473,8 +3473,9 @@ async function lifecycle(req) {
     // A popup reads one session's values: another selection closes it; the same session selected again
     // with no key between (an OpenCode plugin reload) keeps it, read again for the session as it is now (the question
     // popup with its place and the text being typed). The popup's held backend ends with it either way (its collection is not this session's).
-    const again=unselected&&unselected.sid===req.sid&&unselected.nativeEpoch===nativeEpoch;
-    heldStop();table=again?unselected.table:null;routeScroll=again?unselected.routeScroll:0;unselected=null;if(table)setImmediate(askTable);
+    // (The new plugin's selection can come before the old one's leave, which is then a stale event.)
+    const again=unselected?unselected.sid===req.sid&&unselected.nativeEpoch===nativeEpoch&&unselected:req.event==='select'&&sid===req.sid&&{table,routeScroll};
+    heldStop();table=again?again.table:null;routeScroll=again?again.routeScroll:0;unselected=null;if(table)setImmediate(askTable);
     if(routePopup&&routePopup.sid!==req.sid)routePopup=null;
     sequence=req.seq;selection++;native=reporter;sid=req.sid;state='unknown';stoppedAt=0;nativeTurn='';turnMark=0;seenTurn=null;turnRecord='';formSeen=false;eventMark=++clock;empty=false;if(!again){block.leave();block.update([]);}
     publishNativeDisplay();queueDisplay();

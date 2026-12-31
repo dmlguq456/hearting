@@ -39,10 +39,10 @@ from pathlib import Path
 harness=os.environ['SUCC_HARNESS'];sid=sys.argv[1]
 codex_model=os.environ.get('SUCC_CODEX_MODEL','')
 Path(os.environ['SUCC_PID']).write_text(json.dumps({'pid':os.getpid()}))
-def event(kind):
+def event(kind,seq=0):
     raw=open('/proc/self/stat').read(); start=raw.rsplit(') ',1)[1].split()[19]
     request={'op':'event','event':kind,'harness':harness,'sid':sid,'native_model':'NATIVE_SELECTED_MODEL',
-        'pid':os.getpid(),'start':start,'token':os.environ['HEARTING_SHELL_TOKEN'],'seq':time.monotonic_ns()//1000}
+        'pid':os.getpid(),'start':start,'token':os.environ['HEARTING_SHELL_TOKEN'],'seq':seq or time.monotonic_ns()//1000}
     registry=Path(os.environ['CLAUDE_CONFIG_DIR'])/'sessions'/str(os.getpid())
     registry=registry.with_suffix('.json');registry.parent.mkdir(parents=True,exist_ok=True)
     registry.write_text(json.dumps({'pid':os.getpid(),'procStart':start,'sessionId':sid,'status':'busy' if kind=='prompt' else 'idle'}))
@@ -82,6 +82,10 @@ def reload(signum,frame):
     event('deselect');event('select');event('idle')
 import signal
 signal.signal(signal.SIGUSR1,reload)
+def crossed(signum,frame):
+    # The same reload, the new plugin's select arriving before the old one's deselect.
+    left=time.monotonic_ns()//1000;event('select');event('deselect',left);event('idle')
+signal.signal(signal.SIGUSR2,crossed)
 print('\x1b[?2004hREADY\r\n'+composer(),end='',flush=True)
 pending=''
 while True:
@@ -1037,9 +1041,11 @@ class SessionShellSuccessionTest(unittest.TestCase):
         window.type(b'\x1d'); window.pump(.3)
         window.type('half an ans'); window.pump(.3)
         window.point('rel-b')
-        os.kill(native['pid'], signal.SIGUSR1); window.pump(2.0)
-        self.assertTrue(window.status()['focused'])
-        self.assertTrue(any('half an ans' in row for row in window.screen()['lines']), window.screen()['lines'])
+        for order in (signal.SIGUSR1, signal.SIGUSR2):
+            os.kill(native['pid'], order); window.pump(2.0)
+            with self.subTest(order):
+                self.assertTrue(window.status()['focused'])
+                self.assertTrue(any('half an ans' in row for row in window.screen()['lines']), window.screen()['lines'])
         self.assertEqual(window.binding()['host_pid'], first['host_pid'])
         window.type('wer\r')
         end = time.monotonic()+15

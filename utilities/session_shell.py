@@ -1559,8 +1559,9 @@ def answer_attachment_current(value):
 
     Three values: True (proved current), False (proved changed or different), and
     None (could not be read this once: a lookup raised, the attachment could not be read,
-    or the shell changed during the reading). Between two shells no shell holds this Codex, and its own native proof decides
-    alone. Permission callers treat None as not current, as before; refusing a delivery is
+    or the shell changed during the reading). Between two shells no shell holds this Codex:
+    its own native proof decides, unless another Codex's shell has the thread by then.
+    Permission callers treat None as not current, as before; refusing a delivery is
     reserved for the proved False."""
     try:
         if not answer_attachment_shape(value):
@@ -1570,14 +1571,16 @@ def answer_attachment_current(value):
             return False
 
         def holders():
-            return [row for row in bindings(harness="codex")
-                    if (row["native_pid"], row["native_start"]) == (native["pid"], native["start"])]
+            rows = bindings(harness="codex")
+            mine = [row for row in rows if (row["native_pid"], row["native_start"]) == (native["pid"], native["start"])]
+            return mine, bool(mine) or not any(row["sid"] == value["sid"] for row in rows)
         try:
             read_binding(binding_path("codex", value["host_pid"]), raise_unread=True)
         except OSError:
             return None
         held = holders()
-        if any(row["sid"] != value["sid"] for row in held):
+        mine, free = held
+        if not free or any(row["sid"] != value["sid"] for row in mine):
             return False
         current = _codex_current_root(value["native_pid"], value["native_start"], value["sid"])
         # A shell that let go of this Codex, or took it, during the reading: that reading proves no change.

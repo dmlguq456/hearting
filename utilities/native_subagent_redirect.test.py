@@ -680,6 +680,7 @@ class OtherDecisionTest(Homes):
             with self.subTest(argv=argv), mock.patch.object(redirect, "_harness_argv", return_value=argv):
                 self.assertFalse(self.sole(harness, tool))
         for harness, tool, argv in (("claude", "Agent", ["claude", "--model", "x", "-c", "hello -p --settings"]),
+                                    ("claude", "Agent", ["claude", "--", "-p"]),
                                     ("codex", "spawn_agent", ["codex", "--no-alt-screen"])):
             with self.subTest(argv=argv), mock.patch.object(redirect, "_harness_argv", return_value=argv):
                 self.assertTrue(self.sole(harness, tool))

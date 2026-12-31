@@ -187,7 +187,9 @@ class CurrentAnswerTests(unittest.TestCase):
         self.ask(); self.assertTrue(self.answer()['ok'])
         record = self.fx.record(self.signal)
         for what, binding in (('another conversation', seat(new, 'c', sid='00000000-0000-4000-8000-000000000099')),
-                              ('another conversation, not named yet', seat(new, 'c', sid='-'))):
+                              ('another conversation, not named yet', seat(new, 'c', sid='-')),
+                              # (The Codex it was given to still runs and still proves its thread.)
+                              ('another Codex on the same conversation', seat(new, 'c', native=child()))):
             held_by(binding)
             with self.subTest(what):
                 self.assertFalse(session_notice.notice_is_current(record))
@@ -196,10 +198,6 @@ class CurrentAnswerTests(unittest.TestCase):
         _text, ref, _recipient = self.fx.prepare(self.signal)
         self.deliver(ref)
         self.assertEqual(self.rpcs.count('thread/queue/add'), 1)
-        # Another Codex on the same conversation, once the answered one has ended.
-        held_by(seat(new, 'b', native=child()))
-        self.native.stdin.close(); self.native.wait(timeout=3)
-        self.assertIs(shell.answer_attachment_current(self.binding), False)
 
     def test_answer_attachment_is_retained_and_cannot_be_retargeted(self):
         self.ask(); self.answer()
