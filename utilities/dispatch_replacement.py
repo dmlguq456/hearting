@@ -615,7 +615,7 @@ def _frame_pair_rotation_verified(jobs, meta):
         candidate = pair_model_rotation(
             meta['harness'], config, str(node.get('model_profile')), str(siblings[0]['model']))
         return bool(candidate and candidate['profile'] == hint == meta.get('model_profile'))
-    except (DispatchContractError, OSError, ValueError, KeyError, TypeError):
+    except (DC.DispatchContractError, OSError, ValueError, KeyError, TypeError):
         return False
 
 

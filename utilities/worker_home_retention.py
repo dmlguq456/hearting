@@ -405,7 +405,7 @@ def _main_runtime_state(row: _Row) -> str:
         pid, start, namespace = (meta.get("parent_runtime_pid", ""),
                                  meta.get("parent_runtime_pid_start", ""),
                                  meta.get("parent_runtime_ns", ""))
-    if harness not in {"claude", "codex", "opencode"} or not pid.isdigit() or not start or not namespace:
+    if harness != "claude" or not pid.isdigit() or not start or not namespace:
         return "unknown"
     current_namespace = ""
     try:
