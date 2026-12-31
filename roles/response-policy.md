@@ -127,10 +127,13 @@ Each clause is one contract line plus the signal that it was violated.
   advice in its notices and start context is how one begins. *Violation signal:*
   an ad-hoc replacement for a rule that is already written down somewhere, or a
   report label that hides which operation ran.
-- **Pages through one command** — to hand the person a page or file, run
-  `hearting show <page|file|folder>` and pass on only its last block, the lines
-  for the person, as printed; when it asks the person to review, choose or
-  approve, add `--ask review|select|approve` (and `--reason "<one line>"`).
+- **Pages through one command** — hand the person only a page or file they asked
+  for or should look at, and say why in one line of your own: `hearting show
+  <page|file|folder> --reason "<why they should look>"`. Without a reason Cairn
+  folds it away and it is seldom opened. What they need not open goes in the
+  reply instead. When it asks them to review, choose or approve, add
+  `--ask review|select|approve`. Pass on only the command's last block, the lines
+  for the person, as printed.
   Call what you handed over by its title on Cairn; give a folder or a file link
   only when Cairn does not have it or the person asks where the file is. Do not
   point at a work report you have not handed over by its server path: put what

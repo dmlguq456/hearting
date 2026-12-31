@@ -166,8 +166,8 @@ def display_started_on(record: Optional[Mapping[str, Any]],
                        manifest: Optional[Mapping[str, Any]] = None) -> Optional[str]:
     """The start a reader wants: the work's date for a resplit cycle (D-79
     ``resplit_started_on``, which is also what the folder name shows), else the
-    record's own ``started_on``, else the sealed manifest's. Same order as
-    ``artifact_relayout._cycle_date``; never a path date or an mtime."""
+    record's own ``started_on``, else the sealed manifest's; never a path date
+    or an mtime."""
     record = record or {}
     # A time recovered from the pre-migration backup (original file mtimes,
     # `cycle-time-recovery`) is the best evidence there is; it comes first.
@@ -234,7 +234,7 @@ def strip_leading_date(slug: str) -> str:
     carries two dates -- the locator date is when the content moved and the
     slug date is when the content was made (``core/CORE.md`` W7H relocation
     table, e.g. ``2026-09-05_2026-08-24-artifact-knowledge-index-w7/``) --
-    so ``locator_base`` stays neutral and relayout/residue/resplit keep both.
+    so ``locator_base`` stays neutral and keeps both.
     A slug that is nothing but a date keeps its own text.
     """
 

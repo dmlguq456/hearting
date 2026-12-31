@@ -6999,11 +6999,13 @@ def _launch_agent_path() -> Path:
 # launchd throttles a `Background` job's CPU and I/O so hard that on a real Mac
 # the runtime activation ran past its 300 s bound (over 480 s; 23 s as
 # `Standard`) and every scheduled update rolled back. `Standard` is launchd's
-# default class, the one a job without ProcessType gets.
+# default class, the one a job without ProcessType gets. The check is set by the
+# clock: launchd runs one missed in sleep at the next wake, while `StartInterval`
+# counts awake time alone (24 h of it took a real Mac 29.6 h).
 _LAUNCH_AGENT_TEMPLATE = {
     "Label": "com.hearting.update",
     "RunAtLoad": False,
-    "StartInterval": 86400,
+    "StartCalendarInterval": {"Hour": 10, "Minute": 0},
     "ProcessType": "Standard",
 }
 
@@ -7047,6 +7049,7 @@ def _refresh_launch_agent() -> dict:
     try:
         current = plistlib.loads(path.read_bytes())
         wanted = {**current, **_LAUNCH_AGENT_TEMPLATE}
+        wanted.pop("StartInterval", None)       # an earlier release's trigger
         if wanted == current and _probe_command(
             ["launchctl", "print", f"{domain}/com.hearting.update"]
         )[0]:

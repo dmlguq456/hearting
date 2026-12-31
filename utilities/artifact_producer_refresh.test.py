@@ -515,6 +515,60 @@ class OutsideRawDataTests(F.ProducerTestBase):
         import worker_bootstrap
         return worker_bootstrap.raw_data_root_setting()
 
+    def in_assets(self):
+        """Put this repository at `<home>/code/<repository>` beside `<home>/assets/`; its raw data folder there."""
+        home = self.place / "Speech"
+        repository = home / "code" / self.root.resolve().parent.name
+        repository.parent.mkdir(parents=True)
+        (home / "assets").mkdir()
+        self.root.resolve().parent.rename(repository)
+        self.addCleanup(lambda: repository.exists() and repository.rename(self.root.parent))
+        self.old_root, self.root = self.root, repository / self.root.name
+        self.addCleanup(setattr, self, "root", self.old_root)
+        self.cycle = self.root / self.inner
+        hosts = self.place / "hosts.yaml"                  # the fixture's own config moved with the repository
+        hosts.write_text(f"raw_data_root: {self.raw}\n", encoding="utf-8")
+        setting = mock.patch.dict(os.environ, {"COMPUTE_HOSTS_CONFIG": str(hosts)})
+        setting.start()
+        self.addCleanup(setting.stop)
+        return home / "assets/raw" / repository.name
+
+    def test_the_record_holds_after_the_folder_moved_whole_below_assets(self):
+        import worker_bootstrap
+        self.opened()
+        self.seal()
+        place, before = self.in_assets(), self.record_bytes()
+        place.parent.mkdir()
+        (self.raw / place.name).rename(place)
+        found = Path(worker_bootstrap.raw_data_dir_resolution(self.root, "")[0])
+        self.assertEqual(found, place)
+        said = self.location()["location"]["path"]
+        self.assertEqual(self.on_disk(found.parent / said), self.listed())
+        again = B.read_outside(found.parent, said)
+        self.assertEqual((again.body["tree_digest"], again.listing),
+                         (self.location()["tree_digest"], (self.cycle / FILES).read_bytes()))
+        self.assertEqual(self.record_bytes(), before)
+
+    def test_a_first_close_lists_what_lies_below_assets_or_is_not_moved_there_yet(self):
+        for moved in (True, False):
+            with self.subTest(moved=moved):
+                self.doCleanups()
+                self.setUp()
+                self.opened()
+                place = self.in_assets()
+                if moved:
+                    place.parent.mkdir()
+                    (self.raw / place.name).rename(place)
+                    self.outside = place / self.inner
+                prescan = mock.Mock(directory=self.cycle, cycle_id=self.cycle_id)
+                import artifact_producer_manifest as M
+                read = M._read_outside_raw_data(self.root, prescan)
+                self.assertEqual(read.body["read_from"]["path"], str(self.outside))
+                self.assertEqual(read.body["location"]["path"], f"{place.name}/{self.inner}")
+                self.assertEqual((read.body["file_count"], read.body["problem"]), (4, None))
+                shutil.rmtree(self.outside)
+                self.assertIsNone(M._read_outside_raw_data(self.root, prescan))
+
     def test_a_closed_cycle_is_never_given_the_record_or_another_one(self):
         for kept, change in (({}, self.KEPT), (self.KEPT, {"outputs/a.npz": b"other", "late.bin": b"late"})):
             with self.subTest(kept=len(kept)):
