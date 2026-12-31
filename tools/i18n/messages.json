@@ -2570,10 +2570,6 @@
    "en": "latest value @{epoch} is not a finite number",
    "ko": "최근 값@{epoch}이 유한한 숫자가 아님"
   },
-  "experiment.leaderboard.col.group": {
-   "en": "Group",
-   "ko": "묶음"
-  },
   "experiment.leaderboard.empty": {
    "en": "no conditions to rank",
    "ko": "순위표에 올릴 조건이 없음"
@@ -2581,10 +2577,6 @@
   "experiment.leaderboard.missing": {
    "en": "no experiment catalog yet: `{command}` registers a condition and its run",
    "ko": "실험 정본 아직 없음: `{command}`로 조건과 run을 등록한다"
-  },
-  "experiment.leaderboard.note": {
-   "en": "Order within one group by the latest value against the target; not a final winner or a pass/fail call.",
-   "ko": "묶음 안에서 최근 값을 목표와 견준 순서이며 최종 승자나 합격 판정이 아님."
   },
   "experiment.leaderboard.unreadable": {
    "en": "no leaderboard: the catalog is missing or cannot be read ({code})",
@@ -2721,6 +2713,54 @@
   "experiment.show_term": {
    "en": "term {term}: {meaning}",
    "ko": "용어 {term}: {meaning}"
+  },
+  "experiment.table.and_more": {
+   "en": " and {n} more",
+   "ko": " 외 {n}개"
+  },
+  "experiment.table.at": {
+   "en": "{value} at {point}",
+   "ko": "{point}에서 {value}"
+  },
+  "experiment.table.changed": {
+   "en": "CHANGE",
+   "ko": "바꾼 점"
+  },
+  "experiment.table.few.1": {
+   "en": "one",
+   "ko": "하나"
+  },
+  "experiment.table.few.2": {
+   "en": "two",
+   "ko": "둘"
+  },
+  "experiment.table.few.3": {
+   "en": "three",
+   "ko": "셋"
+  },
+  "experiment.table.no_value": {
+   "en": "no value yet",
+   "ko": "값이 아직 없음"
+  },
+  "experiment.table.other_points": {
+   "en": "values only at other time points",
+   "ko": "다른 시점에만 값이 있음"
+  },
+  "experiment.table.unlinked": {
+   "en": "{count} run(s) not in the table ({jobs} job(s)). Latest {few}:",
+   "ko": "표에 없는 실행 {count}건(작업 {jobs}개). 가장 최근 {few}:"
+  },
+  "experiment.table.unlinked_uncounted": {
+   "en": "{count} run(s) not in the table. Latest {few}:",
+   "ko": "표에 없는 실행 {count}건. 가장 최근 {few}:"
+  },
+  "experiment.table.unmeasured": {
+   "en": "not measured",
+   "ko": "못 잼"
+  },
+  "experiment.table.why": {
+   "en": "WHY",
+   "ko": "왜"
   },
   "experiment.tables_more": {
    "en": "{n} more results table(s) in the report",

@@ -114,7 +114,7 @@ class Consumers(T.Base):
         hosts = load_hyphen("compute_hosts_consumers", "compute-hosts.py")
         info = hosts._catalog_identity(str(root), "run-b")
         out["compute-hosts"] = f"{info['name']} {info['goal']}" if info else ""
-        out["leaderboard"] = E.render_leaderboard(doc, None, "md", "ko")
+        out["leaderboard"] = E.render_leaderboard(doc, None, "ko")
         out["card"] = st.card_name_advice("## 진행 중\nrun-b 결과를 확인했다", str(root.parent))
         route = {"artifact_root": str(root)}
         question = {"understanding": "u", "questions": [{"question": "run-b 로 이어서 갈까?", "options": [{"label": "예", "means": "m"}]}]}
@@ -151,11 +151,12 @@ class Consumers(T.Base):
             self.assertIn(NEW_B, texts[consumer], consumer)
             self.assertNotIn(OLD_B, bare[consumer], consumer)
         self.assertIn(f"{OLD_B} → {NEW_B}", texts["notice"])
-        for consumer in ("fleet", "notice", "leaderboard"):                      # the three that show the comparison
+        for consumer in ("fleet", "notice"):                                     # the two that show the difference
             self.assertIn("+0.5%p", texts[consumer], consumer)
+        for consumer in ("fleet", "notice", "leaderboard"):
             self.assertIn(NEW_A, texts[consumer], consumer)                      # the control carries its new name too
             self.assertNotIn(OLD_A, bare[consumer], consumer)
-        self.assertIn(f"| {NEW_B} | 진행 중 | 12/40 ep | 20.50@12 | 19.50@11 |", texts["leaderboard"])  # latest and best are different values
+        self.assertIn(f"| **{NEW_A}** 진행 중 |  |  | 20.00 |\n| **{NEW_B}** 진행 중 |  |  | 20.50 |", texts["leaderboard"])
         self.assertIn(f"run-b (= {NEW_B})", texts["card"])                          # the bare run id got its name, the id stays
         self.assertEqual(texts["question-advice"], f"run-b={NEW_B}")
 
@@ -165,7 +166,9 @@ class Consumers(T.Base):
         row = next(r for r in board["groups"][0]["rows"] if r["name"] == NEW_B)
         self.assertEqual((row["comparison_state"], row["reason"], row["delta"]), ("not-comparable", "epoch-mismatch", None))
         reason = _reason_text("epoch-mismatch")
-        for consumer in ("fleet", "notice", "leaderboard"):
+        self.assertIn("| epoch 10 | 12 |", texts["leaderboard"])                 # two time points, two columns
+        self.assertNotIn("+0.5", texts["leaderboard"])
+        for consumer in ("fleet", "notice"):
             self.assertIn(reason, texts[consumer], consumer)
             self.assertNotIn("+0.5", texts[consumer], consumer)                  # no difference anywhere
             self.assertNotIn("%p", texts[consumer].replace("비교 불가", ""), consumer)

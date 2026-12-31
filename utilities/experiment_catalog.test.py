@@ -11,12 +11,14 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
 import hashlib
+import importlib.util
 import json
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -766,64 +768,157 @@ class Observation(Base):
         self.assertEqual(other["comparison"]["reason"], "epoch-mismatch")
 
 
+def scored(condition, epoch, value, **more):
+    return {"condition": condition, "value": value, "epoch": epoch, "measured_on": "가상 평가 A · 4채널", **more}
+
+
+def rows_of(section):
+    """The first cell of each table row under the header."""
+    return [line.split("|")[1].strip() for line in section.splitlines() if line.startswith("| **")]
+
+
 class Leaderboard(Base):
+    """What each condition changed, why, and what it scored: one table per way of measuring."""
+    CONTROL, GROUP = "가상 비교 모델", "가상 진단"
+
     def setup_root(self):
         root = self.make_root()
-        spec = {"groups": [group_spec(), group_spec(display_name="다른 묶음", goal="다른 목표", target=None)],
-                "conditions": [
-                    {"display_name": "느린 조건", "group": "가상 모델 개선", "refs": {"runs": [{"run_id": "run-a"}]}},
-                    {"display_name": "빠른 조건", "group": "가상 모델 개선", "refs": {"runs": [{"run_id": "run-b"}]}},
-                    {"display_name": "값 없는 조건", "group": "가상 모델 개선", "refs": {"runs": [{"run_id": "run-c"}]}},
-                    {"display_name": "다른 묶음의 조건", "group": "다른 묶음", "refs": {"runs": [{"run_id": "run-d"}]}}]}
-        self.register(root, spec)
-        self.write_run(root, "run-a", series={"wer": [(12, 20.4)]})
-        self.write_run(root, "run-b", series={"wer": [(12, 18.0)]})
-        self.write_run(root, "run-c", series={})
-        self.write_run(root, "run-d", series={"wer": [(12, 5.0)]})
+        metric = {"key": "WER", "unit": "%", "direction": "min", "split": "test", "scoring": "이어 붙임"}
+        names = (self.CONTROL, "조건 가", "조건 나", "조건 다", "조건 라", "조건 마", "조건 바", "다른 시점", "값 없음")
+        changes = {self.CONTROL: "공개 모델 그대로. 4채널 · 2화자", "조건 가": "읽기 block을 앞에 넣음",
+                   "조건 나": "한 | 칸", "조건 다": "가" * 60}
+        self.register(root, {"groups": [{"display_name": self.GROUP, "goal": "뒤지는 까닭을 가른다. 4채널부터.",
+                                         "metric": metric, "target": {"kind": "condition", "condition": self.CONTROL}}],
+                             "conditions": [{"display_name": n, "group": self.GROUP, "changes": changes.get(n, f"{n}의 바꾼 점"),
+                                             "problem": f"{n}를 보려고"} for n in names]})
+        joined = {self.CONTROL: {10: 22.4, 20: 19.6, 30: 17.2, 50: 15.9}, "조건 가": {10: 21.8, 20: 19.2, 30: 18.1},
+                  "조건 나": {10: 24.1, 20: 19.0}, "조건 다": {10: 25.3}, "조건 라": {10: 26.0},
+                  "조건 마": {10: 29.4}, "조건 바": {10: 23.0}}
+        split = {name: {e: v + 1 for e, v in points.items()} for name, points in joined.items()}
+        split["조건 바"] = {10: 40.0}                      # worse here than the others: the first table's order stands
+        rows = [scored(n, e, v) for n, points in joined.items() for e, v in points.items()]
+        rows += [scored(n, e, v, metric={"scoring": "발화별"}) for n, points in split.items() for e, v in points.items()]
+        rows.append(scored("다른 시점", 5, 31.7))
+        E.run_write(root, lambda ctx: E.op_result(ctx, rows, "2026-12-31"), now=NOW + 1)
+        E.run_write(root, lambda ctx: E.op_register(ctx, {"conditions": [
+            {"display_name": "조건 가", "group": self.GROUP, "refs": {"runs": [{"run_id": "run-on"}]}}]}), now=NOW + 2)
+        self.write_run(root, "run-on", series={}, stagnation={"state": "ok", "seconds_since_anchor": 60.0})
         return root
 
-    def test_the_better_value_leads_unranked_rows_sit_below_with_a_reason_and_groups_stay_apart(self):
-        root = self.setup_root()
-        text = E.render_leaderboard(E.status(root, now=NOW), None, "md", "ko")
-        order = [text.index(name) for name in ("빠른 조건", "느린 조건", "값 없는 조건")]
-        self.assertEqual(order, sorted(order))                         # direction min: the lower WER first
-        self.assertIn("-1.99%p", text)                                  # percent values subtract into percentage points
-        self.assertIn("+0.41%p", text)
-        self.assertIn("fix 19.99%", text)
-        self.assertIn("| 값 없는 조건 | 미확인 | 12/40 ep | 아직 없음 |", text)   # no value: Fleet's word, not a zero
-        first, second = text.split("### 다른 묶음")
-        self.assertNotIn("다른 묶음의 조건", first)                     # groups are not mixed
-        self.assertNotIn("빠른 조건", second)
-        self.assertIn("최종 승자나 합격 판정이 아님", text)
-        only = E.render_leaderboard(E.status(root, now=NOW), "다른 묶음", "md", "ko")
-        self.assertNotIn("빠른 조건", only)
+    def table(self, root, group=None):
+        return E.render_leaderboard(E.status(root, now=NOW), group, "ko")
 
-    def test_direction_max_puts_the_larger_value_first_and_ties_keep_catalog_order(self):
+    def test_each_way_of_measuring_is_its_own_table_and_only_the_first_says_what_changed_and_why(self):
+        root = self.setup_root()
+        text = self.table(root)
+        self.assertEqual(text, self.table(root))                             # the same catalog, the same text
+        first, second = text.split("\n\n")
+        lines = first.splitlines()
+        self.assertEqual(lines[0], "### 뒤지는 까닭을 가른다")               # the goal's first sentence
+        self.assertEqual(lines[1], "WER (%), 낮을수록 좋음 · 가상 평가 A · 4채널 · 이어 붙임")
+        self.assertEqual(lines[2], "| 조건 | 바꾼 점 | 왜 | epoch 10 | 20 | 30 | 50 |")
+        self.assertEqual(lines[3], "|---|---|---|---:|---:|---:|---:|")
+        self.assertEqual(lines[4], f"| **{self.CONTROL}** | 공개 모델 그대로 | {self.CONTROL}를 보려고 | 22.40 | 19.60 | 17.20 | 15.90 |")
+        self.assertEqual(lines[5], "| **조건 가** 진행 중 | 읽기 block을 앞에 넣음 | 조건 가를 보려고 | 21.80 | 19.20 | 18.10 | – |")
+        order = [f"**{self.CONTROL}**", "**조건 가** 진행 중", "**조건 나**", "**조건 바**", "**조건 다**", "**조건 라**", "**조건 마**"]
+        self.assertEqual(rows_of(first), order)                              # furthest along first, then the better value
+        self.assertIn("| 한 \\| 칸 |", first)
+        self.assertIn("| " + "가" * 39 + "… |", first)                         # 80 columns wide
+        self.assertEqual(lines[-2], "- **다른 시점에만 값이 있음** · 다른 시점: epoch 5에서 31.70")
+        self.assertEqual(lines[-1], "- **값이 아직 없음** · 값 없음")
+        self.assertEqual(second.splitlines()[:2], ["WER (%), 낮을수록 좋음 · 가상 평가 A · 4채널 · 발화별",
+                                                   "| 조건 | epoch 10 | 20 | 30 | 50 |"])
+        self.assertEqual(rows_of(second), order)
+        for gone in ("지표:", "순위", "%p", "fix", "바꾼 점", "값이 아직 없음", "→", "낮을수록 좋음 ·  ·"):
+            self.assertNotIn(gone, second)
+
+    def test_the_split_is_said_only_when_it_alone_tells_two_tables_apart(self):
         root = self.make_root()
-        metric = {**METRIC, "key": "acc", "unit": "", "direction": "max", "scoring": "s"}
-        spec = {"groups": [group_spec(metric=metric, target={"kind": "fixed", "label": "fix", "value": 0.5, "split": "validation", "scoring": "s"})],
-                "conditions": [{"display_name": n, "group": "가상 모델 개선", "refs": {"runs": [{"run_id": f"run-{i}"}]}}
-                               for i, n in enumerate(("가", "나", "다"))]}
-        self.register(root, spec)
-        for i, value in enumerate((0.6, 0.9, 0.6)):
-            self.write_run(root, f"run-{i}", key="acc", series={"acc": [(5, value)]})
-        text = E.render_leaderboard(E.status(root, now=NOW), None, "md", "ko")
-        self.assertEqual([text.index(f"| {n} |") for n in ("나", "가", "다")], sorted(text.index(f"| {n} |") for n in ("나", "가", "다")))
+        self.register(root, {"groups": [group_spec()], "conditions": [{"display_name": "가", "group": "가상 모델 개선"}]})
+        rows = [scored("가", 1, 20.0), scored("가", 1, 21.0, metric={"split": "test"})]
+        E.run_write(root, lambda ctx: E.op_result(ctx, rows, "2026-12-31"), now=NOW + 1)
+        text = self.table(root)
+        first, second = text.split("\n\n")
+        self.assertEqual(first.splitlines()[1], "WER_".replace("WER_", "wer (%), 낮을수록 좋음 · validation · 가상 평가 A · 4채널 · "
+                                                              "AMI Dev, oracle VAD · 기준: fix 19.99%"))
+        self.assertEqual(second.splitlines()[0], "wer (%), 낮을수록 좋음 · test · 가상 평가 A · 4채널 · AMI Dev, oracle VAD")
 
-    def test_tsv_has_one_header_and_the_group_first(self):
-        root = self.setup_root()
-        lines = E.render_leaderboard(E.status(root, now=NOW), None, "tsv", "ko").splitlines()
-        self.assertEqual(lines[0].split("\t")[:2], ["묶음", "조건"])
-        self.assertEqual(len(lines), 1 + 4)
-        self.assertEqual({len(line.split("\t")) for line in lines}, {9})
-        self.assertTrue(lines[1].startswith("가상 모델 개선\t빠른 조건\t"))
+    def test_unmeasured_checkpoint_and_undated_values_and_direction_max(self):
+        root = self.make_root()
+        metric = {"key": "acc", "direction": "max"}
+        self.register(root, {"groups": [{"display_name": "가상 분류", "metric": metric}],
+                             "conditions": [{"display_name": n, "group": "가상 분류"} for n in ("가", "나", "다", "라")]})
+        rows = [scored("가", 30, 0.6, checkpoint="평균 26–30"), scored("나", 30, 0.9, checkpoint="평균 26–30"),
+                scored("다", 30, None, checkpoint="평균 26–30", note="장비가 멈춤"),
+                {"condition": "라", "value": 0.5, "measured_on": "가상 평가 B", "measured_at": "2026-12-29"},
+                {"condition": "라", "value": 0.7, "measured_on": "가상 평가 B", "measured_at": "2026-12-30"}]
+        E.run_write(root, lambda ctx: E.op_result(ctx, rows, "2026-12-31"), now=NOW + 1)
+        text = self.table(root)
+        first, second = text.split("\n\n")
+        self.assertEqual(first.splitlines()[0], "### 가상 분류")              # no goal: the group name
+        self.assertEqual(first.splitlines()[1], "acc, 높을수록 좋음 · 가상 평가 A · 4채널")
+        self.assertIn("| 조건 | 바꾼 점 | 왜 | epoch 30 평균 26–30 |", first)
+        self.assertEqual(rows_of(first), ["**나**", "**가**", "**다**"])
+        self.assertIn("| **다** |  |  | 못 잼 |", first)
+        self.assertEqual(second.splitlines()[:2], ["acc, 높을수록 좋음 · 가상 평가 B", "| 조건 | acc |"])
+        self.assertEqual(second.splitlines()[-1], "| **라** | 0.7 |")         # no time point: the later measurement
+
+    def test_run_record_values_fill_a_condition_with_none_scored_and_stay_apart(self):
+        root = self.make_root()
+        self.register(root, {"groups": [group_spec()], "conditions": [
+            {"display_name": n, "group": "가상 모델 개선", "refs": {"runs": [{"run_id": f"run-{i}"}]}}
+            for i, n in enumerate(("기록만", "채점 있음", "다른 지표", "발산"))]})
+        self.write_run(root, "run-0", series={"wer": [(12, 20.4)]})
+        self.write_run(root, "run-1", series={"wer": [(12, 3.0)]})
+        self.write_run(root, "run-2", key="loss", series={"loss": [(12, 0.5)]})
+        self.write_run(root, "run-3", series={"wer": [(12, float("nan"))]})
+        E.run_write(root, lambda ctx: E.op_result(ctx, [scored("채점 있음", 12, 18.0)], "2026-12-31"), now=NOW + 1)
+        text = self.table(root)
+        records = next(s for s in text.split("\n\n") if "20.40" in s)
+        self.assertNotIn("가상 평가 A", records)
+        self.assertIn("| **발산** 진행 중 |", records)
+        self.assertIn("유효하지 않음", records)                                # a diverged run is not "no value"
+        self.assertNotIn("3.00", text)                                        # the scored condition reads its score
+        self.assertIn("**값이 아직 없음** · 다른 지표", text)
+        self.assertNotIn("0.5 |", text)
+
+    def test_a_group_without_a_metric_shows_the_metric_its_runs_recorded(self):
+        root = self.make_root()
+        self.register(root, {"groups": [{"display_name": "지표 없는 묶음"}],
+                             "conditions": [{"display_name": "가", "group": "지표 없는 묶음",
+                                             "refs": {"runs": [{"run_id": "run-a"}]}}]})
+        self.write_run(root, "run-a", key="loss", series={"loss": [(3, 0.25)]})
+        self.assertEqual(self.table(root), "### 지표 없는 묶음\nloss\n| 조건 | 바꾼 점 | 왜 | epoch 3 |\n"
+                                           "|---|---|---|---:|\n| **가** 진행 중 |  |  | 0.25 |")
+
+    def test_another_groups_control_leads_only_where_it_was_measured_the_same_way(self):
+        root = self.make_root()
+        self.register(root, {"groups": [group_spec(display_name="기준 묶음", target=None),
+                                        group_spec(display_name="실험 묶음", target={"kind": "condition", "condition": "기준"})],
+                             "conditions": [{"display_name": "기준", "group": "기준 묶음", "changes": "공개 모델"},
+                                            {"display_name": "실험", "group": "실험 묶음"}]})
+        rows = [scored("기준", 10, 20.0), scored("기준", 10, 11.0, metric={"scoring": "다른 채점"}),
+                scored("실험", 10, 19.0)]
+        E.run_write(root, lambda ctx: E.op_result(ctx, rows, "2026-12-31"), now=NOW + 1)
+        only = self.table(root, "실험 묶음")
+        self.assertEqual(rows_of(only), ["**기준**", "**실험**"])             # the better value still sits under it
+        self.assertIn("| **기준** | 공개 모델 |  | 20.00 |", only)
+        self.assertNotIn("11.00", only)
+        self.assertNotIn("다른 채점", only)
+
+    def test_no_value_names_three_and_counts_the_rest(self):
+        root = self.make_root()
+        self.register(root, {"groups": [group_spec()],
+                             "conditions": [{"display_name": f"대기 {i}", "group": "가상 모델 개선"} for i in range(5)]})
+        self.assertEqual(self.table(root), f"### {group_spec()['goal'].rstrip('.')}\n"
+                                           "- **값이 아직 없음** · 대기 0, 대기 1, 대기 2 외 2개")
 
     def test_the_command_is_exit_zero_even_for_a_broken_or_missing_catalog(self):
         root = self.setup_root()
         ok = subprocess.run([sys.executable, str(SCRIPT), "leaderboard", "--artifact-root", str(root), "--lang", "ko"],
                             capture_output=True, text=True, env=clean_env(self.home))
         self.assertEqual(ok.returncode, 0, ok.stderr)
-        self.assertIn("빠른 조건", ok.stdout)
+        self.assertIn("| **조건 가** ", ok.stdout)
         bad = self.make_root("bad", "y")
         path = E.catalog_path(bad); path.parent.mkdir(parents=True, exist_ok=True); path.write_text("{no", encoding="utf-8")
         broken = subprocess.run([sys.executable, str(SCRIPT), "leaderboard", "--artifact-root", str(bad), "--lang", "ko"],
@@ -834,6 +929,60 @@ class Leaderboard(Base):
                                capture_output=True, text=True, env=clean_env(self.home))
         self.assertEqual(empty.returncode, 0)
         self.assertIn("실험 정본 아직 없음: `hearting run experiment_catalog register", empty.stdout)   # how to start one
+
+
+class UnlinkedJobs(Base):
+    """The runs no condition claims, said by job."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.make_root()
+        self.register(self.root, {"groups": [group_spec()], "conditions": [
+            {"display_name": "연결됨", "group": "가상 모델 개선", "refs": {"runs": [{"run_id": "linked"}]}}]})
+        E.run_write(self.root, lambda ctx: E.op_result(ctx, [scored("연결됨", 1, 20.0, run_id="only-scored")],
+                                                       "2026-12-31"), now=NOW + 1)
+        routes = self.root / ".runtime" / "routes"
+        routes.mkdir(parents=True, exist_ok=True)
+        (routes / "rt-00000000000000aa.json").write_text(json.dumps(
+            {"work_request": {"text": "Intent: 두 모델의 오류를 견준다. 표로 남긴다.\nWhy: 가상"}}), encoding="utf-8")
+        self.run_at("linked", 1)
+        self.run_at("only-scored", 2)
+
+    def run_at(self, run_id, age, root=None, **fields):
+        root = root or self.root
+        self.write_run(root, run_id, status="succeeded", series={}, ended=NOW - age)
+        path = root / "resource-runs" / f"{run_id}.json"
+        path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), **fields}), encoding="utf-8")
+        os.utime(path, (NOW - age, NOW - age))
+
+    def tail(self):
+        return E.render_leaderboard(E.status(self.root, now=NOW), None, "ko").split("\n\n")[-1]
+
+    def test_a_job_is_one_line_named_by_its_request_else_the_run_id(self):
+        self.run_at("u-1", 10, route_id="rt-00000000000000aa")
+        self.run_at("u-2", 20, route_id="rt-00000000000000aa")
+        self.run_at("u-3", 30)
+        self.assertEqual(self.tail(), "표에 없는 실행 3건(작업 2개). 가장 최근 둘:\n- 두 모델의 오류를 견준다\n- u-3")
+        with mock.patch.object(E, "TABLE_JOBS_COUNTED", 2):                    # too many runs to open: no job count
+            self.assertEqual(self.tail().splitlines()[0], "표에 없는 실행 3건. 가장 최근 둘:")
+
+    def test_the_campaigns_job_title_comes_first(self):
+        spec = importlib.util.spec_from_file_location("experiment_meta_fixture", SCRIPT.with_name("artifact_meta.test.py"))
+        fixture = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixture)
+        self.addCleanup(fixture.tearDownModule)
+        template = fixture.template()
+        campaign = template["campaigns"]["alpha"]
+        root = self.base / "meta" / ".agent_reports"
+        shutil.copytree(template["path"], root)
+        cycle = campaign["cycles"][0]
+        fixture.M.run_write(root, lambda ws: fixture.M.op_set(ws, campaign["campaign_id"], cycle,
+                                                              {"title": "저장본을 가상 회의에 평가"}),
+                            now=NOW, actor_by="human")
+        self.register(root, {"groups": [group_spec()], "conditions": [{"display_name": "가", "group": "가상 모델 개선"}]})
+        self.run_at("u-1", 10, root=root, campaign_id=campaign["campaign_id"], cycle_id=cycle)
+        text = E.render_leaderboard(E.status(root, now=NOW), None, "ko")
+        self.assertEqual(text.split("\n\n")[-1], "표에 없는 실행 1건(작업 1개). 가장 최근 하나:\n- 저장본을 가상 회의에 평가")
 
 
 class Values(Base):
@@ -853,11 +1002,11 @@ class Values(Base):
         row = self.cond(report, "0.3초 이하 짧은 발화 유지")
         self.assertEqual((row["latest"]["key"], row["best"]["key"]), ("loss", "loss"))  # best keeps its metric too
         board = E.render_leaderboard(report, lang="ko")
-        mine = next(text for text in board.splitlines() if "0.3초" in text)
-        for wrong in ("0.7%", "0.5%"):
-            self.assertNotIn(wrong, mine)
-        self.assertIn("| 0.7 (loss) | 0.5 (loss) |", mine)                  # Fleet's cell: the metric named, no unit
-        self.assertIn("| 18.00@2 | 18.00@2 |", next(text for text in board.splitlines() if "짧은 발화 제외" in text))
+        self.assertNotIn("0.7", board)                                       # a loss is never a cell of the WER table
+        self.assertIn("**값이 아직 없음** · 0.3초 이하 짧은 발화 유지 진행 중", board)
+        self.assertIn("| **짧은 발화 제외** 진행 중 |  |  | 18.00 |", board)
+        stale = E.render_leaderboard(E.status(root, now=NOW + 3600), lang="ko")   # no observation for an hour
+        self.assertNotIn("진행 중", stale)
         status_line = next(text for text in E.render_status(report, "ko").splitlines() if text.startswith("- 0.3초"))
         self.assertNotIn("0.7%", status_line)
         self.assertIn("0.7 (loss)@2", status_line)

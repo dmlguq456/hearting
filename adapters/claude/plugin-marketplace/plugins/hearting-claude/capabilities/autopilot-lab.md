@@ -290,8 +290,8 @@ and when its scoring ends record the value with `experiment_catalog.py result`, 
 text: a scoring run is a result of the condition that made its checkpoint, not a new condition.
 Run ids stay as references next to the name. Report results with the table
 `hearting run experiment_catalog leaderboard` prints, pasted as printed (in a stage report
-too, so the parent pastes it instead of drawing another); it is Fleet's LAB table with the
-catalog's metric line and words.
+too, so the parent pastes it instead of drawing another); it shows what each condition changed,
+why, and the values measured the same way.
 
 Admission is another optional observation axis, independent of metric progress.
 The shared observer can use bounded records tied to exact run provenance when
