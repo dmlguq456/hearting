@@ -341,7 +341,8 @@ function tokenBudget(sid, latest) {
 
 function showContextAlert(ctx, text) {
   if (!text || typeof ctx.client?.tui?.showToast !== "function") return
-  // Official OpenCode SDK UI channel, not a Claude hook object or a new prompt.
+  // Official OpenCode UI channel (V1 SDK call, V2 plugin RPC event), not a Claude hook object
+  // or a new prompt.
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 500)
   try {
@@ -1410,6 +1411,17 @@ async function setupOpenCodeV2(ctx) {
         : []), response: { ok: true, status: 200 } }
     } catch { return { error: true } }
   }
+  // V2 gives a server plugin no toast call. Its documented way to a window is a plugin RPC
+  // event (https://opencode.ai/docs/build/plugins/rpc); the installed terminal plugin
+  // (tui/hearting-tui-identity.ts) shows it in the window on that session. No window, no
+  // subscriber: the event is dropped.
+  let notices = null
+  try {
+    notices = await ctx.rpc?.register({ id: "hearting", methods: {}, events: { notice: { schema: {
+      type: "object", required: ["sessionID", "message"], properties: {
+        sessionID: { type: "string" }, message: { type: "string" },
+        variant: { type: "string" }, duration: { type: "number" } } } } } }, {})
+  } catch { /* A runtime without plugin RPC shows no notice. */ }
   const legacyContext = {
     ...ctx,
     nativeHost: "v2",
@@ -1446,7 +1458,8 @@ async function setupOpenCodeV2(ctx) {
       // V2 hands plugins no host logger (ctx.app carries name/version/channel
       // only), so carrier diagnostics go to a bounded per-process file instead.
       app: { log: (input) => typeof ctx.app?.log === "function" ? ctx.app.log(input) : v2DiagnosticLog(input) },
-      tui: { showToast: async () => {} },
+      tui: { showToast: async ({ body }) => notices?.events.emit("notice",
+        { ...body, sessionID: v2ActiveSession.getStore() || "" }) },
       permission: ctx.permission,
       project: ctx.project,
     },

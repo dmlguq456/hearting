@@ -81,6 +81,86 @@ try {
                                     env=env, text=True, capture_output=True, timeout=15)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_v2_notice_reaches_the_terminal_plugin_and_never_holds_the_prompt(self):
+        # V2 has no toast call for a server plugin: the notice leaves as the plugin RPC event
+        # tui/hearting-tui-identity.ts shows. The real setup, prompt hook and context_alert.py
+        # run; only unrelated helper processes are silenced.
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is required")
+        script = r"""
+import assert from "node:assert/strict"
+import childProcess from "node:child_process"
+import { syncBuiltinESMExports } from "node:module"
+import { pathToFileURL } from "node:url"
+const realSpawnSync = childProcess.spawnSync
+childProcess.spawnSync = (command, args, options) => args[0]?.endsWith("context_alert.py")
+  ? realSpawnSync(command, args, options) : { status: 0, stdout: "{}", stderr: "" }
+childProcess.spawn = () => ({ on() {}, unref() {}, stdin: { on() {}, end() {} },
+  stdout: { on() {} }, stderr: { on() {} }, kill() {} })
+syncBuiltinESMExports()
+const unhandled = []
+process.on("unhandledRejection", (error) => unhandled.push(String(error)))
+const plugin = (await import(pathToFileURL(process.env.PLUGIN_PATH))).default
+async function run(name, rpc, title = "Main") {
+  const hooks = new Map(), sessionID = "ses_" + name
+  const cleanup = await plugin.setup({
+    location: { directory: process.cwd() }, rpc,
+    session: { hook: async (key, fn) => hooks.set(key, fn),
+      get: async ({ sessionID: id }) => ({ id, title, parentID: null }),
+      context: async () => ({ data: [{ id: "a", type: "assistant", time: { created: 1 },
+        model: { providerID: "fixture", id: "m" },
+        tokens: { input: 720000, output: 1, cache: { read: 0, write: 0 } } }] }) },
+    tool: { hook: async () => {} }, shell: { hook: async () => {} },
+    event: { subscribe: async function* ({ signal }) {
+      await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }))
+    } },
+  })
+  const settled = await Promise.race([
+    hooks.get("prompt")({ sessionID, messageID: "m", agent: "build", prompt: { text: "go" } })
+      .then(() => "returned"),
+    new Promise((resolve) => setTimeout(resolve, 8000, "held"))])
+  assert.equal(settled, "returned", name)
+  await cleanup()
+}
+const sent = [], registered = []
+const rpc = (emit) => ({ register: async (definition, handlers) => {
+  registered.push({ definition, handlers })
+  return { events: { emit } }
+} })
+const record = async (...event) => { sent.push(event) }
+await run("shown", rpc(record))
+assert.equal(registered[0].definition.id, "hearting")
+assert.ok(registered[0].definition.events.notice)
+assert.equal(sent.length, 1)
+const [name, data] = sent[0]
+assert.equal(name, "notice")
+assert.equal(data.sessionID, "ses_shown")
+assert.match(data.message, /720K/)
+assert.deepEqual([data.variant, data.duration], ["warning", 10000])
+// A registered worker has no person at a window.
+await run("worker", rpc(record), "hearting-worker-att-fixture")
+assert.equal(sent.length, 1)
+// Nobody takes it, it fails, or this runtime has no plugin RPC: the prompt goes on.
+let tried = 0
+await run("pending", rpc(() => { tried++; return new Promise(() => {}) }))
+await run("rejected", rpc(async () => { tried++; throw new Error("no window") }))
+await run("thrown", rpc(() => { tried++; throw new Error("no window") }))
+assert.equal(tried, 3)
+await run("noregister", { register: async () => { throw new Error("unavailable") } })
+await run("norpc", undefined)
+await new Promise((resolve) => setTimeout(resolve, 50))
+assert.deepEqual(unhandled, [])
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            env = dict(BASE_ENV, HOME=temporary, XDG_STATE_HOME=str(Path(temporary) / "state"),
+                       XDG_CONFIG_HOME=str(Path(temporary) / "config"), AGENT_HOME=str(ROOT),
+                       OPENCODE_VERSION="2.0.32", PYTHONDONTWRITEBYTECODE="1",
+                       PLUGIN_PATH=str(ROOT / "adapters/opencode/plugins/hearting-guards.js"))
+            result = subprocess.run([node, "--input-type=module", "-e", script], cwd=temporary,
+                                    env=env, text=True, capture_output=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_synchronous_completion_transport_preserves_existing_output_capacity(self):
         node = shutil.which("node")
         self.assertIsNotNone(node)
