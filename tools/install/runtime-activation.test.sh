@@ -386,7 +386,6 @@ import json, sys
 row = json.load(open(sys.argv[1]))
 assert row["exit"] == 0, row
 codex = row if row.get("runtime") == "codex" else next(item for item in row["runtimes"] if item["runtime"] == "codex")
-assert not codex["managed_launcher"]["installed"], codex
 assert codex["status"]["executable_ingress"] == {"owner": "vendor", "hearting_ingress": "none"}, codex
 CHECK
 test -L "$HOME/.config/opencode/skills/demo" || fail "OpenCode plural skills projection missing"
@@ -1144,7 +1143,6 @@ for row in (before, after):
 for row in (doctor_before, doctor_after):
     assert row["exit"] == 0 and row["ok"] is True, row
     assert row["status"]["executable_ingress"] == {"owner": "vendor", "hearting_ingress": "none"}, row
-    assert "managed_launcher" not in row, row
 assert before["projection_digest"] == after["projection_digest"], (before, after)
 PY
 ok "simulated native Claude version-link advance preserves Hearting projection/doctor"
@@ -1245,7 +1243,7 @@ assert "windows" in winget["detail"], winget
 PY
 ok "Claude channel matrix names native/Homebrew/WinGet/apt/dnf/apk and marks unsupported channels typed"
 
-# --- Cross-runtime doctor distinguishes Codex protected ingress from Claude vendor ownership ---
+# --- Cross-runtime doctor reports vendor ownership for both CLIs ---
 harness runtime doctor --runtime all --strict --json > "$TMP/cross-runtime-doctor.json"
 python3 - "$TMP/cross-runtime-doctor.json" <<'PY'
 import json, sys
@@ -1254,10 +1252,7 @@ assert data["exit"] == 0, data
 rows = {row["runtime"]: row for row in data["runtimes"]}
 codex, claude = rows["codex"], rows["claude"]
 assert codex["ok"] is True and claude["ok"] is True, (codex, claude)
-launcher = codex["managed_launcher"]
-assert launcher["installed"] is False, launcher
 assert codex["status"]["executable_ingress"] == {"owner": "vendor", "hearting_ingress": "none"}, codex
-assert "managed_launcher" not in claude, claude
 assert claude["status"]["executable_ingress"] == {"owner": "vendor", "hearting_ingress": "none"}, claude
 PY
 ok "cross-runtime doctor reports vendor ownership for both native CLIs"

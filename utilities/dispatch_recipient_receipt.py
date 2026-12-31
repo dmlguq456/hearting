@@ -38,12 +38,14 @@ MAX_CLAUDE_TRANSCRIPT_WINDOWS = 8   # how many of those a reading ``since`` a mo
 CLAUDE_STOP_FEEDBACK_PREFIX = "Stop hook feedback:"
 # A Stop-hook notification block where a text begins (``match`` at a position), and the
 # reminder Claude Code puts the hook's output in, right after it. Claude Code's block holds
-# only its summary; one holding a ``<result>`` or another notification tag is a different
-# notification (a background agent's) whatever it quotes.
+# only its summary, in the words the hook's registration fixed (``rewakeSummary``, in the person's
+# language), so the block is told by its shape: a background task's also names its ``<task-id>``.
+# One holding a ``<result>`` or another notification tag is a different notification (a
+# background agent's) whatever it quotes.
 _BLOCK_BODY = r"(?:(?!</?task-notification>|<result>).)*?"
 _LEADING_STOP_FEEDBACK_RE = re.compile(
-    r"\s*<task-notification>" + _BLOCK_BODY + r"<summary>Stop hook feedback</summary>" + _BLOCK_BODY
-    + r"</task-notification>", re.DOTALL)
+    r"\s*<task-notification>(?:\s*<summary>[^<]*</summary>\s*|"
+    + _BLOCK_BODY + r"<summary>Stop hook feedback</summary>" + _BLOCK_BODY + r")</task-notification>", re.DOTALL)
 _LEADING_REMINDER_RE = re.compile(r"\s*<system-reminder>(?:(?!</system-reminder>).)*?</system-reminder>",
                                   re.DOTALL)
 LEGACY_COMPLETION_RE = re.compile(

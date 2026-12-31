@@ -106,10 +106,6 @@ Keep `direct`, `quick`, and artifact-free micro-stages inline. Between dispatche
 
 Serialize shared writes. In particular, one phase at a time may update only its own `phases.<phase>` entry in `design_state.yaml` after the preceding confirmation gate.
 
-## Paper Architecture Figures
-
-For paper architecture figures, produce layout and composition guidance but do not claim that an LLM-authored diagram is publication-ready. Read [references/paper-figure-policy.md](paper-figure-policy.md) for the scope and handoff boundary. Other scopes complete through the rendered visual-verification loop below.
-
 ## Visual Harness
 
 Only when a receipt or Route step names it, read [references/harness.md](harness.md) for the visual feedback loop, rendering tools, verifier, design rules, scaffolds, converters, and post-write checks. `design-init` should provision the available visual harness or report its fallback; absence of one integration alone must not stop the cycle.
@@ -120,6 +116,7 @@ Complete token, component, and review phases only after rendering and inspecting
 
 - Load the shared design rules (`<agent-home>/roles/units/design/_design-rules.md`) and follow their render, self-critique, and bounded iteration loop for HTML/React, SVG, and diagrams.
 - Inspect overlap, clipping, alignment, hierarchy, contrast, and responsive states relevant to the scope.
+- Finish an architecture figure as shapes the person can edit. Where they have since edited the file, continue from their version.
 - Show the rendered result to the user; a text-only report is not completion evidence.
 - When the primary visual integration is unavailable, use an available static renderer such as `sharp`, `rsvg`, or `mmdc`, and report the fallback.
 

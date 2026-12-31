@@ -5503,6 +5503,17 @@ class CodexPromptGateAndPeerStatusTest(_TmpRootMixin, unittest.TestCase):
                                    r"age=\d+s steer=yes queue=absent turn=inProgress turn_id=turn-5 "
                                    r"hearting=0 other=0$" % ref)
 
+    def test_status_filters_before_the_display_limit(self):
+        mine = self.row("first", thread="selected", created=1)
+        for i in range(21):
+            self.row(str(i), thread="other", created=i+2)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(peer_steward.main(["status", "codex:selected", "--json"]), 0)
+        payload = json.loads(out.getvalue())
+        self.assertEqual([entry["ref"] for entry in payload["peer_messages"]], [mine])
+        self.assertEqual(payload["peer_messages_omitted"], 0)
+
     def test_only_the_callers_own_rows(self):
         mine = self.row("mine")
         self.row("theirs", sender={"harness": "claude", "session_id": "someone-else", "name": "x"})

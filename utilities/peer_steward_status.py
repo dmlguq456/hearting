@@ -87,13 +87,19 @@ def _peer_recipient_state(row):
     return "unresolved"
 
 
-def _peer_status_rows(sid, harness):
+def _peer_status_rows(sid, harness, target=None):
     """The caller's own unreceived peer messages, newest 20, with read-only Codex facts."""
     if not sid or not harness:
         return [], 0
     sender = {"harness": harness, "session_id": sid}
     rows = [row for row in peer_message._pending_rows(sender=sender)
             if peer_message._same_transfer_session(row.get("from"), sender)]
+    if target is not None:
+        def matches(row):
+            to = peer_message.pending_delivery_recipient(row) or row.get("to") or {}
+            return target in (to.get("name"), to.get("pane_id"), to.get("session_id"),
+                              f"{to.get('harness')}:{to.get('session_id')}")
+        rows = [row for row in rows if matches(row)]
     rows.sort(key=lambda row: (row.get("created") or 0, row.get("ref") or ""))
     omitted = max(0, len(rows) - _PEER_STATUS_MAX_ROWS)
     rows = rows[omitted:]

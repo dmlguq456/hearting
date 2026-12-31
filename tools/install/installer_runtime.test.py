@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
-"""Installer-level fault injection at the Codex launcher retirement boundary.
+"""`installer.py`'s own wiring around a runtime activation, and what its commands say.
 
 `runtime_activation.test.py` and `runtime-activation.test.sh` already prove
-`runtime_activation.py`'s own multi-runtime rollback and the end-to-end
-protected-ingress lifecycle against a full adapter fixture. This module
-isolates `installer.py`'s `cmd_runtime` rollback wiring instead: it stubs the
-runtime-projection collaborator (`runtime_activation.capture_runtime_state` /
-`activate` / `refresh` / `restore_runtime_state` / `discard_runtime_state`) so
-a failure can be injected precisely after legacy launcher removal
-(`HARNESS_INSTALLER_FAIL_AFTER_LAUNCHER=1`) and asserts the launcher state is
-restored to its exact pre-transaction bytes.
+`runtime_activation.py`'s own multi-runtime rollback against a full adapter
+fixture. This module stubs that collaborator (`capture_runtime_state` /
+`activate` / `refresh` / `restore_runtime_state` / `discard_runtime_state`) and
+checks what `cmd_runtime` and `cmd_uninstall` do around it: the retirement of an
+older release's `codex` wrapper, also when a later step fails.
 """
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
@@ -28,15 +25,15 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent / "fixtures")]
 import installer  # noqa: E402
 import bootstrap  # noqa: E402
 import herdr_integration  # noqa: E402
-import codex_launcher  # noqa: E402
 import runtime_activation  # noqa: E402
 import fixture_env  # noqa: E402
 import manifest  # noqa: E402
 import paths  # noqa: E402
+import wrapped_codex  # noqa: E402
 
 
 def _write_executable(path: Path) -> None:
@@ -111,7 +108,7 @@ class PeerReconnectTest(unittest.TestCase):
                 self.assertEqual(kwargs["env"]["AGENT_DISPATCH_JOBS"], "/fixture/jobs.log")
 
 
-class LauncherCommitBoundaryTest(unittest.TestCase):
+class RuntimeCommandWiringTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
@@ -144,14 +141,8 @@ class LauncherCommitBoundaryTest(unittest.TestCase):
         env.update({
             "CODEX_HOME": str(self.codex_home),
             "PATH": str(self.vendor_bin) + os.pathsep + env.get("PATH", ""),
-            # An unsupported shell name makes `_profile_path()` return None
-            # unconditionally, so no launcher/uninstall transaction in this
-            # module ever resolves a profile path from the ambient
-            # SHELL/ZDOTDIR/XDG_CONFIG_HOME of the process running the test
-            # (which would otherwise point outside the private fixture home
-            # at a real, unrelated shell startup file). Shell-specific
-            # profile-mapping behavior is exhaustively covered by
-            # `codex_launcher.test.py`, not this module.
+            # An unsupported shell name makes `_profile_path()` return None, so
+            # nothing here edits a shell startup file.
             "SHELL": "/bin/installer-runtime-test-unsupported-shell",
         })
         env.pop("HARNESS_BIN_DIR", None)
@@ -159,12 +150,6 @@ class LauncherCommitBoundaryTest(unittest.TestCase):
         self._env_patch = mock.patch.dict(os.environ, env, clear=True)
         self._env_patch.start()
         self.addCleanup(self._env_patch.stop)
-        os.environ.pop("HARNESS_INSTALLER_FAIL_AFTER_LAUNCHER", None)
-        self.addCleanup(os.environ.pop, "HARNESS_INSTALLER_FAIL_AFTER_LAUNCHER", None)
-        os.environ.pop("HARNESS_INSTALLER_FAIL_AFTER_UNINSTALL_LAUNCHER", None)
-        self.addCleanup(
-            os.environ.pop, "HARNESS_INSTALLER_FAIL_AFTER_UNINSTALL_LAUNCHER", None
-        )
 
     def _assert_protected_surfaces_untouched(self):
         for path, content in self.protected_files.items():
@@ -174,9 +159,15 @@ class LauncherCommitBoundaryTest(unittest.TestCase):
                 f"protected user-owned surface was mutated: {path}",
             )
 
-    def _install_legacy_launcher(self):
-        result = codex_launcher.install(dry_run=False)
-        self.assertEqual(result["status"], "created")
+    def _wrap_codex(self):
+        self.wrapper, self.record = wrapped_codex.wrap(
+            "schema2", home=self.home, codex_home=self.codex_home,
+            bin_dir=self.codex_home / ".harness/bin", real=self.vendor_codex)
+
+    def _assert_wrapper_retired(self):
+        self.assertFalse(self.wrapper.exists())
+        self.assertFalse(self.record.exists())
+        self._assert_protected_surfaces_untouched()
 
     def _args(self, command):
         return Namespace(
@@ -352,8 +343,9 @@ class LauncherCommitBoundaryTest(unittest.TestCase):
             self.assertEqual(result["exit"], installer.EXIT_OK)
             reconnect.assert_called_once_with("/fixture/release")
             cache_reconnect.assert_called_once_with("/fixture/release")
-        os.environ["HARNESS_INSTALLER_FAIL_AFTER_LAUNCHER"] = "1"
         with _stubbed_runtime_projection() as mocks, \
+             mock.patch.object(bootstrap, "install_launchers",
+                               side_effect=runtime_activation.ActivationError("a later step failed")), \
              mock.patch.object(runtime_activation, "reconnect_peer_obligations") as reconnect, \
              mock.patch.object(installer.distribution, "reconnect_cached_displays") as cache_reconnect:
             mocks["refresh"].return_value["active_root"] = "/fixture/release"
@@ -362,92 +354,64 @@ class LauncherCommitBoundaryTest(unittest.TestCase):
             reconnect.assert_not_called()
             cache_reconnect.assert_not_called()
 
-    def test_injected_failure_after_launcher_retirement_restores_exact_prior_state(self):
-        self._install_legacy_launcher()
-        with _stubbed_runtime_projection():
-            first = installer.cmd_runtime(self._args("activate"))
-        # Activation itself retires the pre-existing launcher, so seed it
-        # again to exercise rollback at the retirement boundary.
-        self._install_legacy_launcher()
-        self.assertEqual(first["exit"], installer.EXIT_OK)
-
-        state_path = codex_launcher.state_path(self.codex_home)
-        self.assertTrue(state_path.exists())
-        wrapper_target = codex_launcher.wrapper_path(codex_launcher.default_bin_dir())
-        self.assertTrue(wrapper_target.exists())
-        committed_state_bytes = state_path.read_bytes()
-        committed_wrapper_bytes = wrapper_target.read_bytes()
-
-        os.environ["HARNESS_INSTALLER_FAIL_AFTER_LAUNCHER"] = "1"
-        with _stubbed_runtime_projection() as mocks:
-            second = installer.cmd_runtime(self._args("refresh"))
-            restore_runtime_state = mocks["restore_runtime_state"]
-
-        self.assertEqual(second["exit"], installer.EXIT_BLOCKED)
-        self.assertIn("injected failure after launcher commit boundary", second["lines"][-1])
-        restore_runtime_state.assert_called_once_with(
-            {"fake": "snapshot", "_sealed": True}
-        )
-
-        # The installer's rollback restores the legacy wrapper and state to
-        # their exact pre-refresh bytes.
-        self.assertEqual(state_path.read_bytes(), committed_state_bytes)
-        self.assertEqual(wrapper_target.read_bytes(), committed_wrapper_bytes)
-        status = codex_launcher.status(codex_home=self.codex_home)
-        self.assertTrue(status["installed"])
-        self.assertEqual(status["real_command"], str(self.vendor_codex))
-        self._assert_protected_surfaces_untouched()
-
-    def test_no_injection_leaves_refresh_committed(self):
-        self._install_legacy_launcher()
+    def test_activate_and_refresh_retire_the_wrapper_once(self):
         for command in ("activate", "refresh"):
-            with _stubbed_runtime_projection() as mocks:
-                result = installer.cmd_runtime(self._args(command))
-                discard_runtime_state = mocks["discard_runtime_state"]
-                restore_runtime_state = mocks["restore_runtime_state"]
-            self.assertEqual(result["exit"], installer.EXIT_OK)
-            discard_runtime_state.assert_called_once_with(
-                {"fake": "snapshot", "_sealed": True}
-            )
-            restore_runtime_state.assert_not_called()
-        status = codex_launcher.status(codex_home=self.codex_home)
-        self.assertFalse(status["installed"])
-        self._assert_protected_surfaces_untouched()
+            with self.subTest(command=command):
+                self._wrap_codex()
+                for said in (1, 0):
+                    with _stubbed_runtime_projection() as mocks:
+                        result = installer.cmd_runtime(self._args(command))
+                        mocks["discard_runtime_state"].assert_called_once_with(
+                            {"fake": "snapshot", "_sealed": True})
+                        mocks["restore_runtime_state"].assert_not_called()
+                    self.assertEqual(result["exit"], installer.EXIT_OK)
+                    self.assertEqual(result["lines"].count(
+                        f"codex: managed launcher retired: {self.wrapper}"), said)
+                    self._assert_wrapper_retired()
 
-    def test_reinstall_after_activate_is_idempotent_at_installer_level(self):
-        self._install_legacy_launcher()
-        with _stubbed_runtime_projection():
-            first = installer.cmd_runtime(self._args("activate"))
-        self.assertEqual(first["exit"], installer.EXIT_OK)
-        state_path = codex_launcher.state_path(self.codex_home)
-        wrapper_target = codex_launcher.wrapper_path(codex_launcher.default_bin_dir())
-        self.assertFalse(state_path.exists())
-        self.assertFalse(wrapper_target.exists())
+    def test_a_later_failure_rolls_the_runtime_back_but_never_puts_the_wrapper_back(self):
+        failure = runtime_activation.ActivationError("a later step failed")
+        for step in ("refresh", "install_launchers"):
+            with self.subTest(step=step):
+                self._wrap_codex()
+                with _stubbed_runtime_projection() as mocks, \
+                     mock.patch.object(bootstrap, "install_launchers", side_effect=failure):
+                    if step == "refresh":
+                        mocks["refresh"].side_effect = failure
+                    result = installer.cmd_runtime(self._args("refresh"))
+                    mocks["restore_runtime_state"].assert_called_once_with(
+                        {"fake": "snapshot", "_sealed": True})
+                self.assertEqual(result["exit"], installer.EXIT_BLOCKED)
+                self.assertIn("a later step failed", result["lines"][-1])
+                self._assert_wrapper_retired()
 
-        # Reinstall: activate again over an already-activated runtime.
+    def test_a_changed_wrapper_stops_the_activation_before_it_starts_and_stays(self):
+        self._wrap_codex()
+        self.wrapper.write_text("#!/bin/sh\necho mine\n", encoding="utf-8")
+        kept = self.wrapper.read_bytes(), self.record.read_bytes()
         with _stubbed_runtime_projection() as mocks:
-            second = installer.cmd_runtime(self._args("activate"))
-            mocks["restore_runtime_state"].assert_not_called()
-
-        self.assertEqual(second["exit"], installer.EXIT_OK)
-        status = codex_launcher.status(codex_home=self.codex_home)
-        self.assertFalse(status["installed"])
+            result = installer.cmd_runtime(self._args("activate"))
+            mocks["activate"].assert_not_called()
+        self.assertEqual(result["exit"], installer.EXIT_BLOCKED)
+        self.assertIn(f"refusing to overwrite modified Codex launcher: {self.wrapper}", result["lines"][-1])
+        uninstall = installer.cmd_uninstall(self._uninstall_args())
+        self.assertEqual(uninstall["exit"], installer.EXIT_BLOCKED)
+        self.assertIn(str(self.wrapper), uninstall["lines"][-1])
+        self.assertEqual((self.wrapper.read_bytes(), self.record.read_bytes()), kept)
         self._assert_protected_surfaces_untouched()
 
-    def test_full_uninstall_removes_managed_launcher(self):
-        with _stubbed_runtime_projection():
-            first = installer.cmd_runtime(self._args("activate"))
-        self.assertEqual(first["exit"], installer.EXIT_OK)
-        self._install_legacy_launcher()
-        wrapper_target = codex_launcher.wrapper_path(codex_launcher.default_bin_dir())
-        self.assertTrue(wrapper_target.exists())
-
-        result = installer.cmd_uninstall(self._uninstall_args())
-        self.assertEqual(result["exit"], installer.EXIT_OK)
-        self.assertFalse(wrapper_target.exists())
-        status = codex_launcher.status(codex_home=self.codex_home)
-        self.assertFalse(status["installed"])
-        self._assert_protected_surfaces_untouched()
+    def test_uninstall_retires_the_wrapper_also_when_a_later_step_fails(self):
+        for failure in (None, RuntimeError("a later step failed")):
+            with self.subTest(failure=failure):
+                self._wrap_codex()
+                with mock.patch.object(manifest, "load_ownership_manifest", side_effect=failure,
+                                       return_value=(None, None)):
+                    result = installer.cmd_uninstall(self._uninstall_args())
+                self.assertEqual(result["exit"], installer.EXIT_BLOCKED if failure else installer.EXIT_OK)
+                self.assertIn("uninstall: codex — managed launcher restored", result["lines"])
+                if failure:
+                    self.assertEqual(result["lines"][-1], "uninstall: codex — blocked: a later step failed")
+                self._assert_wrapper_retired()
 
     def test_full_global_uninstall_removes_managed_fleet_names_and_preserves_foreign(self):
         bin_dir = self.home / ".local" / "bin"
@@ -484,38 +448,6 @@ class LauncherCommitBoundaryTest(unittest.TestCase):
             "common fleet-monitor launcher — preserved-foreign" in line
             for line in full["lines"]
         ))
-        self._assert_protected_surfaces_untouched()
-
-    def test_partial_uninstall_fault_injection_restores_exact_launcher_state(self):
-        with _stubbed_runtime_projection():
-            first = installer.cmd_runtime(self._args("activate"))
-        self.assertEqual(first["exit"], installer.EXIT_OK)
-        self._install_legacy_launcher()
-
-        state_path = codex_launcher.state_path(self.codex_home)
-        wrapper_target = codex_launcher.wrapper_path(codex_launcher.default_bin_dir())
-        committed_state_bytes = state_path.read_bytes()
-        committed_wrapper_bytes = wrapper_target.read_bytes()
-
-        os.environ["HARNESS_INSTALLER_FAIL_AFTER_UNINSTALL_LAUNCHER"] = "1"
-        result = installer.cmd_uninstall(self._uninstall_args())
-
-        self.assertEqual(result["exit"], installer.EXIT_BLOCKED)
-        self.assertIn(
-            "injected failure after uninstall launcher commit boundary",
-            result["lines"][-1],
-        )
-
-        # The launcher's own uninstall() call ran and committed (removed the
-        # wrapper); the installer's rollback must have restored it — a
-        # partial uninstall must never leave the protected ingress removed
-        # while the rest of the runtime's uninstall never ran.
-        self.assertTrue(wrapper_target.exists())
-        self.assertEqual(state_path.read_bytes(), committed_state_bytes)
-        self.assertEqual(wrapper_target.read_bytes(), committed_wrapper_bytes)
-        status = codex_launcher.status(codex_home=self.codex_home)
-        self.assertTrue(status["installed"])
-        self.assertEqual(status["real_command"], str(self.vendor_codex))
         self._assert_protected_surfaces_untouched()
 
 

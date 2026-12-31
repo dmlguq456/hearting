@@ -901,6 +901,11 @@ class SealedBodyTest(Fixture):
         request_id, _ = self.new_request(title="the title")
         rc, listing = self.show(B)
         self.assertIn("← %s open" % request_id, listing)
+        for alias in ("list", "requests"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(peer_steward.main([alias]), rc)
+            self.assertEqual(out.getvalue(), listing)
         rc, listing = self.show(A)
         self.assertIn("→ %s open" % request_id, listing)
         self.report(B, request_id, result="done")

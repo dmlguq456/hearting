@@ -145,7 +145,9 @@ parts, extra stages and parallel legs that a code route borrows. The catalog
 declaration is the basis for the compute decision. An existing explicit
 `resource_class=gpu` and the resource-runner's `gpu` promotion signal are kept as
 compatible selectors, and the natural language of a task description is not
-interpreted. Ordinary code, frames, and non-compute children such as planning,
+interpreted. A quick lab that one owner runs whole has no compute part, so a new
+route of that shape gives the mode to the owner itself, with no change to GPU
+leases. Ordinary code, frames, and non-compute children such as planning,
 metrics and report keep the default.
 
 A new route makes one selection that is shared by prospective readiness, the

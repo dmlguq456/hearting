@@ -600,11 +600,12 @@ def _seal_completion_summary(request, route, primary, slot, *, publication=None)
                     assessment = "FAIL"
         except Exception:  # noqa: BLE001 -- an unreadable row only leaves the assessment unnamed
             assessment = None
+        import deck_values
         import review_seen
         import unit_ephemeral
         t = work_intent.ui_translator()
         seen = (review_seen.summary_line(route, request.jobs, request.owner_attempt_id, t)
-                if route.get("capability") == "unit" else "")
+                if route.get("capability") == "unit" else "") or deck_values.summary_line(route, primary, t)
         if unit_ephemeral.is_scratch_root(route.get("artifact_root")):
             # An ephemeral unit route: the answer itself is what the caller is given.
             text = unit_ephemeral.answer_summary(route, primary, head=t("completion.head"), seen=seen)

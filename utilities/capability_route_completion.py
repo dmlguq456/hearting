@@ -120,7 +120,9 @@ def _publish_completion_locked(
     if not owner_override and declared in {"FAIL", "BLOCKED"}:
         if not (declared == "FAIL" and attempt_id and is_unit_review_leg(route, node)
                 and str((attempt_metadata or {}).get("registered_worker")).lower() in {"1", "true"}):
-            raise ValueError("completion-evidence-verdict-not-pass")
+            hint = (": Do not complete this stage. Return the findings with verdict: FAIL so the owner "
+                    "can fix them and request a fresh review." if declared == "FAIL" and node_id.startswith("impl-review") else "")
+            raise ValueError("completion-evidence-verdict-not-pass" + hint)
         # Replay below verifies the original link against these exact bytes.
         # A new marker needs the registered FAIL handoff on this report.
         if not (require_existing_link and _opens_on_negative_verdict(evidence)):

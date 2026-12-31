@@ -562,7 +562,7 @@ class StopFollowThroughTest(_BaseTest):
             route_node="execute", receipt=receipt, receipt_digest=pending_delivery._canonical_receipt_digest(receipt),
             row_revisions={self.ATTEMPT: "deadbeef"})
 
-    def _rewake_delivered(self):
+    def _rewake_delivered(self, summary="Stop hook feedback"):
         """The transcript Claude Code writes when the rewake's notification reaches the model, and the model's reply:
         the first tool call of that turn."""
         from claude_project_dir import encode_project_dir
@@ -572,7 +572,7 @@ class StopFollowThroughTest(_BaseTest):
                                lease_seconds=0.001)
         pending_delivery.mark_sent_ambiguous(self.tmp_root, self.SID, self.DELIVERY, claim_owner=owner)
         marker = receipt_marker(pending_delivery.read(self.tmp_root, self.SID, self.DELIVERY), self.SID)
-        note = ("<task-notification>\n<summary>Stop hook feedback</summary>\n</task-notification>\n"
+        note = (f"<task-notification>\n<summary>{summary}</summary>\n</task-notification>\n"
                 "<system-reminder>\nStop hook blocking error from command \"PostToolUse:Bash\": body\n"
                 + marker + "\n</system-reminder>")
         path = (Path(self.env["CLAUDE_CONFIG_DIR"]) / "projects"
@@ -644,6 +644,17 @@ class StopFollowThroughTest(_BaseTest):
                 self.assertEqual(pending_delivery.read(
                     self.tmp_root, self.SID, self.DELIVERY)["attempts"], 1)
                 self.assertEqual(self._stop(cwd=str(moved), prompt_id="prompt-2"), [])
+
+    def test_a_completion_the_wake_brought_in_hearting_words_is_not_sent_again_at_stop(self):
+        words = json.loads((Path(__file__).resolve().parents[1] / "tools/i18n/messages.json")
+                           .read_text(encoding="utf-8"))["messages"]["notice.rewake.work"]
+        for line in words.values():
+            with self.subTest(line=line):
+                self.setUp()
+                self._completion()
+                self._rewake_delivered(line)
+                self.assertFalse([out for out in self._stop() if "Arrived before" in out.get("reason", "")])
+                self.assertEqual(self._state(), "acked")
 
     def test_an_action_in_a_prompt_that_still_waits_is_not_asked_of_the_turn_before_it(self):
         """The prompt hook put the completion into a prompt typed while this turn ran. The model has not been given

@@ -865,6 +865,15 @@ def _error(reason, configured=(), explicit=None, states=None):
 
 
 
+def _turn_harness(jobs, attempt_id: str) -> str | None:
+    """The harness that ran this attempt, or None when its row cannot be read."""
+    from dispatch_completion_join import JoinContractError, exact_attempt_row
+    try:
+        return exact_attempt_row(Path(jobs), attempt_id).metadata.get("harness")
+    except JoinContractError:
+        return None
+
+
 def run_owner_wrapper(argv: list[str], env: dict[str, str]) -> int:
     """Run the selected adapter wrapper for this owner launch.
 
@@ -1119,6 +1128,14 @@ def main(argv):
                     )
                     quality_band = "primary"
                     break
+        if selected and explicit is None and values.get("--continues-attempt-id"):
+            # The next turn wakes the last turn's conversation, which only that turn's harness holds.
+            last = timed_start_call("last-turn", _turn_harness, jobs, values["--continues-attempt-id"])
+            if (last != selected and last in configured and automatically_available(last)
+                    and not _capacity.is_gated(capacity, last,
+                                               usage_gate_used_percent=allocation.get("usage_gate_used_percent", 90))):
+                allocation_reason = _allocation.replaced_reason(allocation_reason, "same-as-last-turn", last)
+                selected, quality_band = last, next(b for b in _defaults.QUALITY_BANDS if last in policy[b])
         fallback_pool = ()
         if selected is None and not fixed_model:
             # A sealed route constrains this last resort too: silently starting

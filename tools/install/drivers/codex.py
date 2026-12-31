@@ -269,8 +269,8 @@ def install(scope="global", plugin=False, dry_run=False):
 
     if plugin:
         actions.append(_plugin_action(dry_run))
-    # Restore only the launcher recorded by its ownership manifest. The
-    # launcher transaction preserves foreign successors and rolls back errors.
+    # This install is not followed by an activation, so it retires an older
+    # release's `codex` wrapper itself; a changed one stays and is reported.
     try:
         actions.append(codex_launcher.uninstall(
             codex_home=paths.runtime_home(RUNTIME, scope), dry_run=dry_run))
