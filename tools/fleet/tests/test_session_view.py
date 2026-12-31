@@ -209,6 +209,20 @@ class SessionViewTest(unittest.TestCase):
         self.assertEqual(values["model_quotas"],[("opus",57),("fable",42)])
         self.assertEqual(values["weekly_pct"],62)
 
+    def test_a_window_at_rest_shows_the_use_the_account_has_reached_since(self):
+        path = self.root / "claude/.statusline" / (self.sid + ".json")
+        self.write(path, {"session_id": self.sid, "rate_limits": {
+            "five_hour": {"used_percentage": 31, "resets_at": 1800000000},
+            "seven_day": {"used_percentage": 67, "resets_at": 1800200000}}})
+        for account, shown in (({"rl_7d": 79, "rs_7d": 1800200000.0}, 79),      # the same period, read later
+                               ({"rl_7d": 60, "rs_7d": 1800200000.0}, 67),      # the same period, read earlier
+                               ({"rl_7d": 79, "rs_7d": 1800804800.0}, 67),      # another period, or another account
+                               ({"rl_7d": 79, "rs_7d": None}, 67), ({"rl_7d": None, "rs_7d": 1800200000.0}, 67)):
+            with patch.object(usage_cache, "read", return_value={"payload": account, "freshness": "fresh"}):
+                values, _ = view.observe("claude", os.getpid(), self.start, self.sid)
+            self.assertEqual(values["quota_windows"], [("5h", 31, 1800000000), ("7d", shown, 1800200000)], account)
+            self.assertEqual(values["weekly_pct"], shown, account)
+
     def test_a_callback_without_model_windows_keeps_the_cached_model_quota(self):
         # Correction 7 (2026-11-13): Claude's statusline callback carries only `five_hour` and
         # `seven_day`; the account cache's model windows (`rl_ms`, Fable's) stay beside them.
