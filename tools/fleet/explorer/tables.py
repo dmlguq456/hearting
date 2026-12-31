@@ -128,19 +128,6 @@ def session_route_mark(session, count):
     return (" · " if count else f" {ROUTE_WORD} ") + mark
 
 
-def gauge_cells(cells, pct):
-    """Filled cells of a ``cells``-wide gauge: none at 0, all at 100, otherwise at least one and never all."""
-    if pct <= 0:
-        return 0
-    if pct >= 100:
-        return cells
-    return max(1, min(cells - 1, int(pct * cells / 100 + 0.5)))
-
-
-def _cell(value, missing="·"):
-    return missing if value is None or value == "" else str(value)
-
-
 def token_count_text(tokens):
     """``250K`` / ``1.2M``: an exact token count, drawn where no window gives a percent."""
     if type(tokens) is not int or tokens < 0:
@@ -799,12 +786,6 @@ def _draw_overview_tail(grid, vm, state, x, use, right, y, route_rows, repos, he
         y += 1
 
 
-def route_counts(routes):
-    """``(open, no_response, stopped)``: a route nothing of which runs (no response) is not open."""
-    open_routes, no_response, stopped, _done, _mark = route_tally(routes)
-    return open_routes, no_response, stopped
-
-
 def route_tally(routes):
     """The one count of routes every place on the screen draws: ``(open, no_response, stopped,
     done, mark)``. The OVERVIEW ROUTES rule, the OVERVIEW and ROUTES status rows, a project's
@@ -1439,22 +1420,6 @@ def draw_route_row(grid, x, use, y, route, c, steward=False, show_repo=False, ti
         _draw_route_progress(grid, cursor, progress_end, y, route, card=False)
     grid.put(age_x, y, age, "dim")
     return dropped
-
-
-def _route_line_room(x0, x1, route):
-    tag_text = str(route.get("session_tag") or "··")
-    tag_width = min(_seg_width(tag_text), 8)
-    return max(0, x1 - x0 - 2 - (tag_width + 2 + GAP) - AGE_W - GAP)
-
-
-def _route_line_repo_width(x0, x1, routes):
-    """One repo width for every summary line: the longest shown name, capped by the narrowest row."""
-    wanted = max((_seg_width(repo_rule_label(route.get("repo"))) for route in routes), default=0)
-    if not wanted:
-        return 0
-    cap = min((max(0, min(_route_line_room(x0, x1, route) // 2,
-                          _route_line_room(x0, x1, route) - 24)) for route in routes), default=0)
-    return min(wanted, cap)
 
 
 def _draw_route_line(grid, x0, x1, y, route, tag=True, repo=True, steward=False,

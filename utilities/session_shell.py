@@ -888,8 +888,9 @@ def screen_lines(screen):
     return rows, ""
 
 
-def native_screen(binding: dict):
-    """The screen a key typed into this seat's pane reaches, as ``(char, faint)`` cell lines.
+def native_screen_reason(binding: dict, *, seen: dict | None = None):
+    """``(lines | None | PASSTHROUGH, reason)``: the screen a key typed into this seat's pane reaches, as
+    ``(char, faint)`` cell lines, and, for None, why.
 
     A wrapped pane shows the shell's panel and frame around the native screen;
     draft, form and footer judgments read the native cells the host parses.
@@ -898,12 +899,6 @@ def native_screen(binding: dict):
     in the native box these cells show, so that is None like no answer.
     ``PASSTHROUGH`` only when the host relays the pane raw: the pane is then the
     native screen and its keys go straight to native.
-    """
-    return native_screen_reason(binding)[0]
-
-
-def native_screen_reason(binding: dict, *, seen: dict | None = None):
-    """``(lines | None | PASSTHROUGH, reason)``: :func:`native_screen` and, for None, why.
 
     ``seen``, when given, receives the answering screen's ``epoch`` (the host's count of the
     input it took, which moves with every key): a later ``status`` with the same epoch has
@@ -1003,36 +998,6 @@ def control(binding: dict, operation: str, **fields) -> dict:
     except (OSError, ValueError, TypeError, struct.error):
         return {"ok": False, "reason": "control-unavailable", "not_started": not started}
 
-
-
-def resolve_target(target: str) -> tuple[dict | None, str]:
-    """Pin a full native address or a unique confirmed Fleet display tag."""
-    if not isinstance(target, str):
-        return None, "target-not-found"
-    if ":" in target:
-        harness, sid = target.split(":", 1)
-        if harness not in HARNESSES or not _SID.fullmatch(sid):
-            return None, "target-not-found"
-        return exact_binding(harness, sid)
-    tag = target[1:-1] if re.fullmatch(r"\[[0-9a-fA-F]{2}\]", target) else target
-    if not re.fullmatch(r"[0-9a-fA-F]{2}", tag):
-        return None, "target-not-found"
-    registry_root()
-    from fleet import session_tags
-    try:
-        identities = [key for key, row in session_tags._read(session_tags._path()).items()
-                      if row["tag"] == tag.lower() or tag.lower() in session_tags._held(row)]
-    except (OSError, ValueError, TypeError):
-        return None, "fleet-tag-unavailable"
-    if len(identities) != 1:
-        return None, "fleet-tag-ambiguous" if identities else "fleet-tag-not-found"
-    return exact_binding(*identities[0])
-
-def display_panel(harness: str, sid: str, *, expanded: bool = True) -> dict:
-    binding, reason = exact_binding(harness, sid)
-    if binding is None:
-        return {"ok": False, "reason": reason}
-    return control(binding, "panel", expanded=bool(expanded))
 
 
 def _peer_message(file="peer-message.py"):

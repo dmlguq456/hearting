@@ -423,84 +423,6 @@ class FoldTest(unittest.TestCase):
                          [{"index": 1, "folded": 1}, {"index": 2, "folded": 0}])
 
 
-class ScrollStepsTest(_Box, unittest.TestCase):
-    def claude(self):
-        path = self.claude_file()
-        rows = [(self.user("첫 요청", T0), "첫 요청"),
-                (self.said("답", T0 + 1), None),
-                (self.user("<task-notification><summary>끝</summary></task-notification>", T0 + 2), None),
-                (self.user("<system-reminder>x</system-reminder>\n둘째 요청", T0 + 3), "둘째 요청"),
-                (self.user('<pasted_content id="p">\n로그\n</pasted_content>', T0 + 4), "로그"),
-                ({"type": "attachment", "timestamp": iso(T0 + 5), "attachment": {"type": "queued_command", "prompt": "줄 선 요청"}}, None),
-                (self.user([{"type": "tool_result", "content": "x"}], T0 + 6), None),
-                (self.user("셋째 요청", T0 + 7), "셋째 요청")]
-        for index, (row, text) in enumerate(rows):
-            cursor = self.put(path, row)
-            if text:
-                titles.append_timeline(SID, {"kind": "prompt", "at": T0 + index, "seq": index, "text": text, "from": cursor})
-        return self.story(events=False)
-
-    def test_claude_counts_its_own_prompts_from_the_pressed_one(self):
-        story = self.claude()
-        first = next(i for i, row in enumerate(story) if row.get("text") == "첫 요청")
-        result = tl.scroll_steps(story, first)
-        self.assertEqual((result["ok"], result["count"], result["steps"]), (True, 4, 4))
-        self.assertEqual(result["texts"], ["첫 요청", "둘째 요청", "줄 선 요청", "셋째 요청"])
-        paste = next(i for i, row in enumerate(story) if row.get("text") == "로그")
-        self.assertEqual(tl.scroll_steps(story, paste)["reason"], "not-counted")
-        with mock.patch.dict(tl.SCROLL_RULES, {"claude_counts_paste_only": True}):
-            self.assertEqual(tl.scroll_steps(story, paste)["count"], 3)
-            self.assertEqual(tl.scroll_steps(story, first)["count"], 5)
-
-    def test_a_now_row_moves_to_its_prompt_and_an_earlier_generation_cannot_move(self):
-        story = self.claude()
-        titles.append_timeline(SID, {"kind": "now", "at": T0 + 7.5, "text": "셋째 일", "from": 0, "to": 1, "unit": "bytes"})
-        story = self.story(events=False)
-        self.assertEqual(tl.scroll_steps(story, len(story) - 1)["count"], 1)
-        self.assertEqual(tl.scroll_steps([{**story[1], "generation": 1}], 0)["reason"], "earlier-generation")
-        self.assertEqual(tl.scroll_steps(story, 0)["reason"], "no-prompt")
-        self.assertEqual(tl.scroll_steps(story, 99)["reason"], "no-prompt")
-
-    def test_claude_reopened_after_a_later_compaction_cannot_reach_the_prompt(self):
-        story = self.claude()
-        self.ledger("claude", SID, ts=T0 + 100, event="compact", epoch=0)
-        self.ledger("claude", SID, ts=T0 + 900, event="start", source="resume", epoch=0)
-        self.assertEqual(tl.scroll_steps(story, 1)["reason"], "compacted-reopened")
-
-    def test_no_conversation_file_says_so(self):
-        titles.append_timeline(SID, {"kind": "prompt", "at": T0, "seq": 1, "text": "요청", "from": 0})
-        self.assertEqual(tl.scroll_steps(self.story(events=False), 1)["reason"], "no-transcript")
-
-    def test_codex_counts_user_messages_and_steps_back_from_the_newest(self):
-        path = self.codex_file()
-        self.put(path, {"type": "session_meta", "payload": {"id": SID}})
-        for index, text in enumerate(("하나", "둘", "<agent-message>하팅 전달</agent-message>", "넷")):
-            cursor = self.put(path, {"type": "event_msg", "timestamp": iso(T0 + index),
-                                     "payload": {"type": "user_message", "message": text}})
-            self.put(path, {"type": "response_item", "payload": {"type": "message", "role": "assistant",
-                            "content": [{"type": "output_text", "text": "답"}]}})
-            if index != 2:
-                titles.append_timeline(SID, {"kind": "prompt", "at": T0 + index, "seq": index, "text": text,
-                                             "from": cursor}, harness="codex")
-        story = tl.rows("codex", SID, now=T0 + 60, events=False)
-        result = tl.scroll_steps(story, 2)            # "둘"
-        self.assertEqual((result["count"], result["steps"]), (3, 2))
-        with mock.patch.dict(tl.SCROLL_RULES, {"codex_counts_injected": False}):
-            self.assertEqual(tl.scroll_steps(story, 2)["count"], 2)
-
-    def test_opencode_counts_newer_user_messages(self):
-        self.opencode_db([(OC, "user", 1, {"text": "하나"}, T0), (OC, "assistant", 2, {"content": []}, T0 + 1),
-                          (OC, "user", 3, {"text": "둘"}, T0 + 10),
-                          (OC, "user", 4, {"text": '<subagent sessionID="s" state="completed" description="d">\n끝\n</subagent>'}, T0 + 20),
-                          (OC, "user", 5, {"text": "첨부", "synthetic": True}, T0 + 25),
-                          (OC, "user", 6, {"text": "셋"}, T0 + 30)])
-        titles.append_timeline(OC, {"kind": "prompt", "at": T0, "seq": 1, "text": "하나"}, harness="opencode")
-        story = tl.rows("opencode", OC, now=T0 + 60, events=False)
-        result = tl.scroll_steps(story, 1)
-        self.assertEqual((result["ok"], result["count"], result["steps"], result["texts"]),
-                         (True, 3, 2, ["하나", "둘", "셋"]))
-
-
 class FollowupTest(_Box, unittest.TestCase):
     def test_1_a_now_keeps_the_window_its_model_read_and_reads_odd_spans_as_the_reader_did(self):
         path = Path(self._tmp.name) / "long.jsonl"
@@ -709,19 +631,6 @@ console.log(JSON.stringify(inputs))
         self.assertEqual(line("<system-reminder>x</system-reminder>\n" + pasted), "붙인 글")
         self.assertEqual(line("<task-notification><summary>s</summary></task-notification>\n" + pasted), "붙인 글")
         self.assertEqual(line(pasted), "붙인 글")
-
-    def test_11_scroll_steps_filters_the_sid_as_passage_does(self):
-        story = [{"kind": "prompt", "harness": "claude", "sid": sid, "key": "p", "generation": 0, "text": "x"}
-                 for sid in ("*", "../x", "a/b", "", None)]
-        with mock.patch.object(tl, "_jsonl_steps", return_value={"ok": False, "reason": "prompt-not-found"}) as jsonl, \
-             mock.patch.object(tl, "_opencode_steps", return_value={"ok": False, "reason": "prompt-not-found"}) as oc:
-            for index in range(len(story)):
-                with self.subTest(sid=story[index]["sid"]):
-                    self.assertEqual(tl.scroll_steps(story, index)["reason"], "invalid-target")
-            self.assertEqual(jsonl.call_count + oc.call_count, 0)
-            opencode = [{**story[0], "harness": "opencode"}]
-            self.assertEqual(tl.scroll_steps(opencode, 0)["reason"], "invalid-target")
-            self.assertEqual(oc.call_count, 0)
 
 
 if __name__ == "__main__":

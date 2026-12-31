@@ -479,6 +479,14 @@ def _opencode_legacy_to_v2_config(config, *, original_v2=None):
     return opencode_runtime.opencode_legacy_to_v2_config(config, original_v2=original_v2)
 
 
+def _own_write_roots(args) -> tuple[Path, ...]:
+    """The folders beside the artifacts this one launch may write: runtime, raw data, its own temp, its grant."""
+    grant = getattr(args, "execution_access_grant", None)
+    return (*(Path(value) for value in (args.runtime_dir, WRAPPER_COMMON.raw_data_grant(args),
+                                        getattr(args, "worker_temp_dir", "")) if value),
+            *(grant.additional_writable_roots if grant is not None else ()))
+
+
 def scoped_external_directory_config(
     artifact_root: str,
     report_bundle_root: str | None = None,
@@ -1114,9 +1122,7 @@ def main(argv: list[str]) -> int:
         args.opencode_config_content = scoped_external_directory_config(
             args.artifact_root,
             str(args.report_bundle_root) if args.report_bundle_root is not None else None,
-            execution_access_roots=((Path(args.runtime_dir),) if args.runtime_dir else ())
-                                   + ((Path(WRAPPER_COMMON.raw_data_grant(args)),)
-                                      if WRAPPER_COMMON.raw_data_grant(args) else ()),
+            execution_access_roots=_own_write_roots(args),
             agent_home=args.agent_home,
             worktree=args.worktree,
             selected_agent=args.agent,
@@ -1237,9 +1243,7 @@ def main(argv: list[str]) -> int:
         args.opencode_config_content = scoped_external_directory_config(
             args.artifact_root,
             str(args.report_bundle_root) if args.report_bundle_root is not None else None,
-            (*((Path(args.runtime_dir),) if args.runtime_dir else ()),
-             *((Path(WRAPPER_COMMON.raw_data_grant(args)),) if WRAPPER_COMMON.raw_data_grant(args) else ()),
-             *(grant.additional_writable_roots if grant is not None else ())),
+            _own_write_roots(args),
             grant.read_roots if grant is not None else (),
             agent_home=args.agent_home,
             contract_read_roots=args.contract_read_roots,
@@ -1458,15 +1462,7 @@ def main(argv: list[str]) -> int:
             opencode_config_base=args.opencode_config_base_content,
             report_bundle_root=(str(args.report_bundle_root)
                                 if args.report_bundle_root is not None else None),
-            execution_access_roots=[
-                str(value) for value in (
-                    (*((Path(args.runtime_dir),) if args.runtime_dir else ()),
-                     *((Path(WRAPPER_COMMON.raw_data_grant(args)),)
-                       if WRAPPER_COMMON.raw_data_grant(args) else ()),
-                     *(args.execution_access_grant.additional_writable_roots
-                       if args.execution_access_grant is not None else ()))
-                )
-            ],
+            execution_access_roots=[str(value) for value in _own_write_roots(args)],
             execution_access_read_roots=[
                 str(value) for value in (
                     args.execution_access_grant.read_roots

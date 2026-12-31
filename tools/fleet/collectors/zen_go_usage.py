@@ -55,10 +55,6 @@ def _token():
     return credential.get("token") if credential else None
 
 
-def _native_credential(integration_id):
-    return _native_credential_row(integration_id, _runtime().read_credential(integration_id))
-
-
 def _native_credential_row(integration_id, row):
     if not isinstance(row, Mapping):
         return None
@@ -271,12 +267,6 @@ def _fetch_v2(selection=None):
 def _fetch(selection=None):
     runtime = _runtime()
     return _fetch_v2(selection) if runtime.is_v2() else _fetch_v1(selection)
-
-
-def _usage_account_scope(selection=None):
-    runtime = _runtime()
-    selection = selection or runtime.selected_go_usage_observation()
-    return selection.provider_scope or "unscoped"
 
 
 def account_usage():

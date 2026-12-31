@@ -43,7 +43,6 @@ class NativeAddressTest(unittest.TestCase):
         self.rpc_count = 0
         self.phase = "add"
         self.before_rpc = lambda: None
-        self.patch(session_shell, "resolve_target", return_value=(None, "attachment-unavailable"))
         self.attachments = self.patch(session_shell, "bindings", return_value=[])
         self.patch(codex, "process_for_thread", side_effect=lambda sid: self.owner)
         self.patch(codex, "session_id_of_process", side_effect=lambda *a, **k: self.current)

@@ -782,8 +782,8 @@ Short of cells `작업`'s count goes first (12-02), then the dots, then `⇄N`; 
   a link only to a file the popup would open, and says when a part goes past five (`칸 '사용자 차례' 6/5 · 1개는 판에서 숨음`); `done
   "<line start>"` takes out the one line its words start: none removes nothing, and more than one removes nothing unless exactly one
   line's words are those words in full (that line goes), and it says how many detail lines went with it (`지움 · A · a2 · 딸린 5줄도`).
-  Its only target is the root's `board.md`. Both write through the backend's line edits (`session_board.add_line` / `drop_line` /
-  `change_line`, the popup's line keys' too): the board read by the one rule, the one line changed and every other byte kept (a byte
+  Its only target is the root's `board.md`. Both write through the backend's line edits (`session_board.add_line` / `drop_line`,
+  and the popup's line keys' change): the board read by the one rule, the one line changed and every other byte kept (a byte
   order mark and bytes that are not UTF-8 too), an item pointed at as it was read, by its key (its part, its line as written and its
   order among the same lines there), its line as written and its detail lines, all checked again on the board read right before the
   write, so an item gone or changed meanwhile is not written over (two lines of the same words and other links stay two) and another
@@ -1738,10 +1738,10 @@ popup's frame, width and keys; its title `STATUS <campaign> · <age>`, `STATUS` 
 `<!-- hearting:campaign-document v1 -->`, read whole) the popup opens on a **list screen**, of the document's own words and nothing
 else (`session_status.popup_doc`; the host lays it out, `status-list.cjs`): the head (title, `updated MM-DD HH:MM` — how long ago is the
 title band's, said once — and the one line folded to two rows; a document older than Fleet's own limit of three days adds `! … old document`
-to that line, a time that cannot be read says so), then `하는 중` (the first three, then `all N ▸` for the rest; `all N` opens every one), named by `parse_groups`' own word reading, then
+to that line, a time that cannot be read says so), then `하는 중` (the first three, then `all N ▸` for the rest; `all N` opens every one), named by its own words (`session_status._group_kind`), then
 every other heading as one folded line `▸ <heading> <count>` in the document's order (a heading the screen does not know is one of them; 11-27, the eight
 marks: a closed group is `▸`, an open one `▾`, and `›` is kept for a press that opens another place), and
-`full document ›`. Only the first `하는 중` heading comes first, as in `parse_groups`; a second is one of the folded
+`full document ›`. Only the first `하는 중` heading comes first; a second is one of the folded
 groups. **A heading that waits for the person (`기다리는 것` and its near spellings, which an older generated document may still carry) is not drawn and not counted here: what waits for an answer is a registered question, and it stands on the question screens only (the panel's QUESTIONS, Fleet's question board); `full document ›` shows that older page as written.** A group the document has not is not drawn. Nothing is counted
 off: every bullet of a group is on the screen. A list that alone is more than an answer may weigh (`POPUP_ANSWER_BYTES`) is left out, and the popup
 then draws the page as it did before this. The keys that choose a line are short ids (a digest of the heading, of the words, an order number for
@@ -1759,7 +1759,7 @@ it always had, whatever the list weighs), asked for when `full document ›` is 
 page read again while that screen stands asks for both again, as the popup always did. Every other document (a hand-written
 page, none, one that cannot be read, one cut at 64 KiB) draws the rows it always drew, in the one answer: Fleet's status lines for the project as
 its project page draws them, an empty row, then the whole document's first 64 KiB as Fleet's cards, fences as written and markdown tables
-aligned, `session_status.popup_rows`; without a document Fleet's `fleet.repo.no_status` and where it would
+aligned, `session_status.popup_head_rows` and `popup_doc`; without a document Fleet's `fleet.repo.no_status` and where it would
 stand. The words the screen puts in (`updated`, `all N`, `full document`, the keys) are English and come the way the panel's do
 (`ui_text`, the panel labels); the document's own are not changed. `utilities/status_popup_picture.py` draws these screens as text from one
 document in an isolated environment (its widths are a plain rule, not the terminal's tables). The value, `session_status.read`, is read in its own worker at the first projection, when this
@@ -1881,7 +1881,7 @@ keep their original attempt numbers.
 
 NOW popup (11-17): this session's story, read in its own worker when the popup opens (never per paint, no
 poller, no new file read by the projection): the backend's `popup` reading of kind `now` draws only what
-`tools/fleet/explorer/timeline.py` gives (`rows`, `fold`, `passage`; `scroll_steps` is not called) in the
+`tools/fleet/explorer/timeline.py` gives (`rows`, `fold`, `passage`) in the
 panel's own style keys and sends the painted cells with a note per row. It opens at once, with the NOW the panel
 holds on its own row until the list arrives. The list is oldest first and opens on the current NOW, the bottom
 row; a line is the time (5 cells), two cells, the mark and the text: a prompt `>` in its harness color (`hb_*`)

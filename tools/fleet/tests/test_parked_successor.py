@@ -51,7 +51,6 @@ class ParkedSuccessor(unittest.TestCase):
                 pass
         for sid in ids:
             self.assertEqual(table["successor"].get(sid), sr.parked_successor("claude", sid, home=self.home), sid)
-            self.assertEqual(table["origin"].get(sid), sr.parked_origin("claude", sid, home=self.home), sid)
 
     def _reap(self):
         for child in self.children:
@@ -92,6 +91,10 @@ class ParkedSuccessor(unittest.TestCase):
     def succ(self, sid=OLD, **kw):
         return sr.parked_successor("claude", sid, home=self.home, **kw)
 
+    def origin(self, sid):
+        """The link read from the background side, out of the table a scan reads."""
+        return sr.parked_links("claude", home=self.home)["origin"].get(sid)
+
     # --- the link -----------------------------------------------------------------------
     def test_both_facts_link_in_both_directions(self):
         viewer, bg = self.viewer(), self.background()
@@ -100,11 +103,11 @@ class ParkedSuccessor(unittest.TestCase):
                          (NEW, bg.pid, OLD, viewer.pid))
         self.assertEqual(found["started_at"], 1_700_000_500.0)
         self.assertEqual(self.succ(viewer_pid=viewer.pid, viewer_start=sr._proc_start(viewer.pid))["session_id"], NEW)
-        origin = sr.parked_origin("claude", NEW, home=self.home)
+        origin = self.origin(NEW)
         self.assertEqual((origin["viewer_sid"], origin["session_id"]), (OLD, NEW))
         # The background side is not a viewer; the viewer side is not a background session.
         self.assertIsNone(self.succ(NEW))
-        self.assertIsNone(sr.parked_origin("claude", OLD, home=self.home))
+        self.assertIsNone(self.origin(OLD))
 
     def test_uppercase_ids_link_like_lowercase(self):
         self.viewer(), self.background()
@@ -115,12 +118,12 @@ class ParkedSuccessor(unittest.TestCase):
         self.viewer(job=None)
         self.background()
         self.assertIsNone(self.succ())
-        self.assertIsNone(sr.parked_origin("claude", NEW, home=self.home))
+        self.assertIsNone(self.origin(NEW))
 
     def test_background_session_started_elsewhere_has_no_viewer_job(self):
         self.background(resume=None)
         self.assertIsNone(self.succ())
-        self.assertIsNone(sr.parked_origin("claude", NEW, home=self.home))
+        self.assertIsNone(self.origin(NEW))
 
     def test_job_only_without_argv_resume_does_not_link(self):
         self.viewer()
@@ -212,7 +215,7 @@ class ParkedSuccessor(unittest.TestCase):
         self.viewer(), self.background()
         for harness in ("codex", "opencode"):
             self.assertIsNone(sr.parked_successor(harness, OLD, home=self.home))
-            self.assertIsNone(sr.parked_origin(harness, NEW, home=self.home))
+            self.assertEqual(sr.parked_links(harness, home=self.home)["origin"], {})
         self.assertIsNone(sr.parked_successor("claude", "", home=self.home))
         self.assertIsNone(sr.parked_successor("claude", None, home=self.home))
 

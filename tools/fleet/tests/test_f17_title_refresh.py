@@ -155,7 +155,7 @@ class TitlesHelperTest(_ConfigHomeMixin, unittest.TestCase):
         titles.write("sidS2", "A title", now=100.0)
         d = titles.read("sidS2")
         self.assertNotIn("summary", d)
-        self.assertIsNone(titles.fresh_summary("sidS2", now=101.0))
+        self.assertIsNone(titles.fresh_summary_with_ts("sidS2", now=101.0)[0])
 
     def test_old_sidecar_without_summary_key_is_compatible(self):
         p = titles.sidecar_path("sidOld")
@@ -164,16 +164,16 @@ class TitlesHelperTest(_ConfigHomeMixin, unittest.TestCase):
             json.dump({"title": "Old-shape title", "ts": time.time(), "source": "refresher",
                       "offset": 0}, f)
         self.assertEqual(titles.fresh_title("sidOld"), "Old-shape title")
-        self.assertIsNone(titles.fresh_summary("sidOld"))
+        self.assertIsNone(titles.fresh_summary_with_ts("sidOld")[0])
 
     def test_fresh_summary_survives_the_old_fifteen_minute_cutoff(self):
         # F-63: an aged summary stays visible (render tags it with its age) and
         # only the 24h title-window still expires it.
         titles.write("sidF", "t", summary="working on it", now=1000.0)
-        self.assertEqual(titles.fresh_summary("sidF", now=1000.0 + 14 * 60), "working on it")
-        self.assertEqual(titles.fresh_summary("sidF", now=1000.0 + 16 * 60), "working on it")
-        self.assertEqual(titles.fresh_summary("sidF", now=1000.0 + 23 * 3600), "working on it")
-        self.assertIsNone(titles.fresh_summary("sidF", now=1000.0 + 25 * 3600))
+        self.assertEqual(titles.fresh_summary_with_ts("sidF", now=1000.0 + 14 * 60)[0], "working on it")
+        self.assertEqual(titles.fresh_summary_with_ts("sidF", now=1000.0 + 16 * 60)[0], "working on it")
+        self.assertEqual(titles.fresh_summary_with_ts("sidF", now=1000.0 + 23 * 3600)[0], "working on it")
+        self.assertIsNone(titles.fresh_summary_with_ts("sidF", now=1000.0 + 25 * 3600)[0])
 
     def test_fresh_summary_window_matches_title_window(self):
         # F-63: honesty moved from hiding to age-tagging, so the windows align.
@@ -214,10 +214,10 @@ class TitlesHelperTest(_ConfigHomeMixin, unittest.TestCase):
 
     def test_fresh_summary_must_cover_latest_user_boundary(self):
         titles.write("sidB", "t", summary="previous turn", offset=42, now=1000.0)
-        self.assertIsNone(titles.fresh_summary(
-            "sidB", now=1001.0, after_offset=42))
-        self.assertEqual(titles.fresh_summary(
-            "sidB", now=1001.0, after_offset=41), "previous turn")
+        self.assertIsNone(titles.fresh_summary_with_ts(
+            "sidB", now=1001.0, after_offset=42)[0])
+        self.assertEqual(titles.fresh_summary_with_ts(
+            "sidB", now=1001.0, after_offset=41)[0], "previous turn")
 
     def test_codex_user_boundary_is_exact_byte_offset(self):
         path = os.path.join(self._tmp.name, "rollout.jsonl")
@@ -451,7 +451,10 @@ class StormGuardTest(_ConfigHomeMixin, unittest.TestCase):
         original = rt.subprocess.Popen
         rt.subprocess.Popen = lambda argv, **kwargs: captured.append(list(argv)) or object()
         try:
-            started = rt.schedule_sessions(sessions)
+            # The call a working session's summary trigger makes, one session after another.
+            started = sum(rt.maybe_spawn(session.harness, session.session_id, self.transcript,
+                                         debounce=rt.WORKING_DEBOUNCE_SEC, priority=True)
+                          for session in sessions)
         finally:
             rt.subprocess.Popen = original
         return started, captured
@@ -853,112 +856,6 @@ class StormGuardTest(_ConfigHomeMixin, unittest.TestCase):
             release.set()
             if thread.is_alive():
                 thread.join(5)
-
-    def test_scheduler_targets_children_but_never_internal_sessions(self):
-        # Dispatched children are first-class title targets (user 2026-07-16);
-        # only fleet-internal workers (mem/title refreshers, app-servers) stay out.
-        sessions = [
-            self._session("normal"),
-            self._session("memory", mem_worker=True),
-            self._session("child", is_child=True),
-            self._session("server", app_server=True),
-        ]
-        seen = []
-        original = rt.maybe_spawn
-        rt.maybe_spawn = lambda harness, sid, transcript, debounce=rt.DEBOUNCE_SEC, priority=False: (
-            seen.append((sid, debounce, priority)) or True)
-        try:
-            self.assertEqual(rt.schedule_sessions(sessions), 2)
-        finally:
-            rt.maybe_spawn = original
-        self.assertEqual([sid for sid, _debounce, _priority in seen], ["child", "normal"])
-        self.assertEqual(seen[0], ("child", rt.CHILD_DEBOUNCE_SEC, True))
-
-    def test_child_sessions_use_shorter_debounce(self):
-        # 사용자 확정 2026-07-19 (updated by intent decision `child-title-interval`,
-        # 2026-09-25): a dispatched child's title/subtitle refresh now shares the
-        # same 10-minute debounce as an ordinary periodic refresh -- the 90s
-        # cadence was the direct cause of periodic title updates alone filling
-        # the (then-shared) rolling start budget and starving new dispatch
-        # admissions. The storm-guard budget (concurrency/start limits) stays
-        # one pool for both.
-        sessions = [self._session("normal"), self._session("child", is_child=True)]
-        seen = {}
-        original = rt.maybe_spawn
-        rt.maybe_spawn = lambda harness, sid, transcript, debounce=rt.DEBOUNCE_SEC, priority=False: (
-            seen.__setitem__(sid, (debounce, priority)) or True)
-        try:
-            rt.schedule_sessions(sessions)
-        finally:
-            rt.maybe_spawn = original
-        self.assertEqual(seen["normal"], (rt.WORKING_DEBOUNCE_SEC, True))
-        self.assertEqual(seen["child"], (rt.CHILD_DEBOUNCE_SEC, True))
-        self.assertEqual(rt.CHILD_DEBOUNCE_SEC, 600)
-
-    def test_working_main_without_summary_uses_priority_lane_and_working_debounce(self):
-        session = self._session("working-main")
-        seen = []
-        original = rt.maybe_spawn
-        rt.maybe_spawn = lambda **kwargs: seen.append(kwargs) or True
-        try:
-            rt.schedule_sessions([session])
-        finally:
-            rt.maybe_spawn = original
-        self.assertEqual(seen[0]["debounce"], rt.WORKING_DEBOUNCE_SEC)
-        self.assertTrue(seen[0]["priority"])
-
-    def test_registered_job_without_child_session_uses_attempt_log_fallback(self):
-        job = DispatchJob(
-            key="code-test", slug="child-test", cwd="/repo", harness="codex",
-            is_child=True, liveness="working", attempt_id="att-child-test",
-        )
-        job._summary_sid = "dispatch-att-child-test"
-        job._transcript_path = self.transcript
-        seen = []
-        original = rt.maybe_spawn
-        rt.maybe_spawn = lambda **kwargs: seen.append(kwargs) or True
-        try:
-            self.assertEqual(rt.schedule_sessions([], [job]), 1)
-        finally:
-            rt.maybe_spawn = original
-        self.assertEqual(seen[0]["sid"], "dispatch-att-child-test")
-        self.assertEqual(seen[0]["transcript"], self.transcript)
-        self.assertEqual(seen[0]["debounce"], rt.CHILD_DEBOUNCE_SEC)
-        self.assertTrue(seen[0]["priority"])
-
-    def test_attempt_log_fallback_does_not_double_an_associated_child(self):
-        job = DispatchJob(
-            key="code-test", slug="child-test", cwd="/repo", harness="claude",
-            is_child=True, liveness="working", attempt_id="att-child-test",
-        )
-        job._summary_sid = "dispatch-att-child-test"
-        job._transcript_path = self.transcript
-        job._child_session_associated = True
-        job._child_refresh_associated = True
-        original = rt.maybe_spawn
-        rt.maybe_spawn = lambda **_kwargs: self.fail("associated job scheduled twice")
-        try:
-            self.assertEqual(rt.schedule_sessions([], [job]), 0)
-        finally:
-            rt.maybe_spawn = original
-
-    def test_nonpersistent_child_identity_keeps_attempt_log_fallback(self):
-        job = DispatchJob(
-            key="code-test", slug="child-test", cwd="/repo", harness="claude",
-            is_child=True, liveness="working", attempt_id="att-child-test",
-        )
-        job._summary_sid = "dispatch-att-child-test"
-        job._transcript_path = self.transcript
-        job._child_session_associated = True
-        job._child_refresh_associated = False
-        seen = []
-        original = rt.maybe_spawn
-        rt.maybe_spawn = lambda **kwargs: seen.append(kwargs) or True
-        try:
-            self.assertEqual(rt.schedule_sessions([], [job]), 1)
-        finally:
-            rt.maybe_spawn = original
-        self.assertEqual(seen[0]["sid"], "dispatch-att-child-test")
 
     def test_disable_marker_and_environment_fail_closed(self):
         os.makedirs(rt.disable_marker_path(), exist_ok=True)

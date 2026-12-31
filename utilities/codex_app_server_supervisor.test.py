@@ -1433,7 +1433,7 @@ class CodexAppServerSupervisorTest(unittest.TestCase):
         self._public_correct_respawn_fixture(legacy_record=False, temp_case="non-git")
 
     def test_respawned_git_owner_keeps_its_temp_beside_a_same_named_output(self):
-        # A Git owner whose output folder happens to be named hearting-<uid> keeps
+        # A Git owner whose output folder has a worker temp folder's name keeps
         # its inherited temp, and that folder keeps its mode.
         self._public_correct_respawn_fixture(legacy_record=False, temp_case="git-same-name-output")
 
@@ -1443,6 +1443,16 @@ class CodexAppServerSupervisorTest(unittest.TestCase):
         # holds a same-named 0700 folder the grant also holds. The respawned owner
         # still gets the recorded a-worker folder, never the z-output one.
         self._public_correct_respawn_fixture(legacy_record=False, temp_case="non-git-relinked")
+
+    def test_respawned_git_owner_gets_its_recorded_temp_made_again_when_it_is_gone(self):
+        # A restart empties /tmp: the h<uid> root and the owner's folder are both gone.
+        self._public_correct_respawn_fixture(legacy_record=False, temp_case="git-gone")
+
+    def test_respawned_git_owner_drops_a_loosened_temp_from_both_places(self):
+        self._public_correct_respawn_fixture(legacy_record=False, temp_case="git-loose")
+
+    def test_respawned_git_owner_drops_a_linked_temp_from_both_places(self):
+        self._public_correct_respawn_fixture(legacy_record=False, temp_case="git-linked")
 
     def _public_correct_respawn_fixture(self, *, legacy_record, additional_grant=False,
                                         earlier_launch_home=False, temp_case=None):
@@ -1662,9 +1672,17 @@ class CodexAppServerSupervisorTest(unittest.TestCase):
             worker_temp = ""
             same_name_output = None
             relink = None
-            if temp_case is not None:
+            changed_temp = temp_case in ("git-gone", "git-loose", "git-linked")
+            if changed_temp:
                 import dispatch_wrapper_common as wrapper_common
-                temp_name = f"hearting-{os.getuid()}"
+                worker_temp = wrapper_common.prepare_worker_temp_dir(
+                    attempt, {"TMPDIR": self.enterContext(tempfile.TemporaryDirectory(prefix="changed-temp-"))},
+                    source_root=str(base), artifact_root=str(artifact_root))
+                self.assertTrue(worker_temp)
+                default_writable_roots += (Path(worker_temp),)
+            elif temp_case is not None:
+                import dispatch_wrapper_common as wrapper_common
+                temp_name = f"h{os.getuid()}/{wrapper_common.worker_temp_name(attempt)}"
                 if temp_case == "non-git-relinked":
                     # The launcher's TMPDIR is the link current-tmp -> a-worker; z-output
                     # holds a same-named folder, sorted after the temp folder.
@@ -1680,7 +1698,7 @@ class CodexAppServerSupervisorTest(unittest.TestCase):
                     output_scratch = tempfile.TemporaryDirectory(prefix="a-output-")
                     self.addCleanup(output_scratch.cleanup)
                     same_name_output = Path(output_scratch.name) / temp_name
-                    same_name_output.mkdir()
+                    same_name_output.mkdir(parents=True)
                 os.chmod(same_name_output, 0o700 if non_git else 0o755)
                 default_writable_roots += (same_name_output,)
             if non_git:
@@ -1697,7 +1715,7 @@ class CodexAppServerSupervisorTest(unittest.TestCase):
                     launcher_tmp = Path(launcher_scratch.name)
                     expected_temp = Path(os.path.realpath(launcher_tmp)) / temp_name
                 worker_temp = wrapper_common.prepare_worker_temp_dir(
-                    {"TMPDIR": str(launcher_tmp)}, source_root=str(base), route_file=str(route_path))
+                    attempt, {"TMPDIR": str(launcher_tmp)}, source_root=str(base), artifact_root=str(artifact_root))
                 self.assertEqual(worker_temp, str(expected_temp))
                 default_writable_roots += (Path(worker_temp),)
             access_grant = None
@@ -1771,6 +1789,17 @@ class CodexAppServerSupervisorTest(unittest.TestCase):
                 network_allowed=False,
             )
             verified_effective = json.loads(effective_path.read_text(encoding="utf-8"))
+            if changed_temp:
+                shutil.rmtree(Path(worker_temp).parent)
+                if temp_case != "git-gone":
+                    Path(worker_temp).parent.mkdir(mode=0o700)
+                if temp_case == "git-loose":
+                    Path(worker_temp).mkdir()
+                    os.chmod(worker_temp, 0o755)
+                elif temp_case == "git-linked":
+                    elsewhere = Path(worker_temp).parent / "elsewhere"
+                    elsewhere.mkdir(mode=0o700)
+                    Path(worker_temp).symlink_to(elsewhere)
             if relink is not None:
                 # After the start, the launcher's temp link is pointed at z-output.
                 (relink / "current-tmp").unlink()
@@ -2105,10 +2134,17 @@ class CodexAppServerSupervisorTest(unittest.TestCase):
         self.assertEqual(len(launch_environments), 1)
         self.assertEqual(launch_environments[0]["AGENT_RUNTIME_DIR"], str(runtime_dir))
         self.assertEqual(launch_environments[0]["AGENT_HOME"], str(ROOT.resolve()))
-        if worker_temp:
+        granted = shlex.split(rendered_commands[-1])
+        granted = [granted[index + 1] for index, part in enumerate(granted) if part == "--writable-root"]
+        if temp_case == "git-gone":
+            for folder in (Path(worker_temp).parent, Path(worker_temp)):
+                self.assertEqual(stat.S_IMODE(os.lstat(folder).st_mode), 0o700)
+        if worker_temp and temp_case not in ("git-loose", "git-linked"):
+            self.assertIn(worker_temp, granted)
             for key in ("TMPDIR", "TMP", "TEMP", "CLAUDE_CODE_TMPDIR"):
                 self.assertEqual(launch_environments[0][key], worker_temp, key)
         else:
+            self.assertNotIn(worker_temp or "no recorded folder", granted)
             self.assertEqual(launch_environments[0]["TMPDIR"], env["TMPDIR"])
             self.assertNotIn("CLAUDE_CODE_TMPDIR", launch_environments[0])
         if same_name_output is not None:

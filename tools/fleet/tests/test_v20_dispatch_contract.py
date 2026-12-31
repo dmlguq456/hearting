@@ -118,7 +118,7 @@ class FleetV20DispatchContractTest(unittest.TestCase):
                 + row("2026-07-20T00:00:01+00:00", "done",
                       "quick-b", "att-quick-b")
             )
-            evidence = dispatch._scan_route_nodes(str(jobs))
+            evidence = dispatch._scan_registry_evidence(str(jobs))[0]
         history = evidence["rt-v20"]["one-shot"]["attempt_history"]
         self.assertEqual(
             [item["attempt_id"] for item in history],
@@ -140,7 +140,7 @@ class FleetV20DispatchContractTest(unittest.TestCase):
                 row("2026-07-20T00:00:00+00:00", "done",
                     "quick-current", "att-current") + legacy
             )
-            evidence = dispatch._scan_route_nodes(str(jobs))["rt-v20"]["one-shot"]
+            evidence = dispatch._scan_registry_evidence(str(jobs))[0]["rt-v20"]["one-shot"]
         self.assertEqual(evidence["status"], "done")
         self.assertEqual(evidence["slug"], "quick-current")
         self.assertEqual(

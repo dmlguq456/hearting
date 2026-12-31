@@ -202,11 +202,10 @@ class Parked(unittest.TestCase):
         for index in range(10):
             self.pend(OLD, self.started + index)
         peer_message._PARKED_MEMO.clear()
-        with mock.patch.object(sr, "parked_successor") as one, mock.patch.object(sr, "parked_origin") as two, \
+        with mock.patch.object(sr, "parked_successor") as one, \
                 mock.patch.object(sr, "_parked_from_viewer", wraps=sr._parked_from_viewer) as judged:
             list(peer_message._pending_rows(strict=True))
         one.assert_not_called()
-        two.assert_not_called()
         judged.assert_not_called()                                    # nothing holds a job: nothing to judge
 
     def tearDown_children(self):

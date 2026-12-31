@@ -308,7 +308,7 @@ def seal_launch_input(args, harness: str, task: str) -> str:
         payload['retry_brief'] = args.replacement_retry_brief
     if getattr(args, 'child_correction_refs', None):
         payload['correction_refs'] = args.child_correction_refs
-    # The temp folder a non-Git start chose; recovery reuses only this value
+    # The attempt's own temp folder; recovery reuses only this value
     # (`dispatch_wrapper_common.recorded_worker_temp_dir`). Absent otherwise.
     if getattr(args, 'worker_temp_dir', ''):
         payload['worker_temp_dir'] = str(args.worker_temp_dir)

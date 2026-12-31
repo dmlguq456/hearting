@@ -1835,7 +1835,7 @@ _DIRECTION_BOXES = 3
 
 def _direction_entries(raw, routes, since, now):
     """Every direction-check box this session's route records carry, in the order they stand (the open ones first,
-    then the ended ones from the newest); :func:`direction_rows` takes the first of them."""
+    then the ended ones from the newest); the panel takes the first of them."""
     from .explorer.live import _short_capability
     from .palette import route_form
     word = lambda key, **fields: ui_text("fleet.session_panel." + key, **fields)  # noqa: E731
@@ -1897,18 +1897,6 @@ def _direction_entries(raw, routes, since, now):
     return [entry for _done, _at, entry in sorted(found, key=lambda item: item[:2])]
 
 
-def direction_rows(raw, routes, since, now):
-    """The work tab's direction-check boxes (12-16): one dict a framed route whose record carries ``direction``
-    (``frame_discussion.facts``), worded for the panel; :func:`presentation` hands it as ``directions``, at most
-    three, and ``directions_open`` counts every open one (the tab row's `⇄N`, whatever the boxes shown).
-
-    While the check is open its route row must still stand (the box takes that row's place). Once it ended the box
-    follows the route results' rule (a passed result's ``RESULT_SECONDS``, any other until the person closes it,
-    the session's input never clearing it; 12-18); a route still settling keeps it, a stopped one keeps its own
-    route line. ``routes`` are the rows already shown."""
-    return _direction_entries(raw, routes, since, now)[:_DIRECTION_BOXES]
-
-
 def _settings_words():
     """The names of the settings window's words (`gear_…`), all the catalog has: a list kept by hand left out the ones
     added later, which then stood in English in a Korean window (12-30)."""
@@ -1927,7 +1915,7 @@ def presentation(values, view, harness, sid, columns, *, native_owned=(), displa
     raw = (view.get("route_panels") or {}).get(key)
     routes = []
     for row in raw if isinstance(raw, list) else ():
-        if not isinstance(row, dict) or row.get("direction_only") is True:     # its box only (``direction_rows``)
+        if not isinstance(row, dict) or row.get("direction_only") is True:     # its box only (``_direction_entries``)
             continue
         clean = lambda value: sanitize_title(str(value or ""))[:320]
         stages = []

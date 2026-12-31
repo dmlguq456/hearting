@@ -13,8 +13,7 @@ from unittest.mock import patch
 from tools.fleet.explorer.frame import draw
 from tools.fleet.explorer.resources import short_cmd
 from tools.fleet.explorer.state import NavState
-from tools.fleet.explorer.system import usage_text
-from tools.fleet.explorer.tables import _harness_mix, _stage_hue, _stage_items, gauge_cells
+from tools.fleet.explorer.tables import _harness_mix, _stage_hue, _stage_items
 from tools.fleet.explorer.view_model import ExplorerViewModel, load_fixture
 import sys  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[3] / "utilities"))  # split_module_fixture
@@ -101,9 +100,6 @@ class StageRule(unittest.TestCase):
 
 
 class GaugeRule(unittest.TestCase):
-    def test_a_value_above_zero_fills_at_least_one_cell(self):
-        self.assertEqual([gauge_cells(6, value) for value in (0, 1, 6, 50, 99, 100)], [0, 1, 1, 3, 5, 6])
-
     def test_overview_context_gauge_shows_a_small_percentage(self):
         sessions = [dict(session, context=6, window=0.75) for session in _mapping()["sessions"]]
         frame = _frame(_vm(sessions=sessions))
@@ -219,11 +215,6 @@ class PeersRule(unittest.TestCase):
         sessions = [dict(session, context=None) for session in _mapping()["sessions"]]
         frame = _frame(_vm(sessions=sessions), "PEERS")
         self.assertNotIn("━", "\n".join(row[34:] for row in frame.text_rows()[5:]))
-
-
-class UsageRule(unittest.TestCase):
-    def test_unknown_usage_is_a_dot(self):
-        self.assertEqual(usage_text(SimpleNamespace(usage_snapshots={}, sessions=())), "·")
 
 
 class ClaudeUsageStatus(unittest.TestCase):
@@ -429,7 +420,6 @@ class ClaudeActualContract(unittest.TestCase):
                     self.assertNotIn("%", text)
 
     def test_malformed_unknown_and_nonpublic_windows_do_not_admit_quota(self):
-        from tools.fleet.explorer.system import usage_text
         for entry in (None, [], "bad", {}, {"payload": None, "error_observation": None},
                       {**self.SUCCESS, "freshness": "unknown"},
                       {**self.SUCCESS, "observed_at": None}, {**self.SUCCESS, "observed_at": 10001},
@@ -437,7 +427,6 @@ class ClaudeActualContract(unittest.TestCase):
                       {**self.SUCCESS, "payload": {"rl_windows": [["week", 99, None]]}}):
             with self.subTest(entry=entry):
                 self.assertFalse(any(self.vm(entry).usage[0]["windows"]))
-                self.assertNotIn("%", usage_text({"usage_snapshots": {"claude": entry}}))
         for value in (True, "27", -1, 101, 2.5, float("nan"), float("inf"), {}, []):
             for payload in ({"rl_5h": value}, {"rl_7d": value}, {"rl_ms": [["opus", value]]}):
                 with self.subTest(payload=payload):
@@ -496,7 +485,6 @@ class ClaudeActualContract(unittest.TestCase):
     def test_last_good_zero_partial_windows_and_resets_survive_errors_until_expiry(self):
         from tools.fleet import render
         from tools.fleet.explorer.live import _clock
-        from tools.fleet.explorer.system import usage_text
         from tools.fleet.explorer.view_model import persistable_view_model
         for payload in ({"rl_5h": 0, "rl_7d": 0}, {"rl_7d": 0},
                         {"rl_ms": [["opus", 0]]}, {"rl_5h": 27, "rl_7d": 41, "rl_ms": [["opus", 88]]}):
@@ -523,12 +511,6 @@ class ClaudeActualContract(unittest.TestCase):
                         self.assertIn("API wait " + _clock(13000), text)
                     if error and error["error"] == "timeout":
                         self.assertIn("timeout", row["text"])
-                    if "rl_5h" in payload or "rl_7d" in payload:
-                        with patch("time.time", return_value=10200):
-                            summary = usage_text({"usage_snapshots": {"claude": entry}})
-                        self.assertIn("%", summary)
-                        self.assertIn("stale", summary)
-                        self.assertIn("3m ago", summary)
                     frame = draw(self.vm(entry, 10200), NavState(usage_open=True), 180, 45, beat=1)
                     self.assertIn("0%" if 0 in payload.values() or payload.get("rl_ms") == [["opus", 0]] else "27%",
                                   frame.text_rows()[1])
@@ -540,8 +522,6 @@ class ClaudeActualContract(unittest.TestCase):
                         self.assertFalse(any(self.vm(unusable, now).usage[0]["windows"]))
                         self.assertNotIn("%", "".join(t for line in render._usage_header_rows(
                             [], now=now, usage_snapshots={"claude": unusable}) for t, _k in line))
-                        with patch("time.time", return_value=now):
-                            self.assertNotIn("%", usage_text({"usage_snapshots": {"claude": unusable}}))
 
     def test_admitted_stale_and_young_retry_keep_numbers_and_header_geometry(self):
         from tools.fleet.explorer.grid import cell_width
@@ -575,11 +555,6 @@ class ClaudeActualContract(unittest.TestCase):
                         changed, effects = reduce(state, {"type": "click", "action": hit.action}, frame)
                         self.assertEqual(changed.usage_open, not expanded)
                         self.assertFalse(effects)
-            with patch("time.time", return_value=10200):
-                summary = usage_text({"usage_snapshots": {"claude": entry}})
-            self.assertIn("27%", summary)
-            self.assertIn("3m ago" if entry is self.STALE else "1m ago", summary)
-            self.assertIn("API wait", summary)
 
     def test_fixed_statuses_and_known_zero_at_narrow_folded_and_expanded_widths(self):
         from tools.fleet.explorer.grid import cell_width
@@ -605,25 +580,20 @@ class ClaudeActualContract(unittest.TestCase):
                         if entry is zero and width >= 100:
                             self.assertIn("0%", frame.text_rows()[1])
 
-    def test_legacy_header_and_system_summary_use_the_admitted_snapshot_only(self):
+    def test_legacy_header_uses_the_admitted_snapshot_only(self):
         from tools.fleet import render
-        from tools.fleet.explorer.system import usage_text
         for entry, now, known in ((self.SUCCESS, 10000, True), (self.STALE, 10200, True),
                                   (self.EXPIRED, 12000, False), (self.CHANGED, 12000, False)):
             rows = render._usage_header_rows([], now=now, usage_snapshots={"claude": entry})
             text = "".join(text for row in rows for text, _key in row)
-            with patch("time.time", return_value=now):
-                summary = usage_text({"usage_snapshots": {"claude": entry}})
             self.assertEqual("%" in text, known)
-            self.assertEqual("%" in summary, known)
             if known:
                 self.assertIn("27%", text)
                 self.assertIn("41%", text)
             if entry is self.STALE:
-                for value in (text, summary):
-                    self.assertIn("stale", value)
-                    self.assertIn("3m ago", value)
-                    self.assertIn("API wait", value)
+                self.assertIn("stale", text)
+                self.assertIn("3m ago", text)
+                self.assertIn("API wait", text)
 
     def test_precomputed_replay_and_pending_draw_do_not_resurrect_old_claude_numbers(self):
         from tools.fleet import render

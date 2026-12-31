@@ -1579,7 +1579,7 @@ class UnitPromptTest(UnitLegBase):
         for line in ("bounded worker, not the user-facing main session", "Preserve permission, safety and git-state guards",
                      "write only inside the assigned scope", "merge, release, installation, cleanup or UI/status publication",
                      "do not publish task branches or PRs", "retire only your own scratch",
-                     "authorize cleanup of user worktrees, native HOME", "Do not implement fixes or widen the review"):
+                     "never user worktrees, native HOME", "Do not implement fixes or widen the review"):
             self.assertIn(line, prompt)
         self.assertIn("`Final verdict: changes requested — head <sha>`", prompt)   # the form the runtime reads
         self.assertLess(prompt.index("Final verdict: changes requested"), prompt.index("For the terminal final response"))

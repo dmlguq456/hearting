@@ -1088,7 +1088,8 @@ def shell_command(args: argparse.Namespace, prompt_path: Path, log_path: Path) -
 
 
 def _recorded_effective_grant(jobs: Path, attempt_id: str, metadata: dict[str, str],
-                              route_id: str, route_hash: str) -> dict:
+                              route_id: str, route_hash: str, *, worker_temp: str = "") -> dict:
+    """The verified grant record; the caller judges `worker_temp` itself before it uses it."""
     import execution_access
 
     state_root = Path(jobs).resolve(strict=False).parent
@@ -1120,8 +1121,8 @@ def _recorded_effective_grant(jobs: Path, attempt_id: str, metadata: dict[str, s
         raise DispatchContractError("consumer-respawn-launch-record-unavailable",
                                     "execution_access_effective_file")
     for root in record["writable_roots"]:
-        if (not isinstance(root, str) or not Path(root).is_absolute()
-                or str(Path(root).resolve(strict=False)) != root):
+        if root != worker_temp and (not isinstance(root, str) or not Path(root).is_absolute()
+                                    or str(Path(root).resolve(strict=False)) != root):
             raise DispatchContractError("consumer-respawn-launch-record-unavailable",
                                         "execution_access_writable_roots" + (
                                             f":{root}->{os.path.realpath(root)}" if isinstance(root, str) else ""))
@@ -1469,7 +1470,15 @@ def _respawn_supervised_owner(jobs, attempt_id, *, expected_identity, check_only
     route_file = metadata.get("owner_route_file") or metadata.get("route_file") or ""
     route_id = metadata.get("owner_route_id") or metadata.get("route_id") or ""
     route_hash = metadata.get("owner_route_hash") or metadata.get("route_hash") or ""
-    effective = _recorded_effective_grant(jobs, attempt_id, metadata, route_id, route_hash)
+    recorded_temp = launch.get("worker_temp_dir") or ""
+    effective = _recorded_effective_grant(jobs, attempt_id, metadata, route_id, route_hash,
+                                          worker_temp=recorded_temp)
+    # The temp variables and the write roots name the recorded folder together, or neither does.
+    worker_temp = WRAPPER_COMMON.recorded_worker_temp_dir(
+        launch, effective["writable_roots"], source_root=row_fields[3],
+        artifact_root=metadata.get("artifact_root", ""), create=not check_only)
+    if recorded_temp and not worker_temp:
+        effective["writable_roots"] = [root for root in effective["writable_roots"] if root != recorded_temp]
     try:
         recorded_values = _resolve_recorded_supervisor_values(
             launch, row_fields, metadata, jobs, effective,
@@ -1580,12 +1589,7 @@ def _respawn_supervised_owner(jobs, attempt_id, *, expected_identity, check_only
         "AGENT_OWNER_ROUTE_FILE": route_file,
         "AGENT_OWNER_ROUTE_ID": route_id,
         "AGENT_OWNER_ROUTE_HASH": route_hash,
-        # A non-Git owner's launch record keeps the temp folder its start chose;
-        # point the temp variables back at it while its grant still holds it.
-        # Git and older records keep the inherited temp; nothing is created here.
-        **WRAPPER_COMMON.worker_temp_environment(WRAPPER_COMMON.recorded_worker_temp_dir(
-            launch, effective["writable_roots"], source_root=row_fields[3],
-            route_file=route_file)),
+        **WRAPPER_COMMON.worker_temp_environment(worker_temp),
     })
     if metadata.get("worker_role"):
         dispatch_env["AGENT_DISPATCH_WORKER_ROLE"] = metadata["worker_role"]

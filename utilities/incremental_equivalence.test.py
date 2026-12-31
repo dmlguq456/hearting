@@ -17,8 +17,7 @@ uses the default, so "a different way of splitting the work gives the same answe
 is compared on every event.
 
 The comparison is exact except for the small allow-list ``ALLOWED``.  There is
-no timing assertion in this file; speed is measured by
-``tools/measure_e2e_latency.py`` and is never a gate here.
+no timing assertion in this file; speed is never a gate here.
 
 A failure message starts with the event id (``E01``..``E29``) and the JSON
 pointer of the first difference, so a falsifier run can tell which event caught
@@ -622,12 +621,10 @@ def hermetic(fixture_root, scratch, clock: FixtureClock, cache_home=None):
             patch(dispatch, "_registry_home", return_value=str(root / "registry"))
             patch(codex, "_proc_rollout", side_effect=proc_rollout)
             patch(codex, "_home", return_value=str(fx.codex))
-            patch(codex, "_config_model_effort", return_value=("gpt-fixture", "medium"))
             patch(codex, "account_usage", return_value=None)
             patch(usage_api, "account_usage", return_value=None)
             patch(liveness, "_alive", side_effect=lambda *a, **k: census().get("alive", True))
             patch(titles, "fresh_title", return_value=None)
-            patch(titles, "fresh_summary", return_value=None)
         yield fx
 
 
