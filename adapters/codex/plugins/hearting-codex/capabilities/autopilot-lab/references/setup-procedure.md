@@ -60,7 +60,10 @@ Register the same Ablation grid in the project's experiment catalog so every lat
 report calls each condition by the name the user just saw: put the conditions, the
 goal, the deciding metric with its split and scoring, and the baseline into one spec and run
 `python3 utilities/experiment_catalog.py register --file <spec.json>`
-(`status`, `show`, `rename` and `lint` read and fix it). The user reads and corrects the names on
+(`status`, `show`, `rename` and `lint` read and fix it). Give every condition why it is tried
+(`problem`), and when its scoring ends record the value with `experiment_catalog.py result`, not in
+`changes`: a scoring run is a result of the condition that made its checkpoint, not a new condition.
+The user reads and corrects the names on
 this same screen; there is no new question. A `lint` warning names its place in the catalog and
 never blocks the start; fill the gaps before the first result report. An unexplained label is
 left empty, not guessed.

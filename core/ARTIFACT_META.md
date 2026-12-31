@@ -138,8 +138,9 @@ strings). Without a project file the default display name is the project folder 
 
 ### `.runtime/artifact-producer/v1/experiment-catalog.json` — `experiment-catalog/v1`
 
-What each experiment condition is called, what it changes, what it is compared with, and what
-the goal and deciding metric are. One file per project root, next to `project-meta.json`.
+What each experiment condition is called, what it changes and why it was tried, what it is compared
+with, what it scored, and what the goal and deciding metric are. One file per project root, next to
+`project-meta.json`.
 
 ```json
 {
@@ -161,14 +162,34 @@ the goal and deciding metric are. One file per project root, next to `project-me
                   "former_names": [], "changes": "short_speech.mode=retain, max_n_spks=10",
                   "compared_to": null, "problem": "짧은 발화에서 화자 누락",
                   "refs": {"runs": [{"run_id": "example-run-001", "row_id": null}],
-                           "output_dirs": [], "configs": []}}],
+                           "output_dirs": [], "configs": []},
+                  "results": [{"metric": {"key": "wer", "unit": "%", "direction": "min", "split": "test",
+                                          "scoring": "cont, midpoint order"},
+                               "value": 12.3, "measured_on": "example eval set, 7 channels", "epoch": 30,
+                               "checkpoint": null, "measured_at": "2026-11-13", "run_id": "example-run-001",
+                               "output_dir": null, "evidence": "campaigns/<campaign>/<cycle>/report/REPORT.md",
+                               "note": ""}]}],
   "merged": []
 }
 ```
 
-- **Owns names, goals, and comparison meaning only.** Progress, ETA, metric points, and
-  stagnation stay in the public run record (`resource-runs/<run_id>.json`); the catalog never
-  copies them. A run joins a condition through `refs.runs` (`run_id`, optional `row_id`).
+- **Owns names, goals, comparison meaning, and scored values.** A running run's progress values
+  (progress, ETA, metric points, stagnation) stay in the public run record
+  (`resource-runs/<run_id>.json`) and are not copied here; a scored value goes into the condition's
+  `results`. A run joins a condition through `refs.runs` (`run_id`, optional `row_id`).
+- **Results** (`conditions[].results`, optional). `metric` has the group metric's shape and check.
+  `value` is a number, or `null` with the reason in `note` when it could not be measured; a value not
+  measured yet has no row. `measured_on` says what it was scored on (data and input conditions);
+  `epoch`, `checkpoint` (words), and `measured_at` (date) are one field each. A scoring run is a result
+  of the condition that made its checkpoint, not a condition of its own.
+  A value recorded again for the same condition, metric, split, scoring, `measured_on`, and time point
+  (`epoch` and `checkpoint`; the date when neither is given) replaces that row, and history keeps the
+  value it replaced; any other adds a row. `merge` carries results over and keeps the target's row
+  where both have one, naming the other in `dropped_results`.
+- **Editing by name.** `register` with a name the catalog already has edits that condition and adds its
+  runs and aliases; with a group it looks only in that group (and creates the condition there when the
+  group lacks the name), without one a name two conditions carry writes nothing and names their groups.
+  A group name the catalog already has is that group; two groups of one name are refused with their ids.
 - **Not `project-meta.json`.** The branch vocabulary classifies work and is closed at five
   fields; condition names change during a run. **Not `shared/`.** That folder holds admitted,
   immutable revisions and is protected by the locator and metadata amendments, so a file that
@@ -197,8 +218,16 @@ the goal and deciding metric are. One file per project root, next to `project-me
   mixed into a latest comparison. Anything else is `no-data` or `not-comparable` with the
   reason; no number is invented. A linked row is read on its own: a row that has ended is not
   running and has no expected time, and the run's progress or ETA never stands in for the row's.
-- Commands: `python3 utilities/experiment_catalog.py show|status|lint|leaderboard|register|rename|merge|link|add-term`
-  (`--artifact-root ROOT` or `--path PROJECT`; writes take `--dry-run`).
+  Two `results` rows go side by side only when metric, unit, direction, split, scoring,
+  `measured_on`, and time point all agree (`result_mismatch`).
+- Commands: `python3 utilities/experiment_catalog.py show|status|lint|leaderboard|register|result|rename|merge|link|add-term`
+  (`--artifact-root ROOT` or `--path PROJECT`; writes take `--dry-run`). `register --why` writes why a
+  condition was tried (`problem`). `status --json` carries each condition's `results`.
+- `result <condition name|alias|run> --value V --measured-on "..." [--epoch N] [--checkpoint "..."]
+  [--split S] [--scoring "..."] [--metric K --unit U --direction min|max] [--run ID] [--evidence PATH]
+  [--note "..."] [--measured-at YYYY-MM-DD] [--group G]`: without metric options the group's metric is
+  used, and another metric key takes nothing from it. Several rows go in one `--file` (a JSON list or
+  one object per line, each with `condition`), all or none.
 - Advice: `python3 utilities/experiment_catalog.py scan [--file F]` reads a text on stdin or from a file and
   reports run ids, aliases, and former names the text uses without the condition's catalog name (JSON, exit 0;
   it never blocks, rewrites, or asks). It stays quiet when unsure: one-letter, plain-word, number, and version
