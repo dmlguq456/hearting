@@ -364,8 +364,7 @@ let now=Date.now();Date.now=()=>now;
         # Rule 5 (11-14), the panel's half: what the shared cache gives for a sent answer (listed,
         # marked, out of the session index) is no wait in the panel's head, folded strip or notice
         # line; a question still open beside it keeps them, `Ctrl+]` included. The open box's head
-        # numbers the boxes only (`questions 1 · 1/1`) and the pane's `Q<n>/◑A<n>` counts the
-        # panel's own waits (review 1633, required 1: the sent receipt was in both).
+        # numbers the boxes only (`questions 1 · 1/1`).
         import session_tidy
         from fleet.session_line import answer_wait_word
         from fleet.config import ui_text
