@@ -193,10 +193,6 @@ class StageAdvanceServices(Protocol):
         prompt_file: Path,
     ) -> dict: ...
 
-    def observe_record(
-        self, request: StageAdvanceRequest, *, stage_advance_id: str
-    ) -> dict | None: ...
-
     def process_quiescence(
         self, request: StageAdvanceRequest, *, attempt_id: str
     ) -> bool: ...
@@ -1221,17 +1217,6 @@ class RealStageAdvanceServices:
             "attempt_id": fields.get("attempt_id") or claim.successor_attempt_id,
             "raw": fields,
         }
-
-    def observe_record(
-        self, request: StageAdvanceRequest, *, stage_advance_id: str
-    ) -> dict | None:
-        path = stage_advance_record_path(request.jobs, stage_advance_id)
-        if not path.is_file():
-            return None
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
 
     def process_quiescence(
         self, request: StageAdvanceRequest, *, attempt_id: str

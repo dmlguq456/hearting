@@ -185,7 +185,6 @@ class A1PolicyWritesParentsTest(SealAbolitionBase):
         verdict = P.check_write(self.root, target)
         self.assertEqual(verdict["verdict"], "allow", verdict)
         self.assertEqual(verdict["cycle_id"], result["cycle_id"])
-        self.assertEqual(P.cycle_bucket(self.root, target), ("plans", result["cycle_id"]))
         output, layout = P.resolve_output_dir(self.root, "plans", cycle_dir_hint=str(cycle_dir))
         self.assertEqual((output, layout), (cycle_dir / "artifacts" / "plans", "cycle"))
         # The route's own lineage finds the closed cycle and may write into it again.

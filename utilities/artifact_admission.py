@@ -385,24 +385,6 @@ def lock_roots(roots, *, now=None):
         _HELD_ROOTS_STATE.batch = ()
 
 
-def force_release_lock(root: Path) -> None:
-    """Operator escape hatch for legacy mkdir-lock remnants only.
-
-    The flock mutex releases itself on process death, so there is nothing to
-    force there; this clears a stale legacy lock directory and the diagnostic
-    payload. Not called automatically.
-    """
-    legacy_dir = _lock_dir(root)
-    try:
-        (legacy_dir / "holder.json").unlink()
-    except OSError:
-        pass
-    try:
-        os.rmdir(str(legacy_dir))
-    except OSError:
-        pass
-
-
 # ---------------------------------------------------------------------------
 # publish plan
 # ---------------------------------------------------------------------------

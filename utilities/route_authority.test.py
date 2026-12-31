@@ -31,7 +31,7 @@ import dispatch_contract as DC  # noqa: E402
 import dispatch_replacement as DR  # noqa: E402
 import dispatch_seat_handover as HANDOVER  # noqa: E402
 import opencode_runtime  # noqa: E402
-from execution_access import ExecutionAccessRequest  # noqa: E402
+from execution_access import ExecutionAccessRequest, build_grant  # noqa: E402
 from route_identity import route_hash  # noqa: E402
 from split_module_fixture import patch_split  # noqa: E402
 
@@ -1259,7 +1259,7 @@ class Case5ReadRootsTest(unittest.TestCase):
         for runtime, grade in (("claude-cli", "tool-permission"), ("codex-exec", "os-sandbox"),
                                ("opencode", "tool-permission")):
             with self.subTest(runtime=runtime):
-                grant = RA.access_grant(request, runtime=runtime)
+                grant = build_grant(request, runtime=runtime)
                 self.assertEqual(grant.read_roots, (Path("/nas/records"),))
                 self.assertEqual(grant.unwritable_read_roots, (Path("/nas/records"),))
                 self.assertEqual((grant.read_enforcement, grant.unmet), (grade, ()))
@@ -2746,6 +2746,19 @@ class U11ArtifactStateTest(unittest.TestCase):
                                      (False, "replacement-result-settlement-required", "settle"))
         self.assertTrue(RA.decide_continuation(action="replacement-result",
             facts={"terminal": {"state": "absent"}, "kind": "silent"}).allowed)
+
+    def test_runtime_death_is_settled_by_its_own_error_envelope(self):
+        """A runtime death needs no handoff: its own error envelope, or no result, is the death itself."""
+        for kind, state, failure, allowed in (
+                ("runtime", "invalid", "runtime", True), ("runtime", "invalid", "auth", True),
+                ("runtime", "absent", "", True), ("runtime", "invalid", "contract-violation", False),
+                ("runtime", "valid", "pass", False), ("runtime", "invalid", "capacity", False),
+                ("silent", "invalid", "runtime", False)):
+            with self.subTest(kind=kind, state=state, failure=failure):
+                choice = RA.decide_continuation(action="replacement-result",
+                    facts={"terminal": {"state": state, "failure_class": failure}, "kind": kind})
+                self.assertEqual((choice.allowed, choice.reason),
+                                 (allowed, "" if allowed else "replacement-result-settlement-required"))
 
 
 class U11CompletionStateTest(unittest.TestCase):

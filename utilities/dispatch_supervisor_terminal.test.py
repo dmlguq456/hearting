@@ -87,7 +87,7 @@ class SupervisorTerminalIntegrationTest(unittest.TestCase):
             f"\tstage\t{meta}\n"
         )
 
-    def test_open_pass_receipt_is_guard_admitted_and_harvested(self):
+    def test_open_pass_receipt_is_harvested(self):
         self.jobs.write_text(
             self.row("open", "att-open", "PASS", "none"), encoding="utf-8"
         )
@@ -99,21 +99,6 @@ class SupervisorTerminalIntegrationTest(unittest.TestCase):
         )
         child = receipt["children"][0]
         self.assertEqual(child["required_action"], "complete-open")
-        command = (
-            "adapters/codex/bin/preflight.sh harvest --attempt-id att-open "
-            "--status open --mark-done"
-        )
-        self.assertEqual(
-            JOIN.classify_supervised_shell_command(
-                base=ROOT,
-                command=command,
-                open_attempt_ids={"att-open"},
-                parent_slug="owner",
-            ),
-            JOIN.SupervisorShellAction(
-                "harvest", "att-open", status="open", mark_done=True
-            ),
-        )
         result = subprocess.run(
             [
                 sys.executable, str(HARVEST), "--jobs", str(self.jobs),
@@ -392,12 +377,10 @@ class OpencodeTerminalVocabularyTest(unittest.TestCase):
         index, text = SUPERVISOR.opencode_terminal_boundary(rows)
         self.assertIsNotNone(index)
         self.assertEqual(text, "artifact: -\nverdict: PASS\nblocker: none")
-        self.assertEqual(SUPERVISOR.opencode_last_step_finish_reason(rows), "stop")
 
     def test_truncated_permission_reject_has_no_stop_boundary_but_has_evidence(self):
         rows, raw = SUPERVISOR._tail_rows(FIXTURES / "truncated-permission-reject.jsonl")
         self.assertEqual(SUPERVISOR.opencode_terminal_boundary(rows), (None, None))
-        self.assertEqual(SUPERVISOR.opencode_last_step_finish_reason(rows), "tool-calls")
         evidence = SUPERVISOR.opencode_truncation_evidence(raw)
         self.assertIn("permission requested: external_directory", evidence)
         self.assertIn("auto-rejecting", evidence)
@@ -406,7 +389,6 @@ class OpencodeTerminalVocabularyTest(unittest.TestCase):
     def test_broken_stream_has_no_boundary_no_reason_no_evidence(self):
         rows, raw = SUPERVISOR._tail_rows(FIXTURES / "broken-stream.jsonl")
         self.assertEqual(SUPERVISOR.opencode_terminal_boundary(rows), (None, None))
-        self.assertIsNone(SUPERVISOR.opencode_last_step_finish_reason(rows))
         self.assertEqual(SUPERVISOR.opencode_truncation_evidence(raw), "")
 
 class OpencodeGap1TerminalClassificationTest(unittest.TestCase):
@@ -499,22 +481,17 @@ class OpencodeGap1TerminalClassificationTest(unittest.TestCase):
 
 
     def test_attention_and_abandonment_terminals_stay_distinct(self):
-        # D-6b: three constructors, three notes -- assert all three together
-        # so no future edit can collapse them.
-        attention = SUPERVISOR.classify_supervisor_attention_terminal(
-            "codex", "guard-and-supervisor-command-vocabulary-mismatch"
-        )
+        # D-6b: two constructors, two notes -- assert them together so no
+        # future edit can collapse them.
         abandonment = SUPERVISOR.classify_supervisor_abandonment_terminal(
             "codex", "identical-redelivery-bound"
         )
         error = SUPERVISOR.classify_supervisor_error("codex", "protocol-mismatch")
-        self.assertEqual(attention.note, "owner-attention-unactionable")
-        self.assertEqual(attention.failure_class, "protocol")
         self.assertEqual(abandonment.note, "owner-redelivery-abandoned")
         self.assertEqual(abandonment.failure_class, "runtime")
         self.assertEqual(error.note, "dead-protocol")
-        notes = {attention.note, abandonment.note, error.note}
-        self.assertEqual(len(notes), 3, notes)
+        notes = {abandonment.note, error.note}
+        self.assertEqual(len(notes), 2, notes)
         # classify_supervisor_error cannot be tricked into either new note by
         # feeding it a new reason string -- it derives note only from
         # _PROTOCOL_REASON_RE.

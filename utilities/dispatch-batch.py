@@ -372,16 +372,6 @@ def partial_source_assignments(
     return assignments
 
 
-def registry_batch_input(rows: list[dict], route: dict, nodes: list[dict], group: str,
-                         parent_attempt: str, prompt: str | None):
-    """Compatibility entry for the common historical reader."""
-    from recovery_history import RecoveryHistoryError, reconstruct_batch_input
-    try:
-        return reconstruct_batch_input(rows, route, group, prompt)
-    except RecoveryHistoryError as exc:
-        raise BatchError(exc.reason, exc.detail) from exc
-
-
 def partial_batch_input(jobs: Path, route: dict, nodes: list[dict], partial: dict):
     """Read the source payload/rows without rebuilding from today's retry route."""
     from recovery_history import RecoveryHistoryError, read_batch_input

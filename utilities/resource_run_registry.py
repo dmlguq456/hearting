@@ -416,12 +416,6 @@ def legacy_resource_identity(run: dict) -> dict | None:
         return None
 
 
-def legacy_resource_boot(run: dict) -> str | None:
-    """Compatibility projection of the exact retained identity."""
-    identity = legacy_resource_identity(run)
-    return identity.get('boot_id') if identity else None
-
-
 def reboot_evidence(run: dict) -> dict | None:
     """Positive local boot change; missing/unobservable identities are not death.
 

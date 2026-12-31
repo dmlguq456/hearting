@@ -639,9 +639,6 @@ class SD110LedgerIsolationTest(unittest.TestCase):
                 assert prompt_file.is_file()
                 return {"registered": True, "started": True, "child_spawned": True, "slug": slug}
 
-            def observe_record(self, request, *, stage_advance_id):
-                return None
-
             def process_quiescence(self, request, *, attempt_id):
                 return True
 

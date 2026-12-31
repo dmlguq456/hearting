@@ -134,21 +134,21 @@ class SelectCheckedTupleTest(unittest.TestCase):
     def test_supported_candidate_with_top_level_counterpart_selected(self):
         node = make_node()
         route = make_route(node)
-        selected = N.select_checked_tuple(route, node, "claude")
+        selected = N.resolve_checked_tuple(route, node, "claude").tuple_row
         self.assertEqual(selected["child_harness"], "claude")
         self.assertEqual(selected["status"], "supported")
 
     def test_fallback_ordinal_and_adapter_select_deterministic_tuple(self):
         node = make_node()
         route = make_route(node)
-        self.assertEqual(N.select_checked_tuple(route, node, "codex")["child_harness"], "codex")
-        self.assertEqual(N.select_checked_tuple(route, node, "opencode")["child_harness"], "opencode")
+        self.assertEqual(N.resolve_checked_tuple(route, node, "codex").tuple_row["child_harness"], "codex")
+        self.assertEqual(N.resolve_checked_tuple(route, node, "opencode").tuple_row["child_harness"], "opencode")
 
     def test_unsupported_candidate_fails_loudly(self):
         node = make_node(dispatch_fallback=make_fallback(claude=base_tuple("claude", status="unsupported")))
         route = make_route(node, tuples=[base_tuple("claude", status="unsupported")])
         with self.assertRaises(N.DispatchNodeError) as ctx:
-            N.select_checked_tuple(route, node, "claude")
+            N.resolve_checked_tuple(route, node, "claude").tuple_row
         self.assertEqual(ctx.exception.reason, "dispatch-evidence-candidate-unsupported")
 
     def test_ambiguous_candidate_fails_loudly(self):
@@ -158,21 +158,21 @@ class SelectCheckedTupleTest(unittest.TestCase):
         ])
         route = make_route(node)
         with self.assertRaises(N.DispatchNodeError) as ctx:
-            N.select_checked_tuple(route, node, "codex")
+            N.resolve_checked_tuple(route, node, "codex").tuple_row
         self.assertEqual(ctx.exception.reason, "dispatch-evidence-ambiguous-candidate")
 
     def test_missing_top_level_counterpart_fails_loudly(self):
         node = make_node()
         route = make_route(node, tuples=[base_tuple("claude"), base_tuple("opencode")])
         with self.assertRaises(N.DispatchNodeError) as ctx:
-            N.select_checked_tuple(route, node, "codex")
+            N.resolve_checked_tuple(route, node, "codex").tuple_row
         self.assertEqual(ctx.exception.reason, "dispatch-evidence-no-top-level-counterpart")
 
     def test_conflicting_top_level_counterparts_fail_loudly(self):
         node = make_node()
         route = make_route(node, tuples=[base_tuple("claude"), base_tuple("claude"), base_tuple("codex"), base_tuple("opencode")])
         with self.assertRaises(N.DispatchNodeError) as ctx:
-            N.select_checked_tuple(route, node, "claude")
+            N.resolve_checked_tuple(route, node, "claude").tuple_row
         self.assertEqual(ctx.exception.reason, "dispatch-evidence-conflicting-counterparts")
 
     def test_no_eligible_fallback_for_adapter_fails_loudly(self):
@@ -181,14 +181,14 @@ class SelectCheckedTupleTest(unittest.TestCase):
         ])
         route = make_route(node)
         with self.assertRaises(N.DispatchNodeError) as ctx:
-            N.select_checked_tuple(route, node, "codex")
+            N.resolve_checked_tuple(route, node, "codex").tuple_row
         self.assertEqual(ctx.exception.reason, "dispatch-evidence-no-eligible-fallback")
 
     def test_probe_time_does_not_distinguish_otherwise_identical_evidence(self):
         node = make_node()
         drifted = dict(base_tuple("claude"), probe_time="2026-07-18T00:00:00Z")
         route = make_route(node, tuples=[drifted, base_tuple("codex"), base_tuple("opencode")])
-        selected = N.select_checked_tuple(route, node, "claude")
+        selected = N.resolve_checked_tuple(route, node, "claude").tuple_row
         self.assertEqual(selected["probe_time"], "2026-07-18T00:00:00Z")
 
 

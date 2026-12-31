@@ -1248,11 +1248,7 @@ class AdapterV11Test(unittest.TestCase):
     args.nested_codex_home=wrapper.prepare_nested_codex_home(
      worktree,source,jobs=jobs,projection_root=args.agent_home)
    pointer.unlink(); pointer.symlink_to(later)            # the release switch
-   child={**wrapper.child_runtime_homes(args,None),"AGENT_HOME":str(args.agent_home)}
-   self.assertEqual(child,{"CODEX_HOME":str(args.nested_codex_home),"AGENT_HOME":str(ROOT.resolve())})
-   self.assertEqual(wrapper.child_runtime_homes(SimpleNamespace(nested_codex_home=None),root/"profile"),
-                    {"CODEX_HOME":str(root/"profile")})
-   self.assertEqual(wrapper.child_runtime_homes(SimpleNamespace(nested_codex_home=None),None),{})
+   child={"CODEX_HOME":str(args.nested_codex_home),"AGENT_HOME":str(args.agent_home)}
    def check(agent_home):
     return subprocess.run([str(ROOT/"adapters/codex/bin/check-runtime-projection.sh")],
      env={**env,"AGENT_HOME":agent_home,"CODEX_HOME":child["CODEX_HOME"],"AGENT_SESSION_ROLE":"worker",

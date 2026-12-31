@@ -1016,7 +1016,3 @@ def pending_for_cycle(root: Path, cycle_id: str, *, settled: frozenset | None = 
 def evidence_matches(path: Path, digest: str) -> bool:
     from dispatch_contract import evidence_digest
     return evidence_digest(path) == digest
-
-def assert_not_pending(root: Path, route_id: str) -> None:
-    state = pending_state(root, route_id)
-    if state and state.get("state") != "finished": raise InlineFinishError("finish-in-progress")

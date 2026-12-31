@@ -1870,20 +1870,6 @@ def resolve_agent_home() -> Path:
     return _resolve_agent_home(runtime_pointer=Path.home() / ".codex" / "hearting")
 
 
-def child_runtime_homes(args: argparse.Namespace, profile_home: Path | None) -> dict[str, str]:
-    """The Codex home a child runs with.
-
-    The owner-only home is linked to the release this launch resolved, the same release the
-    child gets as `AGENT_HOME` (OPERATIONS §5.9a): after a later pointer change the two still
-    agree, and the child's own starts pass the projection check.
-    """
-    if args.nested_codex_home is not None:
-        return {"CODEX_HOME": str(args.nested_codex_home)}
-    if profile_home is not None:
-        return {"CODEX_HOME": str(profile_home)}
-    return {}
-
-
 def ensure_runtime_home_projection(worktree: Path) -> Path | None:
     """Deprecated observation hook; liveness resolves canonical external homes."""
     return None

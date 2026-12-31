@@ -68,10 +68,6 @@ class TerminalHandoffConflict(RuntimeError):
     """A durable owner/ordinal slot was claimed by a different identity."""
 
 
-class SubmissionReconciliationError(ValueError):
-    pass
-
-
 def terminal_handoff_root(state_root, owner_attempt_id: str, ordinal: int) -> Path:
     if not re.fullmatch(r"[A-Za-z0-9_-]+", str(owner_attempt_id)) or int(ordinal) < 0:
         raise TerminalHandoffConflict("terminal-handoff-identity-invalid")
@@ -300,22 +296,6 @@ def complete_terminal_handoff(state_root, claim, *, jobs, terminal_commit_id):
                 raise TerminalHandoffConflict("terminal-completion-conflict")
         return record
     return _terminal_locked(state_root, owner, complete)
-
-
-def terminal_handoff_observation(state_root, claim):
-    root = terminal_handoff_root(state_root, claim["owner_attempt_id"], claim["continuation_ordinal"])
-    if json.loads((root / "claim.json").read_text()) != claim:
-        raise TerminalHandoffConflict("terminal-handoff-conflict")
-    path = root / "completion.json"
-    if not path.exists():
-        return dict(claim=claim, status="prepared")
-    completion = json.loads(path.read_text())
-    if (completion.get("status") != "completed" or completion.get("claim_id") != claim["claim_id"]
-            or completion.get("route_hash") != claim["route_hash"]
-            or completion.get("owner_attempt_id") != claim["owner_attempt_id"]
-            or not completion.get("terminal_commit_id")):
-        raise TerminalHandoffConflict("terminal-completion-conflict")
-    return dict(claim=claim, status="completed", completion=completion)
 
 
 def settle_submission(state_root, intent, status, *, _reconciler_evidence=False):
@@ -556,13 +536,4 @@ def render_notice(kind: str, *, remaining: int, threshold: int) -> str:
         "reserved turn: no further continuation will be granted after this "
         "one. Use this turn only to record a partial report or hand off "
         "cleanly; do not start new work."
-    )
-
-
-def record_refusal(state_root, *, parent_attempt_id, reason, remaining, now=None) -> tuple:
-    if reason not in REFUSAL_REASONS:
-        return ("continuation-budget-refusal-unrecorded", f"unknown-reason:{reason!r}")
-    return _record_event(
-        state_root, parent_attempt_id=parent_attempt_id, record_kind="refusal",
-        reason=reason, remaining=remaining, now=now,
     )

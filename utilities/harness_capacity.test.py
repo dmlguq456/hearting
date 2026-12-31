@@ -1121,7 +1121,7 @@ class ClaudeAccountAggregationTests(unittest.TestCase):
             # session B, slightly newer: only reports window "week" at 99% used (1 headroom)
             self._write(statusline, "b.json", {"week": {"used_percentage": 99}}, now - 5)
             with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": home}):
-                score = C._claude_score(now, stale_after=3600)
+                score = C._claude_capacity_reading(now, stale_after=3600)[0]
         # Both windows are live and must both count: headroom is the minimum
         # across merged windows, i.e. 100 - max(49, 99) = 1, never a
         # winner-take-all 51 from ignoring session B's window.
@@ -1135,7 +1135,7 @@ class ClaudeAccountAggregationTests(unittest.TestCase):
             self._write(statusline, "fresh.json", {"five_hour": {"used_percentage": 49}}, now - 10)
             self._write(statusline, "stale.json", {"week": {"used_percentage": 99}}, now - 10_000)
             with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": home}):
-                score = C._claude_score(now, stale_after=3600)
+                score = C._claude_capacity_reading(now, stale_after=3600)[0]
         self.assertEqual(score, 51.0)
 
     def test_malformed_file_is_skipped_not_fatal(self):
@@ -1148,7 +1148,7 @@ class ClaudeAccountAggregationTests(unittest.TestCase):
             os.utime(bad, (now - 5, now - 5))
             self._write(statusline, "ok.json", {"five_hour": {"used_percentage": 20}}, now - 3)
             with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": home}):
-                score = C._claude_score(now, stale_after=3600)
+                score = C._claude_capacity_reading(now, stale_after=3600)[0]
         self.assertEqual(score, 80.0)
 
     def test_same_window_key_takes_the_most_recent_mtime_value(self):
@@ -1160,7 +1160,7 @@ class ClaudeAccountAggregationTests(unittest.TestCase):
             self._write(statusline, "older.json", {"five_hour": {"used_percentage": 90}}, now - 20)
             self._write(statusline, "newer.json", {"five_hour": {"used_percentage": 10}}, now - 5)
             with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": home}):
-                score = C._claude_score(now, stale_after=3600)
+                score = C._claude_capacity_reading(now, stale_after=3600)[0]
         self.assertEqual(score, 90.0)
 
     def test_same_reset_keeps_high_usage_despite_fresher_lower_rewrite(self):
@@ -1170,7 +1170,7 @@ class ClaudeAccountAggregationTests(unittest.TestCase):
             self._write(statusline,'identical.json',{'seven_day':{'used_percentage':99,'resets_at':now+3600}},now-2)
             self._write(statusline,'rewrite.json',{'seven_day':{'used_percentage':69,'resets_at':now+3600}},now-1)
             with mock.patch.dict(os.environ,{'CLAUDE_CONFIG_DIR':home}):
-                self.assertAlmostEqual(C._claude_score(now, 3600), 16700 / 266)
+                self.assertAlmostEqual(C._claude_capacity_reading(now, 3600)[0], 16700 / 266)
             report = self._report(home, now)
         self.assertAlmostEqual(report["scores"]["claude"], 16700 / 266)
         self.assertEqual(report["freshness"]["claude"]["raw_headroom"], 1.0)
@@ -1222,7 +1222,7 @@ class ClaudeAccountAggregationTests(unittest.TestCase):
             self._write(statusline,'new.json',{'five_hour':{'used_percentage':2,'resets_at':now+18000},
                                              'seven_day':{'used_percentage':73,'resets_at':now+86400}},now-2)
             with mock.patch.dict(os.environ,{'CLAUDE_CONFIG_DIR':home}):
-                self.assertAlmostEqual(C._claude_score(now, 3600), 16200 / 235)
+                self.assertAlmostEqual(C._claude_capacity_reading(now, 3600)[0], 16200 / 235)
 
     def test_explicit_foreign_account_and_malformed_reset_are_not_current_usage(self):
         with tempfile.TemporaryDirectory() as home:
@@ -1233,7 +1233,7 @@ class ClaudeAccountAggregationTests(unittest.TestCase):
             self._write(statusline,'current.json',{'seven_day':{'used_percentage':20,'resets_at':now+3600}},now-3)
             with mock.patch.dict(os.environ,{'CLAUDE_CONFIG_DIR':home}), \
                  mock.patch('dispatch_capacity_evidence._scope_candidates',return_value={'account':'current'}):
-                self.assertAlmostEqual(C._claude_score(now, 3600), 1336000 / 13380)
+                self.assertAlmostEqual(C._claude_capacity_reading(now, 3600)[0], 1336000 / 13380)
 
     def test_equal_mtime_tie_is_deterministic(self):
         with tempfile.TemporaryDirectory() as home:
@@ -1244,8 +1244,8 @@ class ClaudeAccountAggregationTests(unittest.TestCase):
             self._write(statusline, "b_file.json", {"five_hour": {"used_percentage": 10}}, tied)
             self._write(statusline, "a_file.json", {"five_hour": {"used_percentage": 40}}, tied)
             with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": home}):
-                first = C._claude_score(now, stale_after=3600)
-                second = C._claude_score(now, stale_after=3600)
+                first = C._claude_capacity_reading(now, stale_after=3600)[0]
+                second = C._claude_capacity_reading(now, stale_after=3600)[0]
         # Deterministic across repeated calls, and pinned to the name-order
         # tiebreak (alphabetically-first "a_file.json" wins the tie): 60.0.
         self.assertEqual(first, second)
@@ -1255,7 +1255,7 @@ class ClaudeAccountAggregationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home:
             (Path(home) / ".statusline").mkdir()
             with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": home}):
-                self.assertIsNone(C._claude_score(1_000_000.0, stale_after=3600))
+                self.assertIsNone(C._claude_capacity_reading(1_000_000.0, stale_after=3600)[0])
 
     def test_return_type_is_float_or_none(self):
         with tempfile.TemporaryDirectory() as home:
@@ -1264,7 +1264,7 @@ class ClaudeAccountAggregationTests(unittest.TestCase):
             now = 1_000_000.0
             self._write(statusline, "a.json", {"five_hour": {"used_percentage": 30}}, now - 5)
             with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": home}):
-                score = C._claude_score(now, stale_after=3600)
+                score = C._claude_capacity_reading(now, stale_after=3600)[0]
         self.assertIsInstance(score, float)
 
 

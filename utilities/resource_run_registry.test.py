@@ -371,17 +371,17 @@ class ResourceRegistryTest(unittest.TestCase):
             identity = {'pid': 123, 'starttime': '456', 'pid_namespace': int(namespace[5:-1]),
                         'boot_id': '10000094-0000-4000-8000-0000000000a3'}
             state.write_text(json.dumps({'claims': {'token': {'claimant_identity': identity}}}))
-            self.assertEqual(registry.legacy_resource_boot(row), identity['boot_id'])
+            self.assertEqual(registry.legacy_resource_identity(row)['boot_id'], identity['boot_id'])
             state.write_text(json.dumps({'claims': {'token': {'claimant_identity': identity},
                 'ambiguous': {'claimant_identity': {**identity, 'boot_id': '10000088-0000-4000-8000-000000000097'}}}}))
-            self.assertIsNone(registry.legacy_resource_boot(row))
+            self.assertIsNone(registry.legacy_resource_identity(row)['boot_id'])
             state.write_text(json.dumps({'claims': {'token': {'claimant_identity': identity}}}))
             for change in ({'owner_pid': 124}, {'owner_start': '457'}, {'route_hash': 'foreign'},
                            {'jobs': 'foreign'}, {'parent_attempt_id': 'foreign'}):
-                self.assertIsNone(registry.legacy_resource_boot({**row, 'owner_wait': {**row['owner_wait'], **change}}))
+                self.assertIsNone(registry.legacy_resource_identity({**row, 'owner_wait': {**row['owner_wait'], **change}}))
             for change in ({'pid': 124}, {'starttime': '457'}, {'pid_namespace': 1}):
                 state.write_text(json.dumps({'claims': {'token': {'claimant_identity': {**identity, **change}}}}))
-                self.assertIsNone(registry.legacy_resource_boot(row))
+                self.assertIsNone(registry.legacy_resource_identity(row))
 
     def test_local_journal_requires_current_boot_and_never_uses_unreadable_history(self):
         from types import SimpleNamespace

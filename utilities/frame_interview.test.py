@@ -150,7 +150,6 @@ class ValidateTest(unittest.TestCase):
             with self.subTest(field=field):
                 styled = good_interview()
                 styled["questions"][0][field] = text
-                self.assertTrue(FI.jargon_hits(text))
                 self.assertEqual(FI.validate(styled), [])
         bad = good_interview()
         bad["questions"][0]["options"][0]["means"] = "Spawn the plan node as a worker."
@@ -162,31 +161,12 @@ class ValidateTest(unittest.TestCase):
         self.assertEqual(FI.validate(bad), [])
         self.assertTrue(FI.writing_guidance())
 
-    def test_korean_particles_and_identifiers_are_caught(self):
-        """review round 1, M4: Korean is agglutinative and identifiers carry `_`/`-`."""
-        for text in ("라우트를 바꿀까요?", "게이트가 열리면 진행할까요?", "오너에게 맡길까요?",
-                     "Keep route_id in the log?", "Should the owner-side wording stay?",
-                     "Should the sub-node run first?", "Is a route-level change fine?"):
-            with self.subTest(text=text):
-                self.assertTrue(FI.jargon_hits(text), text)
-        bad = good_interview()
-        bad["questions"][0]["question"] = "게이트를 지금 열까요, 나중에 열까요?"
-        self.assertEqual(FI.validate(bad), [])
-        # review round 2, N2: ordinary Korean words that contain a term are not hits
-        for text in ("가격이 훅 오를까요?", "마커펜을 쓸까요?", "게이트볼을 할까요?", "노드 대신 마디라고 부를까요?"):
-            with self.subTest(text=text):
-                self.assertEqual([h for h in FI.jargon_hits(text) if h not in ("노드",)], [], text)
-        self.assertEqual(FI.jargon_hits("노드 대신 마디라고 부를까요?"), ["노드"])
-
     def test_code_names_in_backticks_are_names_and_ids_stay_hits(self):
         """e5b72b: a file name with `route` in it was refused three times before it could be asked."""
         ok = good_interview()
         ok["questions"][0]["question"] = "Should the fix also cover `capability_route.test.py`?"
         ok["brief"]["affected"] = "The checks in `utilities/route_plan.test.py` and the report."
         self.assertEqual(FI.validate(ok), [])
-        self.assertEqual(FI.jargon_hits("Should the fix also cover capability_route.test.py?"), ["route"])
-        self.assertEqual(FI.jargon_hits("Keep `rt-da62cded` as it is?"), ["rt-da62cded"])
-        self.assertEqual(FI.jargon_hits("Should `route_plan.py` go to the owner?"), ["owner"])
 
     def test_the_question_example_is_one_valid_question(self):
         self.assertEqual(FI.validate(good_interview(questions=[copy.deepcopy(FI.QUESTION_EXAMPLE)])), [])

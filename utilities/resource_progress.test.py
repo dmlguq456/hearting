@@ -1946,11 +1946,11 @@ class ExperimentObservationTest(unittest.TestCase):
             config.write_text(json.dumps({"output_dir": "out", "training": {}}))
             run = {"cwd": str(project), "command": ["python", "train.py", "--config", "configs/config.json"],
                    "config_sha256": hashlib.sha256(config.read_bytes()).hexdigest()}
-            self.assertEqual(progress.discover_output_root(run), str(output))
-            self.assertIsNone(progress.discover_output_root({**run, "config_sha256": "0" * 64}))
+            self.assertEqual(progress.discover_output_binding(run)[0], str(output))
+            self.assertIsNone(progress.discover_output_binding({**run, "config_sha256": "0" * 64})[0])
             config.write_text(json.dumps({"output_dir": "out", "save_dir": "other"}))
-            self.assertIsNone(progress.discover_output_root({**run,
-                "config_sha256": hashlib.sha256(config.read_bytes()).hexdigest()}))
+            self.assertIsNone(progress.discover_output_binding({**run,
+                "config_sha256": hashlib.sha256(config.read_bytes()).hexdigest()})[0])
 
     def test_remote_config_root_needs_an_explicit_path_namespace_map(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1965,8 +1965,8 @@ class ExperimentObservationTest(unittest.TestCase):
                    "path_namespace": {"/host-ns": str(nas)},
                    "command": ["python", "train.py", "--config", "configs/run.json"],
                    "config_sha256": hashlib.sha256(config.read_bytes()).hexdigest()}
-            self.assertEqual(progress.discover_output_root(run), str(output))
-            self.assertIsNone(progress.discover_output_root({**run, "path_namespace": None}))
+            self.assertEqual(progress.discover_output_binding(run)[0], str(output))
+            self.assertIsNone(progress.discover_output_binding({**run, "path_namespace": None})[0])
 
     def test_persisted_observation_keeps_nan_and_suppresses_duplicate_checkpoint(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -3045,7 +3045,7 @@ class ExperimentObservationTest(unittest.TestCase):
         for name, (run, expected) in cases.items():
             self.assertEqual(observe(name, **run), expected, name)
             if expected[2] is None:
-                self.assertIsNone(progress.discover_output_root(run), name)
+                self.assertIsNone(progress.discover_output_binding(run)[0], name)
         # A node that declares no training output stays `none` even when compute-hosts
         # had to drop a declared folder; the unmapped reason never changes that state.
         route = base / "route.json"

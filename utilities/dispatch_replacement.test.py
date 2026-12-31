@@ -886,13 +886,13 @@ class ReplacementTest(unittest.TestCase):
         shell={**replay,'applied_permissions':{'launch_lifecycle':'foreground-scoped','runtime_sandbox':'danger-full-access',
                                                'nested_headless_network':False}}
         with self.assertRaises(D.DispatchContractError) as sandbox_change:
-            R._check_tuple({**shell,'applied_permissions':{'launch_lifecycle':'detached','runtime_sandbox':'workspace-write',
+            R.route_authority.require_recovery_work({**shell,'applied_permissions':{'launch_lifecycle':'detached','runtime_sandbox':'workspace-write',
                                                            'nested_headless_network':False}},shell)
         self.assertIn('axis=file', sandbox_change.exception.detail)
         self.assertIn("predecessor='danger-full-access'", sandbox_change.exception.detail)
         self.assertIn("candidate='workspace-write'", sandbox_change.exception.detail)
         with self.assertRaises(D.DispatchContractError) as caught:
-            R._check_tuple({**shell,'applied_permissions':{**shell['applied_permissions'],'nested_headless_network':True}},shell)
+            R.route_authority.require_recovery_work({**shell,'applied_permissions':{**shell['applied_permissions'],'nested_headless_network':True}},shell)
         self.assertEqual(caught.exception.reason,'replacement-input-tuple-mismatch')
         self.assertIn('axis=network', caught.exception.detail)
         self.assertIn('predecessor=False', caught.exception.detail)
@@ -2542,23 +2542,6 @@ class ReplacementTest(unittest.TestCase):
             self.assertEqual(R.death_kind(*row(note,failure_class='runtime')),'runtime',note)
         self.assertIsNone(R.death_kind(*row('dead-runtime-error',status='cancelled')))
         self.assertIsNone(R.death_kind(['now','done'],{**self.meta,'worker_type':'stage','dispatch_depth':'2','note':'dead-runtime-error'}))
-
-    def test_runtime_death_is_settled_by_its_own_error_envelope(self):
-        meta={**self.meta,'worker_type':'owner','note':'dead-runtime-error','failure_class':'runtime',
-              'launch_started':'1'}
-        fields=['now','done','',str(self.root)]
-        def seen(state,failure_class):
-            return mock.patch('codex_dispatch_terminal.inspect_terminal_attempt',
-                              return_value={'state':state,'failure_class':failure_class})
-        # a runtime death needs no handoff: an error envelope or no result is the death itself ...
-        for state,failure,ok in (('invalid','runtime',True),('absent','',True),
-                                 ('invalid','contract-violation',False),('valid','pass',False),
-                                 ('invalid','capacity',False)):
-            with self.subTest(state=state,failure=failure),seen(state,failure):
-                self.assertEqual(R._terminal_absent(fields,meta,runtime=True),ok)
-        # ... a silent death is still settled only by an absent result
-        with seen('invalid','runtime'):
-            self.assertFalse(R._terminal_absent(fields,meta))
 
     def test_capacity_death_with_invalid_capacity_terminal_is_settled_absent(self):
         def settle(state,failure_class):
@@ -5518,27 +5501,27 @@ class ReplacementTest(unittest.TestCase):
     def test_release_drift_follows_the_release_and_identity_stays_strict(self):
         replay=R.launch_input(self.jobs,'att-source',R._rows(self.jobs.read_text().splitlines())['att-source'][1])
         old={**replay,'launch_home':'/releases/v-old','resolved':{'model':'m1','permission_mode':'default'}}
-        R._check_tuple(old,old)
+        R.route_authority.require_recovery_work(old,old)
         newer={**old,'launch_home':replay['launch_home'],'resolved':{'model':'m2','permission_mode':'default'}}
-        R._check_tuple(newer,old)
+        R.route_authority.require_recovery_work(newer,old)
         with self.assertRaises(D.DispatchContractError) as caught:
-            R._check_tuple({**newer,'resolved':{'model':'m2','permission_mode':'config'}},old)
+            R.route_authority.require_recovery_work({**newer,'resolved':{'model':'m2','permission_mode':'config'}},old)
         self.assertEqual((caught.exception.reason,caught.exception.detail),('replacement-input-tuple-mismatch','resolved'))
-        with self.assertRaises(D.DispatchContractError):R._check_tuple({**newer,'harness':'claude'},old)
+        with self.assertRaises(D.DispatchContractError):R.route_authority.require_recovery_work({**newer,'harness':'claude'},old)
         # The release is where the launch ran, not the work: no refusal with the gates on either.
-        R._check_tuple(newer,old)
+        R.route_authority.require_recovery_work(newer,old)
         with self.assertRaises(D.DispatchContractError):
-            R._check_tuple({**newer,'resolved':{'model':'m2','permission_mode':'config'}},old)
+            R.route_authority.require_recovery_work({**newer,'resolved':{'model':'m2','permission_mode':'config'}},old)
         same_release=dict(old,resolved={'model':'m3','permission_mode':'default'})
-        with self.assertRaises(D.DispatchContractError):R._check_tuple(same_release,old)
+        with self.assertRaises(D.DispatchContractError):R.route_authority.require_recovery_work(same_release,old)
         # A key the older release never sealed (runtime_dir, added later) follows the
         # current release; a key the older release did seal still has to match.
         added={**newer,'resolved':{**newer['resolved'],'runtime_dir':'/checkout/.agent_runtime'}}
-        R._check_tuple(added,old)
+        R.route_authority.require_recovery_work(added,old)
         with self.assertRaises(D.DispatchContractError):
-            R._check_tuple(added,dict(old,resolved={**old['resolved'],'runtime_dir':None}))
+            R.route_authority.require_recovery_work(added,dict(old,resolved={**old['resolved'],'runtime_dir':None}))
         with self.assertRaises(D.DispatchContractError):
-            R._check_tuple(dict(old,resolved={**old['resolved'],'runtime_dir':'/checkout/.agent_runtime'}),old)
+            R.route_authority.require_recovery_work(dict(old,resolved={**old['resolved'],'runtime_dir':'/checkout/.agent_runtime'}),old)
 
     def test_permission_widening_and_narrowing_are_refused_with_axis_values(self):
         base = {
@@ -5574,7 +5557,7 @@ class ReplacementTest(unittest.TestCase):
             permissions.update(delta)
             candidate = {**base, 'applied_permissions': permissions}
             with self.subTest(axis=axis, delta=delta), self.assertRaises(D.DispatchContractError) as refused:
-                R._check_tuple(candidate, base)
+                R.route_authority.require_recovery_work(candidate, base)
             self.assertEqual(refused.exception.reason, 'replacement-input-tuple-mismatch')
             self.assertIn(f'axis={axis}', refused.exception.detail)
             self.assertIn('predecessor=', refused.exception.detail)
@@ -5584,7 +5567,7 @@ class ReplacementTest(unittest.TestCase):
         no_network['applied_permissions']['nested_headless_network'] = False
         no_network['applied_permissions']['execution_access']['network'] = 'not-requested'
         with self.assertRaises(D.DispatchContractError) as widened:
-            R._check_tuple(base, no_network)
+            R.route_authority.require_recovery_work(base, no_network)
         self.assertIn('axis=network', widened.exception.detail)
         self.assertIn("predecessor='not-requested'", widened.exception.detail)
         self.assertIn("candidate='enforced'", widened.exception.detail)
@@ -5596,11 +5579,11 @@ class ReplacementTest(unittest.TestCase):
                   'applied_permissions': {'runtime_sandbox': 'workspace-write'}}
         newer = {**sealed, 'launch_home': '/release/v2', 'applied_permissions': {
             **sealed['applied_permissions'], 'commit_policy': {'may_commit': True}}}
-        R._check_tuple(newer, sealed)
+        R.route_authority.require_recovery_work(newer, sealed)
         with self.assertRaises(D.DispatchContractError):
-            R._check_tuple({**newer, 'launch_home': '/release/v1'}, sealed)
+            R.route_authority.require_recovery_work({**newer, 'launch_home': '/release/v1'}, sealed)
         with self.assertRaises(D.DispatchContractError) as refused:
-            R._check_tuple({**newer, 'applied_permissions': {
+            R.route_authority.require_recovery_work({**newer, 'applied_permissions': {
                 **newer['applied_permissions'], 'nested_headless_network': True}}, sealed)
         self.assertIn('axis=network', refused.exception.detail)
 
@@ -5621,18 +5604,18 @@ class ReplacementTest(unittest.TestCase):
         sealed=launch(v1,v1)
         import route_authority
         self.assertTrue(route_authority.same_sealed_work(sealed,launch(share/'current',v1)))
-        R._check_tuple(launch(share/'current',v1),sealed)
+        R.route_authority.require_recovery_work(launch(share/'current',v1),sealed)
         # BC r2: sealed through the pointer at v1; the pointer and the replacement are at v2 now.
         (share/'current').unlink();(share/'current').symlink_to(v2)
-        R._check_tuple(launch(v2,v2),launch(share/'current',v1))
-        R._check_tuple(launch(share/'current',v2),launch(share/'current',v1))
+        R.route_authority.require_recovery_work(launch(v2,v2),launch(share/'current',v1))
+        R.route_authority.require_recovery_work(launch(share/'current',v2),launch(share/'current',v1))
         # Another harness tree, such as a development checkout, is not the same release root.
         for changed in (launch(self.root/'dev',v1),launch(share/'current',v1,'Bash(git push *)'),
                         {**launch(share/'current',v1),'applied_permissions':{'claude':{'mode':'bypass',
                          'allowed_tools':[f'Bash(python3 {v1}/utilities/capability-route.py *)',
                                           f'Edit(//{self.root}/other/**)']}}}):
             with self.assertRaises(D.DispatchContractError) as caught:
-                R._check_tuple(changed,sealed)
+                R.route_authority.require_recovery_work(changed,sealed)
             self.assertEqual(caught.exception.reason, 'replacement-input-tuple-mismatch')
             self.assertIn('axis=adapter-permission', caught.exception.detail)
             self.assertIn('predecessor=', caught.exception.detail)
@@ -5854,7 +5837,7 @@ class ReplacementTest(unittest.TestCase):
         self.assertIn(f'effective={effective}#sha256:', detail)
         self.assertIn(f'sealed_input={sealed}#sha256:', detail)
         with self.assertRaises(D.DispatchContractError) as refused:
-            R._check_tuple(new, old)
+            R.route_authority.require_recovery_work(new, old)
         self.assertIn('axis=read', refused.exception.detail)
         with self.assertRaises(D.DispatchContractError) as reentry:
             R._reseal_allowed(jobs, attempt, sealed, new, lines=[])

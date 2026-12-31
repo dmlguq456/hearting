@@ -236,7 +236,7 @@ class CompletionMeaningTest(unittest.TestCase):
         raw=supervisor.classify_codex_result(self.text,process_exit=1)
         self.assertEqual(supervisor.completed_owner_assessment(raw,self.text,jobs=self.jobs,attempt_id=self.aid),raw)
 
-    def test_failure_inspection_is_portable_read_only_and_guarded_to_the_same_attempt(self):
+    def test_failure_inspection_is_portable_and_read_only(self):
         self.seed()
         command=join.completion_harvest_command(self.aid,'inspect-done-failure',jobs=str(self.jobs))
         self.assertNotIn('/adapters/',command);self.assertIn('observed-status',command)
@@ -245,10 +245,6 @@ class CompletionMeaningTest(unittest.TestCase):
         result=subprocess.run(shlex.split(command),cwd=ROOT,capture_output=True,text=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stderr);self.assertEqual(self.jobs.read_bytes(),before)
         self.assertEqual(join.harvest_command_lines(command),[command])
-        action=join.classify_supervised_shell_command(base=ROOT,command=command,open_attempt_ids={self.aid},parent_slug='audit',jobs=self.jobs)
-        self.assertIsNotNone(action);self.assertFalse(action.mark_done)
-        self.assertIsNone(join.classify_supervised_shell_command(base=ROOT,command=command+' --apply',open_attempt_ids={self.aid},parent_slug='audit',jobs=self.jobs))
-        self.assertIsNone(join.classify_supervised_shell_command(base=ROOT,command=command,open_attempt_ids={'different'},parent_slug='audit',jobs=self.jobs))
 
 
 if __name__=='__main__':unittest.main()

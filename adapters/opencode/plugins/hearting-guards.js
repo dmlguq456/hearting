@@ -784,20 +784,6 @@ function recordNativeTurnStatus(ctx, sid, status) {
 }
 
 
-function compactInfoTime(info) {
-  const value = Number(info?.time?.created || info?.time?.updated || 0)
-  return value > 0 && value < 1e12 ? value * 1000 : value
-}
-
-function completedSummary(rows, sid) {
-  if (!Array.isArray(rows)) return null
-  return rows.map((row) => row?.info)
-    .filter((info) => info?.sessionID === sid && info.role === "assistant" && info.summary === true
-      && info.finish && !info.error)
-    .sort((a, b) => compactInfoTime(b) - compactInfoTime(a)
-      || String(b.id || "").localeCompare(String(a.id || "")))[0] || null
-}
-
 async function compactSessionInfo(ctx, sid, parentOptional = false) {
   const known = sessionInfoById.get(sid)
   if (known?.id === sid && (parentOptional || Object.hasOwn(known, "parentID"))) return known

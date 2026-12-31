@@ -354,11 +354,6 @@ def _transient_wait_turn(harness, row):
             else None)
 
 
-def _transient_retry_wait_active(metadata, attempt_id):
-    """Recognize only an exact-attempt bounded retry wait its supervisor still runs."""
-    return _transient_retry_scan(metadata, attempt_id)[0]
-
-
 def _registered_process_live(metadata) -> bool:
     """The attempt's recorded launch process (the supervisor's own) lives: PID and start time."""
     from dispatch_contract import process_identity_is_live

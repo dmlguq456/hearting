@@ -1791,13 +1791,6 @@ def legacy_parent_generation_conflict(
     return ""
 
 
-def parent_attempt_generation(
-    jobs: Path, parent_slug: str, route: dict
-) -> str:
-    """Resolve only the exact parent generation; candidate axes stay separate."""
-    return parent_attempt_row(jobs, parent_slug, route)[0]
-
-
 def parent_attempt_row(
     jobs: Path, parent_slug: str, route: dict
 ) -> tuple[str, dict[str, str]]:

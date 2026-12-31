@@ -464,15 +464,12 @@ class LogicalRevisionReaderTest(unittest.TestCase):
         (row,) = storage.entrance_snapshot(self.root)['rows']
         self.assertEqual((row['source_revision_id'], row['revision_id']), (self.old, self.new))
         self.assertEqual(row['date'], '2026-11-10')
-        self.assertEqual(storage.revision_created_on(self.root, self.ref, self.old), '2026-11-10T09:00:00Z')
 
     def test_a_row_carries_the_first_heading_and_the_date_without_reopening_the_file_or_header(self):
-        from unittest import mock
         self.indirect()
         self._stamp(self.old, '2026-11-10T09:00:00Z')
         self._stamp(self.new, '2026-11-18T09:00:00Z')
-        with mock.patch.object(storage, 'revision_created_on', side_effect=AssertionError('reopened')):
-            (row,) = storage.entrance_snapshot(self.root)['rows']
+        (row,) = storage.entrance_snapshot(self.root)['rows']
         self.assertEqual((row['h1'], row['date']), ('Earlier exact PRD', '2026-11-10'))
         self.assertEqual(storage._first_h1(b'---\ntitle: x\n---\n\n# After front matter\n'), 'After front matter')
         self.assertEqual(storage._first_h1(b'no heading\n## sub\n'), '')
@@ -493,14 +490,10 @@ class LogicalRevisionReaderTest(unittest.TestCase):
         self._stamp(self.new, '2026-11-18T09:00:00Z')
         (row,) = storage.entrance_snapshot(self.root)['rows']
         self.assertEqual(row['date'], '2026-11-18')
-        self.assertIsNone(storage.revision_created_on(self.root, self.ref, self.old))
 
     def test_an_unreadable_header_gives_no_date_and_never_raises(self):
         self.indirect()
         (self.base / 'revisions' / self.old / 'revision.json').write_text('{')
-        self.assertIsNone(storage.revision_created_on(self.root, self.ref, self.old))
-        self.assertIsNone(storage.revision_created_on(self.root, self.ref, 'rrev_' + '9' * 32))
-        self.assertIsNone(storage.revision_created_on(self.root, 'ref_' + 'b' * 32, self.old))
         # The payload lives in the unreadable revision: no row, never a wrong date.
         self.assertEqual(storage.entrance_snapshot(self.root)['rows'], [])
 

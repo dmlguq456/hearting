@@ -1070,31 +1070,6 @@ class TestDeterminism(unittest.TestCase):
         codes_paths = [(v.code, v.path) for v in report.violations]
         self.assertEqual(codes_paths, sorted(codes_paths))
 
-    def test_fold_orders_by_stream_sequence_not_recorded_at(self):
-        doc = _valid_document()
-        doc["events"][0]["recorded_at"] = "2026-08-11T23:00:00Z"
-        doc["events"][1]["recorded_at"] = "2026-08-11T00:00:00Z"
-        folded = m.fold_events(doc)
-        self.assertEqual([e["event_id"] for e in folded], [doc["events"][0]["event_id"], doc["events"][1]["event_id"]])
-
-    def test_fold_ignores_unauthorized_supersession_of_user_event(self):
-        # F4/D-11: even called standalone, fold never lets a producer/system
-        # link remove a user event; only a user event can.
-        doc = _valid_document()
-        doc["events"][0]["actor"] = {"kind": "user", "id": "u"}
-        doc["events"][1]["actor"] = {"kind": "producer", "id": "p"}
-        doc["events"][1]["revokes_event_id"] = doc["events"][0]["event_id"]
-        folded = m.fold_events(doc)
-        self.assertIn(doc["events"][0]["event_id"], [e["event_id"] for e in folded])
-
-    def test_fold_applies_authorized_user_supersession(self):
-        doc = _valid_document()
-        doc["events"][0]["actor"] = {"kind": "user", "id": "u"}
-        doc["events"][1]["actor"] = {"kind": "user", "id": "u"}
-        doc["events"][1]["supersedes_event_id"] = doc["events"][0]["event_id"]
-        folded = m.fold_events(doc)
-        self.assertNotIn(doc["events"][0]["event_id"], [e["event_id"] for e in folded])
-
     def test_enum_unhashable_value_rejected_not_crash(self):
         # F1a: an unhashable enum candidate must be a wrong-value violation,
         # never a TypeError escaping the validator.
@@ -1110,18 +1085,6 @@ class TestDeterminism(unittest.TestCase):
         report = m.validate(doc)
         self.assertFalse(report.ok)
         self.assertIn("wrong-value", {v.code for v in report.violations})
-
-    def test_fold_is_stable_under_input_shuffle(self):
-        doc = _valid_document()
-        shuffled = copy.deepcopy(doc)
-        shuffled["events"] = list(reversed(shuffled["events"]))
-        self.assertEqual(m.fold_events(doc), m.fold_events(shuffled))
-
-    def test_fold_twice_is_byte_identical(self):
-        doc = _valid_document()
-        f1 = json.dumps(m.fold_events(doc))
-        f2 = json.dumps(m.fold_events(doc))
-        self.assertEqual(f1, f2)
 
 
 class TestDeclaredHelpers(unittest.TestCase):

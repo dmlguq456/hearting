@@ -1831,9 +1831,6 @@ class CampaignReads:
             raise CampaignError(info["error"], path)
         return [path / name for name in info["entries"]]
 
-    def list_dir(self, path):
-        return [entry.name for entry in self.entries(path)]
-
     def cycle_dirs(self, campaign):
         # Same supported layouts as artifact_locator.iter_cycle_dirs.
         for entry in self.entries(campaign):

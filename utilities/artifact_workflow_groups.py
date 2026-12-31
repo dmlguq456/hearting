@@ -884,17 +884,6 @@ def group_for_cycle(root: Path, campaign_id: str, cycle_id: str) -> str | None:
     return None
 
 
-def require_group_context(root: Path, campaign_id: str, group_id: str) -> None:
-    """Validate an explicit group selection before begin changes a cycle."""
-    root = Path(root).resolve()
-    campaign, directory, root_id, repo_id = _context(root, campaign_id)
-    raw = _regular(directory / NAME)
-    assert raw is not None
-    doc = _validate_document(root, campaign, directory, root_id, repo_id, _json(raw))
-    if not any(group["group_id"] == group_id for group in doc["groups"]):
-        raise WorkflowGroupError("group-unknown", group_id)
-
-
 def preflight_join_locked(root: Path, campaign_id: str, group_id: str,
                           stage_label: str, *, cycle_id: str | None = None) -> None:
     """Check a prospective join before begin writes a cycle or campaign."""

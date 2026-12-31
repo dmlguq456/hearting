@@ -1981,7 +1981,7 @@ class TmuxAgentTerminalTest(_IsolatedMixin, unittest.TestCase):
         self.assertEqual(neighbour_log.read_bytes(), b"")
 
     def test_a_title_is_shown_literally(self):
-        self.assertTrue(self.surface.set_title(self.pane, "id=#{pane_id} #(echo x)"))
+        self.assertTrue(self.surface.annotate(self.pane, "id=#{pane_id} #(echo x)", {}))
         self.assertEqual(self.tmux("display-message", "-p", "-t", self.pane, "#{pane_title}").stdout.strip(),
                          "id=#{pane_id} #(echo x)")
 

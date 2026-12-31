@@ -1368,7 +1368,6 @@ class BindingScopeDiscoveryTest(peer._TmpRootMixin, unittest.TestCase):
                             tidy._append_ledger_entry(tidy.Seat("pane", current), dict(event="succession",
                                 source="tidy-clear", harness="codex", **{"from": previous}, sid=current, ts=200))
                         with self.subTest(legacy=legacy, structured=structured, reverse=reverse, current=current):
-                            self.assertTrue(handover._chain_to(handover.handover_rows(seats[0]), current))
                             self.assertEqual(len(handover._handover_binding_keys_for_session(jobs, current)), 13)
                             self.assertEqual(len(self.candidates(jobs, current, context=context)), 13)
                             self.assertEqual(len(handover.current_bindings("codex", current, jobs)), 13)
@@ -1613,8 +1612,6 @@ class ForkDescendantAuthorityTest(peer._TmpRootMixin, unittest.TestCase):
         for sid, end, state in (("P", "P", "unresolved"), ("A", "A", "unresolved"),
                                 ("B", "C", "successor"), ("C", "C", "self"), ("D", "D", "self")):
             self.assertEqual(handover.chain_end("claude", sid), (end, state))
-        self.assertEqual([(tidy._handover_origin(row)[1], row["sid"])
-                          for row in handover._chain_to(self.rows, "C", graph=graph)], [("B", "C")])
 
     def test_direct_descendant_jobs_resolve_and_ancestors_remain_unowned(self):
         for sid in ("P", "A", "B", "C"):

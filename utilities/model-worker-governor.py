@@ -365,37 +365,6 @@ def process_group_members(pgid: int) -> tuple[tuple[int, str], ...]:
     return process_group_observation(pgid).members
 
 
-def lease_is_active(lease: object) -> bool:
-    if not isinstance(lease, dict):
-        return False
-    pid = int(lease.get("pid", -1))
-    visibility, actual_start, state = process_observation(pid)
-    if (
-        visibility == "present"
-        and state != "Z"
-        and actual_start == str(lease.get("starttime", ""))
-    ):
-        return True
-    if visibility == "inaccessible":
-        return True
-    pgid = int(lease.get("pgid", -1))
-    if pgid != pid or lease.get("group_owned") is not True:
-        return False
-    group = process_group_observation(pgid)
-    return group.state != "empty"
-
-
-def owner_identity_is_active(pid: int, expected_start: str) -> bool:
-    visibility, actual_start, state = process_observation(pid)
-    if visibility == "inaccessible":
-        return True
-    return (
-        visibility == "present"
-        and state != "Z"
-        and actual_start == expected_start
-    )
-
-
 def _owned_group_metadata(pid: int) -> dict[str, object]:
     try:
         pgid = os.getpgid(pid)

@@ -795,32 +795,6 @@ def register(artifact_root: Any, receipt: Mapping[str, Any]) -> Verdict:
 
 
 # ---------------------------------------------------------------------------
-# publication result mapping (caller-side translation table; see
-# artifact_lifecycle.PUBLICATION_RESULTS / artifact-sink.sh / note-publication
-# AS-3 for the owning enums -- neither is modified here)
-# ---------------------------------------------------------------------------
-
-PUBLICATION_BY_SINK_EXIT: Mapping[Optional[int], str] = {
-    None: "not-offered",
-    69: "skipped",
-    0: "succeeded",
-}
-
-
-def publication_result_for_sink_exit(exit_code: Optional[int]) -> str:
-    """Translate a sink invocation's exit status to a publication result word.
-
-    The four-word closed set is owned by `artifact_lifecycle.PUBLICATION_RESULTS`
-    (step-2, unmodified here). Which sink exit maps to which condition is owned
-    by `artifact-sink.sh` / note-publication AS-3. This function is only a
-    caller-side lookup table, not a redefinition of either owning surface.
-    """
-    if exit_code in PUBLICATION_BY_SINK_EXIT:
-        return PUBLICATION_BY_SINK_EXIT[exit_code]
-    return "failed"
-
-
-# ---------------------------------------------------------------------------
 # build_v3 / CLI
 # ---------------------------------------------------------------------------
 

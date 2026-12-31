@@ -109,7 +109,6 @@ class SessionIdentityDeclarationTest(unittest.TestCase):
             return real(harness, root)
         with unittest.mock.patch.object(HC, "capabilities", side_effect=missing_opencode):
             self.assertEqual(set(HC.session_env()), {"claude", "codex"})
-            self.assertEqual(HC.herdr_verified_harnesses(), {"claude", "codex"})
         self.assertEqual(len(names), len(set(names)), "a session variable belongs to one harness")
 
 

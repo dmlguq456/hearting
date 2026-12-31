@@ -262,7 +262,6 @@ class RawDataDirCandidateTest(unittest.TestCase):
         env = {**self.env}
         found = DWC.prepare_raw_data_root_with_source(str(self.artifacts), self.runtime, env)
         self.assertEqual(found, (str(self.data / "proj"), "configured"))
-        self.assertEqual(DWC.prepare_raw_data_root(str(self.artifacts), self.runtime, env), found[0])
         with mock.patch.object(W, "prepare_raw_data_dir", return_value=self.runtime):
             self.assertEqual(DWC.prepare_raw_data_root_with_source(str(self.artifacts), self.runtime, env),
                              (self.runtime, "prepare-failed"))

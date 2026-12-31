@@ -146,21 +146,5 @@ class InventoryResultTypeTest(unittest.TestCase):
         self.assertFalse(hasattr(result, "__len__"))
 
 
-class AttemptIdsUnderTest(unittest.TestCase):
-    def test_extracts_attempt_ids_from_pipe_field(self):
-        with tempfile.TemporaryDirectory() as home:
-            root = Path(home)
-            jobs = root / "jobs.log"
-            jobs.write_text(
-                "2026-08-01T00:00:00Z\topen\tclaude\trt-1\tnode\tattempt_id=att-1,launch_home=/x\n",
-                encoding="utf-8",
-            )
-            self.assertEqual(INV.attempt_ids_under(root), frozenset({"att-1"}))
-
-    def test_absent_registry_is_empty_set(self):
-        with tempfile.TemporaryDirectory() as home:
-            self.assertEqual(INV.attempt_ids_under(Path(home)), frozenset())
-
-
 if __name__ == "__main__":
     unittest.main()

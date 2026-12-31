@@ -530,10 +530,6 @@ def terminal_observation(fields, meta):
                                     artifact_binding=meta)
 
 
-def _terminal_absent(fields, meta, *, capacity=False, runtime=False):
-    return route_authority._replacement_terminal_absent(fields, meta, capacity=capacity, runtime=runtime)
-
-
 def _frame_rule_top(jobs, meta):
     """Did the frame rule itself assign this leg's `top`, and did the leg run at it?
 
@@ -1419,13 +1415,6 @@ def _replacement_in_flight(jobs, rows, source):
     if not row or row[1].get('launch_claimed') != '1':
         return False
     return row[0][1] in {'open','running'} or DC.verdict_pass(row[1])
-
-
-def _in_capacity_family(jobs, meta):
-    """Is this replacement row the launch of a capacity family (a pause, not a budget)?"""
-    family = meta.get('replacement_family_id')
-    return bool(family and meta.get('replacement_original_attempt_id')
-                and _is_capacity_record(_read(_record_path(jobs, family))))
 
 
 def _check_record(record, family, source=None):
@@ -3163,12 +3152,6 @@ def _validate_launch(jobs, lines, metadata, *, owned_launch=None):
 
 # What the installed runtime derives; a release change may move these, a different task may not.
 RUNTIME_DERIVED_KEYS = route_authority.RELEASE_DERIVED_VALUES
-
-
-def _check_tuple(candidate, replay, transition=None, access=None, parent_values=None):
-    """Compatibility entry for stored standalone inputs; policy lives in route authority."""
-    return route_authority.require_recovery_work(
-        candidate, replay, transition=transition, access=access, parent_values=parent_values)
 
 
 def replacement_row(jobs, lines, row):

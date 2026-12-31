@@ -82,23 +82,6 @@ def _integer_limit(limits: Mapping[str, object], key: str, *, required: bool) ->
     return value
 
 
-def _json_objects(output: str):
-    decoder = json.JSONDecoder()
-    cursor = 0
-    while True:
-        start = output.find("{", cursor)
-        if start < 0:
-            return
-        try:
-            value, end = decoder.raw_decode(output, start)
-        except json.JSONDecodeError:
-            cursor = start + 1
-            continue
-        cursor = end
-        if isinstance(value, dict):
-            yield value
-
-
 def _signal_owned_group(pgid: int, sig: int) -> bool:
     """Signal the inspection client's own group, and no other group.
 

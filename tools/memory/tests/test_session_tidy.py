@@ -8068,7 +8068,6 @@ class SeatHandoverTest(TidyCase):
             self.assertIn(("claude", "sid-A", "sid-B"), graph.edges)
             for sid in ("sid-A", "sid-B", "sid-C", "sid-D"):
                 self.assertEqual(self.handover.chain_end("claude", sid)[1], "unresolved")
-                self.assertEqual(self.handover._lineage_successor({}, sid, "claude"), sid)
             self.assertEqual(self.handover.effective_parent(owner, self.jobs), "")
             self.assertFalse(self.handover.owns(owner, "sid-B", self.jobs))
         self.assertIsInstance(graph.unresolved, frozenset)
@@ -8110,8 +8109,7 @@ class SeatHandoverTest(TidyCase):
         owner, frame = self.chain(owner_status="running")
         seats = mock.patch.object(self.handover, "pane_seat", wraps=self.handover.pane_seat)
         env = {"HERDR_PANE_ID": PANE, "CLAUDE_CODE_SESSION_ID": "sid-C"}
-        with mock.patch.dict(self.handover._OWN_SEATS, clear=True), \
-                self.iso.patched_environ(env), seats as resolved:
+        with self.iso.patched_environ(env), seats as resolved:
             for _ in range(5):
                 for meta in (owner, frame):
                     for sid in ("sid-B", "sid-C", "sid-X"):

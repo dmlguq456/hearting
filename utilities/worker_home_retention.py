@@ -130,14 +130,6 @@ def _stamp(path):
     return _stamp_from_stat(st)
 
 
-def _stamp_at(dir_fd, name):
-    try:
-        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return None
-    return _stamp_from_stat(st)
-
-
 def _track(path):
     watched = _DEPENDENCIES.get()
     if watched is not None:

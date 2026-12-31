@@ -203,11 +203,6 @@ def resolve_checked_tuple(route, node, adapter, parent_identity=None):
     )
 
 
-def select_checked_tuple(route, node, adapter, parent_identity=None):
-    """Backward-compatible view of resolve_checked_tuple: the tuple row only."""
-    return resolve_checked_tuple(route, node, adapter, parent_identity).tuple_row
-
-
 def current_parent_identity(environ=None):
     """Return the actual launching runtime identity exported by its wrapper.
 
@@ -276,15 +271,6 @@ def extract_adapter_jobs(adapter_args):
     if len(set(jobs)) > 1:
         raise DispatchNodeError("dispatch-jobs-conflict", explicit=",".join(jobs))
     return (jobs[0] if jobs else None), filtered
-
-
-def has_model_selection(adapter_args):
-    tokens = strip_leading_separator(adapter_args)
-    return any(
-        token in {"--model-role", "--model", "--inherit-model-settings"}
-        or token.startswith(("--model-role=", "--model=", "--inherit-model-settings="))
-        for token in tokens
-    )
 
 
 

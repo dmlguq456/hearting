@@ -28,13 +28,6 @@ def _starttime(pid: int) -> str:
     return tail[19]
 
 
-def _ns_inode(name: str) -> int | None:
-    try:
-        return os.stat(f"/proc/self/ns/{name}").st_ino
-    except OSError:
-        return None
-
-
 def capture_local_identity() -> dict[str, Any]:
     """Capture self twice; incomplete coordinates are never a local boundary."""
     def coordinates(pid: int) -> tuple[str, int, list[str], list[str]]:

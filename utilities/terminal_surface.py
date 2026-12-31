@@ -1066,9 +1066,6 @@ class TmuxSurface:
             return 1, {"error": {"code": "tmux_enter_failed"}}
         return 0, {"result": {"type": "prompt", "pane_id": pane}}
 
-    def set_title(self, pane, title):
-        return self.annotate(pane, str(title), {})
-
     def answers(self):
         return self._tmux("display-message", "-p", "#{pid}") is not None
 

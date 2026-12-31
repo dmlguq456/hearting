@@ -208,7 +208,6 @@ class RelationsOncePerGeneration(World):
             self.assertEqual(SC._role_held("claude", "holder-a"),
                              {"held": False, "reason": "holder-changed",
                               "successor": ("claude", "holder-a2")})
-            self.assertEqual(SC._holder_seat_keys("claude", "holder-c"), {"seat-c"})
         self.assertEqual(read.call_count, 1)
 
     def test_a_changed_generation_resolves_again(self):

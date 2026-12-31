@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import fcntl
-import fnmatch
 import hashlib
 import json
 import os
@@ -128,19 +127,6 @@ def bucket_relative_parts(artifact_root: Path, target: Path) -> tuple[str,...]:
     if len(parts)>=4 and parts[0]=="campaigns" and parts[3]=="artifacts":
         return parts[4:]
     return parts
-
-
-def component_match(values: tuple[str,...], pattern: str) -> bool:
-    parts=pattern.split("/") if pattern else []
-    recursive=bool(parts and parts[-1]=="**")
-    if recursive:
-        parts=parts[:-1]
-        if len(values)<len(parts):
-            return False
-    elif len(values)!=len(parts):
-        return False
-    return all(fnmatch.fnmatchcase(value_part,pattern_part)
-               for value_part,pattern_part in zip(values,parts))
 
 
 def declared_support_target(node: dict, relative: tuple[str,...]) -> bool:

@@ -448,33 +448,6 @@ def validate_pending_record(
     return dict(record)
 
 
-def validate_pending(
-    record: Any,
-    *,
-    expected_thread: str | None = None,
-    expected_delivery_id: str | None = None,
-) -> dict[str, Any]:
-    """Compatibility structural check retained for producer integration."""
-
-    if not isinstance(record, dict) or record.get("state") not in {
-        "pending",
-        "claimed",
-        "sent-ambiguous",
-    }:
-        raise HumanGateReceiptError("pending-record-invalid")
-    if expected_delivery_id is not None and record.get("delivery_id") != expected_delivery_id:
-        raise HumanGateReceiptError("delivery-id-mismatch")
-    receipt = _validate_shape(record.get("receipt"), expected_thread=expected_thread)
-    validate_digest(receipt, record.get("receipt_digest"))
-    if (
-        record.get("route_id") != receipt["route_id"]
-        or record.get("route_node") != receipt["route_node"]
-        or record.get("parent_attempt_id") != receipt["owner_attempt_id"]
-    ):
-        raise HumanGateReceiptError("pending-authority-mismatch")
-    return receipt
-
-
 def notice_delivery_id(receipt: dict[str, Any]) -> str:
     normalized = _validate_shape(receipt)
     identity = {

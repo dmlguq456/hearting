@@ -952,9 +952,9 @@ class AdoptionTest(unittest.TestCase):
             digest = hashlib.sha256(request.read_bytes()).hexdigest()
             run = {'cwd': str(root), 'command': ['python', 'train.py', '--request', str(request),
                                                '--request-sha256', digest]}
-            self.assertEqual(progress.discover_output_root(run), str(output))
+            self.assertEqual(progress.discover_output_binding(run)[0], str(output))
             request.write_text(json.dumps({'output': str(root)}))
-            self.assertIsNone(progress.discover_output_root(run))
+            self.assertIsNone(progress.discover_output_binding(run)[0])
 
 
 if __name__ == '__main__':

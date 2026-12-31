@@ -3202,11 +3202,6 @@ def _namespace_source_missing(path, namespace):
     return False
 
 
-def discover_output_root(run):
-    """Resolve only explicit output-directory keys in an exact run config."""
-    return discover_output_binding(run)[0]
-
-
 def discover_output_binding(run):
     """Return (folder, reason) from the run's explicit output binding evidence.
 

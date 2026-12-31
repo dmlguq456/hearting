@@ -17,18 +17,6 @@ sys.path.insert(0, str(ROOT / "tools"))
 import harness_manifest
 
 
-def contract_rows(text: str) -> dict[str, str]:
-    rows: dict[str, str] = {}
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line.startswith("|") or line.startswith("|---"):
-            continue
-        cells = [cell.strip() for cell in line.strip("|").split("|")]
-        if len(cells) >= 2:
-            rows[cells[0]] = "|".join(cells[1:]).strip()
-    return rows
-
-
 def compact(text: str) -> str:
     return re.sub(r"\s+", " ", text.strip()).replace('"', "'")
 

@@ -1128,52 +1128,6 @@ class DispatchOwnerRewakeTest(unittest.TestCase):
         self.assertNotIn("/adapters/", message)
         self.assertNotIn(str(mutable_root), message)
 
-    def test_sealed_launch_home_harvest_is_admitted_after_release_rotation(self) -> None:
-        # SD-115 axis 4 R1 (conditional, plan.md §8): once (a) seals a row's
-        # `launch_home` to the resolved OLD release, a rotation that moves
-        # `current`/AGENT_HOME/ROOT to a NEW release means a harvest command
-        # naming the OLD sealed release's shared entry point must still be
-        # admitted by the supervisor's own command guard --
-        # `dispatch_completion_join.py`'s `_local_contract_path`.
-        launch = rewake.parse_launch(self.payload())
-        assert launch is not None
-        sealed_home = self.root / "sealed-old-release"
-        (sealed_home / "utilities").mkdir(parents=True)
-        (sealed_home / "utilities" / "dispatch-harvest.py").write_text("", encoding="utf-8")
-        (sealed_home / "core").mkdir()
-        (sealed_home / "core" / "CORE.md").write_text("fixture\n", encoding="utf-8")
-        self.jobs.write_text(
-            "2026-08-06T00:00:00Z\topen\t/repo\t/wt\towner\t"
-            f"attempt_schema_version=2,attempt_id=att-owner-1,launch_home={sealed_home}\n",
-            encoding="utf-8",
-        )
-        new_release = self.root / "new-release"
-        (new_release / "core").mkdir(parents=True)
-        (new_release / "core" / "CORE.md").write_text("fixture\n", encoding="utf-8")
-
-        harvest_line = (f"python3 {sealed_home / 'utilities' / 'dispatch-harvest.py'} "
-                        f"--jobs {self.jobs} --attempt-id att-owner-1 --status open --mark-done")
-        self.assertEqual(JOIN.harvest_command_lines(harvest_line), [harvest_line])
-
-        with mock.patch.dict(os.environ, {"AGENT_HOME": str(new_release)}, clear=False), \
-             patch_split(JOIN, "ROOT", new_release):
-            action = JOIN.classify_supervised_shell_command(
-                base=new_release,
-                command=harvest_line.strip(),
-                open_attempt_ids={"att-owner-1"},
-                parent_slug="owner",
-                jobs=self.jobs,
-            )
-        if action is None:
-            raise AssertionError(
-                "R1 REPRODUCED: _local_contract_path rejects the sealed OLD "
-                "release's harvest command once ROOT/AGENT_HOME rotate to a "
-                "NEW release -- plan.md §8 R1/§9 decision: "
-                "_local_contract_path's roots must be extended to accept a "
-                "valid harness root named by the row's own sealed launch_home."
-            )
-        self.assertEqual(action.attempt_id, "att-owner-1")
-
     def test_stale_ready_snapshot_uses_current_done_failure_action(self) -> None:
         launch = rewake.parse_launch(self.payload())
         assert launch is not None

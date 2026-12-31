@@ -229,15 +229,15 @@ class ResponsibilityTest(unittest.TestCase):
         log.write_text(json.dumps(start) + "\n")
         metadata = {"harness": "codex", "log_file": str(log)}
         with mock.patch.object(supervision.time, "monotonic", return_value=100.0):
-            self.assertTrue(supervision._transient_retry_wait_active(metadata, ATT_OWNER))
-            self.assertFalse(supervision._transient_retry_wait_active(metadata, "att-other"))
+            self.assertTrue(supervision._transient_retry_scan(metadata, ATT_OWNER)[0])
+            self.assertFalse(supervision._transient_retry_scan(metadata, "att-other")[0])
         with mock.patch.object(supervision.time, "monotonic", return_value=161.0):
-            self.assertFalse(supervision._transient_retry_wait_active(metadata, ATT_OWNER))
+            self.assertFalse(supervision._transient_retry_scan(metadata, ATT_OWNER)[0])
         log.write_text(json.dumps(start) + "\n" + json.dumps({
             "type": "dispatch.supervisor.turn.started", "parent_attempt_id": ATT_OWNER,
             "thread_id": "thread-a", "turn_id": "turn-b"}) + "\n")
         with mock.patch.object(supervision.time, "monotonic", return_value=100.0):
-            self.assertFalse(supervision._transient_retry_wait_active(metadata, ATT_OWNER))
+            self.assertFalse(supervision._transient_retry_scan(metadata, ATT_OWNER)[0])
 
     def test_claude_and_opencode_retry_waits_are_read_by_their_turn_ordinal(self):
         log = self.root / "owner.jsonl"
@@ -249,25 +249,25 @@ class ResponsibilityTest(unittest.TestCase):
                 metadata = {"harness": harness, "log_file": str(log)}
                 with mock.patch.object(supervision.time, "monotonic", return_value=100.0):
                     log.write_text(json.dumps(start) + "\n")
-                    self.assertTrue(supervision._transient_retry_wait_active(metadata, ATT_OWNER))
-                    self.assertFalse(supervision._transient_retry_wait_active(metadata, "att-other"))
+                    self.assertTrue(supervision._transient_retry_scan(metadata, ATT_OWNER)[0])
+                    self.assertFalse(supervision._transient_retry_scan(metadata, "att-other")[0])
                     for changed in ({"turn_ordinal": None}, {"reason_code": "transient-capacity"},
                                     {"turn_ordinal": None, "thread_id": "t", "turn_id": "u"}):
                         log.write_text(json.dumps({**start, **changed}) + "\n")
-                        self.assertFalse(supervision._transient_retry_wait_active(metadata, ATT_OWNER))
+                        self.assertFalse(supervision._transient_retry_scan(metadata, ATT_OWNER)[0])
                     for after in ({"type": "dispatch.supervisor.transient-wait.ended",
                                    "parent_attempt_id": ATT_OWNER, "turn_ordinal": 3},
                                   {"type": "dispatch.supervisor.turn-started",
                                    "parent_attempt_id": ATT_OWNER, "turn_ordinal": 4}):
                         log.write_text(json.dumps(start) + "\n" + json.dumps(after) + "\n")
-                        self.assertFalse(supervision._transient_retry_wait_active(metadata, ATT_OWNER))
+                        self.assertFalse(supervision._transient_retry_scan(metadata, ATT_OWNER)[0])
                     # Another turn's end does not close this wait.
                     log.write_text(json.dumps(start) + "\n" + json.dumps({
                         "type": "dispatch.supervisor.transient-wait.ended",
                         "parent_attempt_id": ATT_OWNER, "turn_ordinal": 2}) + "\n")
-                    self.assertTrue(supervision._transient_retry_wait_active(metadata, ATT_OWNER))
+                    self.assertTrue(supervision._transient_retry_scan(metadata, ATT_OWNER)[0])
                 with mock.patch.object(supervision.time, "monotonic", return_value=161.0):
-                    self.assertFalse(supervision._transient_retry_wait_active(metadata, ATT_OWNER))
+                    self.assertFalse(supervision._transient_retry_scan(metadata, ATT_OWNER)[0])
 
     def test_committed_success_survives_delays_and_unknown_cleanup_for_all_harnesses(self):
         for harness in ("claude", "codex", "opencode"):
@@ -2364,7 +2364,7 @@ class OwnerProgressAlarmTest(unittest.TestCase):
                 self.retry_wait(harness, reason)
                 with self.lease(), mock.patch.object(supervision.time, "monotonic", return_value=1000.0):
                     self.phase("running-turn")
-                    self.assertTrue(supervision._transient_retry_wait_active(self.owner_meta, self.aid))
+                    self.assertTrue(supervision._transient_retry_scan(self.owner_meta, self.aid)[0])
                     count = self.alarms(self.t0) + self.alarms(self.t0 + 601)
                     observation = self.state(self.t0 + 601)
                 self.assertEqual(count, 0)

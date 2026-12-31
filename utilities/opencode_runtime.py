@@ -1279,10 +1279,6 @@ def _legacy_auth_path(environ):
     return Path(environ.get("OPENCODE_AUTH") or data / "opencode" / "auth.json")
 
 
-def _legacy_account(integration_id: str, environ) -> dict | None:
-    return read_legacy_credential(integration_id, auth_path=_legacy_auth_path(environ))
-
-
 def account_scope_observation(integration_id: str, *, environ=None) -> AccountScopeObservation:
     """Resolve one account scope without converting a failed read into absence."""
     env = os.environ if environ is None else environ

@@ -2307,40 +2307,6 @@ def check_write(root: Path, target: Path) -> Dict[str, Any]:
     return result
 
 
-def cycle_bucket(root: Path, target: Path) -> Optional[Tuple[str, str]]:
-    """Return (bucket, cycle_id) for a path inside a cycle's artifacts."""
-    import artifact_request
-    owner = artifact_request.owning_scope(root, target)
-    if owner:
-        parts = Path(target).resolve(strict=False).relative_to(owner[1]).parts
-        if len(parts) >= 2 and parts[0] == "artifacts":
-            return parts[1], owner[0]
-    rel = _relative(Path(root), Path(target))
-    if rel is None:
-        return None
-    parts = rel.split("/")
-    if parts[0] != "campaigns":
-        return None
-    legacy = len(parts) >= 7 and parts[2] == "cycles" and parts[4] == "artifacts"
-    readable = len(parts) >= 6 and parts[2] != "cycles" and parts[3] == "artifacts"
-    if not legacy and not readable:
-        return None
-    bucket_index = 5 if legacy else 4
-    artifacts_index = 4 if legacy else 3
-    cycle_path = Path(root).resolve().joinpath(*parts[:artifacts_index])
-    try:
-        mapping, _rows = artifact_locator.scan_index(Path(root))
-        relative = cycle_path.resolve().relative_to(Path(root).resolve()).as_posix()
-    except (artifact_locator.LocatorError, OSError, RuntimeError, ValueError):
-        return None
-    for cycle_id, path in mapping.items():
-        if path != relative:
-            continue
-        if read_cycle_record(root, cycle_id):
-            return parts[bucket_index], cycle_id
-    return None
-
-
 def resolve_output_dir(root: Path, bucket: str, *, cycle_dir_hint: Optional[str] = None) -> Tuple[Path, str]:
     """Where a writer must place `<bucket>/...` output: cycle layout or legacy."""
     root = Path(root).resolve()
