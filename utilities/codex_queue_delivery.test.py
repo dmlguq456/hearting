@@ -265,7 +265,7 @@ class QueueDeliveryTest(unittest.TestCase):
             asked.append((params["itemsView"], params["limit"]))
             at = int(params.get("cursor") or 0)
             page = turns[at:at + params["limit"]]
-            if params["itemsView"] == "full" and (len(page) > 1 or page and page[0].get("large")):
+            if params["itemsView"] == "full" and len(page) > 1:
                 raise QUEUE.QueueDeliveryError("queue-websocket-message-oversized")
             if params["itemsView"] == "notLoaded":
                 page = [{**turn, "items": []} for turn in page]
@@ -279,26 +279,9 @@ class QueueDeliveryTest(unittest.TestCase):
         turns = [{"id": "turn-%d" % n, "status": "completed", "items": [{"type": "reasoning"}]} for n in range(250)]
         with self._long_thread(turns) as asked:
             self.assertEqual(QUEUE.read_exact_turn(SOCKET, THREAD, "turn-140"),
-                             {"id": "turn-140", "status": "completed", "items": None})
+                             {"id": "turn-140", "status": "completed"})
             self.assertIsNone(QUEUE.read_exact_turn(SOCKET, THREAD, "message-id-alias"))
         self.assertEqual({view for view, _limit in asked}, {"notLoaded"})
-
-    def test_an_interrupted_turn_brings_what_it_was_asked(self):
-        items = [{"id": "item-user-exact", "type": "userMessage",
-                  "content": [{"type": "text", "text": "original requested task"}]}]
-        for at in (0, 3, 100, 130):
-            with self.subTest(at=at):
-                turns = [{"id": "turn-%d" % n, "status": "completed", "items": []} for n in range(150)]
-                turns[at] = {"id": "turn-cut", "status": "interrupted", "items": items}
-                with self._long_thread(turns) as asked:
-                    self.assertEqual(QUEUE.read_exact_turn(SOCKET, THREAD, "turn-cut"),
-                                     {"id": "turn-cut", "status": "interrupted", "items": items})
-                self.assertEqual([one for one in asked if one[0] == "full"], [("full", 1)])
-
-    def test_an_interrupted_turn_too_large_to_read_is_still_known_as_interrupted(self):
-        with self._long_thread([{"id": "turn-cut", "status": "interrupted", "items": [{}], "large": True}]):
-            self.assertEqual(QUEUE.read_exact_turn(SOCKET, THREAD, "turn-cut"),
-                             {"id": "turn-cut", "status": "interrupted", "items": None})
 
     def test_rpc_server_request_id_collision_is_not_mistaken_for_a_reply(self):
         client = QUEUE._WebSocket.__new__(QUEUE._WebSocket)
@@ -423,14 +406,31 @@ class QueueDeliveryTest(unittest.TestCase):
         self.assertEqual([c.args[1] for c in rpc.call_args_list], ["thread/queue/start"])
         self.assertEqual(rpc.call_args.args[2]["queuedSubmissionId"], ITEM_ID)
 
-    def test_start_refusal_is_preserved_without_hidden_resume(self):
-        with mock.patch.object(QUEUE, "list_queue", return_value=[ITEM]), \
-             mock.patch.object(QUEUE, "_latest_turn_status", return_value="interrupted"), \
-             mock.patch.object(QUEUE, "_rpc", side_effect=QUEUE.QueueDeliveryError("resume-required")) as rpc:
-            with self.assertRaisesRegex(QUEUE.QueueDeliveryError, "resume-required"):
-                QUEUE.send_at_least_once(SOCKET, thread_id=THREAD,
-                    client_message_id=CLIENT_ID, message="fixture")
-        self.assertEqual([c.args[1] for c in rpc.call_args_list], ["thread/queue/start"])
+    def test_a_thread_the_service_does_not_run_keeps_the_item_for_its_own_window(self):
+        # Measured on Codex 0.177.4: the service calls the turn a window with its own profile runs now "interrupted" and
+        # refuses to start a thread it has not loaded. That window takes the item itself once its turn ends.
+        refused = QUEUE.QueueDeliveryError(
+            "queue-rpc-refused:thread/queue/start:-32600:resume the thread before starting a queued message")
+        for waiting in ([], [ITEM]):
+            queue, calls = list(waiting), []
+
+            def rpc(_path, method, _params, **_kwargs):
+                calls.append(method)
+                if method == "thread/queue/start":
+                    raise refused
+                if method == "thread/queue/add":
+                    queue.append(ITEM)
+                return {"thread/queue/list": {"data": list(queue)}, "thread/queue/add": {"queuedSubmission": ITEM},
+                        "thread/turns/list": {"data": [{"id": "turn-now", "status": "interrupted"}]}}[method]
+
+            with self.subTest(waiting=bool(waiting)), mock.patch.object(QUEUE, "_rpc", side_effect=rpc):
+                result = QUEUE.send_at_least_once(SOCKET, thread_id=THREAD, client_message_id=CLIENT_ID, message="fixture")
+                self.assertEqual((result["status"], result["queued_submission_id"], result["started_after_interrupt"]),
+                                 ("queued", ITEM_ID, False))
+                self.assertEqual(QUEUE.poll_owned_item(SOCKET, thread_id=THREAD, client_message_id=CLIENT_ID),
+                                 {"pending": True, "started": False, "queued_submission_id": ITEM_ID})
+                self.assertEqual((calls.count("thread/queue/add"), queue), (0 if waiting else 1, [ITEM]))
+                self.assertNotIn("thread/resume", calls)
 
     def test_consumed_item_is_not_resent(self):
         self.history.return_value = {"id": "turn-consumed"}
@@ -801,7 +801,7 @@ class PeerSteerAndInterruptPolicyTest(unittest.TestCase):
 
     # lost steer recovery
     def lost(self, server, observation):
-        exact = {"id": TURN, "status": server.turn_status, "items": None}
+        exact = {"id": TURN, "status": server.turn_status}
         server.responses["read-exact"] = exact
         with mock.patch.object(QUEUE, "read_exact_turn",
                                return_value=None if server.turn_status is None else exact):
@@ -846,7 +846,7 @@ class PeerSteerAndInterruptPolicyTest(unittest.TestCase):
 
     def test_lost_steer_requeue_never_steers_again(self):
         server = _FakeServer(turn_status="inProgress")
-        exact = {"id": "turn-old", "status": "interrupted", "items": None}
+        exact = {"id": "turn-old", "status": "interrupted"}
         with mock.patch.object(QUEUE, "read_exact_turn", return_value=exact):
             result = self.send(server, observation=QUEUE._PeerObservation("not_observed"),
                                steer=True, allow_add=False, steer_turn_id="turn-old")
@@ -997,24 +997,6 @@ class NativePeerObservationTest(unittest.TestCase):
         with mock.patch.object(QUEUE, "_rpc") as rpc:
             result = self.send(endpoint)
         self.assertEqual(result["status"], "consumed")
-        rpc.assert_not_called()
-
-    def test_matched_consumption_carries_the_confirmed_turn_status(self):
-        # A consumed completion is retained with its receiving turn's status.
-        # Without it, proven consumption stayed sent-ambiguous until expiry.
-        entry = self.entry("turn-1", "item-1", 1, CLIENT_ID)
-        _home, endpoint, _state, _history, _rollout = native_fixture(
-            self.root, entries=[entry], projected_ordinal=10)
-
-        observation = QUEUE._observe_peer_message(
-            endpoint, THREAD, CLIENT_ID, timeout=1, expected_message="peer")
-        self.assertEqual(observation.status, "matched")
-        self.assertEqual((observation.turn["id"], observation.turn["status"]),
-                         ("turn-1", "completed"))
-        with mock.patch.object(QUEUE, "_rpc") as rpc:
-            result = self.send(endpoint)
-        self.assertEqual((result["status"], result["turn_id"], result["turn_status"]),
-                         ("consumed", "turn-1", "completed"))
         rpc.assert_not_called()
 
     def test_rollout_and_native_control_safety_checks_remain_strict(self):

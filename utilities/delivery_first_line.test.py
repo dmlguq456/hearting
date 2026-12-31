@@ -26,7 +26,6 @@ import dispatch_session_sweep as sweep  # noqa: E402
 import dispatch_supervision as supervision  # noqa: E402
 import dispatch_terminal_commit as terminal  # noqa: E402
 import notice_text  # noqa: E402
-import peer_steward_native  # noqa: E402
 import session_notice  # noqa: E402
 import session_tidy  # noqa: E402
 import work_intent  # noqa: E402
@@ -139,18 +138,6 @@ class EveryWindowReadsWhatHappened(Base):
                 self.assertEqual(single.split("\n", 1)[1], self.single(record, first_line=False))
                 body = sweep.delivery_context(self.batch(record))
                 self.assert_says(body, lang, said, under=sweep.delivery_context(self.batch(record), first_line=False))
-
-    def test_a_turn_gone_on_with_says_it_too(self):
-        receipt = self.completion()["receipt"]
-        for lang in OPENING:
-            with self.subTest(lang=lang), language(lang):
-                followup = join.completion_followup_text(receipt, jobs=str(self.jobs))
-                line = delivery_first_line.turn_goes_on(delivery_first_line.receipt_first_line(receipt, followup, self.jobs))
-                asked = dict(thread_id=SID, turn_id="turn-1", source_turn_id="turn-1", receipt_text="{}", followup=followup,
-                             source_messages=[{"item_id": "i", "text": "x"}])
-                self.assert_says(peer_steward_native._native_continuation_message(**asked, first_line=line), lang, ASKED,
-                                 "이어 감" if lang == "ko" else "goes on",
-                                 under=peer_steward_native._native_continuation_message(**asked))
 
     def test_a_work_without_a_summary_is_named_by_what_was_asked_or_its_title(self):
         cases = [
@@ -381,17 +368,12 @@ class ThePersonsWordsStayTheirs(Base):
         record = self.completion()
         waiting = supervision.materialize(self.jobs, {self.work(3, status="running")[0]}, reason="join-deadline")[0]
         check = self.notice("steward-check:codex:s:e:1", subject="steward-check", action="assign-next")
-        followup = join.completion_followup_text(record["receipt"], jobs=str(self.jobs))
         for lang in OPENING:
             with language(lang):
-                line = delivery_first_line.receipt_first_line(record["receipt"], followup, self.jobs)
                 marked = "\n" + recipient.receipt_marker(waiting, SID)
                 texts = [self.single(record), *(sweep.delivery_context(self.batch(one)) for one in (record, waiting, check)),
                          sweep.delivery_context(self.batch(record, waiting, check)), notice_receipt.native_text(waiting["receipt"]) + marked,
-                         sweep.delivery_context(self.batch(check)) + "\n\n(runtime-from: runtime [?] Hearting runtime ; ref=" + "0" * 32 + ")",
-                         peer_steward_native._native_continuation_message(
-                             thread_id=SID, turn_id="t", source_turn_id="t", receipt_text="{}", followup=followup, source_messages=[
-                                 {"item_id": "i", "text": "x"}], first_line=delivery_first_line.turn_goes_on(line))]
+                         sweep.delivery_context(self.batch(check)) + "\n\n(runtime-from: runtime [?] Hearting runtime ; ref=" + "0" * 32 + ")"]
                 self.assertTrue(all(map(notice_text.first_line_of, texts)))
                 for text in (*texts, *map(notice_text.under_first_line, texts), texts[0][:2000].ljust(2000, "x")):
                     with self.subTest(lang=lang, text=text[:80]):

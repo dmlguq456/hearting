@@ -559,7 +559,7 @@ def _codex(scenario: Scenario) -> None:
 
     def send(_path, **kwargs):
         sent.append(kwargs)
-        return {"status": "consumed", "turn_id": f"turn-{len(sent)}", "turn_status": "completed"}
+        return {"status": "consumed", "turn_id": f"turn-{len(sent)}"}
 
     def prompt_receipts(label: str | None):
         batches, parts = lifecycle.native_queue_prompt_receipts(PARENT_SID)

@@ -461,27 +461,6 @@ def fit_prompt_receipts(sid: str, batches, other_parts: list[str], *, rendered=(
         return "", []
 
 
-def native_receiving_turn(payload: dict[str, Any], thread_id: str) -> dict[str, str] | None:
-    """Bind the hook to a turn ID that Codex itself exposes and confirms.
-
-    ``message_id`` aliases are deliberately excluded: they do not prove a
-    native turn binding.
-    """
-    turn_id = nested_string(payload, "turn_id", "turnID")
-    if not thread_id or not turn_id:
-        return None
-    try:
-        from codex_queue_dispatch import resolve_queue_socket
-        import codex_queue_delivery
-        turn = codex_queue_delivery.read_exact_turn(resolve_queue_socket(), thread_id, turn_id)
-    except (OSError, ValueError, RuntimeError):
-        return None
-    if (turn is None or turn.get("id") != turn_id
-            or turn.get("status") not in {"inProgress", "in_progress", "running"}):
-        return None
-    return {"thread_id": thread_id, "turn_id": turn_id, "status": turn["status"]}
-
-
 # The gate that decides whether a prompt may be a peer or runtime text before the heavier
 # reader is loaded: a trailer-form text, or a display-form one (`— [d4]` last line, `↳ ` first).
 # Same pattern as `peer-message.looks_like_peer_text` (a test keeps them equal).
@@ -629,26 +608,8 @@ def main() -> int:
     card, card_deferred = card_context(payload, current_cwd, startup=startup, human=human_notices,
                                        read_context=discovery_context)
     batches = []
-    ackable = set()
     try:
         batches, receipt_parts = native_queue_prompt_receipts(sid, read_context=discovery_context)
-        from dispatch_session_sweep import delivery_context, release_claims, retain_receiving_turn
-        ackable = retain_receiving_turn(
-            batches, interaction_sid,
-            native_receiving_turn(payload, interaction_sid),
-            request_context=current_prompt,
-        )
-        # As in the turn carrier, a completion this prompt cannot ACK is shown once per session and
-        # handed back pending at once, so neither the next prompt nor the claim lease repeats it.
-        import codex_turn_carrier as carrier
-        unacked = lambda root, record: (str(root), record.get("delivery_id")) not in ackable  # noqa: E731
-        held = [(root, [r for r in records if unacked(root, r)]) for root, records in batches]
-        release_claims(sid, held, "codex-native-queue", reason="codex-prompt-unbound")
-        seen = carrier.shown_unbound(sid) if any(records for _root, records in held) else set()
-        kept = [(root, fresh) for root, records in batches if (fresh := [
-            r for r in records if not unacked(root, r) or r.get("delivery_id") not in seen])]
-        if kept != batches:
-            batches, receipt_parts = kept, [delivery_context(kept)] if kept else []
     except Exception:
         receipt_parts = []
     parts = []
@@ -698,17 +659,8 @@ def main() -> int:
     from dispatch_session_sweep import ack_delivered
     received = []
     for root, records in batches:
-        retained = [record for record in records
-                    if (str(root), record.get("delivery_id")) in ackable]
-        if retained:
-            ack_delivered(root, interaction_sid, retained,
-                          acked_by="codex-native-prompt:" + interaction_sid)
-            received.extend(retained)
-    try:
-        carrier.note_shown_unbound(sid, [r.get("delivery_id") for root, records in batches
-                                         for r in records if unacked(root, r)])
-    except Exception:
-        pass
+        ack_delivered(root, interaction_sid, records, acked_by="codex-native-prompt:" + interaction_sid)
+        received.extend(records)
     note_turn_received(interaction_sid, first_string(payload, "turn_id"), received, current_prompt)
     return 0
 

@@ -2946,6 +2946,14 @@ class RetainedRunNoticeCarrierTest(_TmpRootMixin, unittest.TestCase):
         with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.tmp_root / "no-codex")}):
             self.assertFalse(peer_steward._codex_turn_in_progress("thread-x"))
 
+    def test_codex_turn_probe_asks_the_window_where_the_service_does_not_run_the_thread(self):
+        for said, runs, expected in (("inProgress", False, True), ("interrupted", True, True),
+                                     ("interrupted", False, False), ("completed", True, False)):
+            with self.subTest(said=said, runs=runs), \
+                 mock.patch("codex_queue_delivery._latest_turn_status", return_value=said), \
+                 mock.patch("session_resume.codex_turn_runs", return_value=runs):
+                self.assertIs(peer_steward._codex_turn_in_progress("thread-x"), expected)
+
     def test_codex_queue_acceptance_stays_unacked_until_exact_native_receipt(self):
         import dispatch_pending_delivery as pending_delivery
         notice = self._notice("codex", key="checkpoint:queue-then-receipt")

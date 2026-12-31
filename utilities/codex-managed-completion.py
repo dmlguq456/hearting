@@ -430,14 +430,6 @@ class NoticeWatcher:
             expected_identity=identity, acked_by=self.owner)
         return True
 
-    def _turn_running(self, thread_id: str) -> bool:
-        """Whether the thread's latest native turn is running; one that cannot be read is not."""
-        try:
-            return codex_queue_delivery._latest_turn_status(
-                self.args.queue_socket, thread_id, timeout=5.0) == "inProgress"
-        except (OSError, codex_queue_delivery.QueueDeliveryError):
-            return False
-
     def _one(self, path: Path, *, storage_key: str | None = None, record: dict | None = None) -> None:
         sent = False
         retry_failure = "notice-not-consumed"
@@ -482,7 +474,7 @@ class NoticeWatcher:
             if (queue_socket and receipt.get("kind") == "supervision"
                     and (record.get(pending_delivery.SUBMISSION_FENCE_FIELD) or {}).get("state")
                     in {None, "not-accepted"}
-                    and self._turn_running(target)):
+                    and codex_queue_delivery.turn_running(queue_socket, target)):
                 return
             if record.get("state") in {"claimed", "sent-ambiguous"}:
                 record = pending_delivery.reclaim(
@@ -1245,23 +1237,6 @@ def _native_queue_delivery_once(
         found_ids = {delivery_id for delivery_id, _digest in bindings}
         if not expected_ids & found_ids:
             continue
-        receiving_turn = evidence.get("receiving_turn")
-        if (not isinstance(receiving_turn, dict)
-                or not isinstance(receiving_turn.get("turn_id"), str)
-                or not isinstance(receiving_turn.get("status"), str)):
-            return {"schema_version": 1, "status": "sent-ambiguous",
-                    "reason": "native-receiving-turn-unknown", "submitted": True,
-                    "thread_id": args.thread_id, "client_user_message_id": client_message_id}
-        from peer_obligations import retain_registered_completion
-        retained = all(retain_registered_completion(
-            args.jobs, row.attempt_id, native_thread, "codex-native-queue",
-            delivery_record={**record, "_storage_key": args.thread_id},
-            receiving_turn=receiving_turn)
-            for row, record in zip(rows, records))
-        if not retained:
-            return {"schema_version": 1, "status": "sent-ambiguous",
-                    "reason": "native-receipt-retention-pending", "submitted": True,
-                    "thread_id": args.thread_id, "client_user_message_id": client_message_id}
         outcomes = [settle_native_receipt(
             root, args.thread_id, "codex", native_thread, record, evidence,
             acked_by=acked_by) for record in records]
@@ -1353,8 +1328,7 @@ def _native_queue_delivery_once(
                 path, target, unit_client_id, timeout=5.0, strict_history=True,
                 expected_message=markers, **transport)
             if consumed is not None:
-                result = {"status": "consumed", "turn_id": consumed.get("id"),
-                          "turn_status": consumed.get("status")}
+                result = {"status": "consumed"}
             else:
                 # An ACKed item can be retired only by the exact-item helper;
                 # an unconsumed item is never moved or restarted in the old thread.
@@ -1366,28 +1340,6 @@ def _native_queue_delivery_once(
         if result["status"] in {"queued", "consumed"}:
             effect_observed_ids.update(unit_ids)
         if result["status"] == "consumed":
-            turn_id = result.get("turn_id")
-            turn_status = result.get("turn_status")
-            retained = bool(isinstance(turn_id, str) and turn_id and isinstance(turn_status, str))
-            if retained:
-                from peer_obligations import retain_registered_completion
-                receiving_turn = {"thread_id": target, "turn_id": turn_id,
-                                  "status": turn_status}
-                for record in unit_records:
-                    if not retain_registered_completion(
-                            args.jobs, record["attempt_ids"][0], target, "codex-native-queue",
-                            delivery_record={**record, "_storage_key": args.thread_id},
-                            receiving_turn=receiving_turn):
-                        retained = False
-                        break
-            if not retained:
-                for delivery_id in unit_ids:
-                    pending_delivery.mark_sent_ambiguous(
-                        root, args.thread_id, delivery_id, claim_owner=claim_owner)
-                return {"schema_version": 1, "status": "sent-ambiguous",
-                        "reason": "native-receiving-turn-retain-unavailable",
-                        "submitted": True, "thread_id": args.thread_id,
-                        "client_user_message_id": unit_client_id}
             evidence = codex_consumed_evidence(
                 session_id=target, client_message_id=unit_client_id,
                 confirmed_client_message_id=unit_client_id, expected_message="\n".join(markers))

@@ -3594,6 +3594,11 @@ class CodexPeerReceiptTest(_TmpRootMixin, unittest.TestCase):
                 row = peer_message._read_pending(ref)
                 self.assertEqual((row["state"], row["receipt"]), ("queued", expected))
                 self.assertIs(send.call_args.kwargs["allow_restart"], gate is True)
+        # A window of its own runs that turn, whatever the service calls it: nothing is held by an interruption.
+        with mock.patch("session_resume.codex_turn_runs", return_value=True):
+            _text, ref = self.pending("busy window")
+            outcome, _send = self.deliver(ref, {"status": "queued", "latest_turn_status": "interrupted"}, start_interrupted=False)
+            self.assertEqual(outcome["reason"], "native-queue-behind-active-turn")
 
     def test_string_screen_evidence_never_allows_restart(self):
         for gate in ("draft", "form", "screen-unknown", False):
