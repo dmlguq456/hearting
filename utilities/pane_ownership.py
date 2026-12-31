@@ -816,6 +816,27 @@ def codex_tui_process_bindings(session_id, *, pane_hint=None, executable=None,
                 address, executable=executable, socket_path=socket_path, moved=True)
         return looked[address, socket_path]
 
+    def holds(info, pid):
+        """Whether ``pid`` is or descends from ``info``'s foreground (as deep as the seat join)."""
+        return pid_in_panes(pid, set(), {row.get("pid") for row in info.get("foreground_processes") or ()
+                                         if isinstance(row, dict)}, max_depth=32)
+
+    windows = {}
+
+    def holding_info(pid, socket_path):
+        """The one Codex window of this endpoint that holds ``pid`` now, else None."""
+        if socket_path not in windows:
+            done = subprocess.run([executable, "pane", "list"], capture_output=True, text=True,
+                                  stdin=subprocess.DEVNULL, timeout=0.5, check=False,
+                                  env=_herdr_env(socket_path))
+            rows = [] if done.returncode else (json.loads(done.stdout).get("result") or {}).get("panes")
+            windows[socket_path] = [row["pane_id"] for row in rows or ()
+                                    if isinstance(row, dict) and row.get("agent") == "codex"
+                                    and row.get("pane_id")]
+        found = [info for info in (herdr_info(address, socket_path) for address in windows[socket_path])
+                 if info and holds(info, pid)]
+        return found[0] if len(found) == 1 else None
+
     for owner_pid in process_ids:
         try:
             kind, service = _runtime(owner_pid)
@@ -851,15 +872,25 @@ def codex_tui_process_bindings(session_id, *, pane_hint=None, executable=None,
                 if other and is_tmux_pane(pane_hint):
                     continue
                 info = herdr_info(pane_hint if other else pane, socket_path)
-                if not info or other and (info["pane_id"] != pane_hint or not pid_in_panes(
-                        owner_pid, set(), {row.get("pid") for row in info.get("foreground_processes") or ()
-                                           if isinstance(row, dict)})):
+                if not info or other and (info["pane_id"] != pane_hint or not holds(info, owner_pid)):
                     continue
                 pane = info["pane_id"]
-            if _loader_verified_pane(
+
+            def proved():
+                return _loader_verified_pane(
                     pane, session_id, owner_pid, record[5], executable=executable or "tmux",
                     socket_path=socket_path, codex_observation=codex_observation, tmux=tmux,
-                    info=info):
+                    info=info)
+
+            found = proved()
+            if not found and not pane_hint and info and not holds(info, owner_pid):
+                # Two windows can carry one start number, and Herdr answers it with one of
+                # them. Asked by session alone, look for the window that holds this TUI.
+                info = holding_info(owner_pid, socket_path)
+                if info:
+                    pane = info["pane_id"]
+                    found = proved()
+            if found:
                 binding = (owner_pid, str(record[5]), pane, socket_path)
                 candidates[binding] = {
                     "pid": owner_pid, "pid_start": str(record[5]),

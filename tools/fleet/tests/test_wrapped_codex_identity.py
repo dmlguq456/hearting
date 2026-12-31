@@ -103,6 +103,18 @@ class WrappedFleetIdentityTest(unittest.TestCase):
                         side_effect=lambda pid, *a, **kw: natives.get(pid)):
             found = herdr.codex_pane_sessions(rows, panes=self.panes, runner=runner,
                                               observation=self.observation, force_current=True)
+
+            # By session alone too: Herdr answers the shared number with one window only.
+            listed = SimpleNamespace(returncode=0, stdout=json.dumps({'result': {'panes': self.panes}}))
+
+            def bound(sid, hint=None):
+                return [row['pane'] for row in pane_ownership.codex_tui_process_bindings(
+                    sid, pane_hint=hint, executable='/fixture/herdr', pids=list(natives))]
+
+            with mock.patch.object(pane_ownership.subprocess, 'run', return_value=listed):
+                self.assertEqual([bound(sid) for sid in sids], [['private:p2'], [self.pane]])
+                # A named pane that does not hold the session stays unanswered.
+                self.assertEqual([bound(sids[0], self.pane), bound(sids[1], 'private:p2')], [[], []])
         self.assertEqual(found, natives)
 
     def test_bare_current_native_proof_still_works(self):
