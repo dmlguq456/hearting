@@ -102,8 +102,8 @@ class FormerNamesCase(moves.LabelledFolders, unittest.TestCase):
                    (ids[2], f"{word} lists", "Venue", f"{word} list")])
         return ids
 
-    def reads(self, folder, name="a", word="orchid"):
-        """What a session, a worker and a person read of this folder's project."""
+    def reads(self, folder, name="a", word="orchid", only=None):
+        """What a session, a worker and a person read of this folder's project; ``only`` one of the text queries."""
         read = lambda *args: self.out(*args, cwd=folder, name=name)
         asked = {
             "start": ("inject",),
@@ -111,6 +111,8 @@ class FormerNamesCase(moves.LabelledFolders, unittest.TestCase):
             "find": ("recall", f"{word} hall", "--no-touch"), "topics": ("topics",), "topic": ("topics", f"{word} venue"),
             "inferred": ("topics", f"{word} rooms"), "part": ("topics", "Venue"), "heads": ("topics", "--heads", "--json"),
             "head": ("topics", "--heads", "Papers", "--json"), "unclassified": ("structure", "select")}
+        if only:
+            asked = {only: asked[only]}
         with ThreadPoolExecutor(4) as pool:
             answers = dict(zip(asked, pool.map(lambda args: read(*args), asked.values())))
         key = self.key(folder, name)
@@ -204,7 +206,7 @@ class SameReadsTest(FormerNamesCase):
         both = self.reads(joined)
         for kind in ("topic", "inferred"):
             self.assertEqual(both[kind], one[kind])
-        self.assertEqual(self.reads(joined, word="tulip")["inferred"], two["inferred"])
+        self.assertEqual(self.reads(joined, word="tulip", only="inferred")["inferred"], two["inferred"])
         shown = {row["id"]: row for row in both["view"]["records"]}
         self.assertEqual(shown, {row["id"]: row for row in one["view"]["records"] + two["view"]["records"]})
         self.assertEqual([(part["name"], part["count"]) for part in both["view"]["parts"]], [("Venue", 4), ("Papers", 2)])
@@ -223,7 +225,7 @@ class SameReadsTest(FormerNamesCase):
         self._label()
         self.assertSameReads(folder, lambda: former, expected)
         self._exchange()
-        self.assertEqual(self.reads(self.folders["b"], "b")["topics"], expected["topics"])
+        self.assertEqual(self.reads(self.folders["b"], "b", only="topics")["topics"], expected["topics"])
 
     def reads_by_path(self, folder):
         """``reads`` of a folder that has no name but its path, which the listing command refuses to name."""

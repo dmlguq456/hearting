@@ -50,11 +50,6 @@ class ProcscanTaggingTest(unittest.TestCase):
         s = self._scan_one({})
         self.assertFalse(s.mem_worker)
 
-    def test_environ_read_failure_degrades_to_false(self):
-        # read_environ() already returns {} on OSError — same code path as no-marker.
-        s = self._scan_one({})
-        self.assertFalse(s.mem_worker)
-
     def test_cross_harness_dispatch_markers_hide_children_but_not_ordinary_codex(self):
         self.assertTrue(self._scan_one({"AGENT_SESSION_ROLE": "worker"}).is_child)
         s = self._scan_one({"AGENT_DISPATCH_CHILD": "1"})
