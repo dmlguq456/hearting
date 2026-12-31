@@ -12,8 +12,8 @@ model and private tmux server.  Nothing here touches the operator's HOME.
 ``session-upgrade-scrollback`` the same with 3 screens of output; L1/L3 digests before/after
 ``session-upgrade-draft``      a draft is in the composer: the switch waits, then happens
 ``session-upgrade-turn``       a turn is running: the switch waits, then happens
-``session-upgrade-question``   an answer question is open (``not-produced`` if the panel never shows it)
-``session-upgrade-page``       a panel read page is open (``not-produced`` without a route row)
+``session-upgrade-question``   the question the session asked is open in its answer popup (``not-produced`` if it never opens)
+``session-upgrade-page``       a popup the panel opens to be read (SAID) is open (``not-produced`` if it never opens)
 ``session-upgrade-delivery``   a peer delivery is in flight (``not-produced`` without a reference)
 ``session-upgrade-fail``       the successor throws: the old host stays, nothing is lost
 ``session-upgrade-fail-old``   the old host fails after its seed: it relays alone, the successor is dropped
@@ -33,6 +33,7 @@ synthetic tests only and are never counted as a live pass.
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import hashlib
 import json
@@ -84,10 +85,12 @@ VOLATILE = (
 # (``■⬝⬝``). Each frame is the same cell to the comparison; the row's text still compares.
 ANIMATION = (re.compile(r"[⠀-⣿]"), re.compile(r"[■⬝]"))
 ANIMATION_CELL = ("⠿", "⬝")
-# The one-line note the host paints while a new release waits for a safe moment, and the
+# The one-line note the host paints while a new release waits for a safe moment (with why it waits), and the
 # one it paints after a switch without scrollback.  A held state is expected to show it, so
 # the "nothing else changed" comparison drops it (and counts that it was there).
-WAIT_NOTE = (re.compile(r"New release waiting|새 판 대기|새 판 기다"),)
+WAIT_NOTE = (re.compile(r"New release waiting(?:: [\w ?]+)?|새 판 대기(?:: [\w ?]+)?|새 판 기다"),)
+# The host's own words at the right end of the window's last line, where the note takes their place.
+HOST_WORDS = (*WAIT_NOTE, re.compile(r"(?<= )hearting(?: v\d\S*)?$"))
 VOLATILE_RULE = ("drop rows with a spinner glyph plus an elapsed/interrupt hint, a clock "
                  "(h:mm[:ss]), '(12s' or '(1m 5s)' elapsed, '12s ·', or a background-run hint; trailing "
                  "blanks and ANSI are removed; a held turn also drops Claude's spinner-verb and tip rows and blank rows; braille spinner frames and ■/⬝ progress cells count as one cell each")
@@ -97,14 +100,69 @@ VOLATILE_RULE = ("drop rows with a spinner glyph plus an elapsed/interrupt hint,
 # Pure helpers (offline-testable)
 # --------------------------------------------------------------------------
 
-def native_part(row: str) -> str:
-    """The row without the host's right-hand panel (its box starts at the last left border)."""
+def _cells(char: str) -> int:
+    return 0 if unicodedata.combining(char) else 2 if unicodedata.east_asian_width(char) in "WF" else 1
+
+
+def _border(row: str) -> int | None:
+    """The cell of the last left border (``│┌└``) of a row that ends in the panel's right one, else None."""
     end = row.rstrip()
     if not end or end[-1] not in "│┐┘":
-        return end
-    body = end[:-1]
-    cut = max(body.rfind(char) for char in "│┌└")
-    return end if cut < 0 else end[:cut].rstrip()
+        return None
+    cut = max(end[:-1].rfind(char) for char in "│┌└")
+    return None if cut < 0 else sum(map(_cells, end[:cut]))
+
+
+def panel_column(rows) -> int | None:
+    """The cell the host's right-hand panel starts at: the left border most of its rows share.
+
+    One row alone may hold more of them (the tab row's ``Work │ Talk │ Records``)."""
+    found = collections.Counter(at for at in map(_border, rows) if at is not None)
+    return found.most_common(1)[0][0] if found else None
+
+
+def _split(row: str, column: int | None = None) -> tuple[str, str]:
+    """(native part, panel part) of a row; the panel starts at ``column`` (the row's own last left border when None)."""
+    own = _border(row)
+    if own is None:
+        return row.rstrip(), ""
+    column, at = own if column is None or column > own else column, 0
+    for index, char in enumerate(row):
+        if at >= column:
+            return row[:index].rstrip(), row[index:].rstrip()
+        at += _cells(char)
+    return row.rstrip(), ""
+
+
+def native_part(row: str, column: int | None = None) -> str:
+    """The row without the host's right-hand panel."""
+    return _split(row, column)[0]
+
+
+# The panel's gauges, and its section of the machine's own (its title and its cards), which stands only once the
+# machine was read, some seconds after the window: neither says anything of the session or of who draws the panel.
+GAUGE = re.compile(r"\d+%")
+MACHINE = re.compile(r"\bRESOURCES\b|\d+(?:\.\d+)?/\d+(?:\.\d+)?[MGT]\b")
+
+
+def panel_rows(text: str) -> list[str]:
+    """What the host's own panel says, row by row: its words, without its clock rows, the machine's section, and the
+    empty rows and rules that make room for it."""
+    lines = [ANSI_RE.sub("", line) for line in (text or "").splitlines()]
+    column = panel_column(lines)
+    rows = []
+    for row in (_split(line, column)[1] for line in lines):
+        for rule, cell in zip(ANIMATION, ANIMATION_CELL):
+            row = rule.sub(cell, row)
+        rows.append(re.sub(r" {2,}", " ", GAUGE.sub("#", row)).rstrip())
+    return [row for row in kept_rows(rows) if re.search(r"\w", row) and not MACHINE.search(row)]
+
+
+def panel_digest(text: str) -> dict:
+    """The panel's words and where it starts.  A new host draws them anew, so they are compared beside the native part."""
+    kept = panel_rows(text)
+    return {"sha": hashlib.sha256("\n".join(kept).encode("utf-8")).hexdigest()[:16], "rows": len(kept),
+            "column": panel_column([ANSI_RE.sub("", line) for line in (text or "").splitlines()])}
 
 
 def screen_rows(text: str, blank=(), native=False) -> list[str]:
@@ -113,12 +171,13 @@ def screen_rows(text: str, blank=(), native=False) -> list[str]:
     ``native`` keeps only what the native program paints, left of the host's own panel.
     """
     rows = []
-    for line in (text or "").splitlines():
-        row = ANSI_RE.sub("", line)
+    lines = [ANSI_RE.sub("", line) for line in (text or "").splitlines()]
+    column = panel_column(lines) if native else None
+    for row in lines:
         for rule, cell in zip(ANIMATION, ANIMATION_CELL):
             row = rule.sub(cell, row)
         if native:
-            row = native_part(row)
+            row = native_part(row, column)
         if blank:
             for rule in blank:
                 row = rule.sub("", row)
@@ -355,8 +414,8 @@ def snapshot(run, quiet: float = 3, timeout: float = 20) -> dict:
     found = bindings(run.home.env, run.harness)
     bound = found[0] if found else {}
     return {"native_pid": bound.get("native_pid"), "host_pid": bound.get("host_pid"),
-            "digest": screen_digest(screen), "cursor": cursor,
-            "history": screen_digest(history), "history_size": size}
+            "digest": screen_digest(screen, native=True), "panel": panel_digest(screen), "cursor": cursor, "screen": screen,
+            "history": [screen_digest(history, native=True), panel_digest(history)], "history_size": size}
 
 
 def pane_key(run, *keys):
@@ -416,33 +475,43 @@ def install_release_b(run, *, fail=False) -> dict:
     return activate_release(run, copy, "b")
 
 
-def host_status(run) -> dict:
-    """The host's own readiness answer (state, empty, focus, held bytes) for a diagnosis row.
-
-    Asking is the same control request the product's own tools make; it is only used after a
-    switch failed to show, so it never changes a measurement.
-    """
+def _ask_shell(run, ask):
+    """``ask(session_shell, binding)`` for this fixture's newest live window, in the fixture's own state root."""
     base = _base(run)
     found = bindings(run.home.env, run.harness)
     if not found:
-        return {"ok": False, "reason": "no live binding"}
+        return None, {"ok": False, "reason": "no live binding"}
     sys.path.insert(0, str(Path(base.SOURCE) / "utilities"))
     import session_shell  # noqa: E402
     old = {key: os.environ.get(key) for key in run.home.env if key in ("XDG_STATE_HOME", "HOME")}
     os.environ.update({key: run.home.env[key] for key in ("XDG_STATE_HOME", "HOME")})
     try:
-        answer = session_shell.control(found[0], "status")
+        return found[0], ask(session_shell, found[0])
     except Exception as exc:  # a diagnosis must not fail the run
-        return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
+        return None, {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
     finally:
         for key, value in old.items():
             if value is None:
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+
+
+def wait_reason(run) -> str | None:
+    """Why the window says it has not moved to the new release yet (its own record, which Fleet shows)."""
+    found, answer = _ask_shell(run, lambda shell, binding: shell.upgrade_wait_reason(binding))
+    return answer if found else None
+
+
+def host_status(run) -> dict:
+    """The host's own readiness answer (state, empty, focus, held bytes): the control request the product's tools
+    make. A diagnosis row reads it, and a popup scene whether its popup stands (``popup_open``)."""
+    found, answer = _ask_shell(run, lambda shell, binding: shell.control(binding, "status"))
+    if not found:
+        return answer
     keep = ("ok", "reason", "state", "empty", "alive", "focused", "held_bytes", "projection_state")
     # The session the host has bound (`-` is the seat published with no selected session).
-    return {"bound_sid": found[0].get("sid"), **{key: answer.get(key) for key in keep if key in answer}}
+    return {"bound_sid": found.get("sid"), **{key: answer.get(key) for key in keep if key in answer}}
 
 
 def probe(run, label: str) -> None:
@@ -471,7 +540,7 @@ def history_ops(run) -> dict:
     tui.settle(3, 20)
     tui.key("PageUp")
     tui.settle(2, 10)
-    shown = screen_digest(_tmux(tui, "capture-pane", "-p", "-t", "scenario").stdout or "")
+    shown = screen_digest(_tmux(tui, "capture-pane", "-p", "-t", "scenario").stdout or "", native=True)
     tui.key("PageDown")
     tui.settle(2, 10)
     return shown
@@ -490,6 +559,7 @@ class SessionUpgradeScenario(Scenario):
     summary = ("Idle session: install release B; the host hands over, the native PID stays, "
                "the screen and cursor are the same, and the next key reaches the native.")
     hold = False            # a held state must defer the switch until it is released
+    note_hidden: dict = {}  # {harness: the window's own wait reasons that count where the note has no row}
     fail = False
     fail_old = False
     scrollback = False
@@ -587,7 +657,7 @@ class SessionUpgradeScenario(Scenario):
         quick = (1, 3) if self.hold else (3, 20)
         before = snapshot(run, *quick)
         before_text = run.tui.screen()
-        before_quiet = screen_digest(before_text, blank=WAIT_NOTE, native=True, running=self.hold)
+        before_quiet = screen_digest(before_text, blank=HOST_WORDS, native=True, running=self.hold)
         ev.update(native_before=before["native_pid"], host_before=before["host_pid"])
         if not before["host_pid"] or not before["native_pid"]:
             run.note("no live session-shell binding before the install")
@@ -604,16 +674,19 @@ class SessionUpgradeScenario(Scenario):
             probe(run, "held")
             held = snapshot(run, *quick)
             shown = run.tui.screen()
-            quiet = screen_digest(shown, blank=WAIT_NOTE, native=True, running=True)
+            quiet = screen_digest(shown, blank=HOST_WORDS, native=True, running=True)
             ev["waiting_note"] = "yes" if any(rule.search(row) for rule in WAIT_NOTE
                                               for row in screen_rows(shown)) else "no"
             # Deferred = the switch did not happen while held: the host and the native process
             # are the same and the waiting line is shown.  The native's own repaint during the
             # hold (Codex re-lays out its form) is the native's business, not a switch: its
             # row diff is evidence in `held_screen_same`, not part of the verdict.
+            hidden = self.note_hidden.get(run.harness, ())
+            if ev["waiting_note"] == "no" and hidden:
+                ev["wait_reason"] = wait_reason(run)
             same = (held["host_pid"] == before["host_pid"]
                     and held["native_pid"] == before["native_pid"]
-                    and ev["waiting_note"] == "yes")
+                    and (ev["waiting_note"] == "yes" or ev.get("wait_reason") in hidden))
             ev["held_screen_same"] = "yes" if quiet["sha"] == before_quiet["sha"] else "no"
             ev["deferred"] = "yes" if same else "NO"
             if self.DRAFT:
@@ -622,10 +695,10 @@ class SessionUpgradeScenario(Scenario):
                     verdict = "fail"
                     run.note("a draft byte was lost while the switch was held")
             if not same or ev["held_screen_same"] == "no":
-                ev["held_before"] = before
-                ev["held_after"] = held
-                ev["held_row_diff"] = row_diff(kept_rows(screen_rows(before_text, WAIT_NOTE, True)),
-                                               kept_rows(screen_rows(shown, WAIT_NOTE, True)))
+                ev["held_before"], ev["held_after"] = ({k: v for k, v in shot.items() if k != "screen"}
+                                                       for shot in (before, held))
+                ev["held_row_diff"] = row_diff(kept_rows(screen_rows(before_text, HOST_WORDS, True)),
+                                               kept_rows(screen_rows(shown, HOST_WORDS, True)))
                 if not same:
                     verdict = "fail"
                     run.note("the switch was not deferred while the state was held")
@@ -657,7 +730,7 @@ class SessionUpgradeScenario(Scenario):
             # What the person sees of the native is the same apart from the one waiting line the
             # old host paints (the host's own panel keeps counting time and is left out).
             final_text = run.tui.screen()
-            ev["screen_same"] = (screen_digest(final_text, blank=WAIT_NOTE, native=True, running=self.hold)["sha"]
+            ev["screen_same"] = (screen_digest(final_text, blank=HOST_WORDS, native=True, running=self.hold)["sha"]
                                  == before_quiet["sha"])
             ev["cursor_same"] = after["cursor"] == before["cursor"]
             ev["stderr_on_screen"] = any(mark in final_text for mark in LOAD_ERROR_MARKS)
@@ -665,8 +738,8 @@ class SessionUpgradeScenario(Scenario):
                 ev["screen_same"] = False
             if not ev["screen_same"] or not ev["cursor_same"]:
                 ev["cursor"] = {"before": before["cursor"], "after": after["cursor"]}
-                ev["screen_row_diff"] = row_diff(kept_rows(screen_rows(before_text, WAIT_NOTE, True)),
-                                                 kept_rows(screen_rows(final_text, WAIT_NOTE, True)))
+                ev["screen_row_diff"] = row_diff(kept_rows(screen_rows(before_text, HOST_WORDS, True)),
+                                                 kept_rows(screen_rows(final_text, HOST_WORDS, True)))
             ev["key_reached"] = key_reaches_native(run)
             return "pass" if kept and ev["screen_same"] and ev["key_reached"] and verdict == "pass" \
                 else "fail"
@@ -683,7 +756,10 @@ class SessionUpgradeScenario(Scenario):
             return "fail"
         ev["native_same"] = after["native_pid"] == before["native_pid"]
         if not self.hold:
-            ev["screen_same"] = after["digest"] == before["digest"]
+            ev["screen_same"] = after["digest"] == before["digest"] and after["panel"] == before["panel"]
+            ev["panels"] = [before["panel"], after["panel"]]
+            if after["panel"] != before["panel"]:
+                ev["panel_row_diff"] = row_diff(panel_rows(before["screen"]), panel_rows(after["screen"]))
             ev["cursor_same"] = after["cursor"] == before["cursor"]
         if self.scrollback:
             ev["l1_after"] = history_ops(run)
@@ -750,149 +826,94 @@ class TurnScenario(SessionUpgradeScenario):
         run.wait_idle(6, 90)
 
 
+def popup_open(run) -> bool:
+    """Whether a popup of the host has the keys now, from the host's own status answer (no screen words)."""
+    return host_status(run).get("focused") is True
+
+
 class QuestionScenario(SessionUpgradeScenario):
+    """The harness's own question is taken over by Hearting (its hook registers it and the turn ends); the person
+    answers it in the panel's answer popup, and that open popup is the state a switch must not break."""
     name = "session-upgrade-question"
-    summary = "A native question is open: the switch waits until it is answered."
+    summary = "The answer popup of a question the session asked is open: the switch waits until it is answered."
     hold = True
-    next_turn_ok = True     # a form answered with Enter leaves the composer unproven too
+    next_turn_ok = True     # a popup answered with Enter leaves the composer unproven too
+    # Codex has no footer line of the shell's, and its panel gives the note's row to the waiting question.
+    note_hidden = {"codex": ("popup-open",)}
 
     def hold_state(self, run):
         before = len(run.main_requests())
         run.tui.type_text("SCENARIO-UPGRADE-ASK please ask")
         if not run.wait_requests(before + 1, 60):
             raise NotProduced("no model request for the question")
-        if not wait_for(lambda: OPTION_A in run.tui.screen(), 30):
-            raise NotProduced("the question form never reached the screen")
-        time.sleep(3)
+        if not wait_for(lambda: any("Registered as Hearting question" in r["last_text"]
+                                    for r in run.main_requests()[before:]), 30):
+            raise NotProduced("Hearting did not take the question")
+        run.wait_idle(4, 40)
+        wait_for(lambda: "QUESTIONS" in run.tui.screen(), 30)       # the panel's row for it
+        run.tui.key("C-]")
+        if not wait_for(lambda: popup_open(run) and OPTION_A in run.tui.screen(), 20):
+            raise NotProduced("the question's answer popup never opened")
         self.step_count = len(run.main_requests())
-        rows = [row.strip()[-60:] for row in screen_rows(run.tui.screen()) if "question" in row.lower()]
-        run.evidence.setdefault("upgrade", {})["question_rows"] = rows[:4]
-        return "question form on screen"
+        return "answer popup open"
 
     def release_state(self, run):
-        # Pick the first option; each TUI may need one confirmation more.
-        for keys in (["Enter"], ["Enter"], ["Tab", "Enter"]):
-            run.tui.key(*keys)
-            if wait_for(lambda: len(run.main_requests()) > self.step_count, 8):
-                break
+        # Pick the first option; the answer reaches the session as its next input.
+        run.evidence["upgrade"]["popup_kept"] = popup_open(run)
+        run.tui.key("Enter")
+        wait_for(lambda: self.answered(run), 30)
         run.wait_idle(5, 60)
 
+    def answered(self, run) -> bool:
+        """The chosen answer is one of the inputs the model received (its own question names the choice too)."""
+        return any(OPTION_A in given["text"] for r in run.main_requests()[self.step_count:] for given in r["user_inputs"])
 
-ROUTE_TITLE = "ROUTE_PAGE"
-
-
-def route_cache_value(old: dict | None, harness: str, sid: str, now: float) -> dict:
-    """The panel cache with one fixture route row for this session (what a dispatched route shows).
-
-    The row is the panel's own record shape (the PTY tests of the panel write the same one); no
-    dispatch registry is touched, so only the display sees it.
-    """
-    value = dict(old) if isinstance(old, dict) else {
-        "schema_version": 3, "items": [], "by_session": {}, "total": 0, "older": 0, "complete": True,
-        "route_status": {}, "route_sessions": {}}
-    key = harness + "\0" + sid
-    row = {"id": "rt-0123456789abcdef", "title": ROUTE_TITLE, "state": "working", "worker_stage": "inline",
-           "stages": [{"name": "inline", "st": "active"}], "harness": harness, "model": "fixture-model",
-           "effort": "high", "ctx_pct": 40, "agents": 1,
-           "visibility": {"codes": {"schema": "route_visibility_codes_v1", "shape": "direct",
-                                    "next": {"kind": "closed"}, "verification": {"gate": "unproven"},
-                                    "quoted": [["test", "EVIDENCE_%d bounded detail" % i] for i in range(8)]}}}
-    value["observed_at"] = now
-    value["route_panels"] = {**(value.get("route_panels") or {}), key: [row]}
-    value["route_sessions"] = {**(value.get("route_sessions") or {}), key: now}
-    return value
-
-
-def seed_route_row(run, sid: str) -> bool:
-    """Put a fixture route row in the panel cache of the fixture HOME; False if it cannot be written."""
-    cache = Path(run.home.env["XDG_STATE_HOME"]) / "hearting" / "human-waits" / "projection.json"
-    try:
-        old = json.loads(cache.read_text(encoding="utf-8")) if cache.exists() else None
-        cache.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        temporary = cache.with_name(cache.name + ".new")
-        temporary.write_text(json.dumps(route_cache_value(old, run.harness, sid, time.time())), encoding="utf-8")
-        temporary.chmod(0o600)
-        os.replace(temporary, cache)
-        return True
-    except (OSError, ValueError):
-        return False
+    def drive(self, run):
+        verdict = super().drive(run)
+        ev = run.evidence["upgrade"]
+        if ev.get("popup_kept") is False:
+            run.note("the answer popup the person had open was closed when the new release came")
+            return "fail"
+        # Codex takes a waiting input with its next submitted prompt (the key check's).
+        ev["answer_reached_model"] = "popup_kept" in ev and bool(wait_for(lambda: self.answered(run), 40))
+        if verdict == "pass" and not ev["answer_reached_model"]:
+            run.note("the answer given in the popup never reached the model")
+            return "fail"
+        return verdict
 
 
 class PageScenario(SessionUpgradeScenario):
     name = "session-upgrade-page"
-    summary = "A panel read page is open: the switch waits until it is closed."
+    summary = "A popup the person opened from the panel to read (what they said) is open: the switch waits until it is closed."
     hold = True
-    LONG = "SCENARIO-UPGRADE-PAGE " + " ".join(f"line{i:02d}" for i in range(80))
+    HEADING = re.compile(r"(?:SAID|내 말)\s")
 
-    @staticmethod
-    def panel_text(screen: str) -> list[tuple[int, int, str]]:
-        """(row, left border column, text) of the host panel's own rows."""
-        rows = []
-        for index, line in enumerate(screen.splitlines()):
-            plain = ANSI_RE.sub("", line).rstrip()
-            cut = max(plain[:-1].rfind(char) for char in "│┌└") if plain[-1:] in ("│", "┐", "┘") else -1
-            rows.append((index, cut, plain[cut:] if cut >= 0 else ""))
-        return rows
-
-    @staticmethod
-    def heading(screen: str):
-        """(row, 1-based column) inside the panel's ``╭─ route`` heading, which opens the route page."""
-        for index, line in enumerate(screen.splitlines()):
-            plain = ANSI_RE.sub("", line)
-            at = plain.find("╭─ route")
-            if at >= 0:
-                cells = sum(2 if unicodedata.east_asian_width(char) in "WF" else 1 for char in plain[:at])
-                return index, cells + 3
+    def heading(self, screen: str):
+        """(row, 1-based column) of the panel's SAID row, which opens the list of what the person said here."""
+        lines = [ANSI_RE.sub("", line) for line in screen.splitlines()]
+        column = panel_column(lines)
+        for index, line in enumerate(lines):
+            for found in self.HEADING.finditer(line):
+                at = sum(map(_cells, line[:found.start()]))
+                if column is not None and at > column:
+                    return index, at + 1
         return None
 
-    def openers(self, run):
-        """Panel rows that open a read page: a route row, or a message that reads on (``›``)."""
-        found = []
-        for index, cut, text in self.panel_text(run.tui.screen()):
-            inner = text.strip(" │")
-            if cut >= 0 and (re.search(r"\brt-[0-9a-f]{6}", inner) or ROUTE_TITLE in inner or "⇄" in inner
-                                or inner.rstrip().endswith("›")):
-                found.append((index, cut, inner))
-        return found
-
     def hold_state(self, run):
-        ev = run.evidence.setdefault("upgrade", {})
-        ev["route_row_seeded"] = seed_route_row(run, session_id(run) or "")
-        wait_for(lambda: self.heading(run.tui.screen()) or self.openers(run), 20)
-        if not (self.heading(run.tui.screen()) or self.openers(run)):
-            # No route row showed: fall back to a long peer message, which an idle harness takes with
-            # its next prompt and the panel then lists among the received messages.
-            sent = send_peer(run, self.LONG, obligation=False)
-            ev["page_message_ref"] = bool(sent.get("ref"))
-            count = len(run.main_requests())
-            run.prompt("SCENARIO-UPGRADE-PAGE-NEXT go on")
-            run.wait_requests(count + 1, 60)
-            run.wait_idle(5, 60)
-            wait_for(lambda: self.openers(run), 30)
-        ev["panel_rows"] = [f"{i}:{text.strip(' │')[:60]}" for i, c, text in
-                            self.panel_text(run.tui.screen()) if c >= 0 and text.strip(" │┌└┐┘─")][:20]
-        rows = self.openers(run)
-        found = self.heading(run.tui.screen())
-        if found:
-            # The route section's heading opens the read page (its rows open in place).
-            index, column = found
-            inner = "route heading"
-        elif rows:
-            index, cut, inner = rows[0]
-            column = cut + 4
-        else:
-            raise NotProduced("the panel shows no route row or long message to open as a read page")
+        # The row stands from the second input on (the first is the conversation's own beginning).
+        count = len(run.main_requests())
+        run.prompt("SCENARIO-UPGRADE-PAGE words to read again")
+        run.wait_requests(count + 1, 60)
+        run.wait_idle(5, 60)
+        found = wait_for(lambda: self.heading(run.tui.screen()), 20)
+        if not found:
+            raise NotProduced("the panel shows no SAID row to open")
+        row, column = found
         # An SGR mouse click (press, release) on the row, as a terminal sends it.
-        _tmux(run.tui, "send-keys", "-t", "scenario", "-l",
-              f"\x1b[<0;{column};{index + 1}M\x1b[<0;{column};{index + 1}m")
-        time.sleep(2)
-        shown = run.tui.screen()
-        ev["page_rows"] = [f"{i}:{text.strip(' │')[:60]}" for i, c, text in
-                           self.panel_text(shown) if c >= 0 and text.strip(" │┌└┐┘─")][:12]
-        if "PgUp/PgDn" not in shown and not any(re.search(r"Back|‹|messages\s*·|route\s*·", text)
-                                                for _i, _c, text in self.panel_text(shown)):
-            raise NotProduced(f"the click at row {index} col {column} did not open a read page")
-        return f"clicked panel row {index}: {inner[:40]}"
+        _tmux(run.tui, "send-keys", "-t", "scenario", "-l", f"\x1b[<0;{column};{row + 1}M\x1b[<0;{column};{row + 1}m")
+        if not wait_for(lambda: popup_open(run), 10):
+            raise NotProduced(f"the click at row {row} col {column} opened no popup")
+        return f"popup opened from panel row {row}"
 
     def release_state(self, run):
         run.tui.key("Escape")

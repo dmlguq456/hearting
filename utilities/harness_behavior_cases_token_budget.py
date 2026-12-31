@@ -73,6 +73,8 @@ class TokenBudgetScenario(Scenario):
                "once each, at the same prompts on every harness.")
     usage, expected, window, pattern = USAGE, EXPECTED, WINDOW, DIRECTIVE
     missing = "no token-budget directive reached the model"
+    # Harnesses whose adapter is written down as having no automatic directive: silence there is no gap.
+    undeclared = ("claude",)
 
     def prepare(self, run):
         env = run.home.env
@@ -129,6 +131,9 @@ class TokenBudgetScenario(Scenario):
             return "pass"
         if not any(seen):
             run.note(self.missing)
+            if run.harness in self.undeclared:
+                run.note(f"{run.harness} has no such hook by design (core/ADAPTATION_INVENTORY.md)")
+                return "not-applicable"
             return "gap"
         run.note(f"directives {seen} != expected {list(self.expected)}")
         return "fail"
@@ -143,6 +148,7 @@ class ContextAlertScenario(TokenBudgetScenario):
     window = 1_000_000
     pattern = ALERT
     missing = "no 500K/700K notice reached the model"
+    undeclared = ()
 
 
 SCENARIOS = (TokenBudgetScenario, ContextAlertScenario)

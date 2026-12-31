@@ -49,6 +49,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness_behavior_scenarios import Reply, wait_for  # noqa: E402
 from harness_behavior_cases_e import (  # noqa: E402
     OwnerPublishRegisteredScenario, TERMINAL_STATES, _base, registry_rows, last_json_object)
+from harness_behavior_cases_b import long_shell  # noqa: E402
 import harness_behavior_cases_unit_route as unit  # noqa: E402
 
 CHILD = "SCENARIO-UNIT-CHILD"
@@ -661,17 +662,19 @@ class OwnerCallsScenario(OwnerPublishRegisteredScenario):
                 shells = _shells(earlier, OWNER)
                 composed = any("hb-unit-child" in s for s in shells)
                 waits = [s for s in shells if " start --route " in s and "--wait" in s]
+                # (`long_shell`: Codex hands a call of more than ten seconds to the background otherwise.)
                 if not composed:
-                    return Reply(shell=_compose(run, run.home.root / "brief-child.md", "hb-unit-child"))
+                    return Reply(shell=long_shell(_compose(run, run.home.root / "brief-child.md", "hb-unit-child"), 120000))
                 if not waits:
                     route = re.search(r"route (rt-[0-9a-f]+)", last) or re.search(r'"route_id": "(rt-[0-9a-f]+)"', last)
                     run.evidence["compose_result"] = last[-1500:]
                     if not route:
                         return Reply("artifact: -\nverdict: BLOCKED\nblocker: the unit route did not start")
-                    return Reply(shell=" ".join([sys.executable, str(_base().SOURCE / "utilities" / "capability-route.py"),
-                                                 "start", "--route", route.group(1), "--wait"]))
+                    self.wait_shell = " ".join([sys.executable, str(_base().SOURCE / "utilities" / "capability-route.py"),
+                                                "start", "--route", route.group(1), "--wait"])
+                    return Reply(shell=long_shell(self.wait_shell, 120000))
                 if '"state": "completed"' not in last and len(waits) < 8:
-                    return Reply(shell=waits[-1])
+                    return Reply(shell=long_shell(self.wait_shell, 120000))
                 run.evidence["wait_results"].append(last[-20000:])
                 return Reply("artifact: -\nverdict: BLOCKED\nblocker: scenario probe only")
             if "Dispatch metadata:" in text and CHILD in text:
@@ -723,11 +726,6 @@ class OwnerCallsScenario(OwnerPublishRegisteredScenario):
                  f"started from {ev['owner'].get('worker_type')}")
         if not owner:
             return "inconclusive"
-        if run.harness == "codex":
-            # A Codex quick owner has no network in its sandbox, so the readiness check refuses the start (typed)
-            # and nothing starts: no called worker, and the owner still ends.
-            return "pass" if (called is None and owner["status"] in TERMINAL_STATES
-                              and not ev["leftover_processes"]) else "fail"
         if not called:
             return "inconclusive"
         ok = (called["status"] == "done" and called.get("failure_class") == "pass"
