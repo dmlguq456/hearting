@@ -324,6 +324,10 @@ const MOUSE_KEY=/^\x1b\[<[\d;]*[Mm]$/;
 // native repaints its old screen before the keys' own. Only compared at a reading that comes anyway
 // (a courier pass's status, an idle transition); nothing waits for it.
 const KEY_QUIET_MS = 2000;
+// 12-31: one letter left in the box kept a window on its old release for a day. The native holds that text through a
+// hand-over, so it waits only while the person may still be writing: until no key has come for this long.
+// HEARTING_SHELL_DRAFT_REST_MS can only lower it (a test hook).
+const DRAFT_REST_MS = Math.min(600000,Number(process.env.HEARTING_SHELL_DRAFT_REST_MS)||600000);
 // A terminal sends an Alt or cursor key's bytes together; an Esc followed later than this is one key.
 const LONE_ESC_MS = 100;
 let last = [], nativeLast = [], nativeGap = [], footer = '', footerSegments = [], footerLast = '\0', panelRows = [], panelLines = [], projectionKey = '';
@@ -352,7 +356,7 @@ let foldChoice=null;
 let displaySequence=0,nativeMcp;
 // Hand-over between host generations (plan §3.0): `succeeding` is the frozen window of the old
 // display, `upgrade` a newer installed release waiting for a safe moment.
-let succeeding=false,switched=!SUCCESSOR,running=!SUCCESSOR,upgrade=null,upgradeNote='',checkingRelease=false,checkedKey='',recheckRelease=false,releaseWake;
+let succeeding=false,switched=!SUCCESSOR,running=!SUCCESSOR,upgrade=null,upgradeNote='',checkingRelease=false,checkedKey='',recheckRelease=false,releaseWake,draftWake;
 let successionChannel,socketIno=-1,seedFile='',layoutDeferred=false;
 const bound=[],releaseWatchers=[],staleServers=[],nextPath=socketPath+'.next';
 let releaseWatchRetry,releaseWatchStable,releaseWatchDelay=1000,releaseWatchGeneration=0,upgradeReason='';
@@ -3810,6 +3814,7 @@ function watchRelease() {
 function successionSafe(skipEmpty=false) {
   return !successionRefusal(skipEmpty);
 }
+function draftRest() {return DRAFT_REST_MS-(performance.now()-keyAt);}
 // The empty reason is the existing safety decision; a nonempty code also
 // explains it to display readers without granting any additional authority.
 function successionRefusal(skipEmpty=false) {
@@ -3824,7 +3829,8 @@ function successionRefusal(skipEmpty=false) {
   if(displayVTs.size!==0||rebuilding||checkingNativeSelection||modelReading)return 'host-busy';
   if(mouseInput.pending())return 'input-unsettled';
   if(!terminal.modes.bracketedPasteMode)return 'paste-mode';
-  if(!skipEmpty&&!empty)return lastHold==='draft'?'draft-standing':'composer-unconfirmed';
+  if(!skipEmpty&&!empty&&lastHold!=='draft')return 'composer-unconfirmed';
+  if(!skipEmpty&&!empty&&draftRest()>0)return 'draft-standing';
   // A seat with no session (OpenCode's home route) hands over only once one is selected: a courier's
   // reading of its composer is for its first input, not for this.
   if(!skipEmpty&&!sid)return 'state-unconfirmed';
@@ -3854,7 +3860,12 @@ function checkRelease() {
       if(unread){checkedKey='';if(unread==='unavailable'&&upgrade)upgrade.retryAfter=Date.now()+1000;}
     }
     if(upgrade&&!upgrade.requested&&successionSafe()){upgrade.requested=true;setUpgradeReason('handover');succSend({op:'request',release:myRelease});}
-    else if(upgrade)setUpgradeReason(successionRefusal()||'checking');
+    else if(upgrade){
+      const reason=successionRefusal();setUpgradeReason(reason||'checking');
+      // Text left standing brings no event: one look when it will have rested long enough, read afresh.
+      if(!draftWake&&draftRest()>0&&(reason==='draft-standing'||reason==='composer-unconfirmed'))
+        draftWake=setTimeout(()=>{draftWake=undefined;checkedKey='';checkRelease();},draftRest()+1);
+    }
   })().catch(()=>{}).finally(()=>{
     checkingRelease=false;
     if(recheckRelease||upgrade&&!upgrade.requested&&Date.now()<(upgrade.retryAfter||0)){recheckRelease=false;checkRelease();}
