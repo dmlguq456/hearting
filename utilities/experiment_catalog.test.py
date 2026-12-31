@@ -293,6 +293,23 @@ class Comparison(Base):
     def point(self, value=20.4, epoch=12, key="wer", nonfinite=False):
         return {"key": key, "epoch": epoch, "value": value, "nonfinite": nonfinite}
 
+    def test_named_validation_splits_remain_distinct(self):
+        metric = {**METRIC, "split": "WSJ0-2mix cv 5,000"}
+        target = {"kind": "condition", "condition": "control"}
+        group = group_spec(metric=metric, target=target)
+        self.assertEqual(E.compare(group, self.point(), self.point(21), metric)["state"], "ok")
+        different = {**metric, "split": "other dev"}
+        self.assertEqual(E.compare(group, self.point(), self.point(21), different)["reason"], "split-mismatch")
+        train = {**metric, "split": "training mean"}
+        self.assertEqual(E.compare(group_spec(metric=train, target=target), self.point(), self.point(21), train)["reason"], "split-not-observed")
+
+    def test_run_row_resolves_run_record(self):
+        root = self.make_root()
+        self.write_run(root, "one", series={"wer": [(2, 12.0)]})
+        view = E._record_view(root, {"run_id": "one", "row_id": "run"}, NOW, "wer")
+        self.assertTrue(view["readable"])
+        self.assertEqual(view["latest"]["value"], 12.0)
+
     def test_t5_compare_gives_a_difference_only_for_values_measured_alike(self):
         group = group_spec()
         ok = E.compare(group, self.point(20.4), None)
@@ -311,7 +328,7 @@ class Comparison(Base):
         # (e) a split the run records do not carry
         dev = group_spec(metric={**METRIC, "split": "AMI Dev"}, target={**FIXED, "split": "AMI Dev"})
         result = E.compare(dev, self.point(), None)
-        self.assertEqual((result["state"], result["reason"], result["delta"]), ("not-comparable", "split-not-observed", None))
+        self.assertEqual(result["state"], "ok")
         # (f) not a finite number
         self.assertEqual(E.compare(group, self.point(None, nonfinite=True), None)["reason"], "nonfinite")
         # (g) only a best value exists: no latest, no difference

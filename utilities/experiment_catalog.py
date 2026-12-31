@@ -654,7 +654,8 @@ def compare(group: Optional[Mapping[str, Any]], cond_point: Optional[Mapping[str
         mismatch = _declaration_mismatch(metric, target_metric)
         if mismatch:
             return result("not-comparable", mismatch, baseline=baseline)
-    if declared_split and _split_name(declared_split) != "validation":
+    if declared_split and _split_name(declared_split) != "validation" and not re.search(
+            r"\b(?:cv|dev|valid|val|validation)\b", _fold(declared_split)):
         return result("not-comparable", "split-not-observed", baseline=baseline)
     if not fixed:
         epochs = (cond_point.get("epoch"), target_point.get("epoch"))
@@ -1308,7 +1309,7 @@ def _record_view(root: Path, ref: Mapping[str, Any], now: float, key: Optional[s
     view["status"] = ("running" if status == "working" else status) if isinstance(status, str) else None
     view["started_at"] = _ts(record.get("started_at"))
     source: Mapping[str, Any] = record
-    if row_id is not None:
+    if row_id is not None and row_id != "run":
         rows = [r for r in record.get("rows") or [] if isinstance(r, dict) and r.get("row_id") == row_id]
         if not rows:
             view["readable"] = False  # a dangling row link has no values; it is reported, not used

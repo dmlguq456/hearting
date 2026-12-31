@@ -1075,7 +1075,7 @@ def _progress_signal(progress, samples, metric_root, run, decision_metric, now, 
     run_started = run.get("started_at") if isinstance(run, dict) else None
     run_started = (float(run_started) if isinstance(run_started, (int, float))
                    and not isinstance(run_started, bool) and math.isfinite(float(run_started)) else None)
-    streams, recorded = {}, {}
+    streams, recorded, occurrences = {}, {}, {}
     for sample in samples if isinstance(samples, list) else []:
         if not isinstance(sample, dict) or type(sample.get("epoch")) is not int \
                 or sample["epoch"] < 0 or not isinstance(sample.get("metrics"), dict):
@@ -1096,6 +1096,7 @@ def _progress_signal(progress, samples, metric_root, run, decision_metric, now, 
                 continue
             key = (fmt, split, unit, metric)
             recorded.setdefault(key, set()).add(sample["epoch"])
+            occurrences[key] = occurrences.get(key, 0) + 1
             prior = streams.get(key)
             if prior is None or sample["epoch"] > prior["completed"]:
                 streams[key] = {"completed": sample["epoch"], "total": None,
@@ -1112,7 +1113,12 @@ def _progress_signal(progress, samples, metric_root, run, decision_metric, now, 
     # The stream this run is followed by stays while it is as far: another would start the comparison anew.
     chosen = next((key for key, stream in streams.items() if stream["stream_id"] == followed
                    and stream["completed"] >= streams[chosen]["completed"]), chosen)
-    return {**streams[chosen], "recorded": len(recorded[chosen])}
+    points = recorded[chosen]
+    is_epoch = (chosen[0] == "tfevents" and chosen[1].lower() in {"valid", "validation", "val"}
+                and chosen[2] == "step" and len(points) >= 2 and occurrences[chosen] == len(points)
+                and min(points) == 1 and max(points) == len(points))
+    return {**streams[chosen], "unit": "epoch" if is_epoch else streams[chosen]["unit"],
+            "recorded": len(points)}
 
 
 def _step_seconds(value):
