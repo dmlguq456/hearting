@@ -544,6 +544,9 @@ class ThePanel(Topic):
                                       "말씀하시면 2차로 이어집니다"])
         self.discuss("say", SAID)
         self.assertEqual(self.box()[3:], ["내 말씀 「%s」" % SAID, "→ 2차를 열 때 함께 전함"])
+        for written, shown in (("3차 결론. " + NAS, NAS), ("3차 결론: " + NAS, NAS), ("3차 결론", "3차 결론"),
+                               ("3차 결론에서 정한 대로 둔다", "3차 결론에서 정한 대로 둔다")):    # the row has its label already
+            self.assertEqual([part[0] for part in R._came_to({"n": 3, "result": written})], ["3차 결론 ", shown])
         rq = self.opened("bee", "1차 결론과 위 말씀을 놓고 다시 봅시다")
         running = ["1 DISCUSSION 2차 · 도는 중", "⇄ 산출물을 어디에 남길까", "[83] ─ [c2]", "1차 결론 " + NAS, "내 말씀 「%s」" % SAID]
         self.assertEqual(self.box(), [*running, "→ 2차에 넣음 · 전달됨", "다음 [c2] 답할 차례"])

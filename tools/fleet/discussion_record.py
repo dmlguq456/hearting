@@ -734,7 +734,9 @@ def _came_to(one, key="dim", text="loc_repo"):
     """What an ended round came to, as parts: its conclusion, or that it had none and why (never one made up)."""
     name = ui_text("discuss.round", n=one["n"])
     if one["result"]:
-        return [[_talk("result", n=one["n"]) + " ", key], [one["result"], text]]
+        label = _talk("result", n=one["n"])                 # (a conclusion written with its own label does not say it twice)
+        words = re.sub(r"\A%s\s*[.:·—-]\s*" % re.escape(label), "", one["result"]) or one["result"]
+        return [[label + " ", key], [words, text]]
     why = " · ".join(part for part in (ui_text("discuss.round.unsettled"), one["unsettled"]) if part) if one["until"] else _talk("unwritten")
     return [[name + " ", key], [why, text]]
 
