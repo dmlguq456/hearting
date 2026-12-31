@@ -236,13 +236,18 @@ class RetireTest(unittest.TestCase):
         self.assertEqual(sorted(said), ["not-installed"] * 3 + ["restored"])
         self._assert_retired("schema2-profile")
 
-    def test_the_command_line_says_why_it_was_refused(self) -> None:
+    def test_the_command_line_says_why_it_was_refused_and_what_it_says_to_do_works(self) -> None:
         self._wrap("schema2")
-        self.wrapper.write_text("mine\n", encoding="utf-8")
+        # A changed wrapper still runs through the record, so moving the wrapper aside is what is said first.
+        self.wrapper.write_text(self.wrapper.read_text(encoding="utf-8") + "# mine\n", encoding="utf-8")
         run = subprocess.run([sys.executable, str(HERE / "codex_launcher.py")], text=True, capture_output=True)
         said = json.loads(run.stdout)
         self.assertEqual((run.returncode, said["status"]), (3, "blocked"))
-        self.assertIn(str(self.record), said["detail"])
+        self.assertIn(f"{self.wrapper}; move it aside and run this again", said["detail"])
+        self.assertTrue(said["detail"].endswith(f"keep it and delete {self.record}"), said["detail"])
+        self.wrapper.rename(self.wrapper.with_name("codex.mine"))
+        self.assertEqual(launcher.uninstall()["status"], "restored")
+        self._assert_retired("schema2")
 
 
 if __name__ == "__main__":

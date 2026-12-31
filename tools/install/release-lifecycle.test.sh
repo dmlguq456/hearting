@@ -1070,6 +1070,8 @@ vendor_codex = sys.argv[2]
 assert row["exit"] == 0, row
 assert os.path.isfile(vendor_codex), vendor_codex
 PY
+test ! -e "$CODEX_WRAPPER"
+test ! -e "$CODEX_LAUNCHER_STATE"
 echo "ok - genuine version update keeps the launcher retired and vendor command intact"
 
 wrap_codex

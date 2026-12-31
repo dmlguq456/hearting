@@ -93,8 +93,9 @@ def _retire(state_file: Path, dry_run: bool) -> dict:
     restored = (current.kind, current.link_target) == (kind, link)
     if not (restored or current.kind == "missing"
             or current.kind == "file" and current.digest == state.get("wrapper_sha256")):
-        raise CodexLauncherError(f"refusing to overwrite modified Codex launcher: {target}; "
-                                 f"to keep it as it is, delete {state_file}")
+        raise CodexLauncherError(f"refusing to overwrite modified Codex launcher: {target}; move it aside and "
+                                 "run this again to put back what it replaced. Only if it is a command of your "
+                                 f"own, not Hearting's wrapper with changes, keep it and delete {state_file}")
     # Everything that can refuse comes before the first write.
     wrapper, record = _authority(target, current), _authority(state_file, leaf)
     edit = _profile_edit(state.get("profile"), target.parent)
