@@ -342,6 +342,7 @@ class GitHubTransientRetry(unittest.TestCase):
                      "read tcp 10.0.0.1:443: connection reset by peer",
                      "connect: connection refused",
                      "unexpected EOF",
+                     "unexpected end of JSON input",
                      "lookup api.github.com on 8.8.8.8:53: no such host",
                      "gh: Server Error (HTTP 502)",
                      "HTTP 503 Service Unavailable",
