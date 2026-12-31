@@ -18,7 +18,7 @@ Find `design_state.yaml` under `$AGENT_ARTIFACT_OUTPUT_DIR/designs/<name>/` or t
 - Read `01_refs/brief.md` for intent and tone.
 - Read `02_tokens/tokens.md` as the token source of truth.
 - Reuse the closest scaffold from `<agent-home>/scaffolds/` and copy it into the design folder before customization:
-  - slide → `deck_stage/deck_stage.html`; always base decks on `deck_stage`
+  - slide → `deck_stage/deck_stage.html`; always base new decks on `deck_stage`
   - variants → `tweaks_panel/` rather than duplicating files
   - mockups → `device_frames/`
   - option comparisons → `design_canvas/`
@@ -57,7 +57,7 @@ Run the `design/maker` unit with this task:
 Build presentation slides from the brief and tokens.
 For every slide, define layout, color roles, typography hierarchy, and emphasis pattern.
 
-Base the deck on <agent-home>/scaffolds/deck_stage/deck_stage.html.
+Base a new deck on <agent-home>/scaffolds/deck_stage/deck_stage.html.
 Fill one <section class="slide"> per slide and preserve automatic scaling, keyboard navigation, PDF behavior, and speaker-note slots.
 Use body text of at least 24px at 1920×1080.
 Every slide must be renderable; do not produce only a Markdown guide.
@@ -93,13 +93,13 @@ Create a diagram.
 - simple flow, sequence, or architecture → Mermaid
 - relationship graph, matrix, or workflow → SVG; for many-to-many relationships prefer matrices, lanes, or orthogonal gutter routing over crossing arrows
 - free sketch → Excalidraw
-- paper architecture figure that follows the user's deck format → layout guidance only: block list with labels, role colors, positions, flow, emphasis, and a Markdown sketch; hand off the final drawing through assets/figure/svg/ and figure_ppt/
+- figure for the user's own deck → editable shapes in that deck's format
 
 Write:
-- 03_components/diagrams/<name>.svg|.mmd|.excalidraw|.md
+- 03_components/diagrams/<name>.svg|.mmd|.excalidraw|.pptx
 - a validation PNG when the output is renderable
 
-Render and inspect the output through Step 4. A paper-architecture wireframe receives a lighter check because it is a handoff guide, not the final figure.
+Render and inspect the output through Step 4.
 ```
 
 ### Step 3: Prepare the Implementation Handoff

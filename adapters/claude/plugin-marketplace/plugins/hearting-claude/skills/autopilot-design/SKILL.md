@@ -42,7 +42,6 @@ Read the complete portable procedure files listed here when they apply; this log
 
 - `capabilities/autopilot-design/references/harness.md`
 - `capabilities/autopilot-design/references/owner-execution.md`
-- `capabilities/autopilot-design/references/paper-figure-policy.md`
 - `capabilities/autopilot-design/references/pipeline-execution.md`
 
 ## Guard pointer
