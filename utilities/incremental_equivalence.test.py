@@ -56,7 +56,9 @@ for _entry in (ROOT, ROOT / "utilities", ROOT / "tools"):
 # injected clock
 # ---------------------------------------------------------------------------
 
-CLOCK_BASE = 1_800_000_000.0          # 2027-01-15T08:00:00Z, later than any real mtime
+# The registry needs both mtime and kernel ctime to have settled. Keep the
+# fixture at 08:00 UTC two dates ahead, even when the suite starts near midnight.
+CLOCK_BASE = (_time.time() // 86400 + 2) * 86400 + 8 * 3600
 WARM_CHUNK_LINES = 3                  # the warm process cuts the registry into 3-row segments
 FLEET_PACKAGES = ("fleet", "tools.fleet")   # the producer imports the second spelling
 
@@ -215,8 +217,9 @@ def attempt_row(stamp, status: str, slug: str, meta: dict, cwd: str) -> str:
 class Fixture:
     """A small deterministic state tree.  Everything under ``root`` is ours."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, now: float = CLOCK_BASE):
         self.root = Path(root)
+        self.rollout_day = iso(now)[:10]
         self.jobs = self.root / "registry" / ".dispatch" / "jobs.log"
         self.routes = self.root / "routes"
         self.claude = self.root / "claude-config"
@@ -246,8 +249,8 @@ class Fixture:
                 / (CLAUDE_SID + ".jsonl"))
 
     def codex_rollout(self, sid: str = CODEX_SID) -> Path:
-        return (self.codex / "sessions" / "2027" / "01" / "15"
-                / ("rollout-2027-01-15T07-50-00-%s.jsonl" % sid))
+        return (self.codex / "sessions" / self.rollout_day.replace("-", "/")
+                / f"rollout-{self.rollout_day}T07-50-00-{sid}.jsonl")
 
     def chain_route_path(self, index: int) -> Path:
         return self.routes / ("route-%d.chain.json" % index)
@@ -519,7 +522,7 @@ def hermetic(fixture_root, scratch, clock: FixtureClock, cache_home=None):
     """
     scratch = Path(scratch)
     root = Path(fixture_root)
-    fx = Fixture(root)
+    fx = Fixture(root, clock.now)
     state_home = scratch / "state"
     for directory in ("home", "state", "data", "cache", "tmp"):
         (scratch / directory).mkdir(parents=True, exist_ok=True)
