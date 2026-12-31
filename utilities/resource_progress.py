@@ -1146,14 +1146,24 @@ def _first_step_seconds(tracker, signal, started_at):
 def _stagnation_seconds(tracker, planned_seconds=None, first_step=None):
     """Two hours, or 1.5x (the time rule's own margin) the longest stretch this comparison already
     went without an increase before one came; before any, the longer of the plan's time per unit
-    (planned / total) and the run's own so far (`_first_step_seconds`).
+    (planned / total) and the run's own so far (`_first_step_seconds`). One that began when several
+    values were there saw only the rest of an epoch first, so the run's own time per value stays in.
     Never shorter than two hours, and two hours whenever the stretched value is not finite."""
     step, plan = _step_seconds(tracker.get("longest_quiet_seconds")), _step_seconds(planned_seconds)
     total = _step_seconds(tracker["total"]) if type(tracker.get("total")) is int else None
-    if step is None:
-        step = max(plan / total if plan and total else 0.0, first_step or 0.0)
+    late = type(tracker.get("first_recorded")) is int and tracker["first_recorded"] > 1
+    if step is None or late:
+        step = max(step or (plan / total if plan and total else 0.0), first_step or 0.0)
     threshold = ETA_ATTENTION_RATIO * step if step else 0.0
     return threshold if STAGNATION_SECONDS < threshold < math.inf else STAGNATION_SECONDS
+
+
+def _stream_identity(row):
+    """What a comparison compares. A metric stream's id carries the unit its file has, so its steps read as
+    epochs are the same stream with a better name: the clock and what it learned stay."""
+    stream = row.get("stream_id")
+    unit = None if isinstance(stream, str) and stream.startswith("tfevents|") else row.get("unit")
+    return stream, row.get("generation"), unit, row.get("total")
 
 
 def _advance_progress_tracker(previous, signal, now, planned_seconds=None, started_at=None):
@@ -1164,10 +1174,9 @@ def _advance_progress_tracker(previous, signal, now, planned_seconds=None, start
     unit = signal.get("unit")
     if type(value) is not int or value < 0 or not isinstance(unit, str):
         return None, None, None
-    identity = (signal.get("stream_id"), signal.get("generation"), unit, total)
+    identity = _stream_identity(signal)
     previous = previous if isinstance(previous, dict) else {}
-    previous_identity = (previous.get("stream_id"), previous.get("generation"),
-                         previous.get("unit"), previous.get("total"))
+    previous_identity = _stream_identity(previous)
     source_at = signal.get("updated_at")
     has_source_time = (isinstance(source_at, (int, float)) and not isinstance(source_at, bool)
                        and math.isfinite(float(source_at)))
@@ -1183,19 +1192,20 @@ def _advance_progress_tracker(previous, signal, now, planned_seconds=None, start
             or value < previous.get("last_sample", value)):
         tracker = {"stream_id": signal.get("stream_id"),
                    "generation": signal.get("generation"), "unit": unit, "total": total,
-                   "first_observed_at": sample_at, "last_sample": value,
-                   "last_sample_at": sample_at, "last_increase_at": None,
+                   "first_observed_at": sample_at, "first_recorded": signal.get("recorded"),
+                   "last_sample": value, "last_sample_at": sample_at, "last_increase_at": None,
                    "active_episode_id": None}
         return tracker, {"completed": value, "total": total, "unit": unit}, \
             {"rate_per_second": None, "comparison_valid": False, "stagnation": None}
 
-    tracker = dict(previous)
+    tracker = {**previous, "unit": unit}
     last_sample = previous.get("last_sample")
     last_sample_at = previous.get("last_sample_at")
     if type(last_sample) is not int or not isinstance(last_sample_at, (int, float)) \
             or isinstance(last_sample_at, bool):
         tracker = {"stream_id": signal.get("stream_id"), "generation": signal.get("generation"),
                    "unit": unit, "total": total, "first_observed_at": sample_at,
+                   "first_recorded": signal.get("recorded"),
                    "last_sample": value, "last_sample_at": sample_at,
                    "last_increase_at": None, "active_episode_id": None}
         return tracker, {"completed": value, "total": total, "unit": unit}, \
@@ -2405,10 +2415,7 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
             evaluation_progress["_comparison_valid"] = (False if carried_progress
                                                         else tracker_result["comparison_valid"])
         progress_identity_matches = bool(progress_signal and isinstance(old_tracker, dict)
-            and old_tracker.get("stream_id") == progress_signal.get("stream_id")
-            and old_tracker.get("generation") == progress_signal.get("generation")
-            and old_tracker.get("unit") == progress_signal.get("unit")
-            and old_tracker.get("total") == progress_signal.get("total"))
+            and _stream_identity(old_tracker) == _stream_identity(progress_signal))
         previous_progress = (previous.get("progress_sample")
             if progress_identity_matches and type(old_tracker.get("last_sample")) is int
             and type(progress_signal.get("completed")) is int
