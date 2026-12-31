@@ -430,6 +430,14 @@ class NoticeWatcher:
             expected_identity=identity, acked_by=self.owner)
         return True
 
+    def _turn_running(self, thread_id: str) -> bool:
+        """Whether the thread's latest native turn is running; one that cannot be read is not."""
+        try:
+            return codex_queue_delivery._latest_turn_status(
+                self.args.queue_socket, thread_id, timeout=5.0) == "inProgress"
+        except (OSError, codex_queue_delivery.QueueDeliveryError):
+            return False
+
     def _one(self, path: Path, *, storage_key: str | None = None, record: dict | None = None) -> None:
         sent = False
         retry_failure = "notice-not-consumed"
@@ -469,6 +477,13 @@ class NoticeWatcher:
                 expected_attempts=expected_attempts,
                 expected_sealed_batch_id=str(receipt.get("sealed_batch_id") or ""),
             )
+            # A queued item cannot be taken back: the queue lets a person edit it and deletes it by
+            # id alone. A supervision notice it never had waits here while the thread's turn runs.
+            if (queue_socket and receipt.get("kind") == "supervision"
+                    and (record.get(pending_delivery.SUBMISSION_FENCE_FIELD) or {}).get("state")
+                    in {None, "not-accepted"}
+                    and self._turn_running(target)):
+                return
             if record.get("state") in {"claimed", "sent-ambiguous"}:
                 record = pending_delivery.reclaim(
                     self.root, storage_key, record["delivery_id"],
