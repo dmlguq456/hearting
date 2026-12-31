@@ -203,9 +203,73 @@ class Goals(goals.CardBase):
         hand(WORKER, HEIR, NOON + 2 * HOUR)
         hand(SECOND, LAST, NOON + 2 * HOUR)
         numbers({key: tag for key, tag in TAGS.items() if key != FIRST})
-        self.assertEqual(self.shown(LAST, HEIR, STRANGER), {"a0": ("a0", ["e7"]), "e7": ("e7", ["a0"])})
+        # (12-31: one number on every panel, that of the one that worked on it first)
+        self.assertEqual(self.shown(LAST, HEIR, STRANGER), {"a0": ("e7", ["a0"]), "e7": ("e7", ["a0"])})
         self.work(STRANGER, 3)
-        self.assertEqual(self.headings(STRANGER)[0]["own"]["tag"], "e7")          # the one that worked on it first
+        self.assertEqual(self.headings(STRANGER)[0]["own"]["tag"], "e7")
+
+    def everywhere(self, *who, **more):
+        """The number and color a goal has on each of these windows' panels."""
+        return [[{key: value for key, value in goal.get("own", {}).items() if key != "me"} for goal in self.headings(key, **more)] for key in who]
+
+    def test_6_a_goal_has_one_number_and_color_on_every_panel(self):
+        """12-31 (the person: "GOAL에 뜨는 세션이 있는것도 있고 없는것도 있고, 세션 번호에 컬러가 없는것도 있는데 무슨 차이지?")."""
+        far = self.repo / "other/.agent_reports/research/topic/GOAL-FAR.md"            # another project's, not in its inputs folder either
+        far.parent.mkdir(parents=True)
+        far.write_text(goals.DOC.replace("감독)", "감독 [98])"), encoding="utf-8")
+        self.one.unlink()
+        self.work(FIRST, -240, far)                                                    # ten days before the last work
+        hand(FIRST, LAST, NOON - 200 * HOUR)
+        self.work(WORKER, 0, far)
+        self.work(STRANGER, 1, far)
+        numbers({key: tag for key, tag in TAGS.items() if key != FIRST})
+        self.assertEqual(self.everywhere(WORKER, STRANGER, LAST), [[{"tag": "a0", "key": "hb_claude"}]] * 3)
+        # Its number is another window's by now, and nobody took the seat on: the number alone, in no window's color.
+        numbers({HEIR: "98", WORKER: "5a", STRANGER: "c1"}, {HEIR: NOON + 2 * HOUR})
+        self.assertEqual(self.everywhere(WORKER, STRANGER, HEIR, seats={}), [[{"tag": "98", "key": "hb_other"}]] * 2 + [[]])
+
+    def test_6_a_title_with_no_number_shows_who_launched_work_for_it_first(self):
+        plain = self.goal("GOAL-PLAIN.md", goals.DOC)
+        self.one.unlink()
+        self.work(FIRST, -240, plain)
+        for hour, who in enumerate((WORKER, STRANGER, FIRST)):
+            self.work(who, hour, plain)
+        self.assertEqual(self.everywhere(FIRST, WORKER, STRANGER), [[{"tag": "98", "key": "hb_claude"}]] * 3)
+        self.assertEqual([end["tag"] for end in self.headings(WORKER)[0]["worked"]], ["c1", "5a"])      # (not again among who worked on it)
+        hand(FIRST, LAST, NOON + 4 * HOUR)
+        self.assertEqual(self.everywhere(LAST, WORKER, STRANGER), [[{"tag": "a0", "key": "hb_claude"}]] * 3)
+        # That window closed, its number not given again: the number without a color; and once the number is gone, none.
+        with mock.patch.dict(TAGS, clear=False):
+            del TAGS[LAST]
+            numbers({**TAGS, LAST: "a0"})
+            self.assertEqual(self.everywhere(WORKER, STRANGER), [[{"tag": "a0", "key": "hb_other"}]] * 2)
+            numbers(TAGS)
+            self.assertEqual(self.everywhere(WORKER, STRANGER), [[{}]] * 2)
+
+    def test_6_a_number_waits_until_the_whole_registry_was_read(self):
+        """A stalled drive holds no panel; the goal stands without a number, never with one that changes later."""
+        plain, gate, real = self.goal("GOAL-PLAIN.md", goals.DOC), __import__("threading").Event(), G._launched_for
+        self.addCleanup(gate.set)
+        self.one.unlink()
+        self.work(FIRST, -240, plain)
+        self.work(WORKER, 0, plain)
+        with mock.patch.object(G, "_launched_for", lambda jobs: (gate.wait(20), real(jobs))[1]), mock.patch.object(G, "_LOOK_WAIT", 0.05):
+            began = time.monotonic()
+            self.assertEqual(self.everywhere(WORKER), [[{}]])
+            self.assertLess(time.monotonic() - began, 5)
+            gate.set()
+            deadline = time.monotonic() + 10
+            while G._asking and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(self.everywhere(WORKER), [[{"tag": "98", "key": "hb_claude"}]])
+
+    def test_6_a_goal_s_first_work_shows_its_number_at_once(self):
+        """The whole registry was read before: a launch made since is read then, not at the next look minutes later."""
+        self.work(WORKER, 0)
+        self.headings(WORKER)
+        plain = self.goal("GOAL-PLAIN.md", goals.DOC)
+        self.work(WORKER, 1, plain)
+        self.assertIn([{"tag": "5a", "key": "hb_" + WORKER[0]}], [[own] for own in self.everywhere(WORKER)[0]])
 
     def test_3_one_route_handed_over_moves_no_goal(self):
         self.work(FIRST, 0)
