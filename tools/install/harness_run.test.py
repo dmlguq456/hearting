@@ -64,6 +64,16 @@ class HarnessRunTest(unittest.TestCase):
         mem.write_text("import sys; print(repr(sys.argv[1:]))\n")
         self.assertEqual(run("mem", "recall", "two words", env=env).stdout.strip(), "['recall', 'two words']")
 
+    def test_unrelated_names_offer_the_list_without_recommending_a_command(self):
+        unknown = run("zzz", env={"AGENT_HOME": str(self.home)})
+        self.assertEqual(unknown.returncode, 2)
+        self.assertIn("hearting run --help", unknown.stderr)
+        self.assertNotIn("hearting run mem", unknown.stderr)
+        subcommand = run("backlog", "zzz")
+        self.assertEqual(subcommand.returncode, 2)
+        self.assertNotIn("Try hearting run", subcommand.stderr)
+        self.assertIn("list", subcommand.stderr.splitlines()[-1])
+
     def test_without_a_session_root_the_launcher_root_answers(self):
         done = run("agent-home")
         self.assertEqual(done.returncode, 0, done.stderr)
