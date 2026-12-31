@@ -872,6 +872,28 @@ class SessionShellSuccessionTest(unittest.TestCase):
         self.assertTrue(any('New release waiting: draft' in line for line in lines), lines)
         self.assertEqual(window.binding()['host_pid'], first['host_pid'])
 
+    def test_text_no_key_has_touched_for_long_moves_with_the_window(self):
+        for early in (True, False):         # typed before the new release came, and while the window waited for it
+            with self.subTest(typed_before_the_release=early):
+                window = self.window(extra={'SUCC_CARET': '1', 'SUCC_ECHO': '1', 'HEARTING_SHELL_DRAFT_REST_MS': '6000'})
+                first = window.wait_binding(); self.settle(window)
+                native = process_row(window.native_pid())
+                if not early:
+                    window.type('v'); self.until_read(window, b'v')
+                    window.point('rel-b'); window.pump(1)
+                window.type('w'); self.until_read(window, b'w'); typed = time.monotonic()
+                if early:
+                    window.pump(2.3); window.point('rel-b')
+                window.pump(max(0, typed + 4.5 - time.monotonic()))
+                self.assertEqual(window.binding()['host_pid'], first['host_pid'], 'the person may still be writing')
+                before = window.screen()
+                self.switched(window, first['host_pid'])         # no key and no turn in between
+                self.assertGreaterEqual(time.monotonic() - typed, 5.9)
+                window.pump(.6); after = window.screen()
+                self.assertEqual(after['cursor'], before['cursor'])
+                window.type('ord\r'); window.until('DONE_' + ('' if early else 'v') + 'word')
+                self.assertEqual(process_row(window.native_pid()), native)
+
     def test_a_pending_question_does_not_hold_the_hand_over_and_is_still_answerable_after_it(self):
         # A question left open for days must not keep the window on an old release. The new host draws
         # the QUESTIONS box again from the next projection, and the same keys answer it.

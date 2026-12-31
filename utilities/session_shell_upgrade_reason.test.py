@@ -73,7 +73,7 @@ stats['/a']=2;current.cb('rename','unrelated');assert.equal(active().length,1);a
 let r={relay:false,activated:true,ended:false,running:true,succeeding:false,state:'idle',paste:false,keyTail:'',
  block:{focused:false},settings:null,fleetView:null,currentDelivery:null,releasing:false,heldBytes:0,table:null,
  actionWorker:null,dragging:false,settingsPaste:false,displayVTs:new Set(),rebuilding:false,checkingNativeSelection:false,
- modelReading:false,mouseInput:{pending:()=>false},terminal:{modes:{bracketedPasteMode:true}},empty:true,lastHold:'',sid:'s'};
+ modelReading:false,mouseInput:{pending:()=>false},terminal:{modes:{bracketedPasteMode:true}},empty:true,lastHold:'',sid:'s',DRAFT_REST_MS:600000,keyAt:0,performance:{now:()=>599999}};
 vm.createContext(r);vm.runInContext(refusal,r);
 const cases=[{}, {state:'working'},{paste:true},{keyTail:'x'},{settingsPaste:true},{block:{focused:true}},
  {settings:{}},{fleetView:{}},{table:{}},{currentDelivery:'x'},{releasing:true},{heldBytes:1},
@@ -89,6 +89,10 @@ for(const changes of cases){const x={...r,...changes};vm.createContext(x);vm.run
  }}
 const lazy={...r,block:{focused:true},mouseInput:{pending(){throw Error('must not be read')}}};
 vm.createContext(lazy);vm.runInContext(refusal,lazy);assert.equal(lazy.successionSafe(),false);
+for(const [changes,reason] of [[{lastHold:'draft'},'draft-standing'],[{lastHold:'draft',keyAt:-1},''],[{lastHold:'draft',keyAt:-1,sid:''},'state-unconfirmed'],
+ [{lastHold:'draft',keyAt:-1,state:'working'},'native-busy'],[{lastHold:'input-unknown',keyAt:-1},'composer-unconfirmed'],[{lastHold:'unsettled',keyAt:-1},'composer-unconfirmed']]){
+ const x={...r,empty:false,...changes};vm.createContext(x);vm.runInContext(refusal,x);assert.equal(x.successionRefusal(),reason,JSON.stringify(changes));
+}
 '''
         result = subprocess.run(["node", "-e", script, str(ROOT / "utilities/session-shell/host.cjs")],
                                 capture_output=True, text=True, timeout=20)

@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import harness_behavior_scenarios as hb  # noqa: E402
 import harness_behavior_cases_session_upgrade as su  # noqa: E402
 
-NAMES = ("session-upgrade", "session-upgrade-scrollback", "session-upgrade-draft",
+NAMES = ("session-upgrade", "session-upgrade-scrollback", "session-upgrade-draft", "session-upgrade-old-draft",
          "session-upgrade-turn", "session-upgrade-question", "session-upgrade-page",
          "session-upgrade-delivery", "session-upgrade-fail", "session-upgrade-fail-old", "route-resume")
 
