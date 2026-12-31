@@ -120,9 +120,9 @@ f.key('\t\t\t');
 assert.match(f.detail(),/retained draft/);
 focus(f);
 focus(f);
-f.key('\r');
+f.key('1\r');
 assert.deepEqual(f.answers.map(({via,...sent})=>[sent,via.opened,via.picked]),
-  [[{question_id:'A',revision:'r1',answers:{field:['keep']}},'key',false]]);
+  [[{question_id:'A',revision:'r1',answers:{field:['keep']}},'key',true]]);
 assert.deepEqual(f.native,['\r']);
 """)
 
@@ -164,7 +164,7 @@ for(const side of [true,false])for(const [height,boxed] of [[50,true],[side?9:8,
     assert.equal(hit(v,a),'question:A@r1',where);
     focus(f);f.key('\t');focus(f);focus(f);
     assert.match(f.detail(),new RegExp(prefix),where+'\n'+f.detail());
-    f.key('\r');
+    f.key('1\r');
     assert.equal(f.answers[0]?.question_id,'A',where);
   }catch(error){failures.push(error.message);}
 }

@@ -2317,7 +2317,8 @@ def block_labels(editor: int) -> dict:
     states = ("open", "submitted", "received", "applied", "expired", "cancelled", "unknown",
               "answer_below", "answer_there", "answer_parent", "answer_sending", "answer_closed", "answer_elsewhere")
     labels = {key: ui_text("fleet.session_block." + key) for key in (
-        *states, "choose", "choose_write", "writing", "writing_choices", "secret_writing_choices", "send", "navigate", "navigate_write",
+        *states, "choose", "choose_write", "writing", "writing_choices", "secret_writing_choices", "send",
+        "enter_pick", "enter_first", "enter_twice", "enter_again", "navigate", "navigate_write",
         "text", "changed", "complete", "busy", "action_pending", "empty", "full", "more", "more_choose", "more_down",
         "more_page", "more_choices", "sent", "questions", "paste_stalled", "pasting",
         # 12-11: a question where several may be chosen (`{count}`: how many are on, filled by the editor).

@@ -258,8 +258,10 @@ class Popup(Base):
         envelope = self.native()
         self.assertEqual(popup(envelope, cols=80, keys=[DOWN, ENTER])["sent"]["answers"],
                          {"message-response": [LABELS[1]]})
-        self.assertEqual(popup(envelope, cols=80, keys=[ENTER])["sent"]["answers"],
-                         {"message-response": [LABELS[0]]})     # the cursor starts on the first recommended
+        # 12-31: with nothing chosen yet a first Enter only turns on the first recommended one.
+        drawn = popup(envelope, cols=80, keys=[ENTER])
+        self.assertIsNone(drawn["sent"])
+        self.assertIn("[x] 1", text(drawn))
 
     def test_turning_the_last_one_off_marks_none_and_enter_sends_nothing(self):
         """Review of #2296 (🟡1): the last one turned off leaves no choice marked, as a number repeated in a question of
@@ -281,12 +283,12 @@ class Popup(Base):
         """Review of #2296 (🟡2): with none on, Enter sends the cursor's one without turning it on; refused, the
         popup is as before Enter but for the refusal's word, and the next Enter sends only what is then on."""
         envelope = self.native()
-        before = popup(envelope, cols=80)
-        refused = popup(envelope, cols=80, keys=[ENTER], refuse=1)
+        before = popup(envelope, cols=80, keys=[DOWN])
+        refused = popup(envelope, cols=80, keys=[DOWN, ENTER], refuse=1)
         self.assertEqual((refused["sent"], refused["asked"]), (None, 1))
         self.assertEqual([line for line in refused["lines"] if "refused here" not in line], before["lines"])
         self.assertTrue(any("refused here" in line for line in refused["lines"]))
-        after = popup(envelope, cols=80, keys=[ENTER, "3", ENTER], refuse=1)
+        after = popup(envelope, cols=80, keys=[DOWN, ENTER, "3", ENTER], refuse=1)
         self.assertEqual((after["sent"]["answers"], after["asked"]), ({"message-response": [LABELS[2]]}, 2))
         once = popup(envelope, cols=80, keys=[" ", ENTER], refuse=1)               # one turned on stays on
         self.assertIn("[x] 1", text(once))
@@ -314,7 +316,7 @@ class Popup(Base):
 
     def test_a_question_of_one_is_drawn_and_keyed_as_on_main(self):
         envelope = self.native(multi=False)
-        for keys in ([], [" "], [" ", "x", ENTER], ["2"], ["2", ENTER], [DOWN, ENTER], ["3", "3", ENTER],
+        for keys in (["1"], [" "], [" ", "x", ENTER], ["2"], ["2", ENTER], [DOWN, ENTER], ["3", "3", ENTER],
                      ["x", " ", "y", ENTER]):
             with self.subTest(keys=keys):
                 now = popup(envelope, cols=80, keys=keys)

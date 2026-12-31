@@ -3818,6 +3818,22 @@
    "en": "empty answer",
    "ko": "답이 비어 있음"
   },
+  "fleet.session_block.enter_again": {
+   "en": "Enter once more: send",
+   "ko": "Enter 한 번 더: 보내기"
+  },
+  "fleet.session_block.enter_first": {
+   "en": "Enter pick the first",
+   "ko": "Enter 첫째 고르기"
+  },
+  "fleet.session_block.enter_pick": {
+   "en": "Enter pick the recommended",
+   "ko": "Enter 추천 고르기"
+  },
+  "fleet.session_block.enter_twice": {
+   "en": "Enter twice: send",
+   "ko": "Enter 두 번: 보내기"
+  },
   "fleet.session_block.expired": {
    "en": "expired",
    "ko": "만료"

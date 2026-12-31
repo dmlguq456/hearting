@@ -63,7 +63,9 @@ const assert=require('node:assert/strict'),path=require('node:path'),v=require(p
 const create=require(path.join(process.argv[1],'block-input.cjs'));
 const items=JSON.parse(process.argv[2]),styles=JSON.parse(process.argv[3]),F=v.FACES.dark,L=v.FACES.light;
 const editor=(which=items,sty=styles)=>{const b=create({changed(){},answer:async()=>({state:'submitted'}),action(){}});
-  b.update(which,'',{labels:{questions:'QUESTIONS'},styles:sty});b.enter();return b;};
+  b.update(which,'',{labels:{questions:'QUESTIONS'},styles:sty});b.enter();
+  // (12-31: the popup opens with nothing chosen; these are about the chosen row, so it is picked.)
+  const q=which[0].questions[0];if(which[0].answer_kind!=='decision'&&(q.choices||[]).length)b.choose(q.recommended||0);return b;};
 const key=(b,s)=>b.input(Buffer.from(s));
 const draw=(b,{cols=120,rows=40,colors=256,noColor=false,configuration={},background=''}={})=>{
   const W=v.popupWidth(cols),inner=Math.max(0,W-4),room=v.popupRoom(rows,0),all=b.detail({budget:room+1,columns:inner});
@@ -104,7 +106,7 @@ const out={};
 // (3) A question answered in words: no line, no empty row before anything. Tab to it, then to a short one.
 {const b=editor();key(b,'\t');const r=draw(b),body=frame(r).slice(1,-1);
  out.text_rows=body.map(words);out.text_rules=body.filter(isRule).length;
- key(b,'\t');const s=draw(b),sb=frame(s).slice(1,-1),sw=sb.map(words),i=sw.findIndex(w=>/^▶ 1  /.test(w));
+ key(b,'\t');b.choose(0);const s=draw(b),sb=frame(s).slice(1,-1),sw=sb.map(words),i=sw.findIndex(w=>/^▶ 1  /.test(w));
  out.second=[sw,i,isRule(sb[i-1]),sw[i-2]];
  key(b,'\t');const d=draw(b),db=frame(d).slice(1,-1),dw=db.map(words),j=dw.findIndex(w=>/approve|^1  /.test(w));
  out.decision=[dw,j,j>0&&isRule(db[j-1])];}

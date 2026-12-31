@@ -127,7 +127,7 @@ class WindowCase(unittest.TestCase):
             raise unittest.SkipTest("tmux unavailable")
         cls.harness = load("ao_harness", ROOT / "utilities/session_shell_question_input.test.py")
         cls.fixture = load("ao_backend", ROOT / "utilities/session_shell_wait_blink_pty.test.py")
-        temp = tempfile.TemporaryDirectory(prefix="ao-")
+        temp = tempfile.TemporaryDirectory(prefix="ao-", ignore_cleanup_errors=True)
         cls.addClassCleanup(temp.cleanup)
         cls.root = Path(temp.name)
         cls.env = load("ao_isolation", ROOT / "tools/run-tests.py").build_isolated_env(cls.root, repo_root=ROOT)
@@ -182,7 +182,67 @@ class AnswerOriginTest(WindowCase):
         window.send("\x1b[C")
         window.until(window.popup("▶"), "the question popup")
         window.send("\r")
+        window.send("\r")
         self.assertEqual(sent(count), ("arrows", False, [CHOICES[0]]))
+
+
+class NothingChosenYetTest(WindowCase):
+    """12-31: the popup opens with nothing chosen; an Enter given before choosing or writing anything never sends."""
+    AGAIN = "Enter 한 번 더: 보내기"
+
+    def test_an_enter_nobody_aimed_at_the_question_sends_nothing(self):
+        window = self.window("nothing")
+
+        def row(words):
+            return next((line for line in window.screen() if words in line and "│ " in line), "")
+
+        def opened():
+            window.until(window.popup("▶"), "the question popup")
+            self.assertNotIn("▶", row(CHOICES[0]), "nothing is chosen yet")
+            self.assertIn("(추천)", row(CHOICES[0]))
+            self.assertIn("Enter 추천 고르기", "\n".join(window.screen()))
+            self.assertNotIn(self.AGAIN, "\n".join(window.screen()))
+
+        def first_enter(keys="\r"):
+            window.send(keys)
+            window.until(lambda rows: any(self.AGAIN in line for line in rows), "the word for the second Enter")
+            self.assertIn("▶", row(CHOICES[0]))
+            self.assertEqual(window.answers()[count:], [])
+
+        # A press on the panel's row, then Enter: it stands on the recommended choice; Enter again sends it.
+        count = window.ask()
+        window.press("장면 질문")
+        opened()
+        first_enter()
+        window.send("\r")
+        self.assertEqual([one["answers"]["q"] for one in window.answers()[count:]], [[CHOICES[0]]])
+
+        # Its number, then Enter: at once.
+        count = window.ask()
+        window.press("장면 질문")
+        opened()
+        window.send("1")
+        window.send("\r")
+        self.assertEqual([one["answers"]["q"] for one in window.answers()[count:]], [[CHOICES[0]]])
+
+        # From NOW by an arrow, then Enter, even held down: nothing. Closed and opened again it starts over.
+        count = window.ask()
+        window.press("fixture work")
+        window.until(window.popup("NOW"), "the NOW popup")
+        window.send("\x1b[C")
+        opened()
+        first_enter("\r\r\r\r")
+        window.send("\x1d")
+        window.until(lambda rows: not window.popup("▶")(rows), "the popup closed")
+        window.send("\x1d")
+        opened()
+        first_enter()
+        # An arrow after it is a choice of the person's own.
+        window.send("\x1b[B")
+        self.assertNotIn(self.AGAIN, "\n".join(window.screen()))
+        window.send("\r")
+        self.assertEqual([(one["answers"]["q"], one["via"]["picked"]) for one in window.answers()[count:]],
+                         [([CHOICES[1]], True)])
 
 
 if __name__ == "__main__":

@@ -57,7 +57,7 @@ const previous=new Module(dir+'/block-input.cjs');previous.filename=dir+'/block-
 previous._compile(process.argv[2],previous.filename);
 const current=require(dir+'/block-input.cjs'),view=require(dir+'/panel-view.cjs');
 const q={id:'q',question:'Synthetic question',recommended:1,free_text:true,choices:[1,2,3].map(n=>({value:'v'+n,label:'Label '+n}))};
-function setup(create,extra={},kind){let sent;const b=create({changed(){},action(){},answer:async x=>(sent=x,{state:'submitted'})});
+function setup(create,extra={},kind){let sent;const b=create({changed(){},action(){},heldEnter:0,answer:async x=>(sent=x,{state:'submitted'})});
  const items=[{id:'synthetic',revision:'one',answerable:true,answer_kind:kind,questions:[{...q,...extra}]},{id:'other',revision:'one',answerable:true,questions:[{...q,id:'q2'}]}];
  b.update(items,'',{});b.enter();return {b,items,get sent(){return sent}};}
 const rows=b=>b.detail({columns:92,budget:24});
@@ -65,7 +65,7 @@ const marked=b=>rows(b).filter(r=>r.some(p=>p.role==='choice-mark')).map(r=>Numb
 const words=b=>rows(b).map(r=>r.map(p=>p.text).join('')).join('\n');
 function step(x,keys){if(keys==='click-write')x.b.write();else if(keys==='click-3')x.b.choose(2);else if(keys==='reopen'){x.b.leave();x.b.update(x.items,'',{});x.b.enter();}else x.b.input(Buffer.from(keys));}
 const cases=[
- ['default',[],[2],['v2'],true],
+ ['default',[],[],['v2'],true],
  ['text',['가나'],[],['가나'],false],
  ['number',['3','가나'],[3],['v3','가나'],false],
  ['down',['\x1b[B','가나'],[3],['v3','가나'],true],
@@ -80,7 +80,7 @@ const cases=[
  ['last-default-down',['\x1b[B','가'],[3],['v3','가'],true],
  ['click-choice',['click-3','가나'],[3],['v3','가나'],true],
  ['paste-default',['\x1b[200~가나\x1b[201~'],[],['가나'],false],
- ['reopen-default',['reopen'],[2],['v2'],true],
+ ['reopen-default',['reopen'],[],['v2'],true],
  ['reopen-text',['가나','reopen'],[],['가나'],false],
  ['reopen-chosen',['3','가나','reopen'],[3],['v3','가나'],false]
 ];
@@ -88,17 +88,20 @@ const cases=[
  const check=async create=>{const x=setup(create);for(const key of keys)step(x,key);
   assert.deepEqual(marked(x.b),mark,name+' mark');
   if(payload?.length===2)assert(words(x.b).includes('가'),name+' retains draft');
+  // 12-31: with nothing chosen or written since the popup opened, the first Enter only says what the next one sends.
+  if(create===current&&(!keys.length||keys.at(-1)==='reopen')){x.b.input(Buffer.from('\r'));await new Promise(r=>setImmediate(r));
+   assert.equal(x.sent,undefined,name+' first Enter');assert(words(x.b).includes('Enter once more: send'),name+' says so');assert.deepEqual(marked(x.b),mark.length||payload.length===1&&payload[0]==='가나'?mark:[2],name+' stands on it');}
   x.b.input(Buffer.from('\r'));await new Promise(r=>setImmediate(r));
   assert.deepEqual(x.sent?.answers.q??null,payload,name+' payload');if(payload===null)assert(words(x.b).includes('empty answer'));};
  await check(current);let oldPassed=true;try{await check(previous.exports);}catch{oldPassed=false;}
  if(changed)assert(!oldPassed,name+' must reject old implementation');
  console.log(JSON.stringify({name,mark,payload,current:'PASS',baseline:oldPassed?'PASS':'FAIL'}));
 }
-for(const extra of [{recommended:undefined},{recommended:2}]){const x=setup(current,extra);assert.deepEqual(marked(x.b),[extra.recommended===2?3:1]);x.b.input(Buffer.from('\x1b[B'));if(extra.recommended===2){assert.deepEqual(marked(x.b),[]);x.b.input(Buffer.from('가'));assert.deepEqual(marked(x.b),[]);}}
+for(const extra of [{recommended:undefined},{recommended:2}]){const x=setup(current,extra);assert.deepEqual(marked(x.b),[]);x.b.input(Buffer.from('\x1b[B'));if(extra.recommended===2){assert.deepEqual(marked(x.b),[]);x.b.input(Buffer.from('가'));assert.deepEqual(marked(x.b),[]);}}
 const plain=setup(current,{choices:[]});assert.deepEqual(marked(plain.b),[]);plain.b.input(Buffer.from('가나\r'));await new Promise(r=>setImmediate(r));assert.deepEqual(plain.sent.answers.q,['가나']);
-const choice=setup(current,{free_text:false});assert.deepEqual(marked(choice.b),[2]);choice.b.input(Buffer.from('t'));assert(!choice.b.typing);assert(!words(choice.b).includes('t text'));
+const choice=setup(current,{free_text:false});assert.deepEqual(marked(choice.b),[]);choice.b.input(Buffer.from('t'));assert(!choice.b.typing);assert(!words(choice.b).includes('t text'));
 const decision=setup(current,{},'decision');assert.deepEqual(marked(decision.b),[]);decision.b.input(Buffer.from('\r'));await new Promise(r=>setImmediate(r));assert(!decision.sent);
-const grouped=setup(current);grouped.items[0].questions.push({...q,id:'second'});grouped.items.splice(1);grouped.b.update(grouped.items,'',{});grouped.b.input(Buffer.from('\r'));await new Promise(r=>setImmediate(r));assert(!grouped.sent);assert(words(grouped.b).includes('2/2'));grouped.b.input(Buffer.from('\r'));await new Promise(r=>setImmediate(r));assert.deepEqual(grouped.sent.answers,{q:['v2'],second:['v2']});
+const grouped=setup(current);grouped.items[0].questions.push({...q,id:'second'});grouped.items.splice(1);grouped.b.update(grouped.items,'',{});grouped.b.input(Buffer.from('2\r'));await new Promise(r=>setImmediate(r));assert(!grouped.sent);assert(words(grouped.b).includes('2/2'));grouped.b.input(Buffer.from('\r'));grouped.b.input(Buffer.from('\r'));await new Promise(r=>setImmediate(r));assert.deepEqual(grouped.sent.answers,{q:['v2'],second:['v2']});
 // Every painted choice and the answer row expose their own hit; the host uses the editor's explicit chooser.
 const x=setup(current),all=rows(x.b),popup=view.popup({cols:100,rows:30,kind:'question',title:all[0],body:all.slice(1),sections:['QUESTIONS'],current:0});
 assert.equal(popup.hits.filter(h=>h.action.startsWith('answer-choice:')).length,3);assert(popup.hits.some(h=>h.action==='answer-write'));
@@ -109,13 +112,13 @@ assert.equal(popup.hits.filter(h=>h.action.startsWith('answer-choice:')).length,
         from fleet.config import ui_text
         with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "en"}):
             labels = {name: ui_text("fleet.session_block." + name) for name in
-                      ("choose_write", "writing_choices", "navigate_write", "send")}
+                      ("choose_write", "writing_choices", "navigate_write", "send", "enter_first")}
         self.node(r"""
 const assert=require('node:assert/strict'),create=require(process.argv[1]+'/block-input.cjs');
 const b=create({changed(){},answer(){},action(){}}),labels=JSON.parse(process.argv[2]);
 b.update([{id:'fixture',revision:'one',answerable:true,questions:[{id:'q',question:'Question',free_text:true,choices:['one','two']}]}],'',{labels});b.enter();
 const last=()=>b.detail({budget:20,columns:92}).at(-1).map(p=>p.text).join('');
-assert.equal(last(),'↑↓ choose · type to write · Enter send · Tab next · Esc/Ctrl+] back');
+assert.equal(last(),'↑↓ choose · type to write · Enter pick the first · Tab next · Esc/Ctrl+] back');
 b.input(Buffer.from('hello'));assert.equal(last(),'Enter send · \\⏎ newline · ↑ choices · Tab next · Esc/Ctrl+] back');
 """, json.dumps(labels))
 
@@ -403,13 +406,13 @@ const create=require(path.join(process.argv[1],'block-input.cjs')),decoder=requi
         # question takes its place: Enter alone never answers the new one unseen, however often
         # pressed (split or burst, repost included); the word stays up steady. Engaging the new
         # question -- an arrow choice, a number pick, text that actually landed, or an intentional
-        # reopen -- releases the guard, and the first Enter after that sends as before (12-16).
+        # reopen -- releases the guard; a reopened one asks for its second Enter like any other (12-16, 12-31).
         self.node(r"""
 const assert=require('node:assert/strict'),path=require('node:path'),create=require(path.join(process.argv[1],'block-input.cjs'));
 (async()=>{
  const tick=()=>new Promise(r=>setTimeout(r,20));
  const ask=id=>({id,revision:id,answerable:true,questions:[{id:'q'+id,question:'Question '+id+'?',free_text:true,choices:['one','two']}]});
- const rig=()=>{const sent=[];const b=create({changed(){},answer:async r=>{sent.push(r);return {state:'submitted'};},action(){}});
+ const rig=()=>{const sent=[];const b=create({heldEnter:0,changed(){},answer:async r=>{sent.push(r);return {state:'submitted'};},action(){}});
    const words=()=>b.detail({budget:8,columns:80}).map(row=>row.map(p=>p.text).join('')).join('\n');
    b.update([ask('A'),ask('B')],'',{});b.enter();assert(words().includes('Question A?'));
    b.update([ask('B')],'',{});                       // A is answered elsewhere; B stands in its place
@@ -440,6 +443,8 @@ const assert=require('node:assert/strict'),path=require('node:path'),create=requ
  {const {b,sent,words}=rig();
   b.leave();b.enter();                               // intentional reopen
   b.input(Buffer.from('\r'));await tick();
+  assert.deepEqual(sent,[],'the first Enter only stands on the choice (12-31)');
+  b.input(Buffer.from('\r'));await tick();
   assert.deepEqual(sent.map(r=>r.answers),[{qB:['one']}],'reopening releases the guard');}
  { // Text that cannot land (the draft is already full) does not release the guard.
   const sent=[];const b=create({changed(){},answer:async r=>{sent.push(r);return {state:'submitted'};},action(){}});
@@ -458,7 +463,7 @@ const assert=require('node:assert/strict'),path=require('node:path'),create=requ
   assert.deepEqual(sent.map(r=>r.answers),[{qB:['ok']}],'landed text then Enter sends it');}
  { // An empty list in between changes nothing: a different question after the gap is guarded,
    // the same question coming back is answered as before (12-16 R2).
-  const gap=async gaps=>{const sent=[];const b=create({changed(){},answer:async r=>{sent.push(r);return {state:'submitted'};},action(){}});
+  const gap=async gaps=>{const sent=[];const b=create({heldEnter:0,changed(){},answer:async r=>{sent.push(r);return {state:'submitted'};},action(){}});
    const words=()=>b.detail({budget:8,columns:80}).map(row=>row.map(p=>p.text).join('')).join('\n');
    b.update([ask('A'),ask('B')],'',{});b.enter();
    for(let i=0;i<gaps;i++)b.update([],'',{});
@@ -469,14 +474,14 @@ const assert=require('node:assert/strict'),path=require('node:path'),create=requ
    assert(words().includes('question changed'),'the word is up after the gap');
    b.leave();b.enter();
    assert(!words().includes('question changed'),'a close and reopen leaves no word behind');
-   b.input(Buffer.from('\r'));await tick();
-   assert.deepEqual(sent.map(r=>r.answers),[{qB:['one']}],'after reopening, Enter sends as before');}
+   b.input(Buffer.from('\r\r'));await tick();
+   assert.deepEqual(sent.map(r=>r.answers),[{qB:['one']}],'after reopening, Enter twice sends');}
   {const {b,sent}=await gap(2);b.update([ask('B')],'',{});
    b.input(Buffer.from('\r'));await tick();
    assert.deepEqual(sent,[],'several empty gaps: still guarded');}
   {const {b,sent}=await gap(1);b.update([ask('A')],'',{});
-   b.input(Buffer.from('\r'));await tick();
-   assert.deepEqual(sent.map(r=>r.answers),[{qA:['one']}],'the same question back after the gap answers as before');}
+   b.input(Buffer.from('\r\r'));await tick();
+   assert.deepEqual(sent.map(r=>r.answers),[{qA:['one']}],'the same question back after the gap is not guarded');}
   {const {b,sent}=await gap(1);
    const revised={id:'A',revision:'A2',answerable:true,questions:[{id:'qA',question:'Question A again?',free_text:true,choices:['one','two']}]};
    b.update([revised],'',{});

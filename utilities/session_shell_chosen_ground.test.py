@@ -54,7 +54,9 @@ const items=JSON.parse(process.argv[2]),F=v.FACES.dark,L=v.FACES.light;
 // The FACES constant (item 8): the dark face's and the light face's chosen ground, apart from the popup's.
 assert.equal(F.chosen,237);assert.equal(L.chosen,223);assert.notEqual(F.chosen,F.popup);assert.notEqual(L.chosen,L.popup);
 const editor=(which=items)=>{const b=create({changed(){},answer:async()=>({state:'submitted'}),action(){}});
-  b.update(which,'',{labels:{questions:'QUESTIONS'},styles:{}});b.enter();return b;};
+  b.update(which,'',{labels:{questions:'QUESTIONS'},styles:{}});b.enter();
+  // (12-31: the popup opens with nothing chosen; these are about the chosen row, so it is picked.)
+  const q=which[0].questions[0];if(which[0].answer_kind!=='decision'&&(q.choices||[]).length)b.choose(q.recommended||0);return b;};
 const key=(b,s)=>b.input(Buffer.from(s));
 const draw=(b,{cols=120,rows=40,colors=256,noColor=false,configuration={},background=''}={})=>{
   const W=v.popupWidth(cols),inner=Math.max(0,W-4),room=v.popupRoom(rows,0),all=b.detail({budget:room+1,columns:inner});

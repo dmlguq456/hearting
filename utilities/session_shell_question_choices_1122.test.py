@@ -28,7 +28,7 @@ function setup({lines=1,choices=3,free=true,focus=true,columns=60}={}){
   const list=Array.from({length:choices},(_,i)=>({value:'v'+(i+1),label:'Choice '+(i+1)}));
   b.update([{id:'synthetic',revision:'one',answerable:true,questions:[{id:'q',question:'Synthetic',free_text:free,choices:list,
     display:{body}}]}],'',{});
-  if(focus)b.enter();
+  if(focus){b.enter();b.choose(0);}
   return {b,rows:(budget=16)=>b.detail({columns,budget}).map(r=>r.map(p=>p.text).join('')),keys:k=>b.input(Buffer.from(k)),
     async send(k='\r'){b.input(Buffer.from(k));await new Promise(r=>setImmediate(r));return sent;}};
 }

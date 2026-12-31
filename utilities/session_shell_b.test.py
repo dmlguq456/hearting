@@ -42,17 +42,17 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]);
 (async()=>{
 const item=(id,extra={})=>({id,revision:'r',answerable:true,questions:[{id:'q',question:'Which?',choices:['one','two','three'],...extra}]});
 const lit=b=>b.detail({budget:20,columns:60}).filter(row=>row[0]?.text==='▶').map(row=>row.slice(2).map(p=>p.text).join('').replace(/^\d+  /,''));
-for(const [keys,want] of [['\x1b[B\r','two'],['\x1bOB\x1bOB\x1b[A\r','two'],['2\r','two'],['\r','one'],['\x1b[A\x1b[A\r','one'],['\x1b[B\x1b[B\x1b[B\x1b[B\r','three']]){
+for(const [keys,want] of [['\x1b[B\r','two'],['\x1bOB\x1bOB\x1b[A\r','two'],['2\r','two'],['1\r','one'],['\x1b[A\x1b[A\r','one'],['\x1b[B\x1b[B\x1b[B\x1b[B\r','three']]){
  let sent=[];const b=create({changed(){},answer:async x=>{sent.push(x);return {state:'submitted'};},action(){}});
  b.update([item('id')]);b.enter();
- if(keys==='\r')assert.deepEqual(lit(b),['1 one'.slice(2)],'the first choice starts highlighted');
+ assert.deepEqual(lit(b),[],'nothing is highlighted yet');
  b.input(Buffer.from(keys));await new Promise(setImmediate);
  assert.deepEqual(sent,[{question_id:'id',revision:'r',answers:{q:[want]}}],JSON.stringify(keys));
  b.input(Buffer.from('\r'));await new Promise(setImmediate);assert.equal(sent.length,1,'sent once');
 }
-// The recommended choice is where the highlight starts; the hint names the keys.
+// The recommended choice is where the arrows start; the hint names the keys.
 {const b=create({changed(){},answer:async()=>({state:'submitted'}),action(){}});b.update([item('rec',{recommended:2})]);b.enter();
- assert.deepEqual(lit(b),['three']);b.input(Buffer.from('\x1b[A'));assert.deepEqual(lit(b),['two']);
+ b.input(Buffer.from('\x1b[A'));assert.deepEqual(lit(b),['two']);
  assert.ok(b.detail({budget:20,columns:80}).some(row=>row.map(p=>p.text).join('').includes('↑↓ choose · Enter send')));}
 // Without focus the arrows and Enter are the conversation's: every byte goes back.
 {let sent=[];const b=create({changed(){},answer:async x=>{sent.push(x);return {state:'submitted'};},action(){}});b.update([item('id')]);
@@ -149,7 +149,7 @@ for(const [state,reason,word] of [['answer_below','marker-has-no-bound-native-re
 }
 // A local send state wins over the backend's phrase while it lasts.
 {const b=create({changed(){},answer:async()=>new Promise(()=>{}),action(){}});
- b.update([{id:'o',revision:'r',answerable:true,questions:[{id:'q',question:'Which?',choices:['a']}]}],'',{labels});b.enter();b.input(Buffer.from('\r'));
+ b.update([{id:'o',revision:'r',answerable:true,questions:[{id:'q',question:'Which?',choices:['a']}]}],'',{labels});b.enter();b.input(Buffer.from('1\r'));
  await new Promise(setImmediate);b.update([{id:'o',revision:'r',answerable:false,reason:'action-pending',answer_state:'answer_sending',questions:[{id:'q',question:'Which?',choices:['a']}]}],'',{labels});
  assert(flat(b).split('\n')[0].includes('SUBMITTED'),flat(b));}
 })().catch(e=>{console.error(e);process.exit(1);});""")
@@ -166,7 +166,7 @@ let now=Date.now();Date.now=()=>now;
 const open={id:'S4:q',revision:'r',answerable:true,questions:[{id:'q',question:'Which?',choices:['a','b']}]};
 const done={...open,answerable:false,request_state:'applied'};
 const b=create({changed(){},answer:async()=>({state:'submitted'}),action(){}});
-b.update([open]);b.enter();b.input(Buffer.from('\r'));await new Promise(setImmediate);
+b.update([open]);b.enter();b.input(Buffer.from('1\r'));await new Promise(setImmediate);
 assert.equal(b.focused,false);assert.deepEqual(b.detail(),[]);
 assert.deepEqual(b.sent().map(r=>r.map(x=>x.text).join('')),['✓ answer sent · a (Which?)']);
 assert.deepEqual(b.references(),[{id:'S4:q',revision:'r'}]);
@@ -289,7 +289,7 @@ for(const selected of [false,true]){
  // This English guide uses single-cell arrows and middots; columns is the body width.
  assert.ok(hints.every(row=>[...row].length<=40),'focus guidance must fit the panel');
  assert.ok(hints.join(' ').includes('Esc/Ctrl+] back'));
- assert.ok(hints.join(' ').includes('↑↓ choose · Enter send'));
+ assert.ok(hints.join(' ').includes('↑↓ choose · Enter '+(selected?'send':'pick the first')));
 }
 """)
 

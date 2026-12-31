@@ -270,17 +270,17 @@ let now=Date.now();Date.now=()=>now;
  assert.equal(s.answeredEscape(Buffer.from('x')),false);assert.equal(s.answeredEscape(Buffer.from('\x1b')),false,'typing first: Esc is the native\'s');
  // A delivery that failed brings the question back with its existing word.
  const x=create({changed(){},answer:async()=>({state:'submitted'}),action(){}});
- x.update([a]);x.enter();x.input(Buffer.from('\r'));await tick();
+ x.update([a]);x.enter();x.input(Buffer.from('1\r'));await tick();
  x.update([{...a,answerable:false,request_state:'unknown',reason:'message-answer-delivery-unconfirmed',answer_state:'answer_below'}]);
  assert.deepEqual(lines(x),[]);assert(shown(x).includes('FIRST_Q')&&shown(x).includes('unknown'),shown(x));
  // ... or open again, to answer anew.
  const y=create({changed(){},answer:async()=>({state:'submitted'}),action(){}});
- y.update([a]);y.enter();y.input(Buffer.from('\r'));await tick();
+ y.update([a]);y.enter();y.input(Buffer.from('1\r'));await tick();
  y.update([{...a,revision:'r2'}]);assert.deepEqual(lines(y),[]);assert(shown(y).includes('FIRST_Q'));
  y.enter();assert(JSON.stringify(y.detail()).includes('▶'),'it can be chosen again');
  // A refused answer keeps the person on it with its word.
  const z=create({changed(){},answer:async()=>({state:'unknown',reason:'refused-here'}),action(){}});
- z.update([a,n]);z.enter();z.input(Buffer.from('\r'));await tick();
+ z.update([a,n]);z.enter();z.input(Buffer.from('1\r'));await tick();
  assert.equal(z.focused,true);assert(JSON.stringify(z.detail()).includes('refused-here'));
  console.log('PASS');
 })().catch(error=>{console.error(error.stack);process.exitCode=1;});
@@ -412,7 +412,7 @@ let sent=[];
 const c=create({changed(){},answer:async v=>{sent.push(v);return {state:'submitted'};},action(){}});
 const body=Array.from({length:12},(_,i)=>[{text:'BODY_LINE_'+i}]);
 c.update([{id:'q',revision:'r1',answerable:true,request_state:'open',questions:[{id:'a',question:'LONG',choices:['A','B'],
- display:{head:[{text:'Q_HEAD'}],body,options:[[{text:'1 '},{text:'A'}],[{text:'2 '},{text:'B'}]]}}]}]);c.enter();
+ display:{head:[{text:'Q_HEAD'}],body,options:[[{text:'1 '},{text:'A'}],[{text:'2 '},{text:'B'}]]}}]}]);c.enter();c.choose(0);
 const draw=()=>c.detail({budget:7,columns:40}).map(r=>r.map(x=>x.text).join(''));
 const has=(rows,s)=>rows.some(x=>x.includes(s));
 assert(has(draw(),'▶ 1 A'));

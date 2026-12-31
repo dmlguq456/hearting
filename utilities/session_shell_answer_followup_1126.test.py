@@ -30,7 +30,7 @@ const wait=ms=>new Promise(r=>setTimeout(r,ms));
 const KEY_WAIT=40;
 // `route`: a read as host.cjs takes it (asked first while a paste's bulk is dropped, then the popup if it has the keys,
 // else the native's, `native`).
-function make(extra={},{idle=60,state='submitted',keyWait=KEY_WAIT,labels={}}={}){let sent;const all=[],native=[];const b=create({cellWidth:cells,pasteIdle:idle,keyWait,changed(){},action(){},
+function make(extra={},{idle=60,state='submitted',keyWait=KEY_WAIT,labels={}}={}){let sent;const all=[],native=[];const b=create({cellWidth:cells,pasteIdle:idle,keyWait,heldEnter:0,changed(){},action(){},
   answer:async x=>(sent=x,all.push(x.answers.q[0]),{state,reason:'kept'})});
  b.update([{id:'x',revision:'r',answerable:true,questions:[{id:'q',question:'Synthetic question?',free_text:true,...extra}]}],'',{labels});b.enter();
  const route=data=>{if(b.discarding)data=b.swallow(data);if(!data.length)return;
@@ -297,11 +297,12 @@ class FollowupTest(unittest.TestCase):
 (async()=>{
  const out=[];
  for(const c of JSON.parse(process.argv[2])){
-  const x=make(c.extra,{state:'unknown'});
+  // (12-31: what was written before the popup was opened again asks for a second Enter in the shell.)
+  const x=make(c.extra,{state:'unknown'});let again=false;
   for(const step of c.steps){
-   if(step==='STALL')await x.stall();else if(step==='WAIT')await wait(KEY_WAIT+30);else if(step==='REOPEN')x.b.enter();
+   if(step==='STALL')await x.stall();else if(step==='WAIT')await wait(KEY_WAIT+30);else if(step==='REOPEN'){x.b.enter();again=true;}
    else if(step==='QUIET'){for(let i=0;i<400&&x.b.discarding;i++)await wait(5);assert.equal(x.b.discarding,false);}
-   else{const data=Buffer.from(step,'base64');(x.b.focused?x.b.input(data):x.b.swallow(data));await new Promise(r=>setImmediate(r));}
+   else{const data=Buffer.from(step,'base64');(x.b.focused?x.b.input(data):x.b.swallow(data));if(again&&step==='DQ==')x.b.input(data);await new Promise(r=>setImmediate(r));}
   }
   await wait(20);out.push(x.all);
  }

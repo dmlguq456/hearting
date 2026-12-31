@@ -155,7 +155,7 @@ const cases={
  // 11-22: a choice-only question's rows are as before where the popup is roomy; short of rows its choices now stay and the words page.
  // (11-27: the baseline's place marks, `› ` before the question and `▸` before the choice, read as today's `▶`.)
  const marks=s=>s.replace(/^\[\[\{"text":"› "/,'[[{"text":"▶ "').replace(/\{"text":"▸"/g,'{"text":"▶"');
- for(const columns of [96,56,17])for(const budget of [24]){const draw=create=>JSON.stringify(setup(create,{free_text:false}).rows(columns,budget),(k,v)=>k==='choiceIndex'?undefined:v).replace(' · t text','');assert.equal(draw(current),marks(draw(previous.exports)));}
+ for(const columns of [96,56,17])for(const budget of [24]){const draw=create=>{const x=setup(create,{free_text:false});x.b.input(Buffer.from('1'));return JSON.stringify(x.rows(columns,budget),(k,v)=>k==='choiceIndex'?undefined:v).replace(' · t text','');};assert.equal(draw(current),marks(draw(previous.exports)));}
  for(const columns of [96,56,17])for(const budget of [24])for(const keys of ['', '\r']){
   const draw=create=>{const x=setup(create);x.b.leave();x.b.update([{id:'decision',revision:'one',answerable:true,answer_kind:'decision',questions:[{id:'q',question:'Decision'}]}],'',{});x.b.enter();x.b.input(Buffer.from(keys));return JSON.stringify(x.rows(columns,budget),(k,v)=>k==='choiceIndex'?undefined:v).replace(' · t text','');};
   // 12-16: the line under the choices that says why nothing was sent is no longer dim.
@@ -349,7 +349,7 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
             policy = Path(env.get('XDG_CONFIG_HOME', str(Path(env['HOME'])/'.config')))/'hearting/session-shell.json'
             policy.parent.mkdir(parents=True, exist_ok=True)
             fixture = load('qm_backend', ROOT/'utilities/session_shell_wait_blink_pty.test.py')
-            cases = [([], [2], ['v2']), (['가나'], [], ['가나']),
+            cases = [([], [], ['v2']), (['가나'], [], ['가나']),
                      (['3', '가나'], [3], ['v3', '가나']),
                      (['\x1b[B', '가나'], [3], ['v3', '가나']),
                      (['3', '3', '가나'], [], ['가나']),
@@ -431,7 +431,7 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                         # (11-30: the panel's wait row is cut before the action `↵ answer`; the case's number leads the words, so it is the sign)
                         waitfor(lambda rows: any(f'to answer · {index} synth' in row for row in rows))
                         send('\x1d')
-                        waitfor(lambda rows: any('▶ 2  Item 2' in row for row in rows))
+                        waitfor(lambda rows: any('│   2  Item 2' in row for row in rows))      # nothing chosen yet (12-31)
                         for key in keys:
                             if key == 'click-write':
                                 click('│ › ')
@@ -443,6 +443,9 @@ const assert=require('node:assert/strict'),create=require(process.argv[1]+'/bloc
                         waitfor(lambda rows: marked(rows) == mark, (layout, keys, 'marks', mark))
                         before = (case/'answers').read_text().splitlines() if (case/'answers').exists() else []
                         send('\r')
+                        if not keys:
+                            waitfor(lambda rows: marked(rows) == [2] and any('Enter once more: send' in row for row in rows))
+                            send('\r')
                         if payload is None:
                             waitfor(lambda rows: any('empty answer' in row for row in rows))
                         else:

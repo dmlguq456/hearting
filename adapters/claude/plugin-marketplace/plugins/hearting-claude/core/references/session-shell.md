@@ -1400,12 +1400,21 @@ every row of it (each row of a wrapped one) has its words bold in the bright
 body color, while every
 other choice keeps the mark's column blank and reads dim grey (without color
 the mark and the weight alone tell them apart). Enter
-sends it. A question with choices starts on its recommended choice, else the first.
-That mark is a default until a number, an arrow choosing an option, or a click
-explicitly picks a choice. A question a session registers with `questions ask` takes words beside its choices (11-22: its answer row stands, and what is sent is `[choice value, text]` or the text alone, the forms that already existed; a native form keeps its own `is_other`, an approval and `--choice N` are unchanged). A free-text question's always-visible `› ` row takes
+sends it. A question opens with nothing chosen: its recommended choice only says so
+beside its words (12-31, the person: "난 답변 한적이 없는데?": an Enter meant for another
+popup sent the recommended choice). An Enter given before the person chooses or writes
+anything on a question since the popup opened never sends. The first one only stands on
+what the next would send (what was picked or written before, else the recommended choice,
+else the first) under the words `Enter once more: send`, and the next one sends it; an
+Enter held down counts once. A number, an arrow, a click or a character is the person's
+own, and Enter then sends at once. The arrows start from the recommended choice. Leaving
+the question (Tab, closing the popup, another question in its place) lets go of a choice
+only Enter picked. The answer's record (`completion.via`) keeps the window, how the popup
+came up, whether the person picked the answer and how long it stood open, never a key.
+A question a session registers with `questions ask` takes words beside its choices (11-22: its answer row stands, and what is sent is `[choice value, text]` or the text alone, the forms that already existed; a native form keeps its own `is_other`, an approval and `--choice N` are unchanged). A free-text question's always-visible `› ` row takes
 printable input immediately, including `r/w/f/p/t`; numbers select until writing
 starts. Entering the answer row (the first accepted character, a click on the row,
-or down past the last choice) clears a default mark, and down past the last choice
+or down past the last choice) clears a mark only Enter made, and down past the last choice
 also clears a mark the arrows carried there: arrows passing through the choices to
 the row pick none of them (12-02, the person: "그 질문 창에서 답변을 쓸떄 마지막
 선지를 고른것 같은 오해가 있는듯 한데.."). So while writing no choice the person

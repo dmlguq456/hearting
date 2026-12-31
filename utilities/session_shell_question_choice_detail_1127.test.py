@@ -75,6 +75,7 @@ const view=require(dir+'/panel-view.cjs');
 let sent=null;
 const b=create({changed(){},action(){},answer:async x=>(sent=x,{state:'submitted'})});
 b.update(a.items,'',{labels:a.labels});b.enter();
+if(!a.keys.length)b.choose(0);      // (12-31: the popup opens with nothing chosen; the frames here show the first one chosen)
 for(const key of a.keys){if(typeof key==='object'&&key.choose!==undefined)b.choose(key.choose);else if(typeof key==='object'&&key.write)b.write();else b.input(Buffer.from(key,'utf8'));}
 (async()=>{
 const kind='question',width=view.popupWidth(a.cols,kind),inner=Math.max(0,width-4),room=view.popupRoom(a.rows,a.band);
@@ -1014,7 +1015,7 @@ const view=require(dir+'/panel-view.cjs');
 const settle=async b=>{for(let i=0;i<400&&!b.stalled;i++)await new Promise(r=>setTimeout(r,1));};
 async function draw(items,labels,cols,rows,keys,mode){
   const b=create({changed(){},action(){},answer:async()=>({state:'submitted'}),pasteIdle:3});
-  b.update(items,'',{labels});b.enter();
+  b.update(items,'',{labels});b.enter();if(!keys.length)b.choose(0);
   for(const key of keys)b.input(Buffer.from(key,'utf8'));
   if(mode==='edit')b.input(Buffer.from('앞에는 이름만\n그림은 뒷장에','utf8'));
   if(mode==='paste'||mode==='stalled')b.input(Buffer.from('\x1b[200~'+['하나','둘','셋','넷','다섯','여섯','일곱'].join('\r'),'utf8'));

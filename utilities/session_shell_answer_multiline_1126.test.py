@@ -74,7 +74,7 @@ class AnswerMultilineTest(unittest.TestCase):
         self.node(r"""
 (async()=>{
  const x=make({free_text:false,choices:['one','two'],recommended:1});
- x.b.input(Buffer.from('\n'));await new Promise(r=>setImmediate(r));assert.deepEqual(x.sent.answers.q,['two']);
+ x.b.input(Buffer.from('2\n'));await new Promise(r=>setImmediate(r));assert.deepEqual(x.sent.answers.q,['two']);
  const d=make({free_text:false,choices:['one','two']});d.b.input(Buffer.from('\x1b\r'));await new Promise(r=>setTimeout(r,40));
  assert.equal(d.sent,undefined,'Alt+Enter on a choice is dropped');assert.equal(d.b.focused,true);
  // A written answer with choices: LF breaks the line once writing began, and before it starts the writing.

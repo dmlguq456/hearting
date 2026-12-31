@@ -730,7 +730,7 @@ assert.ok(at>0&&panel(53)[at+1].includes('◑ [42] 닫힘 · 물은 창이'),pan
 
     def test_the_popup_says_between_the_words_and_the_choices_who_takes_the_answer(self):
         self.draw(r"""
-show(items[0]);block.enter();
+show(items[0]);block.enter();block.choose(0);
 const said='물은 창 [42]는 닫혔습니다. 고르신 답은 이 창 [2c]가 받아 이어 갑니다.',all=popup(72),at=all.indexOf(said);
 assert.ok(at>0,all.join('\n'));
 assert.ok(/^─+$/.test(all[at-1])&&!all[at+1].trim()&&all[at+2].startsWith('▶ 1  그대로'),all.join('\n'));
@@ -761,7 +761,7 @@ assert.deepEqual(block.summary().waits,[]);
 block.input(Buffer.from('\r'));await new Promise(setImmediate);assert.deepEqual(sent,[]);
 block.leave();assert.equal(block.summary(),null);assert.deepEqual(block.references(),[]);
 show(items[0]);reply={ok:false,reason:'이미 다른 곳에서 답하셨습니다'};block.enter();
-block.input(Buffer.from('\r'));await new Promise(setImmediate);
+block.input(Buffer.from('1\r'));await new Promise(setImmediate);
 assert.equal(sent.length,1);assert.ok(block.focused&&popup(72).some(line=>line==='이미 다른 곳에서 답하셨습니다'),popup(72).join('\n'));
 """, self.item(), self.item(answerable=False, left=True, reason="answered-elsewhere"))
 

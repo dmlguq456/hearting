@@ -61,7 +61,7 @@ const cells=s=>{const out=[];for(const ch of s){out.push(ch);for(let i=1;i<cellW
 function host({cols=86,rows=30,table=null,colors=256}={}){
   const calls={emitted:[],opened:[],closed:0,routes:[],timers:[]};
   const block=create({changed(){},answer:async()=>({state:'submitted'}),action(){},cellWidth});
-  block.update(items,'',{labels:{},styles:{}});if(!table)block.enter();
+  block.update(items,'',{labels:{},styles:{}});if(!table){block.enter();block.choose(0);}
   const c={panelView:view,picking,cellWidth,cellAttr:p=>JSON.stringify([p.foreground,p.background,!!p.reverse]),Buffer,Date,setTimeout:(f,ms)=>(calls.timers.push([f,ms]),{unref(){}}),clearTimeout(){},
     cols,rows,expanded:true,height:()=>0,table,settings:null,block,actionLines:[],panelModel:{colors,styles:{lvl_g:{foreground:150}}},displayConfiguration:{},panelBackground:()=>'dark',panelGroundColor:()=>'',
     sections:()=>['QUESTIONS','ROUTE'],popupShown:()=>!!c.table||block.focused,label:(n,f)=>n==='popup_copied'?'복사함':f,boardOn:()=>false,boardNote:'',backlogBoard:{},statusListing:()=>false,basisHit:()=>[],
@@ -232,6 +232,7 @@ const resize=async(c,r)=>{cols=c;rows=r;term.resize(c,r);child.resize(c,r);await
   await until(s=>has('READY_'+cfg.harness)(s)&&has('QUESTIONS')(s),'the panel with its question');
   await key('draft9',300);await key('\x1d',400);
   let s=await until(s=>!!box(s)&&popupHas('agent_delivery')(s),'the question popup');
+  await key('1',300);      // (12-31: nothing is chosen as it opens)
   // A window the link does not fit in on one row: two presses on its second row.
   await resize(100,34);s=await until(s=>!!box(s)&&popupHas('54x52')(s)&&!s.some(l=>l.includes('file:')&&l.includes('54x52')),'the link on two rows');
   await sleep(400);frames.open=await screen();colors.open=await paint();

@@ -191,7 +191,7 @@ const frameLooks=()=>{const all=looks(),out=[];for(let y=0;y<rows;y++){const c=c
     checks.red_before=await lookAt('RED_TEXT');checks.blue_before=await lookAt('BLUE_BG');
     const moving=new Set();for(let i=0;i<14;i++){await whole();moving.add(frameLooks());await sleep(150);}checks.moving_before=moving.size;
     // Output of every kind while it stands: sampled every 40 ms for 1.6 s.
-    await key('show\r',100);await key('\x1d',150);s=await until(s=>!!box(s),'the popup');
+    await key('show\r',100);await key('\x1d',150);await until(s=>!!box(s),'the popup');await key('1',150);s=await until(s=>!!box(s),'the popup, its first choice picked');
     checks.bright_open=(await bright()).length;checks.bright_sample=JSON.stringify((await bright()).slice(0,3));
     {const all=looks(),b=box(s),x=cells(b.top).indexOf('╭');checks.red_open=await lookAt('RED_TEXT');checks.corner=all[b.top][x];}
     const still=new Set();let leaks=0,samples=0;const seen=new Set();
@@ -231,7 +231,7 @@ const frameLooks=()=>{const all=looks(),out=[];for(let y=0;y<rows;y++){const c=c
     // 11-17: the popup's ground as the terminal shows it, in 24-bit color (the cell's RGB) or in a palette step: the popup's
     // own cells, the cell each side of it, and the chosen choice's rows; nothing of them outside the popup.
     await until(s=>has('READY_'+cfg.harness)(s)&&has('2 QUESTIONS')(s),'the panel with its questions');
-    await key('\x1d',500);await until(s=>!!box(s),'the popup');await whole();
+    await key('\x1d',500);await until(s=>!!box(s),'the popup');await key('1',300);await whole();
     const s=await screen(),b=box(s),c=cells(b.top),left=c.indexOf('╭'),right=c.indexOf('╮'),rowsOut=[];
     const bg=(line,x)=>{const cell=line?.getCell(x);return !cell?null:cell.isBgRGB()?'#'+cell.getBgColor().toString(16).padStart(6,'0'):cell.isBgPalette()?cell.getBgColor():-1;};
     for(let y=b.top;y<=b.bottom;y++){const line=term.buffer.active.getLine(y);
@@ -284,6 +284,7 @@ const frameLooks=()=>{const all=looks(),out=[];for(let y=0;y<rows;y++){const c=c
       const inside=[];for(let x=left+2;x<=right-2;x++){const cell=line?.getCell(x);if(cell&&cell.getWidth()===0)continue;inside.push(bg(x));}
       out.push({text:cells(y).slice(left,right+1).join(''),inside,beside:[bg(left+1),bg(right-1)],margin:[bg(left-1),bg(right+1)]});}
     return out;};
+  await key('1',250);      // (12-31: nothing is chosen as the popup opens)
   {const t=await tint(),chosen=t.filter(r=>r.inside.every(b=>b===237));
    checks.tint_rows=chosen.map(r=>r.text);checks.tint_beside=chosen.length>0&&chosen.every(r=>r.beside.every(b=>b===234));
    checks.tint_others=t.filter(r=>!chosen.includes(r)).every(r=>r.inside.every(b=>b===234));
@@ -504,7 +505,7 @@ class SessionShellPopupTest(unittest.TestCase):
             bottom = next(i for i, line in enumerate(screen) if i > top and '╰─' in line)
             return [line[line.index('│') + 1:].split('│')[0].strip() for line in screen[top + 1:bottom]]
         rows = inside(frames['pressed'])
-        first = next(i for i, row in enumerate(rows) if row.startswith('▶ 1  아래 두 줄 (다)'))
+        first = next(i for i, row in enumerate(rows) if row.startswith('1  아래 두 줄 (다)'))      # nothing chosen yet (12-31)
         self.assertTrue(rows[first - 1] and set(rows[first - 1]) == {'─'}, rows)
         self.assertEqual(rows[first - 2], '', rows)
         self.assertTrue(rows[first - 3] and set(rows[first - 3]) != {'─'}, rows)
