@@ -60,30 +60,35 @@ class WorkTitlesTest(unittest.TestCase):
     def save_meta(self):
         self.meta_path.write_text(json.dumps(self.meta, ensure_ascii=False))
 
-    def test_title_validation_reuses_observed_documents_and_invalidates_changed_member(self):
+    def test_a_name_reads_its_own_record_and_no_other_cycle_of_the_campaign(self):
         import artifact_meta
         extra = 'cyc_' + 'd' * 32
         self.meta['cycles'][extra] = {'title': 'Other cycle'}
         self.save_meta()
         path = self.root / '.runtime/artifact-producer/v1/cycles' / (extra + '.json')
-        member = {'cycle_id': extra, 'campaign_id': CAMP}
-        path.write_text(json.dumps(member))
-        job = self.job()
-        with mock.patch.object(artifact_meta, '_validate_meta_doc', wraps=artifact_meta._validate_meta_doc) as validate:
-            dispatch._campaign_labels([job])
-            original = job.campaign_label
-            dispatch._campaign_labels([job])
+        job, read = self.job(), []
+        def reader(value, _read=dispatch._read_cycle_record):
+            read.append(os.path.basename(value))
+            return _read(value)
+        with mock.patch.object(artifact_meta, '_validate_meta_doc', wraps=artifact_meta._validate_meta_doc) as validate, \
+                mock.patch.object(dispatch, '_read_cycle_record', side_effect=reader):
+            # Whether that other one is here, gone, or another campaign's by now is not this name's matter.
+            for member in ({'cycle_id': extra, 'campaign_id': CAMP}, None,
+                           {'cycle_id': extra, 'campaign_id': 'camp_' + 'e' * 32}):
+                path.unlink(missing_ok=True)
+                if member:
+                    path.write_text(json.dumps(member))
+                known = dispatch._CYCLE_ROUTE_PATHS.get((str(self.root), 'rt-one'))
+                read.clear()
+                dispatch._campaign_labels([job])
+                self.assertEqual(job.campaign_label, '최근 결과의 시각 표시')
+                if known:       # its own record is known, so nothing looks through the folder
+                    self.assertNotIn(path.name, read)
             self.assertEqual(validate.call_count, 1)
-            before = path.stat()
-            member['campaign_id'] = 'camp_' + 'e' * 32
-            path.write_text(json.dumps(member))
-            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.meta['cycles'][CYC]['title'] = '다시 지은 이름'
+            self.save_meta()
             dispatch._campaign_labels([job])
-            self.assertEqual(validate.call_count, 2)
-            self.assertNotEqual(job.campaign_label, original)
-            oracle = work_titles.cycle_title(self.root, self.record,
-                                             lambda value: dispatch._read_cycle_record(value))
-            self.assertEqual(job.campaign_label, oracle)
+            self.assertEqual((validate.call_count, job.campaign_label), (2, '다시 지은 이름'))
 
     def test_a_cycle_record_that_could_not_be_read_once_is_read_again(self):
         job = self.job()

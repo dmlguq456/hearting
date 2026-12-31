@@ -84,13 +84,11 @@ def subject_command(subject, command):
     return subject if not command or command.casefold() in subject.casefold() else subject + ' ' + command
 
 
-_NO_RECORD = {}     # one object, so a member without a record is the same dependency every pass
-
-
-def cycle_title(root, record, read_json, *, validation_cache=None, campaign_checks=None):
+def cycle_title(root, record, read_json, *, validation_cache=None):
     """Read only this campaign's metadata; reuse canonical field validation.
 
-    ``campaign_checks`` is one pass's dict: jobs of the same campaign share one check of its cycles.
+    Whose cycle the others in the document are is for its writer to settle: naming this one takes
+    its own record, not one read per cycle the campaign ever had.
     """
     from .collectors import dispatch
     cid, camp = record.get('cycle_id'), record.get('campaign_id')
@@ -119,22 +117,13 @@ def cycle_title(root, record, read_json, *, validation_cache=None, campaign_chec
                 doc = read_json(str(directory / 'meta.json'))
                 identity = read_json(str(root / '.runtime/artifact-admission/v1/root-identity.json')) or {}
                 if isinstance(doc, dict) and identity.get('artifact_root_id'):
-                    # Same member paths as producer/'cycles'/<key>.json, without a
-                    # Path object per historical cycle on every detail pass.
-                    cycles = os.path.join(str(producer), 'cycles')
-                    shared = campaign_checks if campaign_checks is not None else {}
                     try:
-                        if (cycles, camp) not in shared:
-                            members = {key: read_json(os.path.join(cycles, key + '.json')) or _NO_RECORD
-                                       for key in (doc.get('cycles') or {})
-                                       if isinstance(key, str) and re.fullmatch(r'cyc_[0-9a-f]{32}', key)}
-                            validate = artifact_meta._validate_meta_doc
-                            load = lambda: validate(doc, identity['artifact_root_id'], camp, members)
-                            shared[(cycles, camp)] = (validation_cache.read(('meta', str(root), camp),
-                                (validate, doc, identity, *members.values()), load, artifact_meta.MetaError)
-                                if validation_cache is not None else load())
-                        foreign = shared[(cycles, camp)]
-                        if foreign is not None and not foreign:
+                        validate = artifact_meta._validate_meta_doc
+                        load = lambda: validate(doc, identity['artifact_root_id'], camp, {})
+                        checked = (validation_cache.read(('meta', str(root), camp),
+                            (validate, doc, identity), load, artifact_meta.MetaError)
+                            if validation_cache is not None else load())
+                        if checked is not None:
                             cycle = doc.get('cycles', {}).get(cid, {})
                             campaign = doc.get('campaign', {})
                     except artifact_meta.MetaError:
