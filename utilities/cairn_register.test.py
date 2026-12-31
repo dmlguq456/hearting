@@ -2485,6 +2485,17 @@ class PersonLinesTests(CairnRegisterTests):
         (folder / 'table.csv').write_text('a,b\n1,2\n')
         self.assertFalse(said(self.run_show(str(folder / 'table.csv'))))                # Cairn tells a file by itself
 
+    def test_a_page_handed_over_without_a_reason_is_told_so(self):
+        said = lambda done: '--reason' in '\n'.join(self.blocks(done.stdout)[0])  # noqa: E731
+        done = self.show_page()
+        self.assertTrue(said(done), done.stdout)
+        self.assertNotIn('--reason', '\n'.join(self.blocks(done.stdout)[1]))           # never among the person's lines
+        self.assertFalse(said(self.show_page()))                                       # the same version: settled
+        self.assertFalse(said(self.run_show('--status')))
+        for number, given in enumerate((('--reason', 'two looks to compare'), ('--ask', 'review'))):
+            (self.page_dir / 'index.html').write_text(f'<title>Page</title><p>{number}</p>')
+            self.assertFalse(said(self.show_page(None, *given)), given)
+
     def test_a_received_page_is_given_by_its_title_alone(self):
         for lang, lines in (('en', ('“{}” (v1) in Cairn artifacts, under ‘건넨 것’ (handed over)',
                                     '“{}” (v1) in Cairn artifacts, under ‘지금 볼 것’ (to look at now)',
