@@ -1165,7 +1165,7 @@ def validate_title(raw, language="English"):
     line = next((candidate.strip() for candidate in source.splitlines() if candidate.strip()), "")
     if not line or (labeled is None and _NOW_LINE_RE.match(line)):
         return None
-    line = line.strip('"“”\'`').rstrip(".。").strip()
+    line = line.replace("`", "").strip('"“”\'').rstrip(".。").strip()
     line = "".join(ch for ch in line if ch.isprintable())
     cjk = language.lower() in ("korean", "japanese", "chinese") or (
         language == "the conversation's own language"
@@ -1202,7 +1202,7 @@ def validate_summary(raw):
     lines = [candidate.strip() for candidate in raw.splitlines() if candidate.strip()]
     if len(lines) != 1:
         return None
-    line = lines[0].strip('"“”\'`').rstrip("。").strip()
+    line = lines[0].replace("`", "").strip('"“”\'').rstrip("。").strip()          # the panel shows plain text
     line = "".join(ch for ch in line if ch.isprintable())
     if not line:
         return None

@@ -388,6 +388,9 @@ class ValidateTitleTest(unittest.TestCase):
     def test_validate_strips_quotes_and_period(self):
         self.assertEqual(rt.validate_title('"Fix login bug."'), "Fix login bug")
 
+    def test_validate_drops_markdown_backticks_on_both_sides(self):
+        self.assertEqual(rt.validate_title("`app.py` login flow"), "app.py login flow")
+
     def test_validate_clips_at_new_40_char_cap(self):
         out = rt.validate_title("alpha bravo " + "x" * 41)
         self.assertEqual(len(out), 40)
@@ -422,6 +425,11 @@ class ValidateSummaryTest(unittest.TestCase):
     def test_empty_rejected(self):
         self.assertIsNone(rt.validate_summary(""))
         self.assertIsNone(rt.validate_summary("   \n  "))
+
+    def test_a_name_in_backticks_at_either_end_loses_both(self):
+        # the panel shows plain text: cutting only the outer mark left "docs/x.md`를 줄였습니다"
+        self.assertEqual(rt.validate_summary("`docs/x.md`를 줄였습니다"), "docs/x.md를 줄였습니다")
+        self.assertEqual(rt.validate_summary("고친 파일은 `a.py`와 `b.py`"), "고친 파일은 a.py와 b.py")
 
     def test_over_length_clips_to_summary_maxlen(self):
         out = rt.validate_summary("x" * 200)
