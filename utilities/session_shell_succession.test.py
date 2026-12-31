@@ -863,9 +863,9 @@ class SessionShellSuccessionTest(unittest.TestCase):
         self.assertEqual(window.status().get('hold'), 'draft')
         window.point('rel-b')
         end, lines = time.monotonic() + 20, []
-        while not any('New release waiting: unsent text' in line for line in lines) and time.monotonic() < end:
+        while not any('New release waiting: draft' in line for line in lines) and time.monotonic() < end:
             window.pump(.1); lines = window.screen()['lines']
-        self.assertTrue(any('New release waiting: unsent text' in line for line in lines), lines)
+        self.assertTrue(any('New release waiting: draft' in line for line in lines), lines)
         self.assertEqual(window.binding()['host_pid'], first['host_pid'])
 
     def test_a_pending_question_does_not_hold_the_hand_over_and_is_still_answerable_after_it(self):

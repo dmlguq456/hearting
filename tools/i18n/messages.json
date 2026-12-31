@@ -8063,7 +8063,7 @@
    "ko": "전달 중"
   },
   "session_shell.upgrade_reason_draft_standing": {
-   "en": "unsent text",
+   "en": "draft",
    "ko": "쓰던 글 있음"
   },
   "session_shell.upgrade_reason_handover": {
