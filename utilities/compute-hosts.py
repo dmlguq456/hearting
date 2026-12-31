@@ -3737,7 +3737,26 @@ def cmd_run(args):
                                 else "this session") + " gets one notice when it ends")
         print(f"  log:  {run_dir / 'log'}")
         print(f"  tail: compute-hosts tail {run_id}")
-    return 0
+    return _run_end(run_dir) if getattr(args, "wait", False) else 0
+
+
+def _run_end(run_dir, *, sleep=time.sleep):
+    """Stay until the run ends: its exit code, or 1 when its host says it is gone without one.
+
+    Whoever stops waiting leaves the run going; a host that does not answer is asked again."""
+    looks = 0
+    while True:
+        gone = looks % 15 == 14 and _run_session_alive(run_dir) is False
+        try:
+            return int((run_dir / "exit_code").read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            code = _host_exit_code(run_dir) if gone else None   # it may not show in this folder yet
+        if gone:
+            if code is None:
+                print(f"compute-hosts: {run_dir.name} ended without an exit code", file=sys.stderr)
+            return 1 if code is None else code
+        looks += 1
+        sleep(2)
 
 
 COMPLETION_POLL_SECONDS = 60
@@ -5241,6 +5260,8 @@ def build_parser():
     p_run.add_argument("--share", action="store_true", help="Allow intentional GPU sharing")
     p_run.add_argument("--name", help="label appended to the run id")
     p_run.add_argument("--output-dir", help="folder on that host where the run's curves or progress file appear (without it, a GPU run is looked up by the tensorboard file it holds open)")
+    p_run.add_argument("--wait", action="store_true", default=os.environ.get("HEARTING_COMPUTE_WAIT") == "1",
+                       help="stay until it ends and exit with its exit code (a smoke check always does)")
     p_run.add_argument("--dry-run", action="store_true")
     p_run.add_argument("--json", action="store_true")
     p_run.add_argument("command", nargs="*")

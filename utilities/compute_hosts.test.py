@@ -2417,6 +2417,45 @@ class ComputeHostsTest(unittest.TestCase):
         self.assertIn("quoted output", tail.stdout)
         self.assertIn("exit 0", tail.stdout)
 
+    def test_a_run_waited_for_ends_with_its_own_exit_code(self):
+        started = self.run_tool("run", "here", "--", "bash", "-c", "exit 7")
+        self.assertEqual(started.returncode, 0, started.stderr)     # without --wait: only that it started
+        waited = self.run_tool("run", "here", "--wait", "--", "bash", "-c", "exit 7")
+        self.assertEqual((waited.returncode, waited.stdout.split()[0]), (7, "started"), waited.stderr)
+
+    def test_a_smoke_check_on_a_host_passes_only_when_the_run_itself_did(self):
+        # Eight checks of December were attested as passed seconds before their runs had ended.
+        source, output = self.root / "batch.py", self.root / "smoke.json"
+        source.write_text("pass\n", encoding="utf-8")
+        for code, status in ((0, "passed"), (7, "failed")):
+            with self.subTest(code=code):
+                result = subprocess.run(
+                    [sys.executable, str(ROOT.parent / "tools/smoke-attestation.py"), "attest", "--input", str(source),
+                     "--cwd", str(self.root), "--output", str(output), "--", sys.executable, str(TOOL), "run", "here",
+                     "--gpus", "", "--", "bash", "-c", f"exit {code}"], text=True, capture_output=True, env=self.env)
+                said = json.loads(output.read_text(encoding="utf-8"))
+                self.assertEqual((result.returncode, said["exit_code"], said["status"]), (code, code, status),
+                                 result.stderr)
+
+    def test_waiting_looks_until_the_code_is_there_and_ends_when_the_run_is_gone(self):
+        module, run_dir = load_module(), self.root / "one-run"
+        run_dir.mkdir()
+        slept = []
+
+        def later(seconds):
+            slept.append(seconds)
+            if len(slept) == 3:
+                (run_dir / "exit_code").write_text("5\n", encoding="utf-8")
+        with mock.patch.object(module, "_run_session_alive", return_value=None):
+            self.assertEqual(module._run_end(run_dir, sleep=later), 5)
+        (run_dir / "exit_code").unlink()
+        for kept_there, end in ((9, 9), (None, 1)):
+            with self.subTest(kept_there=kept_there), contextlib.redirect_stderr(io.StringIO()) as said, \
+                    mock.patch.object(module, "_run_session_alive", return_value=False), \
+                    mock.patch.object(module, "_host_exit_code", return_value=kept_there):
+                self.assertEqual(module._run_end(run_dir, sleep=lambda seconds: None), end)
+                self.assertEqual("ended without an exit code" in said.getvalue(), kept_there is None)
+
     def test_a_fixture_run_from_an_agent_session_neither_attributes_nor_notifies(self):
         # C-W7: run from an agent pane, this fixture used to attribute its run to
         # that session's real route and leave a runner notifying the real pane.

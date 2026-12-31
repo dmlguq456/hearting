@@ -241,7 +241,9 @@ def main(argv=None):
     if x.cmd=="verify": verify(json.loads(Path(x.attestation).read_text())); print("smoke_attestation=valid"); return
     command=x.command[1:] if x.command[:1]==["--"] else x.command
     if not command: raise ValueError("smoke command required")
-    data=payload(x.input,command,x.cwd,x.config_manifest); result=subprocess.run(command,cwd=data["cwd"])
+    # `compute-hosts run` only starts a run; here it stays until the end, so "passed" is about the check itself.
+    data=payload(x.input,command,x.cwd,x.config_manifest)
+    result=subprocess.run(command,cwd=data["cwd"],env={**os.environ,"HEARTING_COMPUTE_WAIT":"1"})
     # Distinguish a fresh execution from replaying an old A attestation after
     # A -> B -> A. The input hashes stay identical; the execution evidence does not.
     data.update(exit_code=result.returncode,status="passed" if result.returncode==0 else "failed",
