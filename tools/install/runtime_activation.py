@@ -2010,7 +2010,7 @@ def _merge_claude_settings_once(
                 env[key] = desired
                 data["env"] = env
                 _atomic_json(config, data)
-        from native_context import _native_key_record
+        from native_context import CONTEXT_PREFIX, _native_key_record
         record = (_native_key_record(previous, "claude", present, before, desired,
                                      extra={"env_present": env_present})
                   if desired is not None else None)
@@ -2018,7 +2018,7 @@ def _merge_claude_settings_once(
                 "previous_context_window": before, "context_changed": changed,
                 "native_context": {"claude": {"keys": {f"env.{key}": record}}} if record else None,
                 "managed_values": {"env": {key: desired}} if desired is not None else {},
-                "report_lines": ([f"context window: claude {before or 'unset'} -> {desired} tokens",
+                "report_lines": ([f"{CONTEXT_PREFIX} claude {before or 'unset'} -> {desired} tokens",
                                   f"settings: {config}"] if changed else [])}
     source = _read_json_object(_claude_hook_source(active_root), "Claude hook source")
     source_hooks = source.get("hooks")
@@ -2167,7 +2167,7 @@ def _merge_claude_settings_once(
     else:
         conflicts.append("statusLine")
 
-    from native_context import _native_key_record
+    from native_context import CONTEXT_PREFIX, _native_key_record
     idle_record = _native_key_record(previous, "claude", "idleCompaction" in data,
                                      data.get("idleCompaction"), False, key="idleCompaction")
     if data.get("idleCompaction") is not False:
@@ -2301,7 +2301,7 @@ def _merge_claude_settings_once(
             "previous_context_window": context_previous,
             "context_changed": context_window is not None and context_previous != str(context_window),
             "native_context": native_context,
-            "report_lines": report_lines + ([f"context window: claude {context_previous or 'unset'} -> {context_window} tokens",
+            "report_lines": report_lines + ([f"{CONTEXT_PREFIX} claude {context_previous or 'unset'} -> {context_window} tokens",
                               f"settings: {config}"] if context_window is not None and context_previous != str(context_window) else []),
         }
 

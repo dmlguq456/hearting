@@ -593,8 +593,9 @@ def _notify(record: dict, receipt: dict, capped: bool = False, env=None) -> None
             text += command if len(text + command) <= 600 else f"; {when}, run this route's start again"
         if state == "completed" and receipt.get("unit_attempt_id") and receipt.get("summary"):
             summary = receipt["summary"]
-            report = next((line for line in summary.splitlines() if line.startswith("Artifact: ")), "")
-            text = f"{text}. {report} {summary}"
+            from work_intent import summary_artifact
+            report, _ = summary_artifact(summary)
+            text = f"{text}. {report} " + "\n".join(line for line in summary.splitlines() if line != report)
         action = ("report-pause" if again else "run-resume-command" if failed
                   else "resume-later" if held else "report-to-user")
         subject = "capacity resume"

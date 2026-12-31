@@ -1282,6 +1282,14 @@ def ui_translator():
     return _ui_text().translator()
 
 
+def summary_artifact(text: str) -> tuple[str, str]:
+    """The last artifact line and its value, in the language of the sealed summary."""
+    ui = _ui_text()
+    heads = tuple(ui.text("completion.artifact", lang, path="") for lang in ui.LANGUAGES)
+    return next(((line, line[len(head):].strip()) for line in reversed(text.splitlines())
+                 for head in heads if head and line.startswith(head)), ("", ""))
+
+
 def summary_heads() -> tuple[str, ...]:
     """The summary's first words in every catalog language; the writer chose the language."""
     module = _ui_text()

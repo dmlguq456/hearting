@@ -302,8 +302,17 @@ class ClosedTableTest(Base):
                          ("ended", "closed-without-answer"))
         slot = terminal_slot(root, "rt-p", "att-q")
         slot.mkdir(parents=True)
-        (slot / "completion-summary.md").write_text("[완료 요약] unit\nAnswer:\n" + answer(rows_for()), encoding="utf-8")
-        kind, text = P.fetch(call, self.env)
+        import unit_ephemeral
+        report = slot / "report.md"
+        report.write_text(answer(rows_for()), encoding="utf-8")
+        with mock.patch.object(unit_ephemeral, "READ_REST", "나머지 (원문) → "), \
+                mock.patch.object(unit_ephemeral, "ANSWER_CHARS", 20):
+            short = unit_ephemeral.answer_summary({"route_id": "rt-p"}, report, head="[완료 요약]")
+            self.assertNotIn(report.read_text(), short)
+            self.assertIn(unit_ephemeral.READ_REST + str(report), short)
+            (slot / "completion-summary.md").write_text(short, encoding="utf-8")
+            kind, text = P.fetch(call, self.env)
+        self.assertEqual(text, report.read_text())
         self.assertEqual(kind, "answer")
         self.assertIsNotNone(P.parse_answer(text, SHA, 7))
         # a start that never registered a route and is gone ended; one still starting is pending
