@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Project experiment catalog: what each experiment condition is called, and what it is compared with.
+"""Project experiment catalog: what each experiment condition is called, why it was tried, what it is
+compared with, and what it scored.
 
 File (public, one per project artifact root):
   .runtime/artifact-producer/v1/experiment-catalog.json     contract `experiment-catalog/v1`
 
-This module owns names, goals, and comparison meaning only.  Live values (progress, ETA, metric
-points, stagnation) stay in the public run record `<artifact-root>/resource-runs/<run_id>.json`,
-which `resource_progress` owns; `status` reads both and never copies a live value into the catalog.
+This module owns names, goals, comparison meaning, and scored values (`conditions[].results`).  A
+running run's values (progress, ETA, metric points, stagnation) stay in the public run record
+`<artifact-root>/resource-runs/<run_id>.json`, which `resource_progress` owns; `status` reads both
+and never copies a live value into the catalog.
 
 Every writer goes through `run_write`: one admission lock, one validation, one atomic replace, one
 history recorder (`artifact_history`, `kind=meta`, `target.type=project`).  Reads, `show`, `status`,
@@ -22,6 +24,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import itertools
 import json
 import math
 import os
@@ -56,6 +59,7 @@ MAX_RUN_REFS = 32
 MAX_ALIASES = 16
 MAX_FORMER = 16
 MAX_PATH_REFS = 16
+MAX_RESULTS = 128
 NAME_MAX = 80
 GOAL_MAX = 200
 MEANING_MAX = 200
@@ -74,6 +78,7 @@ VALIDATION_SPLITS = frozenset(("valid", "val", "validation"))
 FAILED_STATUSES = frozenset(("failed", "error", "crashed"))
 ID_RE = {"grp": re.compile(r"grp_[0-9a-f]{12}\Z"), "cnd": re.compile(r"cnd_[0-9a-f]{12}\Z")}
 RFC3339 = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\Z")
+DATE = re.compile(r"\d{4}-\d\d-\d\d\Z")
 
 TOP_ORDER = ("schema_version", "contract", "artifact_root_id", "revision", "updated_at",
              "terms", "groups", "conditions", "merged")
@@ -82,7 +87,9 @@ GROUP_ORDER = ("id", "display_name", "goal", "metric", "target", "status", "resu
 METRIC_ORDER = ("key", "unit", "direction", "split", "scoring")
 TARGET_ORDER = ("kind", "label", "value", "condition", "split", "scoring")
 CONDITION_ORDER = ("id", "group", "display_name", "aliases", "former_names", "changes",
-                   "compared_to", "problem", "refs")
+                   "compared_to", "problem", "refs", "results")
+RESULT_ORDER = ("metric", "value", "measured_on", "epoch", "checkpoint", "measured_at", "run_id",
+                "output_dir", "evidence", "note")
 REFS_ORDER = ("runs", "output_dirs", "configs")
 MERGED_ORDER = ("from", "into", "at")
 
@@ -171,6 +178,11 @@ def _ordered(doc: Mapping[str, Any]) -> Dict[str, Any]:
         row = _order_map(row, CONDITION_ORDER)
         if isinstance(row.get("refs"), dict):
             row["refs"] = _order_map(row["refs"], REFS_ORDER)
+        if isinstance(row.get("results"), list):
+            row["results"] = [_order_map(item, RESULT_ORDER) for item in row["results"]]
+            for item in row["results"]:
+                if isinstance(item.get("metric"), dict):
+                    item["metric"] = _order_map(item["metric"], METRIC_ORDER)
         conditions.append(row)
     out["conditions"] = conditions
     out["merged"] = [_order_map(row, MERGED_ORDER) for row in doc.get("merged", [])]
@@ -236,6 +248,27 @@ def _check_target(target: Any, where: str) -> None:
     for name in ("split", "scoring"):
         if target.get(name) is not None:
             _text(target[name], 120, f"{where}.{name}")
+
+
+def _check_result(row: Mapping[str, Any], where: str) -> None:
+    """One scored value: a group-shaped metric, a number (or null: it could not be measured), and
+    what it was measured on."""
+    _check_metric(row.get("metric"), where + ".metric")
+    if "value" not in row or (row["value"] is not None and _num(row["value"]) is None):
+        raise CatalogError("schema-invalid", where + ".value")
+    if row.get("epoch") is not None and _num(row["epoch"]) is None:
+        raise CatalogError("schema-invalid", where + ".epoch")
+    _text(row.get("measured_on"), PROBLEM_MAX, where + ".measured_on", allow_empty=False)
+    for name, maximum in (("checkpoint", PATH_MAX), ("output_dir", PATH_MAX), ("evidence", PATH_MAX),
+                          ("note", CHANGES_MAX)):
+        if row.get(name) is not None:
+            _text(row[name], maximum, f"{where}.{name}")
+    day = row.get("measured_at")
+    if day is not None and not (isinstance(day, str) and DATE.fullmatch(day)):
+        raise CatalogError("schema-invalid", where + ".measured_at")
+    run_id = row.get("run_id")
+    if run_id is not None and not (isinstance(run_id, str) and rp._SAFE_RUN_ID.fullmatch(run_id)):
+        raise CatalogError("schema-invalid", where + ".run_id")
 
 
 def check_doc(doc: Any, *, strict: bool = True) -> Dict[str, Any]:
@@ -312,6 +345,11 @@ def check_doc(doc: Any, *, strict: bool = True) -> Dict[str, Any]:
         for name in ("output_dirs", "configs"):
             for item in _list(refs.get(name, []), MAX_PATH_REFS, f"{where}.refs.{name}"):
                 text(item, PATH_MAX, f"{where}.refs.{name}", False)
+        results = [] if row.get("results") is None else row["results"]
+        for item_index, item in enumerate(_list(results, MAX_RESULTS, where + ".results")):
+            item = _dict(item, f"{where}.results[{item_index}]")
+            if strict:
+                _check_result(item, f"{where}.results[{item_index}]")
     for index, row in enumerate(merged):
         where = f"merged[{index}]"
         row = _dict(row, where)
@@ -399,8 +437,11 @@ def _claims(doc: Mapping[str, Any], token: str) -> List[Tuple[Dict[str, Any], st
 
 
 def _ambiguity_detail(doc: Mapping[str, Any], token: Any) -> str:
-    """`token → cnd_a(former_names), cnd_b(display_name)`: what a refused write overlaps with."""
-    places = ", ".join(f"{cond['id']}({place})" for cond, place in _claims(doc, str(token)))
+    """`token → cnd_a(former_names) in G1, cnd_b(display_name) in G2`: what a refused write overlaps with."""
+    groups = _groups_by_id(doc)
+    places = ", ".join(
+        f"{cond['id']}({place}) in {(groups.get(cond.get('group')) or {}).get('display_name') or 'no group'}"
+        for cond, place in _claims(doc, str(token)))
     return f"{str(token)[:80]} → {places}"[:400]
 
 
@@ -445,6 +486,23 @@ def _resolve_group(doc: Mapping[str, Any], token: Any) -> Optional[Dict[str, Any
     found = [g for g in groups if isinstance(token, str) and g.get("display_name")
              and _fold(g["display_name"]) == _fold(token)]
     return found[0] if len(found) == 1 else None
+
+
+def _one_group(doc: Mapping[str, Any], token: Any) -> Dict[str, Any]:
+    """The group a write names: by id or name; a name two groups carry is refused with their ids."""
+    group = _resolve_group(doc, token)
+    if group is None:
+        same = _named(doc.get("groups", []), token)
+        if len(same) > 1:
+            raise CatalogError("group-ambiguous", f"{str(token)[:80]} → {', '.join(g['id'] for g in same)}"[:400])
+        raise CatalogError("group-unknown", str(token)[:40])
+    return group
+
+
+def _named(rows: Sequence[Mapping[str, Any]], name: Any) -> List[Mapping[str, Any]]:
+    if not isinstance(name, str) or not name:
+        return []
+    return [row for row in rows if row.get("display_name") and _fold(row["display_name"]) == _fold(name)]
 
 
 def describe_run(doc: Optional[Mapping[str, Any]], run_id: str, row_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -526,6 +584,21 @@ def _declaration_mismatch(metric: Mapping[str, Any], other: Any) -> Optional[str
         if normal(mine) != normal(theirs):
             return f"{name}-mismatch"
     return None
+
+
+def _time_point(row: Mapping[str, Any]) -> Tuple[Optional[float], str]:
+    return _num(row.get("epoch")), _fold(row.get("checkpoint") or "").strip()
+
+
+def _result_slot(row: Mapping[str, Any]) -> Tuple[Any, ...]:
+    """Which line of a condition a value belongs to: metric, split, scoring, data, and time point.
+    A row with neither epoch nor checkpoint has only its date to tell the time."""
+    metric = row.get("metric") if isinstance(row.get("metric"), Mapping) else {}
+    point: Tuple[Any, ...] = _time_point(row)
+    if point == (None, ""):
+        point += (row.get("measured_at"),)
+    return (metric.get("key"), _split_name(metric.get("split") or ""), _fold(metric.get("scoring") or "").strip(),
+            _fold(row.get("measured_on") or "").strip(), point)
 
 
 def compare(group: Optional[Mapping[str, Any]], cond_point: Optional[Mapping[str, Any]],
@@ -758,12 +831,17 @@ class Ctx:
     def __init__(self, doc: Dict[str, Any]) -> None:
         self.doc = doc
 
-    def condition(self, token: Any, unknown: str = "condition-unknown") -> Dict[str, Any]:
-        """The one condition a write names; an ambiguous name is refused with what it overlaps."""
-        cond, why = resolve_ex(self.doc, token)
+    def condition(self, token: Any, unknown: str = "condition-unknown", group: Any = None) -> Dict[str, Any]:
+        """The one condition a write names; an ambiguous name is refused with what it overlaps.
+        `group` narrows a name to that group; a condition id works with or without it."""
+        doc = self.doc
+        if group is not None and not ID_RE["cnd"].fullmatch(str(token)):
+            gid = _one_group(doc, group)["id"]
+            doc = {**doc, "conditions": [c for c in doc["conditions"] if c.get("group") == gid]}
+        cond, why = resolve_ex(doc, token)
         if cond is None:
             if why == "ambiguous":
-                raise CatalogError("condition-ambiguous", _ambiguity_detail(self.doc, token))
+                raise CatalogError("condition-ambiguous", _ambiguity_detail(doc, token))
             raise CatalogError(unknown, str(token)[:80])
         return cond
 
@@ -791,8 +869,12 @@ def _set_name(cond: Dict[str, Any], new: str) -> None:
 
 
 def _diff_events(before: Mapping[str, Any], after: Mapping[str, Any]) -> List[Tuple[str, str, Any, Any]]:
-    """(operation, field, before value, after value) for every changed place, by stable id."""
+    """(operation, field, before value, after value) for every changed place, by stable id.
+
+    Result rows are recorded line by line and field by field: history keeps a long value as a digest
+    only, and a score that was replaced has to stay readable."""
     changes: List[Tuple[str, str, Any, Any]] = []
+    survivors = [row for cond in after.get("conditions", []) for row in cond.get("results") or []]
 
     def table(name: str, key: str) -> None:
         old = {row[key]: row for row in before.get(name, [])}
@@ -805,11 +887,28 @@ def _diff_events(before: Mapping[str, Any], after: Mapping[str, Any]) -> List[Tu
             if old[ident] == new[ident]:
                 continue
             for field in [*new[ident], *[k for k in old[ident] if k not in new[ident]]]:
-                if old[ident].get(field) != new[ident].get(field):
-                    changes.append(("update", f"{path}.{field}", old[ident].get(field), new[ident].get(field)))
+                if old[ident].get(field) == new[ident].get(field):
+                    continue
+                if field == "results":  # rows are replaced where they stand or appended
+                    pairs = itertools.zip_longest(old[ident].get(field) or [], new[ident].get(field) or [])
+                    for index, (was, row) in enumerate(pairs):
+                        at = f"{path}.results[{index}]"
+                        if was is None:
+                            changes.append(("add", at, None, row))
+                            continue
+                        row = row or {}
+                        changes.extend(("update", f"{at}.{key}", was.get(key), row.get(key))
+                                       for key in {**was, **row} if was.get(key) != row.get(key))
+                    continue
+                changes.append(("update", f"{path}.{field}", old[ident].get(field), new[ident].get(field)))
         for ident in old:
             if ident not in new:
-                changes.append(("delete", f"experiments.{name}.{ident}", old[ident], None))
+                path = f"experiments.{name}.{ident}"
+                changes.append(("delete", path, old[ident], None))
+                for index, row in enumerate(old[ident].get("results") or [] if name == "conditions" else []):
+                    if row not in survivors:  # a line a merge did not carry over
+                        changes.extend(("delete", f"{path}.results[{index}].{key}", value, None)
+                                       for key, value in row.items() if value not in (None, ""))
 
     table("terms", "term")
     table("groups", "id")
@@ -907,8 +1006,11 @@ def _merge_fields(target: Dict[str, Any], spec: Mapping[str, Any], names: Sequen
             target[name] = copy.deepcopy(spec[name])
 
 
-def _upsert_group(ctx: Ctx, spec: Mapping[str, Any]) -> Dict[str, Any]:
+def _upsert_group(ctx: Ctx, spec: Mapping[str, Any], existing: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     spec = _dict(spec, "group")
+    if spec.get("id") is None and _named(existing, spec.get("display_name")):
+        # The group the catalog already has, not a second one of that name; two of them are refused.
+        spec = {**spec, "id": _one_group({"groups": list(existing)}, spec["display_name"])["id"]}
     if spec.get("id") is not None:
         group = _groups_by_id(ctx.doc).get(spec["id"])
         if group is None:
@@ -941,10 +1043,7 @@ def _upsert_condition(ctx: Ctx, spec: Mapping[str, Any], pending: List[Tuple[Dic
         if spec["group"] is None:
             cond["group"] = None
         else:
-            group = _resolve_group(ctx.doc, spec["group"])
-            if group is None:
-                raise CatalogError("group-unknown", str(spec["group"])[:40])
-            cond["group"] = group["id"]
+            cond["group"] = _one_group(ctx.doc, spec["group"])["id"]
     if "refs" in spec:
         refs = _dict(spec["refs"], "refs")
         current = cond.setdefault("refs", {"runs": [], "output_dirs": [], "configs": []})
@@ -961,6 +1060,46 @@ def _upsert_condition(ctx: Ctx, spec: Mapping[str, Any], pending: List[Tuple[Dic
     return cond
 
 
+def _added(old: Sequence[Any], new: Sequence[Any]) -> List[Any]:
+    """`old` followed by what `new` adds; a run is the same run whether or not its empty row is spelled."""
+    def key(item: Any) -> Any:
+        return (item.get("run_id"), item.get("row_id")) if isinstance(item, dict) else item
+    out = list(old)
+    keys = [key(item) for item in out]
+    for item in new:
+        if key(item) not in keys:
+            out.append(item)
+            keys.append(key(item))
+    return out
+
+
+def _onto_existing(ctx: Ctx, spec: Any, existing: Sequence[Mapping[str, Any]]) -> Any:
+    """A register that names a condition the catalog already has edits that one; its runs, other
+    refs, and aliases are added to it.  A spec that names a group looks only in that group, so the
+    same name elsewhere is another condition."""
+    if not isinstance(spec, dict) or spec.get("id") is not None:
+        return spec
+    found = _named(existing, spec.get("display_name"))
+    if found and "group" in spec:
+        gid = None if spec["group"] is None else _one_group(ctx.doc, spec["group"])["id"]
+        found = [c for c in found if c.get("group") == gid]
+    if not found:
+        return spec
+    if len(found) > 1:
+        raise CatalogError("condition-ambiguous",
+                           f"{_ambiguity_detail(ctx.doc, spec['display_name'])}; give its group"[:400])
+    cond = found[0]
+    out = {key: value for key, value in spec.items() if key != "display_name"}
+    out["id"] = cond["id"]
+    if "aliases" in spec:
+        out["aliases"] = _added(cond.get("aliases", []), _list(spec["aliases"], MAX_ALIASES, "aliases"))
+    if "refs" in spec:
+        refs = _dict(spec["refs"], "refs")
+        out["refs"] = {name: _added((cond.get("refs") or {}).get(name, []), _list(refs[name], MAX_RUN_REFS, "refs"))
+                       for name in ("runs", "output_dirs", "configs") if name in refs}
+    return out
+
+
 def op_register(ctx: Ctx, spec: Mapping[str, Any]) -> Dict[str, Any]:
     """Groups, conditions, and terms in one call (the experiment-plan grid goes in as one spec)."""
     spec = _dict(spec, "spec")
@@ -970,12 +1109,14 @@ def op_register(ctx: Ctx, spec: Mapping[str, Any]) -> Dict[str, Any]:
                     term.get("meaning", "") if isinstance(term, dict) else "",
                     term.get("note", "") if isinstance(term, dict) else "")
         out["terms"] += 1
+    # Only what the catalog held before this call answers to its name; two rows of one spec stay two.
+    groups_before, conditions_before = list(ctx.doc["groups"]), list(ctx.doc["conditions"])
     for group in _list(spec.get("groups", []), MAX_GROUPS, "groups"):
-        row = _upsert_group(ctx, group)
+        row = _upsert_group(ctx, group, groups_before)
         out["groups"].append({"id": row["id"], "display_name": row.get("display_name")})
     pending: List[Tuple[Dict[str, Any], Any]] = []
     for cond in _list(spec.get("conditions", []), MAX_CONDITIONS, "conditions"):
-        row = _upsert_condition(ctx, cond, pending)
+        row = _upsert_condition(ctx, _onto_existing(ctx, cond, conditions_before), pending)
         out["conditions"].append({"id": row["id"], "display_name": row.get("display_name")})
     for cond, token in pending:  # a comparison may name a condition from the same spec
         if token is None:
@@ -988,6 +1129,60 @@ def op_register(ctx: Ctx, spec: Mapping[str, Any]) -> Dict[str, Any]:
             other = ctx.condition(target.get("condition"), "compared-to-unknown")
             _groups_by_id(ctx.doc)[row["id"]]["target"]["condition"] = other["id"]
     return out
+
+
+def _result_row(group: Optional[Mapping[str, Any]], spec: Mapping[str, Any], today: str) -> Dict[str, Any]:
+    """The stored row for one result.  The metric is the group's, changed by what the row says; a
+    different metric key takes nothing from the group's."""
+    unknown = sorted(set(spec) - set(RESULT_ORDER))
+    if unknown:  # a misspelled field would otherwise file the value under the wrong conditions
+        raise CatalogError("result-field-unknown", ", ".join(unknown)[:120])
+    given = _dict(spec.get("metric") or {}, "metric")
+    base = (group or {}).get("metric") if isinstance((group or {}).get("metric"), dict) else {}
+    if given.get("key") and given["key"] != base.get("key"):
+        base = {}
+    metric = {name: value for name, value in {**base, **given}.items() if value is not None}
+    if not metric.get("key"):
+        raise CatalogError("result-metric-undeclared", "give --metric and --direction")
+    row = {"epoch": None, "checkpoint": None, "measured_at": today, "run_id": None, "output_dir": None,
+           "evidence": None, "note": "", **spec, "metric": metric}
+    return {name: row[name] for name in RESULT_ORDER if name in row}
+
+
+def _put_result(cond: Dict[str, Any], row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """One line per slot: the same slot is replaced where it stands (returned), another one is added."""
+    rows = cond.get("results") or []
+    slot = _result_slot(row)
+    for index, old in enumerate(rows):
+        if _result_slot(old) == slot:
+            rows[index] = {**{k: v for k, v in old.items() if k not in RESULT_ORDER}, **row}
+            return old
+    cond["results"] = [*rows, row]
+    return None
+
+
+def op_result(ctx: Ctx, specs: Sequence[Any], today: str) -> Dict[str, Any]:
+    """Scored values onto their conditions; each spec names its `condition` (and `group`, when the
+    name alone is not enough)."""
+    groups = _groups_by_id(ctx.doc)
+    out = []
+    for spec in specs:
+        spec = dict(_dict(spec, "result"))
+        token, group = spec.pop("condition", None), spec.pop("group", None)
+        try:
+            cond = ctx.condition(token, group=group)
+        except CatalogError as exc:
+            if exc.code != "condition-ambiguous":
+                raise
+            raise CatalogError(exc.code, f"{exc.detail}; give its group or id"[:400]) from exc
+        row = _result_row(groups.get(cond.get("group")), spec, today)
+        previous = _put_result(cond, row)
+        entry = {"condition": cond["id"], "display_name": cond.get("display_name"),
+                 "action": "added" if previous is None else "replaced", "result": row}
+        if previous is not None:
+            entry["previous"] = previous
+        out.append(entry)
+    return {"results": out}
 
 
 def op_add_term(ctx: Ctx, term: Any, meaning: Any, note: Any = "") -> Dict[str, Any]:
@@ -1028,6 +1223,12 @@ def op_merge(ctx: Ctx, from_token: str, into_token: str, now: float) -> Dict[str
         merged = list(tr.get(name, []))
         merged += [item for item in sr.get(name, []) if item not in merged]
         tr[name] = merged
+    kept = list(target.get("results") or [])
+    slots = [_result_slot(row) for row in kept]
+    moved = [row for row in source.get("results") or [] if _result_slot(row) not in slots]
+    dropped = [row for row in source.get("results") or [] if row not in moved and row not in kept]
+    if moved:
+        target["results"] = kept + moved
     for cond in ctx.doc["conditions"]:
         if cond.get("compared_to") == source["id"]:
             cond["compared_to"] = target["id"]
@@ -1038,7 +1239,10 @@ def op_merge(ctx: Ctx, from_token: str, into_token: str, now: float) -> Dict[str
             group["target"]["condition"] = target["id"]
     ctx.doc["conditions"] = [c for c in ctx.doc["conditions"] if c["id"] != source["id"]]
     ctx.doc["merged"].append({"from": source["id"], "into": target["id"], "at": _rfc3339(now)})
-    return {"from": source["id"], "into": target["id"]}
+    out: Dict[str, Any] = {"from": source["id"], "into": target["id"]}
+    if dropped:  # the target's line stands; the other value is named, not silently lost
+        out["dropped_results"] = dropped
+    return out
 
 
 def op_link(ctx: Ctx, token: str, run_id: str, row_id: Optional[str] = None) -> Dict[str, Any]:
@@ -1197,7 +1401,7 @@ def _condition_status(root: Path, group: Optional[Mapping[str, Any]], cond: Mapp
     out: Dict[str, Any] = {
         "id": cond["id"], "display_name": cond.get("display_name") or None, "changes": cond.get("changes") or None,
         "problem": cond.get("problem") or None, "aliases": list(cond.get("aliases", [])),
-        "compared_to": cond.get("compared_to"), "current_run": None, "other_runs": {"count": len(others), "run_ids": others},
+        "compared_to": cond.get("compared_to"), "results": list(cond.get("results") or []), "current_run": None, "other_runs": {"count": len(others), "run_ids": others},
         "progress": None, "latest": None, "best": None, "comparison": None, "expected_at": None,
         "observed_at": None, "observed_age_seconds": None, "since_last_progress_seconds": None,
         "run_status": None, "anomalies": [], "unknown": {}}
@@ -2186,9 +2390,27 @@ def _parser() -> argparse.ArgumentParser:
     reg.add_argument("--condition-name")
     reg.add_argument("--group", help="group id or name for --condition-name")
     reg.add_argument("--changes")
+    reg.add_argument("--why", help="why this condition was tried (`problem`)")
     reg.add_argument("--alias", action="append", default=[])
     reg.add_argument("--compared-to")
     reg.add_argument("--run", action="append", default=[], metavar="RUN[:ROW]")
+    res = sub.add_parser("result", parents=[where, write], help="record a scored value on one condition")
+    res.add_argument("token", nargs="?", help="condition name, alias, or run id")
+    res.add_argument("--file", help="several rows: a JSON list or one JSON object per line, each with `condition`")
+    res.add_argument("--group", help="group id or name, when two conditions share the name")
+    res.add_argument("--value", help="the number, or `null` when it could not be measured (say why in --note)")
+    res.add_argument("--measured-on", help="evaluation data and input conditions")
+    res.add_argument("--epoch")
+    res.add_argument("--checkpoint")
+    res.add_argument("--measured-at", help="YYYY-MM-DD; today when absent")
+    res.add_argument("--metric", help="metric key; the group's metric when absent")
+    res.add_argument("--unit")
+    res.add_argument("--direction", choices=DIRECTIONS)
+    res.add_argument("--split")
+    res.add_argument("--scoring")
+    res.add_argument("--run", metavar="RUN", help="the run id the value came from")
+    res.add_argument("--evidence", help="a path under the artifact root")
+    res.add_argument("--note")
     ren = sub.add_parser("rename", parents=[where, write], help="rename one condition; the old name stays resolvable")
     ren.add_argument("token")
     ren.add_argument("--name", required=True)
@@ -2236,6 +2458,8 @@ def _spec_from(args: argparse.Namespace) -> Dict[str, Any]:
             cond["group"] = args.group_name
         if args.changes is not None:
             cond["changes"] = args.changes
+        if args.why is not None:
+            cond["problem"] = args.why
         if args.alias:
             cond["aliases"] = args.alias
         if args.compared_to:
@@ -2246,6 +2470,44 @@ def _spec_from(args: argparse.Namespace) -> Dict[str, Any]:
     if not spec:
         raise CatalogError("nothing-to-register")
     return spec
+
+
+def _cli_number(text: str) -> Any:
+    if text == "null":
+        return None
+    for kind in (int, float):
+        try:
+            return kind(text)
+        except ValueError:
+            continue
+    raise CatalogError("result-value-invalid", text[:40])
+
+
+def _result_specs(args: argparse.Namespace) -> List[Any]:
+    if args.file:
+        try:
+            text = Path(args.file).read_text(encoding="utf-8")
+            try:
+                data = json.loads(text)
+            except ValueError:
+                data = [json.loads(line) for line in text.splitlines() if line.strip()]
+        except (OSError, ValueError, UnicodeError) as exc:
+            raise CatalogError("spec-unreadable", type(exc).__name__) from exc
+        return data if isinstance(data, list) else [data]
+    spec: Dict[str, Any] = {"condition": args.token}
+    for name in ("group", "measured_on", "checkpoint", "measured_at", "evidence", "note"):
+        if getattr(args, name) is not None:
+            spec[name] = getattr(args, name)
+    for name in ("value", "epoch"):
+        if getattr(args, name) is not None:
+            spec[name] = _cli_number(getattr(args, name))
+    if args.run is not None:
+        spec["run_id"] = args.run
+    metric = {key: value for key, value in (("key", args.metric), ("unit", args.unit), ("direction", args.direction),
+                                            ("split", args.split), ("scoring", args.scoring)) if value is not None}
+    if metric:
+        spec["metric"] = metric
+    return [spec]
 
 
 def _read_command(args: argparse.Namespace) -> int:
@@ -2323,6 +2585,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.command == "register":
             spec = _spec_from(args)
             mutate: Callable[[Ctx], Any] = lambda ctx: op_register(ctx, spec)  # noqa: E731
+        elif args.command == "result":
+            rows, today = _result_specs(args), time.strftime("%Y-%m-%d", time.localtime(now))
+            for row in rows:  # a path under this root is kept as one that also holds on another host
+                if isinstance(row, dict) and isinstance(row.get("evidence"), str) and os.path.isabs(row["evidence"]):
+                    with contextlib.suppress(ValueError, OSError):
+                        row["evidence"] = Path(row["evidence"]).resolve().relative_to(root).as_posix()
+            mutate = lambda ctx: op_result(ctx, rows, today)  # noqa: E731
         elif args.command == "rename":
             mutate = lambda ctx: op_rename(ctx, args.token, args.name)  # noqa: E731
         elif args.command == "merge":

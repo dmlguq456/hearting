@@ -1077,6 +1077,177 @@ class BaselineUnit(Base):
         self.assertNotIn("unit", result["baseline"])
 
 
+class Results(Base):
+    """`register --why`, editing by name, and `conditions[].results`.  Names and values are invented."""
+
+    LONG = "campaigns/2026-01-01_imaginary-campaign/2026-01-02_imaginary-work/artifacts/report/REPORT.md"
+
+    def cli(self, root, *args, ok=True):
+        done = subprocess.run([sys.executable, str(SCRIPT), *args, "--artifact-root", str(root)],
+                              capture_output=True, text=True, timeout=60, env=clean_env(self.home))
+        self.assertEqual(done.returncode, 0 if ok else 2, done.stdout + done.stderr)
+        return json.loads(done.stdout)
+
+    def conditions(self, root):
+        return E.load(root).doc["conditions"]
+
+    def events(self, root):
+        return [json.loads(line) for path in sorted((root / H.HISTORY_REL).glob("*/*.jsonl"))
+                for line in path.read_text(encoding="utf-8").splitlines()]
+
+    def one_group(self, root):
+        self.register(root, {"groups": [group_spec()], "conditions": [
+            {"display_name": "가상 조건", "group": "가상 모델 개선", "aliases": ["toy"],
+             "refs": {"runs": [{"run_id": "run-a"}]}}]})
+
+    def test_a_name_the_group_already_has_is_edited_and_its_runs_and_aliases_grow(self):
+        root = self.make_root()
+        self.one_group(root)
+        before = self.conditions(root)[0]["id"]
+        out = self.cli(root, "register", "--group-name", "가상 모델 개선", "--goal", "새 목표", "--condition-name",
+                       "가상 조건", "--why", "짧은 잔향에서 놓침", "--alias", "toy", "--alias", "toy2",
+                       "--run", "run-a", "--run", "run-b")
+        self.assertEqual(out["status"], "applied")
+        doc = E.load(root).doc
+        self.assertEqual([(g["display_name"], g["goal"], g["metric"]["key"]) for g in doc["groups"]],
+                         [("가상 모델 개선", "새 목표", "wer")])
+        (cond,) = doc["conditions"]
+        self.assertEqual((cond["id"], cond["problem"], cond["aliases"], cond["former_names"]),
+                         (before, "짧은 잔향에서 놓침", ["toy", "toy2"], []))
+        self.assertEqual([ref["run_id"] for ref in cond["refs"]["runs"]], ["run-a", "run-b"])
+        self.cli(root, "register", "--condition-name", "가상 조건", "--why", "다시 적은 까닭")  # no group, one name
+        self.assertEqual([c["problem"] for c in self.conditions(root)], ["다시 적은 까닭"])
+
+    def test_the_same_name_in_another_group_is_left_alone_and_asks_for_the_group(self):
+        root = self.make_root()
+        self.one_group(root)
+        self.cli(root, "register", "--group-name", "둘째 묶음", "--condition-name", "가상 조건", "--why", "둘째")
+        self.assertEqual([c["problem"] for c in self.conditions(root)], ["", "둘째"])
+        before = E.catalog_path(root).read_bytes()
+        for args in (("register", "--condition-name", "가상 조건", "--why", "어느 것"),
+                     ("result", "가상 조건", "--value", "1.5", "--measured-on", "가상 자료")):
+            refused = self.cli(root, *args, ok=False)
+            self.assertEqual(refused["error"], "condition-ambiguous")
+            for part in ("가상 모델 개선", "둘째 묶음", "give"):
+                self.assertIn(part, refused["detail"])
+            self.assertEqual(E.catalog_path(root).read_bytes(), before)
+        self.cli(root, "register", "--group", "둘째 묶음", "--condition-name", "가상 조건", "--why", "둘째를 고침")
+        first, second = self.conditions(root)
+        self.assertEqual((first["problem"], second["problem"]), ("", "둘째를 고침"))
+        picked = self.cli(root, "result", "가상 조건", "--group", "가상 모델 개선", "--value", "1.5",
+                          "--measured-on", "가상 자료")
+        self.assertEqual(picked["result"]["results"][0]["condition"], first["id"])
+        by_id = self.cli(root, "result", second["id"], "--group", "가상 모델 개선", "--value", "2.5",
+                         "--metric", "wer", "--direction", "min", "--measured-on", "가상 자료")
+        self.assertEqual(by_id["result"]["results"][0]["condition"], second["id"])
+
+    def test_two_groups_of_one_name_are_named_by_id_and_nothing_is_written(self):
+        root = self.make_root()
+        self.register(root, {"groups": [group_spec(), group_spec()]})  # two rows of one spec stay two
+        ids = [g["id"] for g in E.load(root).doc["groups"]]
+        before = E.catalog_path(root).read_bytes()
+        refused = self.cli(root, "register", "--group-name", "가상 모델 개선", "--goal", "g", ok=False)
+        self.assertEqual(refused["error"], "group-ambiguous")
+        self.assertTrue(all(i in refused["detail"] for i in ids))
+        self.assertEqual(E.catalog_path(root).read_bytes(), before)
+
+    def test_a_result_takes_the_groups_metric_and_is_replaced_at_the_same_time_point_only(self):
+        root = self.make_root()
+        self.one_group(root)
+        base = ("result", "toy", "--measured-on", "가상 평가 자료 · 7채널", "--split", "test", "--scoring", "cont")
+        first = self.cli(root, *base, "--value", "12.3", "--epoch", "30", "--run", "run-a", "--evidence", self.LONG)
+        (entry,) = first["result"]["results"]
+        self.assertEqual((entry["action"], entry["result"]["metric"]),
+                         ("added", {"key": "wer", "unit": "%", "direction": "min", "split": "test", "scoring": "cont"}))
+        self.assertEqual(self.cli(root, *base, "--value", "11.0", "--epoch", "40")["result"]["results"][0]["action"],
+                         "added")
+        again = self.cli(root, *base, "--value", "11.9", "--epoch", "30", "--note", "다시 잼")["result"]["results"][0]
+        self.assertEqual((again["action"], again["previous"]["value"]), ("replaced", 12.3))
+        rows = self.conditions(root)[0]["results"]
+        self.assertEqual([(r["epoch"], r["value"]) for r in rows], [(30, 11.9), (40, 11.0)])
+        # the replaced value is readable in history though the row, and the list, are too long to keep whole
+        self.assertGreater(len(H.canonical(rows)), H.VALUE_LIMIT)
+        replaced = [e for e in self.events(root) if e["field"].endswith(".results[0].value")]
+        self.assertEqual([(e["before"], e["after"]) for e in replaced], [({"value": 12.3}, {"value": 11.9})])
+        # other data, other scoring, another metric: each is its own line
+        for extra in (("--measured-on", "가상 평가 자료 · 1채널"), ("--scoring", "utt"),
+                      ("--metric", "toy_snr", "--direction", "max")):
+            out = self.cli(root, *base, "--value", "3", "--epoch", "30", *extra)["result"]["results"][0]
+            self.assertEqual(out["action"], "added", extra)
+        self.assertEqual(out["result"]["metric"], {"key": "toy_snr", "direction": "max", "split": "test",
+                                                   "scoring": "cont"})  # nothing of the group's unit
+        # a value that could not be measured stays in words; without epoch or checkpoint the date is the time
+        day = ("result", "toy", "--measured-on", "가상 짧은 자료", "--value", "null", "--note", "가상 메모리 부족")
+        self.cli(root, *day, "--measured-at", "2026-01-02")
+        self.assertEqual(self.cli(root, *day, "--measured-at", "2026-01-03")["result"]["results"][0]["action"], "added")
+        self.assertEqual(self.cli(root, *day, "--measured-at", "2026-01-02")["result"]["results"][0]["action"],
+                         "replaced")
+        row = self.cond(self.cli(root, "status", "--json"), "가상 조건")
+        self.assertEqual(row["results"], self.conditions(root)[0]["results"])
+        self.assertIsNone(row["results"][-1]["value"])
+
+    def test_several_rows_come_from_a_file_all_or_nothing(self):
+        root = self.make_root()
+        self.one_group(root)
+        rows = [{"condition": "toy", "value": 4.0, "measured_on": "가상 A", "checkpoint": "epoch 26–30 평균",
+                 "output_dir": "/nowhere/out"},
+                {"condition": "run-a", "value": 5.0, "measured_on": "가상 B", "metric": {"split": "test"}}]
+        path = self.base / "rows.json"
+        for text in (json.dumps(rows), "\n".join(json.dumps(r) for r in rows) + "\n"):
+            path.write_text(text, encoding="utf-8")
+            self.cli(root, "result", "--file", str(path))
+        stored = self.conditions(root)[0]["results"]
+        self.assertEqual([(r["value"], r["metric"]["split"]) for r in stored], [(4.0, "validation"), (5.0, "test")])
+        before = E.catalog_path(root).read_bytes()
+        for bad, code in (({"condition": "toy", "value": 1, "measured_on": "x", "epcoh": 3}, "result-field-unknown"),
+                          ({"condition": "toy", "measured_on": "x"}, "schema-invalid"),
+                          ({"condition": "toy", "value": 1}, "schema-invalid"),
+                          ({"condition": "없는 것", "value": 1, "measured_on": "x"}, "condition-unknown")):
+            path.write_text(json.dumps([{**rows[0], "value": 9.0}, bad]), encoding="utf-8")
+            self.assertEqual(self.cli(root, "result", "--file", str(path), ok=False)["error"], code, bad)
+            self.assertEqual(E.catalog_path(root).read_bytes(), before)
+
+    def test_merge_carries_the_results_and_names_the_line_it_could_not_keep(self):
+        root = self.make_root()
+        self.one_group(root)
+        self.register(root, {"conditions": [{"display_name": "겹친 조건", "group": "가상 모델 개선"}]})
+        for name, value, epoch in (("가상 조건", "7.0", "1"), ("겹친 조건", "8.0", "1"), ("겹친 조건", "9.0", "2")):
+            self.cli(root, "result", name, "--value", value, "--epoch", epoch, "--measured-on", "가상 자료")
+        out = self.cli(root, "merge", "겹친 조건", "--into", "가상 조건")
+        self.assertEqual([r["value"] for r in out["result"]["dropped_results"]], [8.0])
+        (cond,) = self.conditions(root)
+        self.assertEqual([r["value"] for r in cond["results"]], [7.0, 9.0])
+        gone = [e["before"].get("value") for e in self.events(root)
+                if e["operation"] == "delete" and e["field"].endswith("].value")]
+        self.assertEqual(gone, [8.0])
+
+    def test_a_line_is_told_apart_by_how_and_when_it_was_measured(self):
+        one = {"metric": {**METRIC, "split": "test"}, "value": 1.0, "measured_on": "가상 자료", "epoch": 30,
+               "checkpoint": None, "measured_at": "2026-01-01"}
+        self.assertEqual(E._result_slot(one), E._result_slot({**one, "value": 2.0, "measured_at": "2026-02-02"}))
+        for change in ({"metric": {**one["metric"], "key": "cer"}}, {"metric": {**one["metric"], "split": "validation"}},
+                       {"metric": {**one["metric"], "scoring": "other"}}, {"measured_on": "다른 자료"},
+                       {"epoch": 31}, {"checkpoint": "평균"}, {"epoch": None}):
+            self.assertNotEqual(E._result_slot(one), E._result_slot({**one, **change}), change)
+
+    def test_evidence_under_the_root_is_kept_relative(self):
+        root = self.make_root()
+        self.one_group(root)
+        for epoch, given, kept in (("1", str(root / "campaigns/c/REPORT.md"), "campaigns/c/REPORT.md"),
+                                   ("2", "/elsewhere/REPORT.md", "/elsewhere/REPORT.md"),
+                                   ("3", "campaigns/c/REPORT.md", "campaigns/c/REPORT.md")):
+            self.cli(root, "result", "toy", "--value", "1", "--epoch", epoch, "--measured-on", "가상 자료",
+                     "--evidence", given)
+            self.assertEqual(self.conditions(root)[0]["results"][-1]["evidence"], kept)
+
+    def test_a_table_without_results_reads_and_writes_as_before(self):
+        root = self.make_root()
+        self.one_group(root)
+        self.cli(root, "rename", "toy", "--name", "가상 조건 v2")
+        self.assertNotIn("results", self.conditions(root)[0])
+        self.assertEqual(self.cond(E.status(root, now=NOW), "가상 조건 v2")["results"], [])
+
+
 class NoLeftovers(Base):
     def test_zz_no_child_process_is_left(self):
         with self.assertRaises(ChildProcessError):
