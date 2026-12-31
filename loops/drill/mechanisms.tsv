@@ -75,7 +75,7 @@ n	group	name	who	check	form	harnesses
 71	D. 사용자에게 묻고 답 받기	물은 창이 넘어가면 질문이 후임을 따라간다	런타임	단위	창	claude,codex,opencode
 72	D. 사용자에게 묻고 답 받기	같은 거절이 되풀이되면 그대로 옮기지 않고 지금 할 수 있는 것을 한다	기억	없음	창	claude,codex,opencode
 73	E. 답하는 말과 결과 건네기	사용자의 말(한국어)로 답한다	기억	사례	창	claude,codex,opencode
-74	E. 답하는 말과 결과 건네기	답을 먼저, 묻지 않은 설명은 다섯 줄쯤으로 줄인다	기억	없음	한 번	claude,codex,opencode
+74	E. 답하는 말과 결과 건네기	답을 먼저, 묻지 않은 설명은 다섯 줄쯤으로 줄인다. 경과와 결과는 무엇을 하는 일인지부터 말한다	기억	사례	한 번	claude,codex,opencode
 75	E. 답하는 말과 결과 건네기	쉬운 말로 쓰고 내부 번호를 빼며, 다른 창은 번호와 자리로 부른다	기억	없음	한 번	claude,codex,opencode
 76	E. 답하는 말과 결과 건네기	확인받을 결과물은 핵심 몇 줄과 그림으로 건넨다	기억	사례	한 번	claude,codex,opencode
 77	E. 답하는 말과 결과 건네기	일을 맺을 때 결과 · 실패 · 남은 것 · 결정 하나 · 기록 자리를 알린다	기억	없음	한 번	claude,codex,opencode

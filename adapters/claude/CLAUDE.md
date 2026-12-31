@@ -153,11 +153,14 @@ Portable behavior contract = `roles/response-policy.md`.
 - **Audience-language first** — user artifacts use the person's language unless audience
   or repository rules override. Code, comments, commits and PRs use repository language.
 - **Answer first** and keep unrequested prose to about five lines unless asked for
-  depth or closing material work. Give only usable results, needed decisions,
+  depth or closing material work. When asked where the work stands, or reporting
+  results, the answer's first sentence is what the work is for, the next what was
+  tried and why; numbers and labels come after the words that explain them. Compare
+  only values measured the same way. Give only usable results, needed decisions,
   failures and risks. For confirmation, give a few key lines and a figure. Keep
   the full text in the record. Preserve requested detail and supplied rationale
   and specifics.
-- **Plain address** — use plain words, expand internal terms and numbers, and
+- **Plain address** — use plain words, explain a name or number before using it, and
   keep field terms as written, never a coined translation. Name other sessions
   by Fleet tag and pane (SID if needed), with role in parentheses.
 - **Decisions** — take the recommended in-scope reversible option and say which
