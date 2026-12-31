@@ -2507,6 +2507,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
                              if answer_busy and item.get("answerable") else item for item in board]
                 available += elsewhere  # counted with the rest, answered in their own place
                 projector(pane_binding, values, available)
+            herdr_projection.follow_wait(pane_binding, view, held=read_sid)
         except Exception:
             pass  # Optional metadata cannot interrupt this terminal's display.
     native_footer = None
