@@ -6414,10 +6414,6 @@
    "en": "Supervision check: every session looked after has finished",
    "ko": "감독 점검: 돌보던 창이 모두 끝남"
   },
-  "notice.first.turn_goes_on": {
-   "en": "{line} · the turn it came in was cut off and goes on",
-   "ko": "{line} · 끊겼던 차례를 이어 감"
-  },
   "notice.first.unit-capacity-wait": {
    "en": "it stopped at a usage limit",
    "ko": "사용량 한도에 걸려 멈춤"

@@ -14,19 +14,16 @@ its own documented hook outputs:
 
 This module uses only those surfaces and the existing shared delivery path
 (``dispatch_session_sweep.sweep_deliver`` / ``delivery_context`` /
-``retain_receiving_turn`` / ``ack_delivered``), the same one the Codex
-UserPromptSubmit bridge already uses for queued receipts:
+``ack_delivered``), the same one the Codex UserPromptSubmit bridge already uses
+for queued receipts:
 
 1. **Owed records in the turn.** A completion receipt or session notice
    (including a due steward check) that is pending for this exact thread is
    rendered at the next tool boundary, or at Stop, instead of waiting for the
-   turn to end and the native queue to start another one. Only records that the
-   bridge may ACK are rendered, each whole and at most once per turn, and only
-   the records whose text fits the output budget whole are ACKed; the rest stay
-   pending for the next boundary. A Stop continuation therefore always ends: an
-   ACKed record is gone, an unACKable one (a completion without the exact
-   running turn) is left unclaimed for the native queue and the next prompt
-   exactly as before, and a notice beside it is still carried.
+   turn to end and the native queue to start another one. Each is rendered whole
+   and once, and only the records whose text fits the output budget whole are
+   ACKed; the rest stay pending for the next boundary. A Stop continuation
+   therefore always ends: an ACKed record is gone.
 2. **One follow-through pass.** When this turn received a Hearting record whose
    required action is not plain reading (or a verified peer message addressed to
    this thread whose kind asks for work — a request, a sealed handoff card,
@@ -56,8 +53,7 @@ from typing import Any
 RECIPIENT_KIND = "codex-native-queue"
 STATE_DIR = "codex-turn-carrier"
 # The same prefix the prompt bridge uses: these are native receiving boundaries
-# of the same exact Codex turn, and the existing follow-through recovery
-# (peer_steward_native, dispatch_completion_join) keys on it.
+# of the same Codex thread, and ``dispatch_completion_join`` keys on it.
 ACKED_BY_PREFIX = "codex-native-prompt:"
 MAX_REASON_CHARS = 8000
 # A PostToolUse hook runs after every tool call; reading past this leaves the
@@ -73,7 +69,7 @@ NON_ACTION_NOTICE = frozenset({"read-notice", "report-to-user", "report-capacity
 # Exact handles a receipt's own command names: a tool that runs one of them has
 # acted on that record, an unrelated tool has not.
 _HANDLE_RE = re.compile(r"\b(?:rt-[0-9a-f]{16}|att-[0-9a-f]{8,})\b")
-SESSION_STATE_DIR = "codex-turn-carrier-session"
+SESSION_STATE_DIR = "codex-turn-carrier-session"      # an earlier release's; only its pruning is left
 STOP_HEADER = "[hearting] Arrived before this turn ended:"
 WATCH_HEADER = "[peer-steward] undelivered watch receipts:"
 
@@ -223,51 +219,6 @@ def unmet(state: dict) -> list:
     if int(state.get("tools_after_receipt") or 0) == 0:
         return owed
     return handled
-
-
-@contextlib.contextmanager
-def _locked_session(sid: str, root: Path | None = None):
-    """Session-wide carrier state (not reset per turn), under an exclusive lock."""
-    base = root if root is not None else _roots()[0]
-    digest = hashlib.sha256(sid.encode("utf-8")).hexdigest()[:32]
-    path = Path(base) / SESSION_STATE_DIR / f"{digest}.json"
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        try:
-            state = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            state = {}
-        if not isinstance(state, dict):
-            state = {}
-        yield state
-        state["updated"] = time.time()
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, ensure_ascii=False, sort_keys=True), encoding="utf-8")
-        os.replace(tmp, path)
-    finally:
-        os.close(fd)
-
-
-def shown_unbound(sid: str, root: Path | None = None) -> set[str]:
-    try:
-        with _locked_session(sid, root) as state:
-            return set(state.get("shown_unbound") or [])
-    except OSError:
-        return set()
-
-
-def note_shown_unbound(sid: str, delivery_ids, root: Path | None = None) -> None:
-    ids = [str(item) for item in delivery_ids if item]
-    if not ids:
-        return
-    with _locked_session(sid, root) as state:
-        known = list(state.get("shown_unbound") or [])
-        for item in ids:
-            if item not in known:
-                known.append(item)
-        state["shown_unbound"] = known[-200:]
 
 
 def mark_nudged(sid: str, tid: str, root: Path | None = None) -> bool:
@@ -496,42 +447,6 @@ def nudge_text(items: list[dict]) -> str:
 
 # --- owed records ----------------------------------------------------------
 
-def native_receiving_turn(sid: str, tid: str) -> dict | None:
-    """The exact running native turn, the binding a completion ACK needs."""
-    if not sid or not tid:
-        return None
-    try:
-        from codex_queue_dispatch import resolve_queue_socket
-        import codex_queue_delivery
-        turn = codex_queue_delivery.read_exact_turn(resolve_queue_socket(), sid, tid, timeout=2.0)
-    except (OSError, ValueError, RuntimeError):
-        return None
-    except Exception:  # noqa: BLE001 - an absent App Server leaves completions to the queue
-        return None
-    if (not isinstance(turn, dict) or turn.get("id") != tid
-            or turn.get("status") not in {"inProgress", "in_progress", "running"}):
-        return None
-    return {"thread_id": sid, "turn_id": tid, "status": turn["status"]}
-
-
-def queue_endpoint_absent() -> bool:
-    """No App Server socket for this Codex home: the native queue cannot carry anything.
-
-    Only then may a completion be shown in the turn without an ACK; with a
-    socket present the native queue still owns it and showing it here could
-    repeat it as a queued turn.
-    """
-    try:
-        from codex_queue_dispatch import queue_endpoint_present
-        return queue_endpoint_present() is False
-    except Exception:  # noqa: BLE001 - an unreadable endpoint is not proof of absence
-        return False
-
-
-def _is_completion(record: dict) -> bool:
-    return isinstance((record.get("receipt") or {}).get("children"), list)
-
-
 def fit(batches, render, max_chars: int):
     """The shared leading-units fit for a hard limit (``dispatch_session_sweep.fit_inline``).
 
@@ -542,99 +457,31 @@ def fit(batches, render, max_chars: int):
     return fit_inline(batches, max_chars, render=render)
 
 
-def collect(sid: str, tid: str, *, budget_seconds: float, skip: set[str] = frozenset(),
-            request_context: str | None = None, max_chars: int = MAX_REASON_CHARS,
-            shown: list | None = None):
-    """Claim this thread's owed records; return ``(text, ackable_batches)``.
+def collect(sid: str, *, budget_seconds: float, skip: set[str] = frozenset(),
+            max_chars: int = MAX_REASON_CHARS):
+    """Claim this thread's owed records; return ``(text, batches)``, the records shown whole and to be ACKed.
 
-    Records the bridge cannot ACK (a completion without an exact running native
-    turn) are not claimed or rendered here while the App Server socket exists:
-    the native queue and prompt carriers keep them, so a Stop continuation never
-    repeats one. Without that socket nothing else can reach the running turn, so
-    such a completion is shown once per session and left pending, never ACKed:
-    the prompt carrier reads the same session record and does not repeat it. Its
-    record is appended to ``shown``. A notice in the same root needs no
-    turn binding and is still carried. Only records whose text fits
-    ``max_chars`` whole are returned for ACK; the rest are handed back pending.
-    """
+    ``skip`` names what this turn was already shown. What does not fit ``max_chars`` is handed back pending."""
     from dispatch_notice_state import NoticeReadContext
-    from dispatch_session_sweep import (addressed_records, delivery_context,
-                                        retain_receiving_turn, sweep_deliver)
+    from dispatch_session_sweep import delivery_context, sweep_deliver
     deadline_ns = time.monotonic_ns() + int(budget_seconds * 1_000_000_000)
     notice_context = NoticeReadContext()
     batches = []
-    receiving: dict | None = None
-    receiving_read = False
-    socketless: bool | None = None
-    already_shown: set[str] = set()
     for root in _roots():
         if time.monotonic_ns() >= deadline_ns:
             break
-        # Read before claiming: a completion needs the exact running native turn
-        # to be ACKed, and claiming one this bridge cannot ACK would hold the
-        # native queue courier off. Without that turn the completions are left
-        # unclaimed to their existing queue and prompt carriers; the root's
-        # notices, which need no turn binding, are still carried.
-        addressed, _count = addressed_records(root, RECIPIENT_KIND, sid, deadline_ns=deadline_ns)
-        fresh = [record for record in addressed if record.get("delivery_id") not in skip]
-        if not fresh:
-            continue
-        select = None
-        if any(_is_completion(record) for record in fresh):
-            if not receiving_read:
-                receiving, receiving_read = native_receiving_turn(sid, tid), True
-            if receiving is None:
-                if socketless is None:
-                    socketless = queue_endpoint_absent()
-                    already_shown = shown_unbound(sid) if socketless else set()
-                if socketless:
-                    select = lambda record: (not _is_completion(record)  # noqa: E731
-                                             or record.get("delivery_id") not in already_shown)
-                elif all(_is_completion(record) for record in fresh):
-                    continue
-                else:
-                    select = lambda record: not _is_completion(record)  # noqa: E731
         records, _count = sweep_deliver(root, RECIPIENT_KIND, sid, notice_context=notice_context,
-                                       deadline_ns=deadline_ns, select=select)
-        records = [record for record in records if record.get("delivery_id") not in skip]
+                                       deadline_ns=deadline_ns,
+                                       select=lambda record: record.get("delivery_id") not in skip)
         if records:
             batches.append((root, records))
     if not batches:
         return "", []
-    if not receiving_read:
-        receiving = native_receiving_turn(sid, tid) if any(
-            _is_completion(record)
-            for _root, records in batches for record in records) else None
-    ackable = retain_receiving_turn(batches, sid, receiving, request_context=request_context)
-    display, left = [], []
-    for root, records in batches:
-        exact = [record for record in records if (str(root), record.get("delivery_id")) in ackable
-                 or (socketless and _is_completion(record)
-                     and record.get("delivery_id") not in already_shown)]
-        other = [record for record in records if record not in exact]
-        if exact:
-            display.append((root, exact))
-        if other:
-            left.append((root, other))
-    if not display:
-        release(sid, left)
-        return "", []
-    text, chosen, over = fit(display, delivery_context, max_chars)
-    kept, unbound = [], []
-    for root, records in chosen:
-        exact = [record for record in records if (str(root), record.get("delivery_id")) in ackable]
-        if exact:
-            kept.append((root, exact))
-        unbound.extend((root, record) for record in records
-                       if (str(root), record.get("delivery_id")) not in ackable)
-    if unbound and shown is not None:
-        shown.extend(record for _root, record in unbound)
-    # A tool boundary comes far more often than a prompt: hand back at once the
-    # claims this bridge will not ACK (or that did not fit whole), so the
-    # native queue courier is not held off for the claim lease. A completion
-    # shown without its turn binding is handed back too: it stays pending.
-    release(sid, left + over + [(root, [record]) for root, record in unbound])
-    return text, kept
+    text, chosen, over = fit(batches, delivery_context, max_chars)
+    # A tool boundary comes far more often than a prompt: hand back at once what did not fit whole, so the
+    # native queue courier is not held off for the claim lease.
+    release(sid, over)
+    return text, chosen
 
 
 def release(sid: str, batches) -> None:
@@ -652,17 +499,11 @@ def acknowledge(sid: str, batches) -> list[str]:
     return delivered
 
 
-def _settle_shown(sid: str, tid: str, batches, shown: list[dict]) -> None:
-    """After the output reached Codex: ACK what may be ACKed, remember the rest as shown."""
-    delivered = acknowledge(sid, batches) if batches else []
-    shown_ids = [str(record.get("delivery_id")) for record in shown]
-    note_shown_unbound(sid, shown_ids)
-    note_received(sid, tid, owed_items(_all_records(batches) + list(shown)),
-                  rendered=delivered + shown_ids)
-
-
-def _all_records(batches) -> list[dict]:
-    return [record for _root, records in batches for record in records]
+def _settle_shown(sid: str, tid: str, batches) -> None:
+    """After the output reached Codex: ACK what it showed."""
+    delivered = acknowledge(sid, batches)
+    note_received(sid, tid, owed_items([record for _root, records in batches for record in records]),
+                  rendered=delivered)
 
 
 def watch_receipts(sid: str, *, budget_seconds: float):
@@ -732,11 +573,10 @@ def post_tool(payload: dict, stream) -> int:
         return 0
     with contextlib.suppress(Exception):
         note_tool(sid, tid, command=tool_command(payload))
-    shown: list[dict] = []
     try:
         state = read_state(sid, tid)
-        text, batches = collect(sid, tid, budget_seconds=POST_TOOL_BUDGET_SECONDS,
-                                skip=set(state.get("rendered") or []), shown=shown)
+        text, batches = collect(sid, budget_seconds=POST_TOOL_BUDGET_SECONDS,
+                                skip=set(state.get("rendered") or []))
     except Exception:  # noqa: BLE001
         return 0
     if not text:
@@ -744,7 +584,7 @@ def post_tool(payload: dict, stream) -> int:
     if _emit({"hookSpecificOutput": {"hookEventName": "PostToolUse",
                                      "additionalContext": text}}, stream):
         with contextlib.suppress(Exception):
-            _settle_shown(sid, tid, batches, shown)
+            _settle_shown(sid, tid, batches)
     else:
         with contextlib.suppress(Exception):
             release(sid, batches)
@@ -760,7 +600,6 @@ def stop(payload: dict, stream) -> int:
         prune_states()
     parts: list[str] = []
     batches = []
-    shown: list[dict] = []
     module, watches = None, []
     # The reason is never cut: each part is sized so that every record and
     # watch row it names is whole, and only those are ACKed.
@@ -783,8 +622,8 @@ def stop(payload: dict, stream) -> int:
         module, watches = None, []
     try:
         state = read_state(sid, tid)
-        text, batches = collect(sid, tid, budget_seconds=STOP_BUDGET_SECONDS,
-                                skip=set(state.get("rendered") or []), shown=shown,
+        text, batches = collect(sid, budget_seconds=STOP_BUDGET_SECONDS,
+                                skip=set(state.get("rendered") or []),
                                 max_chars=room - (len(watch_block) + 2 if watch_block else 0) - 2)
         if text:
             parts.append(text)
@@ -796,7 +635,7 @@ def stop(payload: dict, stream) -> int:
         reason = headed(header, "\n\n".join(parts))
         if _emit({"decision": "block", "reason": reason}, stream):
             with contextlib.suppress(Exception):
-                _settle_shown(sid, tid, batches, shown)
+                _settle_shown(sid, tid, batches)
             if module is not None and watches:
                 with contextlib.suppress(Exception):
                     ack_watches(module, sid, watches)

@@ -143,10 +143,7 @@ from peer_steward_status import (  # noqa: F401
 from peer_steward_native import (  # noqa: F401
     _closed_registered_route_outcome, _FLUSH_MAX_ROWS,
     _FLUSH_ROW_TIMEOUT_S, _FLUSH_STUCK_HOURS, _has_completion, _message_obligation_id, settle_queued_notice,
-    _native_continuation_message, _NATIVE_QUEUE_MESSAGE_LIMIT, _native_user_message_sources,
-    native_agent, native_lifetime,
-    _resume_native_receiving_turn, _settle_claude_native_dispatch_receipt,
-    _target_from_readiness_view,
+    native_agent, native_lifetime, _settle_claude_native_dispatch_receipt, _target_from_readiness_view,
 )
 from peer_steward_duties import (  # noqa: F401
     _acquire_ensure_obligations_lock, _CLEAR_EXIT, _CLEAR_LEDGER_STATUS,
@@ -5098,14 +5095,16 @@ def _opencode_carrier_present():
 def _codex_turn_in_progress(thread_id):
     """The thread's latest native turn is running (App Server ``thread/turns/list``).
 
+    A window that runs its thread itself is outside that service (``session_resume.codex_turn_runs``).
     Unknown (no socket, an RPC error) is not running: the courier keeps its
     existing path.
     """
     try:
         from codex_queue_dispatch import resolve_queue_socket
         import codex_queue_delivery
-        return codex_queue_delivery._latest_turn_status(
-            resolve_queue_socket(), thread_id, timeout=2.0) == "inProgress"
+        import session_resume
+        status = codex_queue_delivery._latest_turn_status(resolve_queue_socket(), thread_id, timeout=2.0)
+        return status == "inProgress" or status == "interrupted" and session_resume.codex_turn_runs(thread_id)
     except Exception:  # noqa: BLE001
         return False
 

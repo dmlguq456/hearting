@@ -641,10 +641,7 @@ def codex_queue_evidence(*, endpoint: str | Path, session_id: str,
             for item in items:
                 if isinstance(item, dict) and item.get("type") == "userMessage":
                     texts.append(_text_content(item.get("content")))
-        evidence = _evidence("codex", session_id, "codex-native-queue", texts)
-        evidence["receiving_turn"] = {"thread_id": session_id, "turn_id": turn.get("id"),
-                                      "status": turn.get("status")}
-        return evidence
+        return _evidence("codex", session_id, "codex-native-queue", texts)
     except (OSError, ValueError, RuntimeError):
         return None
 

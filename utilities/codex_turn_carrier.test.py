@@ -87,7 +87,7 @@ class StopTest(CarrierCase):
         carrier.note_received("thread-1", "turn-1", [], rendered=["delivery-a"], root=self.root)
         seen = {}
 
-        def collect(sid, tid, *, budget_seconds, skip=frozenset(), **_kwargs):
+        def collect(sid, *, budget_seconds, skip=frozenset(), **_kwargs):
             seen["skip"] = set(skip)
             return "", []
         with mock.patch.object(carrier, "collect", side_effect=collect):
@@ -278,29 +278,16 @@ class PostToolTest(CarrierCase):
 
 
 class CollectTest(CarrierCase):
-    def test_unackable_completion_is_left_for_the_queue(self):
-        import dispatch_session_sweep
-        record = completion()
-        with mock.patch.object(dispatch_session_sweep, "addressed_records", return_value=([record], 1)), \
-                mock.patch.object(dispatch_session_sweep, "sweep_deliver") as sweep, \
-                mock.patch.object(carrier, "queue_endpoint_absent", return_value=False), \
-                mock.patch.object(carrier, "native_receiving_turn", return_value=None):
-            text, batches = carrier.collect("thread-1", "turn-1", budget_seconds=1.0)
-        self.assertEqual((text, batches), ("", []))
-        sweep.assert_not_called()  # never claimed, so the queue courier is not held off
-
-    def test_ackable_records_are_rendered_with_the_shared_context(self):
+    def test_owed_records_are_rendered_with_the_shared_context(self):
         import dispatch_session_sweep
         record = {"delivery_id": "d1", "receipt": {"kind": "notice"}}
-        with mock.patch.object(dispatch_session_sweep, "addressed_records", return_value=([record], 1)), \
-                mock.patch.object(dispatch_session_sweep, "sweep_deliver", return_value=([record], 1)), \
-                mock.patch.object(dispatch_session_sweep, "retain_receiving_turn",
-                                  return_value={(str(self.root), "d1")}), \
-                mock.patch.object(dispatch_session_sweep, "delivery_context", return_value="CTX"), \
-                mock.patch.object(carrier, "native_receiving_turn", return_value=None):
-            text, batches = carrier.collect("thread-1", "turn-1", budget_seconds=1.0)
+        with mock.patch.object(dispatch_session_sweep, "sweep_deliver", return_value=([record], 1)) as sweep, \
+                mock.patch.object(dispatch_session_sweep, "delivery_context", return_value="CTX"):
+            text, batches = carrier.collect("thread-1", budget_seconds=1.0, skip={"d0"})
         self.assertEqual(text.splitlines()[1:], ["CTX"])     # under the line that says what happened
         self.assertEqual(batches, [(self.root, [record])])
+        select = sweep.call_args.kwargs["select"]            # what this turn was already shown is not claimed again
+        self.assertEqual((select({"delivery_id": "d0"}), select(record)), (False, True))
 
 
 class FitTest(unittest.TestCase):
@@ -340,8 +327,6 @@ class RealRecordTest(unittest.TestCase):
                 jobs=self.state / "jobs.log")
         self.assertIsNotNone(self.record)
         mock.patch.object(carrier, "_roots", return_value=[self.state]).start()
-        mock.patch.object(carrier, "native_receiving_turn", return_value=None).start()
-        mock.patch.object(carrier, "queue_endpoint_absent", return_value=False).start()
 
     def tearDown(self):
         mock.patch.stopall()
@@ -351,19 +336,12 @@ class RealRecordTest(unittest.TestCase):
         import dispatch_pending_delivery as pending
         return pending.read(self.state, self.sid, self.record["delivery_id"])["state"]
 
-    def test_unacked_claim_is_returned_to_pending(self):
-        import dispatch_session_sweep
-        with mock.patch.object(dispatch_session_sweep, "retain_receiving_turn", return_value=set()):
-            text, batches = carrier.collect(self.sid, "turn-x", budget_seconds=5.0)
-        self.assertEqual((text, batches), ("", []))
-        self.assertEqual(self.state_of(), "pending")
-
     def test_rendered_notice_is_acked_once(self):
-        text, batches = carrier.collect(self.sid, "turn-x", budget_seconds=5.0)
+        text, batches = carrier.collect(self.sid, budget_seconds=5.0)
         self.assertIn("steward check is due", text)
         carrier.acknowledge(self.sid, batches)
         self.assertEqual(self.state_of(), "acked")
-        again, _ = carrier.collect(self.sid, "turn-x", budget_seconds=5.0)
+        again, _ = carrier.collect(self.sid, budget_seconds=5.0)
         self.assertEqual(again, "")
 
 
@@ -379,10 +357,7 @@ class BudgetAndMixedRootTest(unittest.TestCase):
         for key in WORKER_ENV:
             os.environ.pop(key, None)
         mock.patch.object(carrier, "_roots", return_value=[self.state]).start()
-        mock.patch.object(carrier, "native_receiving_turn", return_value=None).start()
         mock.patch.object(carrier, "watch_receipts", return_value=(None, [])).start()
-        self.socketless = mock.patch.object(carrier, "queue_endpoint_absent", return_value=False)
-        self.socketless.start()
 
     def tearDown(self):
         mock.patch.stopall()
@@ -439,53 +414,28 @@ class BudgetAndMixedRootTest(unittest.TestCase):
                        row_revisions={attempt: "deadbeef"})
         return done_id, attempt
 
-    def test_socketless_completion_reaches_the_running_turn_once_and_stays_pending(self):
+    def test_a_completion_reaches_the_running_turn_once_and_is_settled(self):
+        # Whatever the shared service says of this turn, or without that service: the hook runs inside it.
         import dispatch_pending_delivery as pending
-        self.socketless.stop()
-        mock.patch.object(carrier, "queue_endpoint_absent", return_value=True).start()
+        note = self.notify("own-report", "OWN_NOTICE_TOKEN")
         done_id, attempt = self.completion_record()
         out = io.StringIO()
         carrier.post_tool({"session_id": self.sid, "turn_id": "turn-a", "tool_name": "Bash"}, out)
         context = json.loads(out.getvalue())["hookSpecificOutput"]["additionalContext"]
         self.assertIn(attempt, context)
-        # Shown, never ACKed: the prompt carrier still shows it at the next prompt.
-        self.assertEqual(pending.read(self.state, self.sid, done_id)["state"], "pending")
+        self.assertIn("OWN_NOTICE_TOKEN", context)
+        self.assertEqual((pending.read(self.state, self.sid, done_id)["state"], self.status(note)), ("acked", "acked"))
         # The same turn's Stop asks once for the action, since no tool named the attempt.
         out = io.StringIO()
         carrier.stop({"session_id": self.sid, "turn_id": "turn-a"}, out)
         reason = json.loads(out.getvalue())["reason"]
         self.assertIn(f"attempt={attempt}", reason)
         self.assertNotIn("Arrived before this turn ended", reason)
-        # A later turn's tool boundary does not show it again.
-        out = io.StringIO()
-        carrier.post_tool({"session_id": self.sid, "turn_id": "turn-b", "tool_name": "Bash"}, out)
-        self.assertEqual(out.getvalue(), "")
-        self.assertEqual(pending.read(self.state, self.sid, done_id)["state"], "pending")
-
-    def test_unbound_completion_does_not_hold_back_a_notice(self):
-        import dispatch_pending_delivery as pending
-        note = self.notify("own-report", "OWN_NOTICE_TOKEN")
-        jobs = self.state / "jobs.log"
-        jobs.touch()
-        attempt, parent = "att-" + "b" * 32, "att-" + "a" * 32
-        receipt = {"schema_version": 2, "state": "delivered", "parent_attempt_id": parent,
-                   "job_registry": str(jobs), "delivery_classification": "attention",
-                   "children": [{"attempt_id": attempt, "status": "done", "readiness": "ready",
-                                 "reason": "terminal-failure-or-unclosed",
-                                 "required_action": "inspect-done-failure", "harness": "codex",
-                                 "delivery_classification": "attention"}]}
-        done_id = "delivery-" + "a" * 32
-        pending.create(root=self.state, recipient_kind="codex-native-queue", recipient_key=self.sid,
-                       delivery_id=done_id, session_generation="", session_generation_supported="0",
-                       attempt_ids=[attempt], parent_attempt_id=parent, route_id="rt-fixture",
-                       route_node="execute", receipt=receipt,
-                       receipt_digest=pending._canonical_receipt_digest(receipt),
-                       row_revisions={attempt: "deadbeef"})
-        text, batches = carrier.collect(self.sid, "owned-turn", budget_seconds=5.0)
-        self.assertIn("OWN_NOTICE_TOKEN", text)
-        self.assertEqual([r["delivery_id"] for _root, rs in batches for r in rs], [note["delivery_id"]])
-        # The completion is left unclaimed for the native queue and the next prompt.
-        self.assertEqual(pending.read(self.state, self.sid, done_id)["state"], "pending")
+        # Neither a later turn's tool boundary nor its Stop has it again.
+        for hook in (carrier.post_tool, carrier.stop):
+            out = io.StringIO()
+            hook({"session_id": self.sid, "turn_id": "turn-b", "tool_name": "Bash"}, out)
+            self.assertEqual(out.getvalue(), "")
 
 
 class ManifestTest(unittest.TestCase):

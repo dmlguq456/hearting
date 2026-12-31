@@ -26,7 +26,6 @@ import dispatch_session_sweep as sweep  # noqa: E402
 import dispatch_supervision as supervision  # noqa: E402
 import dispatch_terminal_commit as terminal  # noqa: E402
 import notice_text  # noqa: E402
-import peer_steward_native  # noqa: E402
 import session_notice  # noqa: E402
 import session_tidy  # noqa: E402
 import work_intent  # noqa: E402
@@ -88,13 +87,15 @@ class Base(unittest.TestCase):
                 "비용: 걸린 시간 3m 5s · 12k\n산출물: 없음\n", encoding="utf-8")
         return attempt, route
 
-    def completion(self, number=1, *, failed=False, carrier="codex-native-queue", **options):
+    def completion(self, number=1, *, failed=False, carrier="codex-native-queue", per_child=False, **options):
         attempt, route = self.work(number, summary=not failed, carrier=carrier, **options)
         child = {"attempt_id": attempt, "status": "done", "readiness": "ready", "reason": "completed", "harness": "codex",
                  "required_action": "inspect-done-failure" if failed else "advance-completed",
                  "delivery_classification": "attention" if failed else "success"}
         receipt = {"schema_version": 2, "state": "ready", "children": [child], "job_registry": str(self.jobs),
                    "delivery_classification": child["delivery_classification"], "parent_attempt_id": "-"}
+        if per_child:       # as the close of one attempt stores it: it knows no registry and no parent
+            receipt.update(state="delivered", job_registry="", parent_attempt_id="")
         return pending.create(
             self.root, recipient_kind=carrier, recipient_key=SID, delivery_id=f"delivery-{number:032x}",
             session_generation="", session_generation_supported="0", attempt_ids=[attempt], parent_attempt_id="-",
@@ -139,18 +140,6 @@ class EveryWindowReadsWhatHappened(Base):
                 self.assertEqual(single.split("\n", 1)[1], self.single(record, first_line=False))
                 body = sweep.delivery_context(self.batch(record))
                 self.assert_says(body, lang, said, under=sweep.delivery_context(self.batch(record), first_line=False))
-
-    def test_a_turn_gone_on_with_says_it_too(self):
-        receipt = self.completion()["receipt"]
-        for lang in OPENING:
-            with self.subTest(lang=lang), language(lang):
-                followup = join.completion_followup_text(receipt, jobs=str(self.jobs))
-                line = delivery_first_line.turn_goes_on(delivery_first_line.receipt_first_line(receipt, followup, self.jobs))
-                asked = dict(thread_id=SID, turn_id="turn-1", source_turn_id="turn-1", receipt_text="{}", followup=followup,
-                             source_messages=[{"item_id": "i", "text": "x"}])
-                self.assert_says(peer_steward_native._native_continuation_message(**asked, first_line=line), lang, ASKED,
-                                 "이어 감" if lang == "ko" else "goes on",
-                                 under=peer_steward_native._native_continuation_message(**asked))
 
     def test_a_work_without_a_summary_is_named_by_what_was_asked_or_its_title(self):
         cases = [
@@ -329,6 +318,23 @@ class SentTextsAreKnown(Base):
                     yield lang, first_line, False, self.single(record, first_line=first_line)
                     yield lang, first_line, True, queue.native_batch_unit_body(self.root, SID, [record], first_line=first_line)
 
+    def test_a_couriers_own_receipt_is_known_without_that_courier(self):
+        # The hook that showed the completion in the turn takes the waiting copy out; it never saw what the courier read.
+        record = self.completion(per_child=True)
+        seen = {**record["receipt"], "state": "ready", "job_registry": str(self.jobs),
+                "parent_attempt_id": "parent-session-" + pending.recipient_digest(SID),
+                "delivery_timing": join.delivery_timing_fields(join_completed_ns=20, last_child_terminal_ns=10)}
+        client = queue.native_client_message_id(SID, [record["delivery_id"]])
+
+        def ours(receipt):
+            text = queue.native_completion_body(SID, [record], receipt, join.completion_followup_text(
+                receipt, jobs=str(self.jobs)), root=self.root)
+            return queue.wholly_ours(self.root, SID, client, [{"type": "text", "text": text}])
+        self.assertTrue(ours(seen))
+        for changed in ({**seen, "note": "do Y instead"}, {**seen, "state": "do Y instead"},
+                        {**seen, "delivery_timing": {**seen["delivery_timing"], "same_thread_resume_ns": "do Y instead"}}):
+            self.assertFalse(ours(changed), changed)
+
     def test_a_waiting_queue_item_is_ours_only_to_the_letter(self):
         for record in (self.completion(1), self.completion(2, failed=True, note="dead-worker-fail", failure_class="fail")):
             for sent, first_line, batch, text in list(self.texts(record)):
@@ -381,17 +387,12 @@ class ThePersonsWordsStayTheirs(Base):
         record = self.completion()
         waiting = supervision.materialize(self.jobs, {self.work(3, status="running")[0]}, reason="join-deadline")[0]
         check = self.notice("steward-check:codex:s:e:1", subject="steward-check", action="assign-next")
-        followup = join.completion_followup_text(record["receipt"], jobs=str(self.jobs))
         for lang in OPENING:
             with language(lang):
-                line = delivery_first_line.receipt_first_line(record["receipt"], followup, self.jobs)
                 marked = "\n" + recipient.receipt_marker(waiting, SID)
                 texts = [self.single(record), *(sweep.delivery_context(self.batch(one)) for one in (record, waiting, check)),
                          sweep.delivery_context(self.batch(record, waiting, check)), notice_receipt.native_text(waiting["receipt"]) + marked,
-                         sweep.delivery_context(self.batch(check)) + "\n\n(runtime-from: runtime [?] Hearting runtime ; ref=" + "0" * 32 + ")",
-                         peer_steward_native._native_continuation_message(
-                             thread_id=SID, turn_id="t", source_turn_id="t", receipt_text="{}", followup=followup, source_messages=[
-                                 {"item_id": "i", "text": "x"}], first_line=delivery_first_line.turn_goes_on(line))]
+                         sweep.delivery_context(self.batch(check)) + "\n\n(runtime-from: runtime [?] Hearting runtime ; ref=" + "0" * 32 + ")"]
                 self.assertTrue(all(map(notice_text.first_line_of, texts)))
                 for text in (*texts, *map(notice_text.under_first_line, texts), texts[0][:2000].ljust(2000, "x")):
                     with self.subTest(lang=lang, text=text[:80]):

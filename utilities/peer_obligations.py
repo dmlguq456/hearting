@@ -1289,10 +1289,8 @@ def _registered_terminal_source(root, storage, delivery_id, attempt_id, metadata
         root, storage, delivery_id, attempt_id, metadata, carrier) is not None
 
 
-def retain_registered_completion(jobs, attempt_id, session_id, carrier=None, *, holder=None,
-                                 delivery_record=None, receiving_turn=None,
-                                 request_context=None):
-    """Retain an exact completion and, when supplied, its native receiving turn."""
+def retain_registered_completion(jobs, attempt_id, session_id, carrier=None, *, holder=None):
+    """Retain an exact completion for the normal runner."""
     from dispatch_completion_join import JoinContractError, current_attempt_row
     from dispatch_seat_handover import effective_parent
     from harness_capabilities import HARNESSES, parent_completion
@@ -1314,53 +1312,6 @@ def retain_registered_completion(jobs, attempt_id, session_id, carrier=None, *, 
                 row.metadata.get("parent_sid"), row.metadata.get("delivery_id"),
                 attempt_id, row.metadata, carrier):
             return True
-    receiving_observation = None
-    if delivery_record is not None:
-        import dispatch_pending_delivery as pending
-        from dispatch_completion_join import pending_record_identity
-        turn_keys = {"thread_id", "turn_id", "status"}
-        if (not isinstance(receiving_turn, dict) or set(receiving_turn) != turn_keys
-                or receiving_turn.get("thread_id") != recipient_sid
-                or not isinstance(receiving_turn.get("turn_id"), str)
-                or not receiving_turn["turn_id"]
-                or receiving_turn.get("status") not in {
-                    "inProgress", "in_progress", "running", "interrupted", "completed", "complete"
-                }):
-            return False
-        storage = delivery_record.get("_storage_key") or row.metadata.get("parent_sid")
-        delivery_id = row.metadata.get("delivery_id", "")
-        if (storage != row.metadata.get("parent_sid") or not delivery_id
-                or delivery_record.get("delivery_id") != delivery_id
-                or delivery_record.get("recipient_kind") != carrier
-                or attempt_id not in (delivery_record.get("attempt_ids") or [])):
-            return False
-        try:
-            root = Path(jobs).resolve(strict=True).parent
-            exact = pending.read(root, storage, delivery_id)
-            if (exact is None or exact.get("state") not in pending.OPEN_STATES
-                    or exact.get("recipient_kind") != carrier
-                    or exact.get("attempt_ids") != delivery_record.get("attempt_ids")
-                    or exact.get("receipt_digest") != row.metadata.get("delivery_receipt_digest")
-                    or exact.get("row_revisions", {}).get(attempt_id)
-                        != row.metadata.get("delivery_row_revision")):
-                return False
-            route_id, route_node, parent_attempt_id = pending_record_identity(row.metadata, Path(jobs))
-            exact_identity = pending.received_ack_identity(exact, storage, delivery_id)
-            if (exact_identity.get("route_id") != route_id
-                    or exact_identity.get("route_node") != route_node
-                    or exact_identity.get("parent_attempt_id") != parent_attempt_id
-                or effective_parent(row.metadata, Path(jobs)) != recipient_sid):
-                return False
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
-            return False
-        receiving_observation = {
-            **receiving_turn, "delivery_id": delivery_id,
-            "receipt_digest": row.metadata.get("delivery_receipt_digest"),
-            "row_revision": row.metadata.get("delivery_row_revision"),
-            "storage_recipient": storage, "route_id": route_id,
-            "route_node": route_node, "parent_attempt_id": parent_attempt_id,
-            "recipient_sid": recipient_sid,
-        }
     identity = {"jobs": str(Path(jobs).resolve()), "attempt_id": attempt_id,
                 "session_id": recipient_sid, "harness": harness,
                 "server": os.environ.get("AGENT_HERDR_SESSION") or "default"}
@@ -1368,13 +1319,7 @@ def retain_registered_completion(jobs, attempt_id, session_id, carrier=None, *, 
     duty = store.create(stable_duty_id("registered-batch", identity),
                         "registered-batch", identity, {"carrier": carrier})
     if duty.get("state") not in {"complete", "cancelled"}:
-        if receiving_observation is not None:
-            duty = store.retain_native_receiving_turn(
-                duty["id"], receiving_observation,
-                request_context=request_context, holder=holder)
-            if duty is None:
-                return False
-        elif holder:
+        if holder:
             observation = {**(duty.get("observation") or {}), "holder": list(holder)}
             store.update(duty["id"], observation=observation)
         ensure_normal_runner(Path(jobs).parent)
@@ -3629,135 +3574,6 @@ class ObligationStore:
         wake_runner(self.root)
         return record
 
-    def retain_native_receiving_turn(self, duty_id: str, binding: dict, *,
-                                     request_context: str | None = None,
-                                     holder: list | None = None) -> dict | None:
-        """Atomically retain a Codex receive binding and its optional hook prompt."""
-        path = self._record_path(duty_id)
-        fd = self._lock(duty_id)
-        try:
-            record = _read_record(path)
-            if record is None:
-                raise ObligationError("peer-obligation-missing")
-            if record.get("state") in {"complete", "cancelled"}:
-                return record
-            observation = dict(record.get("observation") or {})
-            existing_binding = observation.get("native_receiving_turn")
-            if existing_binding is not None and existing_binding != binding:
-                return None
-            observation["native_receiving_turn"] = binding
-            if holder:
-                observation["holder"] = list(holder)
-
-            context_applied = False
-            if request_context is not None:
-                bound_context = {
-                    "source": "codex-userprompt-submit",
-                    "thread_id": binding["thread_id"],
-                    "turn_id": binding["turn_id"],
-                    "delivery_id": binding["delivery_id"],
-                    "receipt_digest": binding["receipt_digest"],
-                    "row_revision": binding["row_revision"],
-                }
-                if isinstance(request_context, str) and request_context:
-                    candidate_context = {**bound_context, "status": "available",
-                                         "text": request_context}
-                else:
-                    candidate_context = {**bound_context, "status": "unavailable",
-                                         "reason": "hook-prompt-empty-or-invalid"}
-                existing_context = observation.get("native_request_context")
-                existing_valid = (isinstance(existing_context, dict)
-                                  and existing_context.get("status") == "available"
-                                  and isinstance(existing_context.get("text"), str))
-                incoming_valid = candidate_context["status"] == "available"
-                applied = existing_context is None or (incoming_valid and not existing_valid)
-                if applied:
-                    observation["native_request_context"] = candidate_context
-                    context_applied = True
-                elif incoming_valid and existing_valid and existing_context != candidate_context:
-                    observation["native_request_context_conflict"] = True
-
-                proposed = {**record, "observation": observation}
-                serialized_size = len(json.dumps(
-                    proposed, ensure_ascii=False, sort_keys=True,
-                    separators=(",", ":")).encode("utf-8")) + 1
-                # Reserve one maximum-size queue body plus observation metadata.
-                if (serialized_size > _MAX_RECORD_BYTES - 20 * 1024
-                        and applied and incoming_valid):
-                    observation["native_request_context"] = {
-                        **bound_context, "status": "unavailable",
-                        "reason": "hook-prompt-exceeds-obligation-record-limit",
-                    }
-
-            proposed = {**record, "observation": observation}
-            serialized_size = len(json.dumps(
-                proposed, ensure_ascii=False, sort_keys=True,
-                separators=(",", ":")).encode("utf-8")) + 1
-            if serialized_size > _MAX_RECORD_BYTES:
-                # Optional prompt context must never make an otherwise readable
-                # duty exceed the existing record limit.
-                observation.pop("native_request_context_conflict", None)
-                if context_applied:
-                    observation.pop("native_request_context", None)
-                proposed["observation"] = observation
-                serialized_size = len(json.dumps(
-                    proposed, ensure_ascii=False, sort_keys=True,
-                    separators=(",", ":")).encode("utf-8")) + 1
-                if serialized_size > _MAX_RECORD_BYTES:
-                    return None
-            if observation != record.get("observation"):
-                record["observation"] = observation
-                record["revision"] = int(record.get("revision", 0)) + 1
-                record["updated_at"] = time.time()
-                self._write_record(path, record)
-            return record
-        finally:
-            os.close(fd)
-            self._invalidate_list_record(duty_id)
-
-    def prepare_native_continuation(self, duty_id: str, *, continuation_id: str,
-                                    source_turn_id: str, source: dict,
-                                    message: str) -> tuple[dict, dict]:
-        """Persist the first body for this continuation ID under the duty lock."""
-        path = self._record_path(duty_id)
-        fd = self._lock(duty_id)
-        try:
-            record = _read_record(path)
-            if record is None:
-                raise ObligationError("peer-obligation-missing")
-            if record.get("state") in {"complete", "cancelled"}:
-                raise ObligationError("native-continuation-duty-settled")
-            observation = dict(record.get("observation") or {})
-            prepared = observation.get("continuation_prepared")
-            if (isinstance(prepared, dict) and prepared.get("id") == continuation_id
-                    and isinstance(prepared.get("message"), str)):
-                return record, prepared
-            prepared = {"id": continuation_id, "source_turn_id": source_turn_id,
-                        "message": message}
-            observation.update({
-                "continuation_id": continuation_id,
-                "continuation_source_turn": source_turn_id,
-                "continuation_source": source,
-                "continuation_prepared": prepared,
-                "reason": "native-continuation-prepared",
-            })
-            proposed = {**record, "observation": observation,
-                        "state": "pending", "delivery": "pending"}
-            size = len(json.dumps(proposed, ensure_ascii=False, sort_keys=True,
-                                  separators=(",", ":")).encode("utf-8")) + 1
-            if size > _MAX_RECORD_BYTES:
-                raise ObligationError("native-continuation-preparation-exceeds-record-limit")
-            record["observation"] = observation
-            record["state"] = "pending"
-            record["delivery"] = "pending"
-            record["revision"] = int(record.get("revision", 0)) + 1
-            record["updated_at"] = time.time()
-            self._write_record(path, record)
-            return record, prepared
-        finally:
-            os.close(fd)
-            self._invalidate_list_record(duty_id)
-
     def update(self, duty_id: str, *, state: str | None = None,
                observation: dict | None = None, result: str | None = None,
                delivery: str | None = None, cleanup: str | None = None,
@@ -3793,10 +3609,6 @@ class ObligationStore:
             if observation is not None:
                 current_observation = record.get("observation") or {}
                 observation = dict(observation)
-                for key in ("native_receiving_turn", "native_request_context",
-                            "native_request_context_conflict"):
-                    if key in current_observation:
-                        observation[key] = current_observation[key]
                 if "follows" in current_observation:
                     # The words already on their way to another server stay what they were.
                     observation.setdefault("follows", current_observation["follows"])
@@ -3804,13 +3616,6 @@ class ObligationStore:
                     # A later wait replaces the observation, not what was already reported.
                     observation.setdefault("retire_held_told",
                                            current_observation["retire_held_told"])
-                current_prepared = current_observation.get("continuation_prepared")
-                if isinstance(current_prepared, dict):
-                    observation["continuation_prepared"] = current_prepared
-                    for key in ("continuation_id", "continuation_source_turn",
-                                "continuation_source"):
-                        if key in current_observation:
-                            observation[key] = current_observation[key]
             if result is not None and record.get("result") not in {None, result}:
                 raise ObligationError("peer-obligation-result-conflict")
             changed = False
@@ -3861,15 +3666,6 @@ class ObligationStore:
                 return record
             if result is not None and record.get("result") not in {None, result}:
                 raise ObligationError("peer-obligation-result-conflict")
-            if observation is not None:
-                current = record.get("observation") or {}
-                observation = dict(observation)
-                for key in ("native_receiving_turn", "native_request_context",
-                            "native_request_context_conflict", "continuation_prepared",
-                            "continuation_id", "continuation_source_turn",
-                            "continuation_source"):
-                    if key in current:
-                        observation[key] = current[key]
             changed = False
             for key, value in (("state", state), ("observation", observation),
                                ("result", result), ("delivery", delivery),
@@ -4122,9 +3918,7 @@ class ObligationStore:
                         or not _message_intent_matches_transfer(record, message)
                         or intent.get("identity") != identity):
                     return record
-                if (observation.get("native_receiving_turn")
-                        or observation.get("continuation_prepared")
-                        or record.get("delivery") == "acknowledged"):
+                if record.get("delivery") == "acknowledged":
                     return record
                 original = intent.get("to") or {}
                 saved_target = (message or {}).get("to") or {}

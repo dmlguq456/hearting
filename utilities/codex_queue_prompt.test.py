@@ -165,20 +165,7 @@ class PromptReceiptTest(unittest.TestCase):
             sweep.ack_delivered(root, 'native-parent', batches[0][1], acked_by='codex-native-prompt:native-parent')
             self.assertEqual(pending.read(root, 'native-parent', did)['state'], 'acked')
 
-    def test_receiving_turn_uses_native_turn_id_and_rejects_message_alias(self):
-        import codex_queue_delivery
-        import codex_queue_dispatch
-        payload = {"session_id": "native-parent", "turn_id": "turn-native", "message_id": "message-alias"}
-        with mock.patch.object(codex_queue_dispatch, "resolve_queue_socket", return_value=Path("/tmp/queue.sock")), \
-             mock.patch.object(codex_queue_delivery, "read_exact_turn", return_value={
-                 "id": "turn-native", "status": "inProgress"}) as read_turn:
-            self.assertEqual(hook.native_receiving_turn(payload, "native-parent"), {
-                "thread_id": "native-parent", "turn_id": "turn-native", "status": "inProgress"})
-            self.assertIsNone(hook.native_receiving_turn(
-                {"session_id": "native-parent", "message_id": "message-alias"}, "native-parent"))
-        self.assertEqual(read_turn.call_count, 1)
-
-    def test_hook_retains_before_emit_and_acks_only_after_successful_render(self):
+    def test_hook_acks_only_after_successful_render(self):
         import sys
         import types
         sid = "native-parent"
@@ -202,12 +189,6 @@ class PromptReceiptTest(unittest.TestCase):
              mock.patch.object(hook, "launch_trigger"), mock.patch.object(hook, "sd111_first_prompt_sweep"), \
              mock.patch.object(hook, "card_context", return_value=("", None)), \
              mock.patch.object(hook, "native_queue_prompt_receipts", return_value=(batches, ["receipt"])), \
-             mock.patch.object(hook, "native_receiving_turn", return_value={
-                 "thread_id": sid, "turn_id": "turn-exact", "status": "inProgress"}) as bind, \
-             mock.patch("dispatch_session_sweep.retain_receiving_turn",
-                        side_effect=lambda *a, **kw: events.append("retain") or {
-                            (str(root), record["delivery_id"])
-                        }) as retain, \
              mock.patch.object(hook, "candidate_context", return_value=("", None)), \
              mock.patch.object(hook, "run_preflight", return_value=""), \
              mock.patch.object(hook, "token_budget_context", return_value=""), \
@@ -215,10 +196,8 @@ class PromptReceiptTest(unittest.TestCase):
              mock.patch("dispatch_session_sweep.ack_delivered",
                         side_effect=lambda *a, **kw: events.append("ack")) as ack:
             self.assertEqual(hook.main(), 0)
-        self.assertEqual(events, ["retain", "emit", "ack"])
-        self.assertEqual(retain.call_args.kwargs["request_context"], request_prompt)
+        self.assertEqual(events, ["emit", "ack"])
         self.assertEqual(ack.call_args.args[2], [record])
-        bind.assert_called_once()
 
     def test_receipts_commit_only_after_the_final_context_render(self):
         import session_tidy
@@ -289,45 +268,6 @@ class PromptReceiptTest(unittest.TestCase):
 
         with self.assertRaises(BrokenPipeError):
             run(broken)
-
-    def test_hook_withholds_completion_ack_when_native_turn_binding_is_unknown(self):
-        import sys
-        import types
-        sid = "native-parent"
-        root = Path("/tmp/native-state")
-        record = {"delivery_id": "delivery-exact"}
-        batches = [(root, [record])]
-        context_alert = types.ModuleType("context_alert")
-        context_alert.codex_notice = lambda _payload: ""
-        fleet = types.ModuleType("fleet")
-        fleet.interaction = types.SimpleNamespace(clear_wait=lambda *a, **kw: None)
-        projection = types.ModuleType("herdr_session_projection")
-        projection.project = lambda *a, **kw: None
-        with tempfile.TemporaryDirectory() as carrier_root, \
-             mock.patch.dict(sys.modules, {"context_alert": context_alert, "fleet": fleet,
-                                           "herdr_session_projection": projection}), \
-             mock.patch("codex_turn_carrier._roots", return_value=[Path(carrier_root)]), \
-             mock.patch.object(hook, "is_worker_session", return_value=False), \
-             mock.patch.object(hook, "load_payload", return_value={"session_id": sid}), \
-             mock.patch.object(hook, "interaction_session_id", return_value=sid), \
-             mock.patch.object(hook, "peer_notice"), mock.patch.object(hook, "retry_pending_peer"), \
-             mock.patch.object(hook, "launch_trigger"), mock.patch.object(hook, "sd111_first_prompt_sweep"), \
-             mock.patch.object(hook, "card_context", return_value=("", None)), \
-             mock.patch.object(hook, "native_queue_prompt_receipts", return_value=(batches, ["receipt"])), \
-             mock.patch.object(hook, "native_receiving_turn", return_value=None), \
-             mock.patch("dispatch_session_sweep.retain_receiving_turn", return_value=set()), \
-             mock.patch.object(hook, "candidate_context", return_value=("", None)), \
-             mock.patch.object(hook, "run_preflight", return_value=""), \
-             mock.patch.object(hook, "token_budget_context", return_value=""), \
-             mock.patch.object(hook, "emit_context") as emit, \
-             mock.patch("dispatch_session_sweep.release_claims") as release, \
-             mock.patch("dispatch_session_sweep.ack_delivered") as ack:
-            self.assertEqual(hook.main(), 0)
-            # The same pending delivery swept again on the next prompt is not drawn a second time.
-            self.assertEqual(hook.main(), 0)
-        ack.assert_not_called()
-        self.assertEqual([[p for p in c.args[1] if p] for c in emit.call_args_list], [["receipt"], []])
-        self.assertEqual([c.args[1] for c in release.call_args_list], [batches, batches])
 
     def test_prompt_guidance_receives_exact_codex_payload_identity(self):
         import types
@@ -457,8 +397,6 @@ class PromptDeliveryOnceTest(unittest.TestCase):
              mock.patch.object(hook, "candidate_context", return_value=("", None)), \
              mock.patch.object(hook, "run_preflight", return_value=""), \
              mock.patch.object(hook, "token_budget_context", return_value=""), \
-             mock.patch.object(hook, "native_receiving_turn", return_value={
-                 "thread_id": self.SID, "turn_id": "turn-exact", "status": "inProgress"}), \
              contextlib.redirect_stdout(output):
             self.assertEqual(hook.main(), 0)
         if not output.getvalue():
@@ -508,6 +446,8 @@ class PromptDeliveryOnceTest(unittest.TestCase):
                 self.assertEqual(context.count(self.summary["first"]), 1)
                 self.assertIn("delivery_id=" + self.delivery["first"], context)
                 self.assertEqual(self.state("first"), "acked")
+                # Received is settled: the next prompt has nothing of it, whatever the service says of the turn.
+                self.assertNotIn(self.summary["first"], self.run_hook("and then?", waiting={"first", "second"}))
 
 if __name__ == '__main__':
     unittest.main()

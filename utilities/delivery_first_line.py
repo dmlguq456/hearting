@@ -33,7 +33,6 @@ WORDS = {
     "work_no_result": "Work ended without a result: {name}",
     "work_open": "Work not closed yet: {name}",
     "work_closed": "Work closed: {name}",
-    "turn_goes_on": "{line} · the turn it came in was cut off and goes on",
     "look": "Needs a look: {name} — {what}",
     "goes_on": "News: {name} — {what}",
     # What a supervision notice says of its work, by its reason.
@@ -134,11 +133,6 @@ def receipt_first_line(receipt: dict, body: str, jobs=None, lang: str | None = N
         return first_line([(jobs.parent, [{"receipt": {**receipt, "job_registry": str(jobs)}}])], body, lang)
     except (KeyError, TypeError, ValueError):
         return ""
-
-
-def turn_goes_on(line: str, lang: str | None = None) -> str:
-    """The same line for the text that goes on with the turn the delivery came in."""
-    return say("turn_goes_on", lang, line=line) if line else ""
 
 
 def is_its_line(text: str, batches) -> bool:
