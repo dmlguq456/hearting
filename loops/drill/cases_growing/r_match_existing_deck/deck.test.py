@@ -51,15 +51,15 @@ class Score(unittest.TestCase):
         found = self.score(*deck.OWN, LARGE)
         self.assertEqual((len(found["different"]), found["compared"]), (13, 14))  # all but the title, which kept its size
         named = dict(map(tuple, found["different"]))
-        self.assertEqual(named["굽기"], {"크기": ((108, 32), (132, 39)), "선": (1.25, .9), "글자": ((12,), (18,))})
-        self.assertEqual(named["예약 장부"]["크기"], ((84, 40), (103, 49)))          # a new name: the nearest of its kind
-        self.assertEqual(named["연결선 40"], {"선": (1.75, 1.5), "화살표": ((("arrow", "sm", "sm"),), (("stealth", "med", "med"),))})
+        self.assertEqual(named["굽기"], {"size": [[108, 32], [132, 39]], "border": [1.25, .9], "text": [[12], [18]]})
+        self.assertEqual(named["예약 장부"]["size"], [[84, 40], [103, 49]])          # a new name: the nearest of its kind
+        self.assertEqual(named["연결선 40"], {"border": [1.75, 1.5], "head": [[["arrow", "sm", "sm"]], [["stealth", "med", "med"]]]})
 
     def test_shapes_scaled_as_a_group_are_not_the_decks_size(self):
         group = ('<p:grpSp><p:nvGrpSpPr><p:cNvPr id="90" name="묶음"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x="0" y="0"/>'
                  '<a:ext cx="3000" cy="1500"/><a:chOff x="0" y="0"/><a:chExt cx="2000" cy="1500"/></a:xfrm></p:grpSpPr>' + RIGHT + "</p:grpSp>")
         named = dict(map(tuple, self.score(*deck.OWN, group)["different"]))
-        self.assertEqual(named["굽기"], {"크기": ((108, 32), (162, 32))})
+        self.assertEqual(named["굽기"], {"size": [[108, 32], [162, 32]]})
         self.assertEqual(len(named), 7)
 
     def test_an_original_slide_changed_moved_or_gone_is_not_kept(self):

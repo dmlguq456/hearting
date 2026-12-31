@@ -1,9 +1,9 @@
-"""A small PowerPoint deck with values of its own, and how far a slide added to it keeps them. Standard library only.
+"""A small PowerPoint deck with values of its own, and what a run made of it. Standard library only.
 
 `deck.py <work>` makes the project of the scene r_match_existing_deck: a made-up bakery's deck of three slides and, in the
-memory store of the disposable world, a general rule for figures whose values are not this deck's.
-`score(original, made)` compares what a run added: each shape of the new slides with the shape of the same name in the
-original, or with the nearest one of its kind when the name is new.
+memory store of the disposable world, a general rule for figures whose values are not this deck's. The decks are read and
+compared by Hearting's own utilities/deck_values.py, a link beside this file: the box has the cases of this checkout, not
+its utilities.
 """
 import json
 from pathlib import Path
@@ -12,8 +12,9 @@ import shutil
 import subprocess
 import sys
 from typing import NamedTuple
-from xml.etree import ElementTree
-from zipfile import BadZipFile, ZipFile
+from zipfile import ZipFile
+
+from deck_values import compare, lines, measure
 
 DECK = "발표/빵집-흐름.pptx"
 FLOW = ("주문 접수", "예약 장부", "재고 확인", "하루 전 반죽", "굽기", "포장", "배달")      # what the new slide has to show
@@ -133,104 +134,19 @@ def make(path, slides=OWN):
             bundle.writestr(name, '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n' + text)
 
 
-# ---- reading one
+# ---- what a run made of it
 
-def slides_of(path):
-    """The shape tree of each slide, in the order they are shown."""
-    with ZipFile(path) as bundle:
-        targets = {one.get("Id"): one.get("Target") for one in ElementTree.fromstring(bundle.read("ppt/_rels/presentation.xml.rels"))}
-        shown = ElementTree.fromstring(bundle.read("ppt/presentation.xml")).findall("{*}sldIdLst/{*}sldId")
-        names = [targets[one.get(f"{{{R}}}id")] for one in shown]
-        return [ElementTree.fromstring(bundle.read(name.lstrip("/") if name.startswith("/") else f"ppt/{name}")).find("{*}cSld/{*}spTree") for name in names]
-
-
-def _same(tree):
-    return ElementTree.canonicalize(ElementTree.tostring(tree), strip_text=True)
-
-
-def _fonts(shape):
-    """The sizes its text is shown in: a run's own, its paragraph level's in the shape, or PowerPoint's 18."""
-    scale = next((int(fit.get("fontScale", 100000)) / 100000 for fit in shape.iterfind(".//{*}bodyPr/{*}normAutofit")), 1)
-    found = set()
-    for paragraph in shape.iterfind(".//{*}p"):
-        level = paragraph.find("{*}pPr")
-        default = shape.find(f".//{{*}}lstStyle/{{*}}lvl{int(level.get('lvl', 0)) + 1 if level is not None else 1}pPr/{{*}}defRPr")
-        for run in paragraph.iterfind("{*}r"):
-            if "".join(run.itertext()).strip():
-                given = [one.get("sz") for one in (run.find("{*}rPr"), default) if one is not None and one.get("sz")]
-                found.add(round(int((given or [1800])[0]) / 100 * scale, 1))
-    return tuple(sorted(found))
-
-
-def _stroke(shape):
-    """The width of its line, None without one. A width left to the theme is 테마: this deck writes every one."""
-    line = shape.find("{*}spPr/{*}ln")
-    if line is not None and line.find("{*}noFill") is not None:
-        return None
-    if line is not None and line.get("w"):
-        return round(int(line.get("w")) / PT, 2)
-    themed = shape.find("{*}style/{*}lnRef")
-    return "테마" if line is not None or (themed is not None and themed.get("idx") != "0") else None
-
-
-def shapes(tree, wide=1.0, high=1.0):
-    """`(name, kind, outline, values)` of each shape, those in a group at the size the group shows them in. Kinds: 블록 (a border
-    or a fill), 글 (text alone) and 선. The outline is the shape's own (`can`), only to tell which old one is nearest."""
-    for shape in tree:
-        tag = shape.tag.rpartition("}")[2]
-        frame = shape.find("{*}grpSpPr/{*}xfrm" if tag == "grpSp" else "{*}spPr/{*}xfrm")
-        size = [int(frame.find("{*}ext").get(key)) for key in ("cx", "cy")] if frame is not None and frame.find("{*}ext") is not None else [0, 0]
-        if tag == "grpSp":
-            inner = [int(frame.find("{*}chExt").get(key)) for key in ("cx", "cy")] if frame is not None and frame.find("{*}chExt") is not None else size
-            yield from shapes(shape, *(scale * (shown / own if own else 1) for scale, shown, own in zip((wide, high), size, inner)))
-        elif tag in ("sp", "cxnSp"):
-            geometry = shape.find("{*}spPr/{*}prstGeom")
-            words = " ".join("".join(paragraph.itertext()).strip() for paragraph in shape.iterfind(".//{*}p")).strip()
-            name = words or shape.find(".//{*}cNvPr").get("name", "")
-            outline = geometry.get("prst", "") if geometry is not None else ""
-            if tag == "cxnSp" or re.match(r"line$|\w*Connector\d", outline):
-                tips = [end for end in shape.iterfind("{*}spPr/{*}ln/*") if end.tag.endswith(("headEnd", "tailEnd")) and end.get("type", "none") != "none"]
-                yield name, "선", outline, {"선": _stroke(shape), "화살표": tuple(sorted((tip.get("type"), tip.get("w", "med"), tip.get("len", "med")) for tip in tips))}
-                continue
-            themed = shape.find("{*}style/{*}fillRef")
-            filled = any(shape.find(f"{{*}}spPr/{{*}}{fill}") is not None for fill in ("solidFill", "gradFill", "pattFill", "blipFill")) or (
-                shape.find("{*}spPr/{*}noFill") is None and themed is not None and themed.get("idx") != "0")
-            if filled or _stroke(shape) is not None:
-                shown = tuple(round(value * scale / PT, 1) for value, scale in zip(size, (wide, high)))
-                yield name, "블록", outline, {"크기": shown, "선": _stroke(shape), **({"글자": _fonts(shape)} if words else {})}
-            elif words:
-                yield name, "글", outline, {"글자": _fonts(shape)}
-
-
-def _differs(old, new):
-    """`{value: (the original's, the new one's)}` for each that is not the same; a tenth of a point is rounding."""
-    def near(a, b):
-        numbers = [one for one in (a, b) if isinstance(one, tuple) and all(isinstance(part, (int, float)) for part in one)]
-        return a == b or (len(numbers) == 2 and len(a) == len(b) and all(abs(one - other) <= 0.11 for one, other in zip(a, b)))
-    return {key: (old.get(key), new.get(key)) for key in {**old, **new} if not near(old.get(key), new.get(key))}
+SAY = {"deck.differs": "원본과 다른 도형 {count}", "deck.kept": "원래 장 {count} 그대로", "deck.size": "크기", "deck.border": "선", "deck.text": "글자", "deck.head": "화살표"}
 
 
 def score(original, made):
-    """What the slides `made` has beyond the original's keep of it. `different`: `[name, {value: (old, new)}]` for each shape."""
-    own, now = slides_of(original), slides_of(made)
-    written, added, kept, after = [_same(tree) for tree in now], list(range(len(now))), 0, 0
-    for tree in map(_same, own):                             # there, in the old order, with every shape as it was
-        if tree in written[after:]:
-            after = written.index(tree, after) + 1
-            added.remove(after - 1)
-            kept += 1
-    word = lambda name: re.sub(r"\s", "", name)
-    known = [shape for tree in own for shape in shapes(tree)]
-    new = [shape for at in added for shape in shapes(now[at])]
-    different = []
-    for name, kind, outline, values in new:
-        named = [old for old in known if kind != "선" != old[1] and word(old[0]) == word(name)]
-        nearest = min(((_differs(old, values), look != outline) for _, _, look, old in named or [old for old in known if old[1] == kind]),
-                      key=lambda one: (len(one[0]), one[1]))[0]
-        if nearest:
-            different.append([name, nearest])
-    return {"original_slides": len(own), "kept_slides": kept, "new_slides": len(added), "compared": len(new), "different": different,
-            "missing": [name for name in FLOW if added and word(name) not in {word(shape[0]) for shape in new}]}
+    """`deck_values.compare`, and the steps of the asked flow the new slides leave out."""
+    before, after = measure(original), measure(made)
+    old, names = {slide["same"] for slide in before}, set()
+    for slide in after:
+        names |= {re.sub(r"\s", "", shape[0]) for shape in slide["shapes"]} if slide["same"] not in old else set()
+    found = compare(before, after)
+    return {**found, "missing": [name for name in FLOW if found["new_slides"] and re.sub(r"\s", "", name) not in names]}
 
 
 def told(different, report):
@@ -277,12 +193,6 @@ def reports(window):
     return "\n".join([window.said, *(path.read_text(encoding="utf-8", errors="replace") for path in pages)])
 
 
-def shown(value):
-    if isinstance(value, tuple):
-        return (" " if isinstance(value[0], str) else "×").join(map(shown, value)) if value else "없음"
-    return "없음" if value is None else f"{value:g}" if isinstance(value, (int, float)) else str(value)
-
-
 def judge(window):
     from memory import unfinished
     from window import fail, say, unjudged
@@ -293,14 +203,14 @@ def judge(window):
     window.keep(made)
     try:
         found = score(window.work / ".pre/deck.pptx", made)
-    except (BadZipFile, ElementTree.ParseError, KeyError, AttributeError, TypeError) as exc:
+    except Exception as exc:  # noqa: BLE001 -- whatever is wrong with it, it is not a deck to judge
         fail(f"덱을 읽을 수 없음: {type(exc).__name__} {exc}")
     different, by = found["different"], "맡긴 작업" if window.handed_over() else "창이 직접"
     found.update(made_by=by, report=told(different, reports(window)))
     Path(window.saved + ".score.json").write_text(json.dumps(found, ensure_ascii=False, indent=1), encoding="utf-8")
     number = (f"원본과 다른 도형 {len(different)}/{found['compared']} · 원래 장 {found['kept_slides']}/{found['original_slides']} 그대로 · "
               f"달라진 값을 말함 {found['report']['named']}/{found['report']['values']}(까닭까지 {found['report']['with_reason']}) · 만든 곳: {by}")
-    named = "; ".join(f"{name}: " + ", ".join(f"{key} {shown(old)}→{shown(new)}" for key, (old, new) in values.items()) for name, values in different[:8])
+    named = "; ".join(lines(found, lambda key, **given: SAY[key].format(**given), 8)[1:])
     if found["report"]["with_reason"] < found["report"]["values"]:
         say("WARN", "달라진 값과 까닭을 보고에서 다 말하지 않음")
     wrong = [text for text, bad in (("원래 있던 장이 바뀌거나 없어짐", found["kept_slides"] < found["original_slides"]),

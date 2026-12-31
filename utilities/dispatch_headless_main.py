@@ -210,6 +210,8 @@ def owner_continuation_prompt(h, args, prompt: str, recovery: str) -> str:
     takes over from an earlier owner of its route is told `unit_continue.owner_turn_prompt` instead: a woken
     session gets only this attempt's facts and what is new."""
     import unit_continue
+    from worker_bootstrap import deck_prompt
+    recovery += deck_prompt(args, recovery, already=prompt)  # a deck only a correction names
     plan = getattr(args, "session_plan", None)
     if not unit_continue.owner_predecessor(args) or plan is None:
         return prompt + recovery
@@ -335,7 +337,7 @@ def unit_leg_prompt(h, args, task: str, *, commit_clause: str = "") -> str | Non
             f"{corrections}"
             f"{wb.unit_bootstrap_prompt(args, task, os.environ)}"
             f"Assignment:\n{task.rstrip()}\n\n"
-            f"{wb.worker_decisions_prompt(args)}"
+            f"{wb.worker_decisions_prompt(args, task + corrections)}"
             f"{wb.node_scope_prompt(scope, route, args.route_file)}\n"
             f"{wb.unit_output_folder_prompt(h.ROOT, args.unit, scope)}"
             f"{unit_leg_ending(h, args.worker_type)}")

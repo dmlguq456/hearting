@@ -325,23 +325,40 @@ def user_decisions_prompt(worktree) -> str:
             "values of tests that guard a decision.\n\n")
 
 
-def worker_decisions_prompt(args) -> str:
-    """`user_decisions_prompt` for a stage or unit worker that plans, makes or code-reviews; ``""`` for any other.
-    An owner that makes the work gets it through `maker_owner_prompt`."""
+def deck_prompt(args, task, *, already="") -> str:
+    """`deck_values.prompt` for an owner that makes the work itself, and for the design maker (its route's request too); else ``""``."""
+    unit = getattr(args, "unit", None) == "design/maker"
+    route_file = getattr(args, "route_file", None) or getattr(getattr(args, "owner_route_binding", None), "route_file", None)
+    try:
+        import deck_values
+        route = json.loads(Path(route_file).read_text(encoding="utf-8"))
+        if not unit and not (getattr(args, "worker_type", None) == "owner" and one_shot_owner(route)):
+            return ""
+        text = "\n".join([task, (route.get("work_request") or {}).get("text") or "", owner_correction_prompt(args)] if unit else [task])
+        return deck_values.prompt(text, getattr(args, "worktree", None) or route["cwd"], deck_values.record_of(route),
+                                  already=already, save=not getattr(args, "dry_run", False))
+    except Exception:  # noqa: BLE001 -- the launch goes on without them
+        return ""
+
+
+def worker_decisions_prompt(args, task="") -> str:
+    """`user_decisions_prompt` for a stage or unit worker that plans, makes or code-reviews, with the design maker's `deck_prompt`;
+    ``""`` for any other. An owner that makes the work gets both through `maker_owner_prompt`."""
     unit = getattr(args, "unit", None) or ""
     if getattr(args, "worker_type", None) == "owner" or not (unit in _DECISION_UNITS or unit.startswith("dev/")):
         return ""
-    return user_decisions_prompt(getattr(args, "worktree", None))
+    return user_decisions_prompt(getattr(args, "worktree", None)) + (deck_prompt(args, task) if unit == "design/maker" else "")
 
 
-def maker_owner_prompt(route, worktree=None) -> str:
+def maker_owner_prompt(route, worktree=None, decks="") -> str:
     """For an owner that makes the route's work itself (it has no unit text): keep what exists, then the
     fundamentals of the route's field, the lines a unit gets, then the person's recorded decisions
-    (`user_decisions_prompt`). ``""`` for a team route's owner, whose stages carry them. Text only."""
+    (`user_decisions_prompt`) and `decks`. ``""`` for a team route's owner, whose stages carry them. Text only."""
     if not one_shot_owner(route):
         return ""
     decisions = user_decisions_prompt(worktree)
-    over = ", except over the user's earlier decisions, in the paragraph below this list" if decisions else ""
+    over = " and ".join(["the user's earlier decisions"] * bool(decisions) + ["the deck's own values"] * bool(decks))
+    over = over and f", except over {over}, in the paragraph below this list"
     lines = ["Hold these in view while you make the work. They set no order, tool or depth, widen no scope and "
              f"grant no permission; the Assignment wins any conflict{over}. A decision only a person can make goes on "
              "your blocker line.", *(f"- {line}" for line in _KEEP_EXISTING)]
@@ -350,7 +367,7 @@ def maker_owner_prompt(route, worktree=None) -> str:
     if fundamentals:
         lines += [f"Fundamentals of this route's field, {field} (reasons and sources: `roles/fields/{field}.md`):",
                   *(f"- {line}" for line in fundamentals)]
-    return "\n".join(lines) + "\n\n" + decisions
+    return "\n".join(lines) + "\n\n" + decisions + decks
 
 
 @functools.lru_cache(maxsize=1)
@@ -2270,7 +2287,7 @@ def one_shot_start_prompt(route, output_dir, route_file) -> str:
             "the work needs.\n\n" + "".join(step + "\n\n" for step in waits))
 
 
-def owner_route_steps_prompt(args, environ) -> str:
+def owner_route_steps_prompt(args, environ, task="") -> str:
     """The sealed route's facts an owner otherwise digs out of the contracts: the exact first command,
     each node's output location, the entry-gate state; then what an owner that makes the work itself keeps in
     view (``maker_owner_prompt``). Text only; the runtime enforces every gate."""
@@ -2281,7 +2298,7 @@ def owner_route_steps_prompt(args, environ) -> str:
         return ""
     try:
         route = json.loads(Path(route_file).read_text(encoding="utf-8"))
-        maker = maker_owner_prompt(route, getattr(args, "worktree", None) or route.get("cwd"))
+        maker = maker_owner_prompt(route, getattr(args, "worktree", None) or route.get("cwd"), deck_prompt(args, task))
         import dispatch_stage_advance
         from route_lineage import begins_own_cycle
         nodes = [n for n in route.get("nodes") or [] if isinstance(n, dict) and n.get("id")]
@@ -3204,7 +3221,7 @@ def assignment_prompt(args, task: str, environ) -> str:
                         owner_scope = node_scope_prompt(scope, route, bound_route_file)
                 except (OSError, ValueError, KeyError, TypeError, AttributeError):
                     pass
-            steps = owner_route_steps_prompt(args, environ)
+            steps = owner_route_steps_prompt(args, environ, task)
             return (f"Assignment:\n{task.rstrip()}\n\n{worker_decisions_prompt(args)}{completion_scope_prompt()}"
                     f"{plan_prompt}{owner_scope}{steps}{owner_gate_prompt(args)}"
                     f"{'' if steps else owner_inline_marker_prompt(args)}{owner_close_prompt(args)}")
@@ -3219,10 +3236,10 @@ def assignment_prompt(args, task: str, environ) -> str:
             source_worktree_verified=source_worktree is not None,
         )
         from verification_runtime import assignment_hint
-        steps = owner_route_steps_prompt(args, environ)
+        steps = owner_route_steps_prompt(args, environ, task)
         plan_leg = plan_leg_prompt(route, getattr(args, 'route_node', None),
                                    getattr(args, 'report_file', None))
-        return (f"Assignment:\n{task.rstrip()}\n\n{worker_decisions_prompt(args)}{completion_scope_prompt()}"
+        return (f"Assignment:\n{task.rstrip()}\n\n{worker_decisions_prompt(args, task)}{completion_scope_prompt()}"
                 f"{assignment_hint(route, getattr(args, 'route_node', None))}"
                 f"{plan_leg}"
                 f"{node_scope_prompt(scope, route, route_file)}{reopened_output_prompt(args, route, scope)}"

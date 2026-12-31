@@ -1346,6 +1346,30 @@
    "en": "{label} · {name} · transcript {status}: {reason}",
    "ko": "{label} · {name} · 원문 {status}: {reason}"
   },
+  "deck.border": {
+   "en": "line",
+   "ko": "선"
+  },
+  "deck.differs": {
+   "en": "Shapes that differ from the original: {count}",
+   "ko": "원본과 다른 도형 {count}"
+  },
+  "deck.head": {
+   "en": "arrow",
+   "ko": "화살표"
+  },
+  "deck.kept": {
+   "en": "original slides as they were: {count}",
+   "ko": "원래 장 {count} 그대로"
+  },
+  "deck.size": {
+   "en": "size",
+   "ko": "크기"
+  },
+  "deck.text": {
+   "en": "text",
+   "ko": "글자"
+  },
   "deliverables.apply_hint": {
    "en": "To apply it, open a code task with `--parent-cycle {cycle} --apply {path}`.",
    "ko": "반영하려면 `--parent-cycle {cycle} --apply {path}`로 코드 작업을 엽니다."
