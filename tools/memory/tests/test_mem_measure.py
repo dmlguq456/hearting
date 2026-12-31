@@ -379,6 +379,64 @@ class MemoryMeasureTest(unittest.TestCase):
         first = by_prompt[f"check the gadget cache layout {SECRET}"]
         self.assertEqual((first["sender"], [cand[2] for cand in first["cands"]]), ("person", [lesson]))
 
+    def test_a_personal_example_line_counts_with_its_id_in_the_open_command(self):
+        """The line printed before (``id: title``) and the one carrying the id only in ``mem show``."""
+        head = "- [durable/personal-example] "
+        old = "personal-example_personal-example-old_111111"
+        plain = "personal-example_personal-example-plain_222222"
+        korean = "personal-example_personal-example-재고-주문_333333"
+        dashed = "-personal-example_dashed_444444"
+        lesson = self.ids["lesson"]
+        read = [(lesson, "lesson", "gadget `mem show` note: kept"),
+                (old, "personal-example", "Old line title"),
+                (plain, "personal-example", "Title: with `a colon`: inside"),
+                (korean, "personal-example", "재고 주문 시점"),
+                (dashed, "personal-example", "Dashed id")]
+        lines = [f"- [durable/lesson] {lesson}: gadget `mem show` note: kept",
+                 f"{head}{old}: Old line title",
+                 f"{head}`mem show {plain}`: Title: with `a colon`: inside",
+                 f"{head}`mem show '{korean}'`: 재고 주문 시점",
+                 f"{head}`mem show -- {dashed}`: Dashed id"]
+        broken = [f"{head}`mem show {plain}: unclosed fence",
+                  f"{head}`mem show {plain} {old}`: two arguments",
+                  f"{head}`mem show {plain}; touch nope`: more than the command",
+                  f"{head}`mem show $(touch nope)`: not the quoting written",
+                  f"{head}`mem show '{plain}`: open quote",
+                  f"{head}`mem show -- {plain}`: separator without a dash",
+                  f"{head}`mem show {dashed}`: dash without a separator",
+                  f"{head}`mem open {plain}`: another command",
+                  f"- [durable/lesson] `mem show {plain}`: only a personal example carries a command"]
+        body = "# Memory candidates\n" + "\n".join(lines + broken)
+        folder = self.root / "examples" / encode_project_dir(str(self.project))
+        folder.mkdir(parents=True)
+
+        def row(kind, stamp, **rest):
+            return {"type": kind, "timestamp": f"2020-01-02T00:00:0{stamp}Z", **rest}
+
+        def shown(stamp):
+            return row("attachment", stamp, attachment={
+                "type": "hook_additional_context", "hookEvent": "UserPromptSubmit", "content": [body]})
+
+        def ran(stamp, *commands):
+            return row("assistant", stamp, message={"content": [
+                {"type": "tool_use", "input": {"command": command}} for command in commands]})
+
+        rows = [row("user", 1, message={"content": "open the examples"}), shown(2),
+                ran(3, f"mem show '{korean}'", f"mem show {plain}"),
+                row("user", 4, message={"content": "nothing to open"}), shown(5), ran(6, "ls")]
+        (folder / "examples.jsonl").write_text("".join(
+            json.dumps(item, ensure_ascii=False, separators=(",", ":")) + "\n" for item in rows))
+        place = ["--project", str(self.project), "--transcripts", str(self.root / "examples"),
+                 "--until", "2020-01-03T00:00:00Z"]
+        count = self.run_measure("reach_measure.py", "count", *place, "--no-db")["candidates"]
+        self.assertEqual((count["injections"], count["lines"], count["injections_opened_same_turn"],
+                          count["lines_opened_same_turn"], count["distinct_records"]), (2, 10, 1, 2, 5))
+        out = self.root / "examples.json"
+        self.run_measure("reach_measure.py", "sample", *place, "--out", str(out))
+        for item in json.loads(out.read_text())["inputs"]:
+            self.assertEqual([tuple(cand) for cand in item["cands"]],
+                             [("durable", rtype, rid, title) for rid, rtype, title in read])
+
     def test_scope_groups_and_stale(self):
         before = self.dump()
         counts = self.run_measure("scope_measure.py", "count", "--db", str(self.db),

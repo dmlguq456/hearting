@@ -34,7 +34,8 @@ schema_version: 1
 # run_root: /shared/hearting/runs
 
 # Optional data folder for raw experiment data (checkpoints, per-sample outputs);
-# each project writes below <raw_data_root>/<project>, else in its runtime dir.
+# each project writes below <raw_data_root>/<project>, else in its runtime dir. A
+# repository at <parent>/code/<project> beside <parent>/assets/ uses <parent>/assets/raw.
 # raw_data_root: /shared/data/_agent_raw
 
 hosts:

@@ -32,9 +32,6 @@ from typing import Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artifact_cutover as C  # noqa: E402
 import artifact_locator  # noqa: E402
-import artifact_resplit as RS  # noqa: E402
-import artifact_relayout as RL  # noqa: E402
-import artifact_residue as RES  # noqa: E402
 
 LEGACY_BUCKETS = ("plans", "spec", "research", "documents", "analysis_project", "experiments", "designs")
 SHARED_KIND_FOR_BUCKET = {"spec": "spec", "analysis_project": "analysis", "research": "research"}
@@ -404,20 +401,6 @@ def resolve_path(root: Path, rel: str) -> Dict[str, object]:
     return C.resolve_legacy(Path(root), rel)
 
 
-HOLD_EXIT = 65
-
-
-def resplit_hold(root: Path) -> Optional[Dict[str, object]]:
-    """D-77-a: thin re-export of `artifact_resplit.resplit_hold` for readers."""
-    return RS.resplit_hold(Path(root))
-
-
-def migration_hold(root: Path) -> Optional[Dict[str, object]]:
-    """Any nonterminal migration journal: W7G resplit (D-77-a), W7I relayout
-    (A-17.8) or W7H residue. Readers and gates treat all as typed `in-progress`."""
-    return RES.migration_hold(Path(root))
-
-
 def _emit(payload) -> None:
     print(json.dumps(payload, sort_keys=True, ensure_ascii=False))
 
@@ -428,7 +411,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         # Long read-only audit of raw data; takes explicit roots only, never the injected context.
         import artifact_raw_audit
         return artifact_raw_audit.main(values[1:])
-    if values and values[0] in {"bucket-dirs", "glob", "spec-dir", "resolve", "hold"}:
+    if values and values[0] in {"bucket-dirs", "glob", "spec-dir", "resolve"}:
         explicit_root = None
         for index, value in enumerate(values):
             if value == "--artifact-root" and index + 1 < len(values):
@@ -470,8 +453,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     address.add_argument("--path")
     address.add_argument("--cycle")
     address.add_argument("--campaign")
-    p = sub.add_parser("hold", help="nonterminal resplit (D-77-a) or relayout (A-17.8) journal hold, if any")
-    p.add_argument("--artifact-root", required=True)
     args = parser.parse_args(values)
     root = Path(args.artifact_root).resolve()
     if args.command == "bucket-dirs":
@@ -485,13 +466,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 1
         _emit({"path": str(found[0]), "layout": found[1],
             **(shared_spec_description(root, found[0]) if found[1] == LAYOUT_SHARED else {})})
-    elif args.command == "hold":
-        hold = migration_hold(root)
-        if hold is None:
-            _emit({"hold": None})
-            return 0
-        _emit({"hold": hold})
-        return HOLD_EXIT
     else:
         if args.path is not None:
             _emit(resolve_path(root, args.path))

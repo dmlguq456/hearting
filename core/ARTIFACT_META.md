@@ -890,7 +890,8 @@ heading outside code blocks; else the bundle's name); `--kind` (a document by
 default; a page or Markdown file that goes as `document` or `other` gets one line
 telling the agent which kinds there are); and what the person is asked, `--ask review|select|approve` (a new
 result by default) with `--reason` (a default line per kind otherwise;
-`attention.stated` says whether the line sent is the given one);
+`attention.stated` says whether the line sent is the given one, and a page with
+neither gets one line telling the agent that Cairn folds it away);
 `synthetic` is always a boolean. The attention ID follows (project, work,
 artifact, kind) and stays across versions; the registration ID follows
 (artifact, version, attention). No absolute path, `show.json` or access log

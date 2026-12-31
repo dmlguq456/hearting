@@ -210,23 +210,20 @@ class IncrementalEquivalenceTest(F.ProducerTestBase, IndexEquivalenceMixin):
         route_d2, file_d2, delta2 = self._begin("delta-two", "delta-stream")
         self.assert_index_matches_full_rebuild("after begin reflects min(cycle start)")
 
-        # 12. a relayout-style rename of an already-sealed cycle directory (docstring
-        #     substitution for the full `artifact_relayout` legacy builder, permitted by
-        #     plan §4.1 step 12: neither the manifest nor the `.cycle.json` binding encode
-        #     the directory name, so a bare rename is a faithful stand-in for "the cycle now
-        #     lives somewhere relayout put it").
+        # 12. a rename of an already-sealed cycle directory: neither the manifest nor the
+        #     `.cycle.json` binding encode the directory name, so the folder may be anywhere.
         route_z1, file_z1, zeta1 = self._begin("zeta-one", "zeta-stream")
         self.write_output(zeta1)
         self.close(route_z1, file_z1)
         P.finalize(self.root, cycle_id=zeta1["cycle_id"])
         sealed_dir = Path(zeta1["cycle_dir"])
-        renamed_dir = sealed_dir.with_name(sealed_dir.name + "-relayout-target")
+        renamed_dir = sealed_dir.with_name(sealed_dir.name + "-renamed")
         sealed_dir.rename(renamed_dir)
         route_z2, file_z2, zeta2 = self._begin("zeta-two", "zeta-stream")
         self.write_output(zeta2)
         self.close(route_z2, file_z2)
         P.finalize(self.root, cycle_id=zeta2["cycle_id"])
-        self.assert_index_matches_full_rebuild("after relayout-style rename + new cycle")
+        self.assert_index_matches_full_rebuild("after rename + new cycle")
 
         # 13. a hand-renamed *open* cycle (sole-unresolved rule): drop the binding, rename
         #     the directory, then trigger a campaign-scoped recompute with a fresh begin.
@@ -1574,7 +1571,7 @@ class BeginScansItsCampaignOnceTest(F.ProducerTestBase, IndexEquivalenceMixin):
         self.assert_index_matches_full_rebuild("direct calls")
 
     # -- a hand write landing right after the precheck returned (review of #1919) ---------
-    # A folder moved, copied, swapped or dated by residue changes a folder the precheck scan
+    # A folder moved, copied, swapped or given another date changes a folder the precheck scan
     # opened, so the update scans again and answers as main in the same order. A write
     # inside an existing cycle (its record, `.cycle.json` or manifest) is not looked for:
     # the update answers as main does when that write lands just after the update.
@@ -1666,17 +1663,25 @@ class BeginScansItsCampaignOnceTest(F.ProducerTestBase, IndexEquivalenceMixin):
                 self._then(first, then, refused="locator-index-duplicate-id")
                 shutil.rmtree(copy)
 
-    def test_residue_dating_rescans_as_on_main(self):
-        import artifact_residue
+    def _date_cycle(self, begun, date, *, rebuild):
+        """Give an open cycle another day by hand: its record first, then its folder, then the indexes."""
+        record = P.read_cycle_record(self.root, begun["cycle_id"])
+        old = Path(begun["cycle_dir"])
+        started_on = f"{date}T00:00:00Z"
+        locator, suffix = loc.allocate_locator(old.parent, started_on, record["slug"])
+        record.update({"started_on": started_on, "locator": locator, "locator_suffix": suffix})
+        P._write_cycle_record(self.root, record, exclusive=False)
+        os.rename(old, old.parent / locator)
+        if rebuild:
+            loc.rebuild_indexes(self.root)
+
+    def test_a_redated_cycle_rescans_as_on_main(self):
         for then in ("next-begin", "repair"):
             with self.subTest(then=then):
-                first = self._begin(slug="same-slot", campaign_key=f"once-residue-{then}")[2]   # stays open
+                first = self._begin(slug="same-slot", campaign_key=f"once-redate-{then}")[2]   # stays open
 
-                def date_it():   # the real `_date_cycle`: record, then folder; stopped before its index rebuild
-                    with mock.patch.object(artifact_residue.artifact_locator, "rebuild_indexes",
-                                           side_effect=RuntimeError("stopped before the rebuild")):
-                        with self.assertRaises(RuntimeError):
-                            artifact_residue._date_cycle(self.root, first, {"date": "2026-01-02"})
+                def date_it():   # record, then folder; stopped before the index rebuild
+                    self._date_cycle(first, "2026-01-02", rebuild=False)
                 result = self._hand_write_begin(first, date_it, slug="same-slot")
                 self.assertEqual(Path(result["cycle_dir"]).name, Path(first["cycle_dir"]).name)
                 self.assertEqual(self.update_scans, [[Path(first["cycle_dir"]).parent.name]])
@@ -1788,26 +1793,24 @@ class BeginScansItsCampaignOnceTest(F.ProducerTestBase, IndexEquivalenceMixin):
         self._each_scene(scene)
 
     def test_title_another_writer_published_is_not_taken_back(self):
-        # A's open cycle is retitled; B's real residue dating then rebuilds the whole index,
+        # A's open cycle is retitled; dating B's cycle then rebuilds the whole index,
         # publishing the new title. A's update must not write the precheck's old title back.
-        import artifact_residue
-
         def scene(journal, then, tag):
             first = self._begin(slug="open-slot", campaign_key=f"once-republish-{tag}")[2]   # stays open
-            other = self._begin(slug="residue-slot", campaign_key=f"once-republish-other-{tag}")[2]
+            other = self._begin(slug="other-slot", campaign_key=f"once-republish-other-{tag}")[2]
             record_path = P.cycle_record_path(self.root, first["cycle_id"])
             title = f"retitled while {tag} begins"
 
-            def retitle_then_residue():
+            def retitle_then_date_other():
                 record = json.loads(record_path.read_text(encoding="utf-8"))
                 spare = record_path.with_name(record_path.name + ".hand")
                 spare.write_text(json.dumps({**record, "title": title}, indent=2, sort_keys=True) + "\n",
                                  encoding="utf-8")
                 os.replace(spare, record_path)   # an editor's atomic save
-                artifact_residue._date_cycle(self.root, other, {"date": "2026-01-02"})   # to its end
+                self._date_cycle(other, "2026-01-02", rebuild=True)   # to its end
                 published = loc.parse_index_markdown(self._index_bytes()[1])
                 self.assertEqual(published[first["cycle_id"]]["title"], title)
-            self._hand_write_begin(first, retitle_then_residue, journal=journal)
+            self._hand_write_begin(first, retitle_then_date_other, journal=journal)
             self.assertEqual(self.update_scans, [[]])   # the changed line's cycle is read again, not the campaign
             self.assertEqual(loc.parse_index_markdown(self._index_bytes()[1])[first["cycle_id"]]["title"], title)
             self._then(first, then)
@@ -2169,8 +2172,7 @@ def _writer_census():
     # `artifact_producer.py` is split into `artifact_producer_*.py` siblings; scan them all.
     producer_parts = tuple(sorted(path.name for path in Path(__file__).parent.glob("artifact_producer_*.py")))
     for name in ("artifact_producer.py", *producer_parts, "artifact_campaign.py",
-                 "artifact_cutover.py", "artifact_relayout.py", "artifact_residue.py",
-                 "artifact_resplit.py", "artifact_cross_root_move.py"):
+                 "artifact_cross_root_move.py"):
         path = Path(__file__).with_name(name)
         if not path.is_file():
             continue
@@ -2405,16 +2407,7 @@ class RowWriterCensusTest(unittest.TestCase):
         classified = set(_EXPECTED_WRITER_CENSUS)
         extra = {pair for pair in found if pair not in classified
                 and not pair[1].startswith("_write_")}
-        # Relayout/residue/resplit are bulk (`full`) writers by design and are
-        # allowed to appear unclassified-by-name here as long as they exist in
-        # the `full` bucket the plan documents; assert at least one such
-        # writer is present in each module that claims bulk rewrite.
-        missing_from_table = extra - {
-            pair for pair in extra
-            if pair[0] in ("artifact_relayout.py", "artifact_residue.py", "artifact_resplit.py")
-        }
-        self.assertEqual(missing_from_table, set(),
-                         f"new row writer(s) not classified: {missing_from_table}")
+        self.assertEqual(extra, set(), f"new row writer(s) not classified: {extra}")
 
 
 if __name__ == "__main__":

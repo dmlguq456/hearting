@@ -207,28 +207,6 @@ def seal_revision(directory):
         pass
 
 
-def unseal_directories(directory):
-    """Give the owner write back on every directory, before moving or removing entries."""
-    for current, _, _ in os.walk(directory):
-        mode = stat.S_IMODE(os.lstat(current).st_mode)
-        if not mode & stat.S_IWUSR:
-            os.chmod(current, mode | stat.S_IWUSR)
-
-
-@contextlib.contextmanager
-def owner_writable(directory):
-    """Owner write on one directory for the length of one checked replacement."""
-    mode = stat.S_IMODE(os.lstat(directory).st_mode)
-    if mode & stat.S_IWUSR:
-        yield
-        return
-    os.chmod(directory, mode | stat.S_IWUSR)
-    try:
-        yield
-    finally:
-        os.chmod(directory, mode)
-
-
 @dataclass(frozen=True)
 class SpecFile:
     data: bytes

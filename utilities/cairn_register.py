@@ -2603,12 +2603,15 @@ class Turn:
                                 count=info['skipped']))
         if info.get('skipped_files'):
             lines.append(self.t('show.cairn.skipped_files', names=', '.join(map(repr, info['skipped_files']))))
-        # Cairn shows the kind beside the title, and only who hands a page over knows it. What this version is was
-        # settled as it was registered, so the word is for the next hand-over.
-        if (bundle.get('token') in self.own and info.get('state') in ('accepted', 'pending') and not info.get('again')
-                and (bundle.get('asked') or {}).get('kind', 'document') in ('document', 'other')
-                and Path(bundle['entry']).suffix.lower() in ('.html', '.htm', '.md')):
-            lines.append(self.t('show.cairn.kind_unsaid'))
+        # Why the person should look and what the page is (Cairn shows both), only who hands it over knows. They were
+        # settled as this version was registered, so the word is for the next hand-over.
+        if bundle.get('token') in self.own and info.get('state') in ('accepted', 'pending') and not info.get('again'):
+            asked = bundle.get('asked') or {}
+            if not asked.get('reason') and not asked.get('ask'):
+                lines.append(self.t('show.cairn.reason_unsaid'))
+            if (asked.get('kind', 'document') in ('document', 'other')
+                    and Path(bundle['entry']).suffix.lower() in ('.html', '.htm', '.md')):
+                lines.append(self.t('show.cairn.kind_unsaid'))
         return [x for x in lines if x]
 
     def head_lines(self) -> list[str]:
