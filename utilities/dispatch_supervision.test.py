@@ -300,8 +300,8 @@ class ResponsibilityTest(unittest.TestCase):
         import dispatch_completion_join as join
         import dispatch_receipt_identity as identity
         receipt = {"schema_version": 2, "state": "ready", "children": [{"attempt_id": "att-x", "slug": "ignored"}], "delivery_timing": {"arbitrary": 1}}
-        self.assertEqual(join.receipt_digest(receipt), pending._canonical_receipt_digest(receipt))
-        self.assertEqual(join.receipt_digest(receipt), identity.receipt_digest(receipt))
+        self.assertEqual(join.canonical_receipt_digest(receipt), pending._canonical_receipt_digest(receipt))
+        self.assertEqual(join.canonical_receipt_digest(receipt), identity.receipt_digest(receipt))
         changed = dict(receipt, delivery_timing={"arbitrary": 2})
         self.assertEqual(identity.receipt_digest(receipt), identity.receipt_digest(changed))
 

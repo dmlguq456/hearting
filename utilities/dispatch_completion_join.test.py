@@ -4541,17 +4541,17 @@ class CanonicalReceiptAndSealTest(unittest.TestCase):
         # delivery_timing is excluded; two independent computations over the
         # same logical receipt must agree exactly (probe 2 reproduction).
         receipt = self._receipt()
-        first = JOIN.receipt_digest(receipt)
-        second = JOIN.receipt_digest(json.loads(json.dumps(receipt)))
+        first = JOIN.canonical_receipt_digest(receipt)
+        second = JOIN.canonical_receipt_digest(json.loads(json.dumps(receipt)))
         self.assertEqual(first, second)
 
     def test_b_digest_unaffected_by_one_sided_timing_stamp(self):
         receipt = self._receipt()
-        untouched = JOIN.receipt_digest(receipt)
+        untouched = JOIN.canonical_receipt_digest(receipt)
         stamped = JOIN.stamp_delivery_receipt(receipt, "join_completed_ns", at_ns=123)
         self.assertIn("delivery_timing", stamped)
         self.assertNotIn("delivery_timing", receipt)
-        self.assertEqual(untouched, JOIN.receipt_digest(stamped))
+        self.assertEqual(untouched, JOIN.canonical_receipt_digest(stamped))
 
     def test_c_armed_and_out_of_vocabulary_keys_never_reach_the_canonical_body(self):
         receipt = self._receipt(
@@ -4582,8 +4582,8 @@ class CanonicalReceiptAndSealTest(unittest.TestCase):
             with self.subTest(optional_key=key):
                 projected = JOIN.canonical_receipt(dict(receipt, **{key: value}))
                 self.assertEqual(projected, dict(self._receipt(), **{key: value}))
-                self.assertNotEqual(JOIN.receipt_digest(projected),
-                                    JOIN.receipt_digest(canonical))
+                self.assertNotEqual(JOIN.canonical_receipt_digest(projected),
+                                    JOIN.canonical_receipt_digest(canonical))
                 self.assertEqual(JOIN.unseal_delivery_receipt(JOIN.seal_delivery_receipt(projected)), projected)
 
     def test_d_seal_unseal_round_trips_the_worst_case_2048_byte_body(self):
@@ -4610,7 +4610,7 @@ class CanonicalReceiptAndSealTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             jobs = Path(tmp) / "jobs.log"
-            digest = JOIN.receipt_digest(receipt)
+            digest = JOIN.canonical_receipt_digest(receipt)
             pipe = ",".join([
                 "attempt_id=att-0000000000000000000000000000aaaa",
                 "delivery_intent=1",
@@ -4628,7 +4628,7 @@ class CanonicalReceiptAndSealTest(unittest.TestCase):
 
             restored = JOIN.unseal_delivery_receipt(metadata["delivery_receipt_b64"])
             self.assertEqual(restored, receipt)
-            self.assertEqual(JOIN.receipt_digest(restored), digest)
+            self.assertEqual(JOIN.canonical_receipt_digest(restored), digest)
 
         tools_dir = str(HERE.parent / "tools")
         if tools_dir not in sys.path:
@@ -4677,7 +4677,7 @@ class NextLegReceiptTest(unittest.TestCase):
         self.assertNotIn("--apply icon.svg", text)
         plain = self._receipt()
         with_info = self._receipt(apply_followup=followup)
-        self.assertEqual(JOIN.receipt_digest(plain), JOIN.receipt_digest(with_info))
+        self.assertEqual(JOIN.canonical_receipt_digest(plain), JOIN.canonical_receipt_digest(with_info))
 
     def test_a_session_on_another_server_reads_no_command_of_this_registry(self):
         summary = ("Finished: move it\nResult: PASS. Checked twice\nTo fix something: /usr/bin/python3.11 /home/u/.local/share/h/utilities/"
@@ -4712,7 +4712,7 @@ class NextLegReceiptTest(unittest.TestCase):
         old_body["children"] = [{k: v for k, v in c.items() if k in self.OLD_CHILD_KEYS} for c in receipt["children"]]
         reference = hashlib.sha256(json.dumps(old_body, ensure_ascii=True, separators=(",", ":"),
                                               sort_keys=True).encode()).hexdigest()
-        self.assertEqual(JOIN.receipt_digest(receipt), reference)
+        self.assertEqual(JOIN.canonical_receipt_digest(receipt), reference)
         self.assertEqual(JOIN.canonical_receipt(receipt)["children"], old_body["children"])
 
     def test_the_field_survives_the_canonical_projection_and_the_seal_and_joins_the_identity(self):
@@ -4720,9 +4720,9 @@ class NextLegReceiptTest(unittest.TestCase):
         projected = JOIN.canonical_receipt(with_leg)
         self.assertEqual(projected["children"][0]["next_leg"], self.NEXT_LEG)
         self.assertEqual(JOIN.unseal_delivery_receipt(JOIN.seal_delivery_receipt(projected)), projected)
-        self.assertNotEqual(JOIN.receipt_digest(with_leg), JOIN.receipt_digest(plain))
-        self.assertEqual(JOIN.receipt_digest(with_leg),
-                         JOIN.receipt_digest(json.loads(json.dumps(with_leg))))
+        self.assertNotEqual(JOIN.canonical_receipt_digest(with_leg), JOIN.canonical_receipt_digest(plain))
+        self.assertEqual(JOIN.canonical_receipt_digest(with_leg),
+                         JOIN.canonical_receipt_digest(json.loads(json.dumps(with_leg))))
 
     def test_the_observability_pass_adds_it_for_a_success_and_drops_it_otherwise(self):
         from types import SimpleNamespace
@@ -7303,8 +7303,8 @@ class CachedBatchDeliveryStateTest(unittest.TestCase):
             parent_attempt_id="parent-session-digest",
             parent_completion_delivery="codex-native-queue")
         # The whole-body digest never matched this legacy record.
-        self.assertNotEqual(JOIN.receipt_digest(current),
-                            JOIN.receipt_digest(self.cached))
+        self.assertNotEqual(JOIN.canonical_receipt_digest(current),
+                            JOIN.canonical_receipt_digest(self.cached))
         self.assertEqual(self.state(), "current")
 
     def test_conflicting_shared_field_is_a_different_delivery(self):

@@ -210,6 +210,15 @@ class CompletionDeferred(JoinContractError):
     """Cancellation cleanup is retained by the existing execution observer."""
 
 
+def canonical_receipt_digest(receipt: dict[str, object]) -> str:
+    """Return the sha256 hex digest of the timing-excluded canonical receipt."""
+
+    try:
+        return receipt_digest(receipt)
+    except ValueError as exc:
+        raise JoinContractError(str(exc)) from exc
+
+
 def seal_delivery_receipt(receipt: dict[str, object]) -> str:
     """Encode the exact v2 receipt body as unpadded standard base64 (C-2).
 
