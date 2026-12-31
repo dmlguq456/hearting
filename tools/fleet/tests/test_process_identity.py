@@ -616,6 +616,38 @@ process.exit(0);
                     for sid in ("ses_one", "ses_one", "ses_two", "ses_two")], api)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for the TUI identity bridge")
+    def test_server_notice_is_a_toast_only_in_the_window_on_its_session(self):
+        # hearting-guards.js sends its short notices as the plugin RPC event `rpc.hearting.notice`.
+        source = ROOT / "adapters/opencode/tui/hearting-tui-identity.ts"
+        script = r"""import { pathToFileURL } from "node:url";
+const plugin = await import(pathToFileURL(process.env.HEARTING_PLUGIN));
+const listeners = [], toasts = [];
+let current = { type: "home" };
+const api = { event: { on: () => () => {} }, lifecycle: { onDispose: () => {} },
+  data: { listen: (fn) => { listeners.push(fn); return () => {}; } },
+  ui: { router: { current: () => current }, toast: { show: (toast) => toasts.push(toast) } } };
+plugin.default.setup(api);
+const notice = (sessionID, message) => listeners.forEach((fn) => fn({ details: {
+  type: "rpc.hearting.notice", data: { sessionID, message, variant: "warning", duration: 10000 } } }));
+notice("ses_one", "on the home screen"); notice("", "no session");
+current = { type: "session", sessionID: "ses_one" };
+notice("ses_two", "another session"); notice("ses_one", "shown");
+process.stdout.write(JSON.stringify(toasts) + "\n");
+process.exit(0);
+"""
+        with tempfile.TemporaryDirectory(prefix="opencode-identity-notice-") as temporary:
+            entry = Path(temporary) / "v2.mjs"
+            shutil.copyfile(source, entry)
+            done = subprocess.run(
+                [shutil.which("node"), "--input-type=module", "-e", script],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+                env={**os.environ, "XDG_STATE_HOME": temporary, "HOME": temporary,
+                     "AGENT_HOME": temporary, "HEARTING_PLUGIN": str(entry)})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(json.loads(done.stdout), [
+                {"message": "shown", "variant": "warning", "duration": 10000}])
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for the TUI identity bridge")
     def test_tui_teardown_clears_the_selected_sessions_wait_only(self):
         # The TUI's exit is its session's end (Claude SessionEnd, utilities/codex_tui_exit.py).
         from fleet import interaction

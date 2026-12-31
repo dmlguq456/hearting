@@ -275,7 +275,7 @@ def model_legs_pending(args, delivered):
         route_id=getattr(args, "route_id", None), route_hash=getattr(args, "route_hash", None))
     candidates = {row.attempt_id for row in rows}.difference(delivered)
     partition = JOIN.partition_runtime_wait_children(Path(args.jobs), args.parent_attempt_id, rows, candidates)
-    return bool(partition.joinable or partition.unstarted or partition.chain_pending)
+    return bool(partition.joinable or partition.unstarted)
 
 
 def admit_controller_launch(args, control, armed, row, delivered=()):

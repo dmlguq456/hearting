@@ -774,7 +774,7 @@ class OldIdAfterClearTest(f.GrantFixture):
         self.resumed()
         agent = {'harness': 'codex', 'session_id': 'x', 'name': 'x', 'pane': '%x'}
         result = f.peer_message.grant_steward(
-            'claude', 'a1', agent, 'watch', '2027-01-01T00:00:00Z',
+            'claude', 'a1', agent, 'watch', later(),
             source='watch', steward_seat=self.seat2)
         self.assertTrue(result['written'], result)
         self.assertEqual(self.winners(), {'x': 'a1', 'y': 'a2', 'z': 'a1'})

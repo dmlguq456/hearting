@@ -208,6 +208,11 @@ def observe(harness, pid, proc_start, sid, *, previous=None, raise_unread=False,
             # cache calls itself fresh; an older one is not shown as now (review 1597-2).
             if "rl_ms" not in native_quota and quota.get("rl_ms") and cached.get("freshness") == "fresh":
                 native_quota = {**native_quota, "rl_ms": quota["rl_ms"]}
+            # A window at rest keeps the callback of its last turn. Within one period (one reset time) use only grows,
+            # so of the window's value and the account's the larger is the newer.
+            for used, reset in (("rl_5h", "rs_5h"), ("rl_7d", "rs_7d")):
+                if native_quota.get(reset) is not None and native_quota[reset] == quota.get(reset) and quota.get(used) is not None:
+                    native_quota[used] = max(native_quota[used], quota[used])
             quota = native_quota
     values.update(harness=harness, title=title or None, now=now_line or None, native_turn=turn, git=observed_git,
                   branch=branch + "*" if branch and observed_git.get("dirty") == 1 else branch,

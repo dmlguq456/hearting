@@ -114,8 +114,7 @@ from dispatch_contract_base import (  # noqa: F401
     ObservedAttemptLiveness, owner_closure_shape, PARENT_LIVENESS_METADATA_KEYS,
     PARENT_TRANSPORT_BY_DISPATCH_DEPTH, ParentAttemptBinding, ParentExtinctionEvidence,
     parse_registry_metadata, PID_HOST_NAMESPACE_PROOF, PostClaimAdmission,
-    PRELAUNCH_PROCESS_BLOCK_REASONS, PRELAUNCH_WAIT_GRACE_SECONDS,
-    PRELAUNCH_WAIT_INTERVAL_MAX_SECONDS, ProcessGroupObservation, ProcessQuiescence,
+    PRELAUNCH_PROCESS_BLOCK_REASONS, ProcessGroupObservation, ProcessQuiescence,
     QuiescenceProof, RECOVERY_CONTRACT_VERSION, RegistrySelection,
     REPLICA_RESERVATION_ROW_KEYS, resolve_agent_home, resolve_model_governor_root,
     REVIEW_GOVERNED_LEASE_KIND, REVIEW_GOVERNED_LEASE_NONCE_RE,
@@ -205,9 +204,9 @@ from dispatch_contract_registry import (  # noqa: F401
     _FOREGROUND_SIGNED_INTEGER, _immutable_attempt_identity, _RegistryParse,
     _review_watchdog_outcome_identity, _stable_recovery_attempt_id,
     _stable_stage_advance_attempt_id, _stage_advance_claim_key_digest, attempt_raw_row_sha256,
-    claim_subsession_advance, detached_review_outcome_from_pipe, drop_made_raw_data_dir, launched_attempt_identity,
+    detached_review_outcome_from_pipe, drop_made_raw_data_dir, launched_attempt_identity,
     new_attempt_id, seal_cancellation_quiescence_receipt, seal_detached_review_result,
-    seal_foreground_result, StageAdvanceRegistryClaim, SubsessionAdvanceRegistryClaim,
+    seal_foreground_result, StageAdvanceRegistryClaim,
 )
 from dispatch_contract_launch import (  # noqa: F401
     _abort_fenced_launch, _dependencies_kept, _launch_cancellation_routes,
@@ -259,10 +258,10 @@ from dispatch_contract_rows import (  # noqa: F401
     attempt_launch_state, attempt_row_terminal_never_started,
     attempt_row_withdrawn_before_launch, close_attempt_row, close_attempt_row_if,
     close_refused_chain_rows, existing_attempt_launch_state, finishes_route, is_runtime_owner_launch,
-    launch_orphan_watch, launch_reap_watch, probe_owner_supervision,
+    launch_orphan_watch, launch_reap_watch,
     reap_watcher_state, reconcile_attempt_terminal, reconcile_local_registry, RefusedChainClose,
     resolve_attempt_cleanup, resolve_residue_drain, resolve_terminal_conflict,
-    SupervisionProbe, terminal_attempt_never_started, unwatched_end_proven, workflow_completion_receipt, caller_attempt_receipt, unit_continue_receipt,
+    row_is_registered_only, terminal_attempt_never_started, unwatched_end_proven, workflow_completion_receipt, caller_attempt_receipt, unit_continue_receipt,
 )
 
 # Moved classes report the module they were defined in before the split, so
@@ -274,8 +273,8 @@ for _moved_class in (
     ParentAttemptBinding, ParentCompletionWindow, ParentExtinctionEvidence, PostClaimAdmission,
     ProcessGroupObservation, ProcessQuiescence, ProcessTableScan, QuiescenceProof,
     RefusedChainClose, RegistrySelection, ReviewAdmissionCleanup, ReviewHolderDisposition,
-    SealedForegroundOutcome, StageAdvanceRegistryClaim, SubsessionAdvanceRegistryClaim,
-    SupervisionProbe, _RegistryCacheInfo, _RegistryMetadataCache, _RegistryParse,
+    SealedForegroundOutcome, StageAdvanceRegistryClaim,
+    _RegistryCacheInfo, _RegistryMetadataCache, _RegistryParse,
 ):
     if _moved_class.__module__.startswith("dispatch_contract_"):
         _moved_class.__module__ = __name__
@@ -493,19 +492,22 @@ def spawn_claimed_attempt(
     pre_release: Callable[[dict[str, str]], dict[str, str] | None] | None = None,
     post_claim: Callable[[dict[str, str]], dict[str, str] | PostClaimAdmission | None] | None = None,
     respawn_of: tuple[str, str] | None = None,
+    launch_locked: bool = False,
 ) -> tuple[subprocess.Popen, dict[str, str]]:
     """Prepare externally, publish an exact fenced identity, then release once.
 
     Source/route/process observers and all callbacks run with neither global
     jobs nor legacy global launch lock held. Per-attempt serialization spans
-    preparation and cleanup. Fresh registry transactions arbitrate against both
-    current and legacy launchers, cancellation and parent/lineage mutations.
+    preparation and cleanup; with `launch_locked` the caller already holds it.
+    Fresh registry transactions arbitrate against both current and legacy
+    launchers, cancellation and parent/lineage mutations.
     """
     if not attempt_id:
         raise DispatchContractError("attempt-id-required")
     ensure_global_registry_writable(jobs)
     with ExitStack() as locked:
-        timed_start_call("attempt-launch-lock", locked.enter_context, _launch_serialization_lock(jobs, attempt_id))
+        if not launch_locked:
+            timed_start_call("attempt-launch-lock", locked.enter_context, _launch_serialization_lock(jobs, attempt_id))
         initial = timed_start_call("attempt-registry", _prepare_attempt_launch, jobs, attempt_id,
                                    parent_binding=parent_binding, respawn_of=respawn_of, preclaim=preclaim)
         gate_read, gate_write = os.pipe()

@@ -66,15 +66,52 @@ class AmountTest(WorkerCase):
         self.assertIn("not overriding the assignment", text.splitlines()[0])
         self.assertEqual(self.boot("unit:general/explore", "field:lab"), text)
 
-    def test_three_for_everyone_then_this_work_fill_four_bodies_and_the_rest_are_titles(self):
+    def test_three_for_everyone_then_this_work_fill_the_bodies_and_the_rest_are_titles(self):
         everyone = [self.shared(f"for every reader {n}", "audience:all", back=n) for n in range(4)]
         field = self.shared("rule of the field", "field:code", tags=DIRECT)
         unit = self.shared("rule of the unit", "unit:qa/code-review", tags=DIRECT)
         both = self.shared("for every reader of this field", "audience:all", "field:code", back=9)
         bodies, titles, latest = self.parts(self.boot("unit:qa/code-review", "field:code"))
-        self.assertEqual(bodies, [*everyone[:3], unit])
-        self.assertEqual(titles, [everyone[3], both, field])
+        self.assertEqual(bodies, [*everyone[:3], unit, field])   # a fourth for everyone is not this work's
+        self.assertEqual(titles, [everyone[3], both])
         self.assertEqual(latest, [])
+
+    def test_this_works_records_fill_six_bodies_then_five_titles_and_a_count(self):
+        everyone = [self.shared(f"for every reader {n}", "audience:all", back=n) for n in range(3)]
+        work = [self.shared(f"rule of the field {n:02d}", "field:code", tags=DIRECT, strength=90 - n)
+                for n in range(12)]
+        text = self.boot("field:code")
+        bodies, titles, latest = self.parts(text)
+        self.assertEqual(bodies, [*everyone, *work[:3]])
+        self.assertEqual(titles, work[3:8])
+        self.assertEqual(latest, [])
+        self.assertIn("\n(+4 more matching records not listed)", text)
+
+    def test_a_body_of_this_work_past_the_bytes_is_still_a_title(self):
+        everyone = [self.shared(f"{n} " + "아주 긴 규칙 " * 200, "audience:all", back=n) for n in range(3)]
+        work = [self.shared(f"{n} " + "이 일의 긴 규칙 " * 200, "field:code", tags=DIRECT, strength=90 - n)
+                for n in range(3)]
+        text = self.boot("field:code")
+        self.assertLessEqual(len(text.encode("utf-8")), 6144)
+        self.assertEqual(self.parts(text), (everyone, work, []))
+
+    def test_bodies_past_four_and_fewer_titles_come_only_with_records_of_this_work(self):
+        everyone = [self.shared(f"for every reader {n}", "audience:all", back=n) for n in range(6)]
+        got = self.parts(self.boot())                    # no label: what is for everyone, as before
+        self.assertEqual(got, (everyone[:4], everyone[4:], []))
+        hits = [self.shared(f"orchid note {n:02d}", rtype="decision", back=n) for n in range(12)]
+        self.sql("INSERT INTO records_capsule_fts(id,headline,canonical_id) "
+                 "SELECT id,headline,id FROM records WHERE type='decision'")
+        text = self.boot(query="orchid")                 # looked-up words still stop at four bodies
+        self.assertEqual(tuple(map(len, self.parts(text))), (4, 8, 0))
+        self.assertEqual(self.boot("field:lab", query="orchid"), text)
+        work = self.shared("rule of the field", "field:code", tags=DIRECT)
+        bodies, titles, _latest = self.parts(self.boot("field:code", query="orchid"))
+        self.assertEqual((bodies, len(titles)), ([*everyone[:3], work], 8))    # one of this work: still four
+        more = self.shared("another rule of the field", "field:code", tags=DIRECT)
+        bodies, titles, _latest = self.parts(self.boot("field:code", query="orchid"))
+        self.assertEqual((set(bodies[3:]), len(bodies), len(titles)), ({work, more}, 5, 5))
+        self.assertTrue(set(hits) & set(titles))
 
     def test_a_correction_labelled_for_this_work_still_arrives_and_a_lesson_never_does(self):
         kept = self.shared("a labelled correction", "field:code", rtype="user-correction")
@@ -174,7 +211,7 @@ class ShareTest(WorkerCase):
         sent, bodies = collections.Counter(), set()
         for n in range(30):
             got = self.parts(self.boot("field:lab", turn=f"rt-{n}"))
-            self.assertEqual((len(got[0]), len(got[1])), (4, 8))
+            self.assertEqual((len(got[0]), len(got[1])), (6, 5))
             bodies.add(got[0][3])
             sent.update({*got[0], *got[1]})
         self.assertGreaterEqual(len(sent), 30)                     # of the 34 that hold for this field
@@ -205,7 +242,7 @@ class ShareTest(WorkerCase):
         near = got(task)
         self.assertEqual(near[1][:2], [said["slides"], said["words"]])      # Scope is not what the work is for
         self.assertEqual(near, got(task))
-        self.assertEqual((len(near[0]), len(near[1]), near[2]), (4, 8, []))  # as many lines as before
+        self.assertEqual((len(near[0]), len(near[1]), near[2]), (6, 5, []))  # the amount of any other task
         self.assertIn(near[0][3], self.strong)                               # what the user said still comes in full
         titles = got(task, "--topic", "unit:analysis/analyze")[1]             # the unit's own still come before
         self.assertEqual((set(titles[:2]), titles[2]), ({far, self.unit}, said["slides"]))

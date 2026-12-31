@@ -211,7 +211,11 @@ main/orchestrator chooses per job and the wrapper only reflects that choice:
   evidence: every terminal receipt, success or attention, exits two — Claude
   Code wakes an idle session for an `asyncRewake` hook only on exit code 2 and
   holds exit-0 output until the next user interaction (success
-  still carries its structured notification on stdout). The
+  still carries its structured notification on stdout). The person sees none of that text, only
+  one line fixed in the hook's registration: `rewakeSummary` (Claude Code's own internal field,
+  not in its hooks reference; without it the line is `Stop hook feedback`). It cannot say which
+  work, or whether it ended. An install writes it in the declared language (`notice.rewake.work` in
+  `tools/i18n/messages.json`), and the next `hearting update` follows a changed one. The
   `PostToolUse` carries no completion; the turn's `Stop` carries any the transcript
   does not show received, and the SessionStart/UserPromptSubmit sweep re-delivers any
   SD-111 pending record at the next prompt as the durable backstop (the one way a turn
@@ -470,7 +474,8 @@ name), because matching hooks run in parallel
 is registered once; no deny/ask rule names `Agent`/`Task`, because those apply whatever a hook returns
 (https://code.claude.com/docs/en/permissions#precedence-among-rules-hooks-and-mods); and the `claude`
 process that runs the hook (read from `/proc`) was started without `--settings`, `--agents`, `--add-dir`,
-`--plugin-dir`, `--setting-sources` or a tool rule. Skill or subagent frontmatter hooks and server-managed
+`--plugin-dir`, `--setting-sources` or a tool rule, and, for a person's session, without `-p`/`--print` (that
+run ends before a route's answer could come back). Skill or subagent frontmatter hooks and server-managed
 settings are not visible to the hook; the hook reads what it can, and a host without `/proc` keeps every
 call native. A call naming a `model` is taken the same way when a searched grade of the selected model
 config runs that model (deep, balanced-deep, balanced, light, then mini as light; `top` never searched; the

@@ -15,7 +15,9 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -59,7 +61,7 @@ class AlreadyClaimedTest(unittest.TestCase):
         self.wrapper = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.wrapper)
 
-    def invoke(self, action, claimed_elsewhere=False):
+    def invoke(self, action, claimed_elsewhere=False, launch=None, callers=1):
         argv = ["dispatch-headless.py", f"--{action}", "--worktree", str(self.repo), "--slug", "claude-claimed",
                 "--capability", "autopilot-code", "--capability-mode", "dev", "--worker-mode", "dev/backend",
                 "--intensity", "standard", "--dispatch-depth", "2", "--parent", "owner",
@@ -76,7 +78,7 @@ class AlreadyClaimedTest(unittest.TestCase):
             "attempt-launch-already-claimed", "att-claude-claimed-0001")
         stream = io.StringIO()
         patches = [mock.patch.object(self.wrapper, "spawn_claimed_attempt",
-                                     side_effect=lost_claim if claimed_elsewhere else None)]
+                                     side_effect=lost_claim if claimed_elsewhere else launch)]
         for name in ("check_runtime_projection", "ensure_runtime_home_projection"):
             if hasattr(self.wrapper, name):
                 patches.append(mock.patch.object(
@@ -86,7 +88,11 @@ class AlreadyClaimedTest(unittest.TestCase):
             for patch in patches:
                 patch.start()
             try:
-                code = self.wrapper.main(argv)
+                if callers == 1:
+                    code = self.wrapper.main(argv)
+                else:
+                    with ThreadPoolExecutor(callers) as pool:
+                        code = list(pool.map(self.wrapper.main, [argv] * callers))
             finally:
                 for patch in reversed(patches):
                     patch.stop()
@@ -128,6 +134,28 @@ class AlreadyClaimedTest(unittest.TestCase):
         state = next(line.split("=", 1)[1] for line in out.splitlines()
                      if line.startswith("launch_state="))
         self.assertIn(state, {"existing-active", "existing-dead", "existing-unverified"})
+
+    def test_two_starts_at_once_prepare_and_launch_the_attempt_once(self):
+        # The same answer sent twice starts one attempt twice. Two callers building one worker home
+        # each undid the other's launch, and nothing ran.
+        code, first = self.invoke("register")
+        self.assertEqual(code, 0, first)
+        prepared = []
+
+        def prepare(*_args, **_kwargs):
+            prepared.append(1)
+            time.sleep(1)
+            return {"CLAUDE_CONFIG_DIR": str(self.root / "home")}
+
+        def launch(jobs, attempt_id, **_kwargs):
+            text = jobs.read_text()
+            self.assertIn("launch_claimed=0", text)
+            jobs.write_text(text.replace("launch_claimed=0", "launch_claimed=1"))
+            raise self.wrapper.DispatchContractError("attempt-launch-already-claimed", attempt_id)
+
+        with mock.patch.object(self.wrapper, "prepare_worker_home", side_effect=prepare):
+            code, out = self.invoke("start", launch=launch, callers=2)
+        self.assertEqual((code, prepared), ([0, 0], [1]), out)
 
 
 if __name__ == "__main__":

@@ -191,7 +191,7 @@ class DispatchV44ProjectionTest(unittest.TestCase):
             # The launch fence is built in the launch the three wrappers share.
             main_strings = (
                 _strings(path, "main")
-                | _strings(ROOT / "utilities" / "dispatch_headless_main.py", "launch_claimed_attempt")
+                | _strings(ROOT / "utilities" / "dispatch_headless_main.py", "_launch_claimed_attempt")
             )
             zero_fields = (
                 _keyword_names(path, "validate_route_record")

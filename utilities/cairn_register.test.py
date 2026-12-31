@@ -190,6 +190,9 @@ def stored():
     db = json.load(open(db_path)) if os.path.exists(db_path) else {'next': 1, 'seen': {}}
     sha = hashlib.sha256(text).hexdigest()
     seen = db['seen'].get(rid)
+    if args[1] == 'told':       # a registration not there is no refusal; `cairn told` gives a sequence only for what is new
+        reply(0, ok=True, status='duplicate' if seen else 'unknown-registration', registration_id=rid,
+              question_id=req['question']['id'])
     if args[1] == 'arrival':
         if not seen:
             reply(4, ok=False, status='rejected', reason='registration-not-found')
@@ -3742,6 +3745,7 @@ was=$(cat "$HOME/hearting-is" 2>/dev/null)
 [ "$was" = without ] && { echo "harness: no utility named $2 under /srv/hearting/utilities" >&2; exit 2; }
 [ "$was" = before-reached ] && exec "@PYTHON@" -c "import sys; sys.path.insert(0, '@HERE@'); import $2 as C; C.COMMANDS.pop(C.REACHED_SCHEMA); C.REACHED_SCHEMA = None; C.main(['$3'])"
 [ "$was" = before-contracts ] && exec "@PYTHON@" -c "import sys; sys.path.insert(0, '@HERE@'); import $2 as C; C.COMMANDS.pop(C.CONTRACTS_SCHEMA); C.CONTRACTS_SCHEMA = C.LISTED_SCHEMA = None; C.main(['$3'])"
+[ "$was" = before-told ] && exec "@PYTHON@" -c "import sys; sys.path.insert(0, '@HERE@'); import $2 as C; C.COMMANDS.pop(C.TOLD_SCHEMA); C.main(['$3'])"
 exec "@PYTHON@" "@HERE@/$2.py" "$3"
 """
 
@@ -4826,6 +4830,107 @@ class ReachedServerTests(ReachedSide, ServerSide):
                 change()
                 self.assertEqual(self.status(disk='py:C.REACHED_SECONDS = 1.0'), before)
         self.assertEqual(self.questions(self.there / '.local'), [])
+
+
+class AboutSide(ConnectSide):
+    """A question about the page just handed over (`questions ask --about`); `question_told.test.py` has the rest."""
+
+    ACCEPTS = ['cairn.told/v1']
+
+    def ask(self, argv: list[str]) -> dict:
+        """`hearting run questions <argv>` in a window of its own, and the process it started ended; the question's row."""
+        import human_wait_state as waits
+        import questions
+        import session_tidy as tidy
+        from fleet import process_identity
+        out, seat = io.StringIO(), tidy.session_seat(tidy.Seat('pane', 'about-seat', pane='fixture:p1', harness='claude'),
+                                                     'claude', 'about-window')
+        with mock.patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(out), \
+                mock.patch.object(waits, '_request_producer'), mock.patch.object(tidy, 'resolve_seat', return_value=seat), \
+                mock.patch.object(process_identity, 'current_launch_context', return_value=None), \
+                mock.patch('dispatch_parent_completion.interactive_parent_identity', return_value=('claude', 'about-window')):
+            self.assertEqual(questions.main([*argv, '--json']), 0)
+            with open(waits.state_root() / 'cairn-told.lock') as lock:
+                C.fcntl.flock(lock, C.fcntl.LOCK_EX)
+            return waits._find_message(json.loads(out.getvalue())['id'])
+
+    def told(self, calls: list[dict]) -> list[dict]:
+        return [json.loads(call['request']) for call in calls if call['argv'][1] == 'told']
+
+
+class AskAboutTests(AboutSide, CairnRegisterTests):
+    """The line for the agent with the question's command, as it is to be run."""
+
+    LINE = 'hearting run questions ask'
+
+    def setUp(self):
+        super().setUp()
+        self.install_cairn(accepts=self.ACCEPTS)
+        self.set_cairn(json.dumps({'schema_version': 1, 'cairn_command': str(self.bin / 'cairn'),
+                                   'server_root': str(self.server_root)}))
+
+    def lines(self, *args, **kw) -> tuple[list[str], list[str]]:
+        """The question commands in (the agent's block, the person's)."""
+        return tuple([x.strip() for x in block if self.LINE in x]
+                     for block in self.blocks(self.show_page(None, *args, **kw).stdout))
+
+    def test_a_choice_or_an_approval_asked_for_prints_its_command(self):
+        for ask in ('select', 'approve'):
+            for language in ('ko', 'en'):
+                with self.subTest(ask=ask, language=language):
+                    agent, person = self.lines('--ask', ask, '--reason', 'pick one', extra={'FLEET_NOW_LANG': language})
+                    self.assertEqual((len(agent), person), (1, []), agent)
+                    self.assertTrue(agent[0].endswith(f" --recommend 1 --about {self.bundle()['id']}"), agent)
+        self.assertEqual(self.lines('--ask', 'review', '--reason', 'read it'), ([], []))
+        self.assertEqual(self.lines('--reason', 'a new result'), ([], []))
+        self.show_page(None, '--ask', 'select', '--reason', 'pick one')
+        self.assertNotIn(self.LINE, self.run_show('--status').stdout)
+
+    def test_the_printed_command_asks_a_question_that_cairn_hears_of(self):
+        agent, _ = self.lines('--ask', 'select', '--reason', 'pick one')
+        row = self.ask(shlex.split(agent[0][agent[0].index(self.LINE):])[3:])
+        self.assertEqual([page['registration_id'] for page in row['about']], [self.rec()['registration_id']])
+        self.assertEqual([(told['registration_id'], told['question']['id'], told['question']['state'])
+                          for told in self.told(self.calls())], [(self.rec()['registration_id'], row['id'], 'asked')])
+
+    def test_one_that_waits_prints_it_and_one_not_registered_does_not(self):
+        self.set_modes('busy')
+        self.assertEqual(len(self.lines('--ask', 'select', '--reason', 'pick one')[0]), 1)
+        self.set_modes('rejected')
+        self.assertEqual(self.lines('--ask', 'select', '--reason', 'pick one'), ([], []))
+        self.set_cairn(json.dumps({'schema_version': 1, 'inbox_path': str(self.base / 'inbox'), 'host': 'here'}))
+        self.assertEqual(self.lines('--ask', 'select', '--reason', 'pick one'), ([], []))
+        (self.config / 'hearting' / 'cairn-register.json').unlink()
+        self.assertEqual(self.lines('--ask', 'select', '--reason', 'pick one'), ([], []))
+
+
+class ToldServerTests(AboutSide, ServerSide):
+    """Another server's Cairn hears of the question over the same line."""
+
+    def setUp(self):
+        super().setUp()
+        self.install_cairn(self.there / '.local', self.there / 'cairn-server', accepts=self.ACCEPTS)
+        (self.there / '.config' / 'hearting' / 'cairn-register.json').write_text(json.dumps(
+            {'schema_version': 1, 'cairn_command': str(self.there / '.local' / 'bin' / 'cairn'),
+             'server_root': str(self.there / 'cairn-server')}))
+        self.show_page(None, '--ask', 'select', '--reason', 'pick one')
+
+    def test_the_request_crosses_word_for_word(self):
+        row = self.ask(['ask', 'which one?', '--choice', 'a', '--choice', 'b', '--about', self.bundle()['id']])
+        rid = self.rec()['registration_id']
+        self.assertEqual(self.told(self.calls_there()), [{'schema': 'cairn.told/v1', 'registration_id': rid, 'question': {
+            'id': row['id'], 'state': 'asked', 'asked_at': C._utc(int(row['since'] * 1000))}}])
+        self.assertEqual([page['told'] for page in row['about']], ['asked'])
+        self.assertNotIn('which one?', (self.base / 'ssh.log').read_text())
+        self.assertEqual((self.left_there(), self.calls()), ([], []))
+
+    def test_an_older_hearting_or_a_line_that_is_down_keeps_it(self):
+        for case, change in (('older', lambda: (self.there / 'hearting-is').write_text('before-told')),
+                             ('off', lambda: self.way('off'))):
+            with self.subTest(case):
+                change()
+                row = self.ask(['ask', case, '--about', self.bundle()['id']])
+                self.assertEqual((self.told(self.calls_there()), [page.get('told') for page in row['about']]), ([], [None]))
 
 
 class DirectWayUnchangedTests(CairnRegisterTests):

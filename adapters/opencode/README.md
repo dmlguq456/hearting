@@ -50,8 +50,14 @@ entrypoints share the guard implementation. V2 worker sessions carry an
 internal session title/agent marker so a shared server can suppress worker
 lifecycle hooks even though its process environment belongs to the service.
 The separate V2 terminal client plugin API (`cli.json` and
-`@opencode/plugin/tui`) is not the server plugin API. Compatibility of the
-external Herdr TUI plugin remains unverified.
+`@opencode/plugin/tui`) is not the server plugin API. A V2 server plugin has no
+toast call, so Hearting's short notices to the person (the 500K/700K notice, the
+compaction result line, the earlier-conversation line) leave it as the
+[plugin RPC](https://opencode.ai/docs/build/plugins/rpc) event
+`rpc.hearting.notice`, and `tui/hearting-tui-identity.ts` shows each with
+`ui.toast.show` in the window on that session. Without such a window the event is
+dropped. V1 keeps its SDK toast call. Compatibility of the external Herdr TUI
+plugin remains unverified.
 
 V2 configuration uses `permissions`, `plugins`, and the V2 skill-location
 shape. The installer projects both plugin entrypoints, and worker permission

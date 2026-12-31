@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
-"""SD-157 replacement keeps declared sub-session cardinality and prefix evidence."""
+"""SD-157 replacement keeps declared sub-session cardinality and its scope."""
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import hashlib
 import importlib.util
-import json
 import os
 from pathlib import Path
 import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -23,7 +21,6 @@ def load(name, filename):
     return module
 
 
-SERIAL = load('_replacement_serial_fixture', 'serial_chain_supervisor.test.py')
 SUBDIVISION = load('_replacement_subdivision_fixture', 'stage_session_subdivision.test.py')
 
 
@@ -58,41 +55,11 @@ class ReplacementSubsessionTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        self.harness = SimpleNamespace(base=self.root, artifact_root=self.root/'.agent_reports',
-                                      jobs=self.root/'jobs.log', lease=self.root/'lease')
-        self.harness.artifact_root.mkdir(); self.harness.jobs.touch()
-        self.route, self.manifest = SERIAL._real_chain_fixture(self.harness, SERIAL.CLAUDE, 3)
-        self.jobs = self.harness.jobs
-
-    def test_serial_successor_uses_effective_attempt_without_changing_manifest(self):
-        original = self.manifest['sessions'][0]['attempt_id']
-        manifest_bytes = Path(self.manifest['_manifest_path']).read_bytes()
-        target, _record = replace_row(self.jobs, self.route, original)
-        proof = SERIAL.ADVANCE.prove_serial_chain(self.jobs, self.manifest['chain_id'], parent_attempt_id=SERIAL.PARENT_ATTEMPT)
-        self.assertIsInstance(proof, SERIAL.ADVANCE.ProvenSerialChain)
-        self.assertEqual(len(proof.rows_by_index), 3)
-        self.assertEqual(proof.rows_by_index[1]['metadata']['attempt_id'], target)
-        self.assertEqual(SERIAL.ADVANCE.resume_index(self.jobs, self.manifest), 2)
-        self.assertEqual(Path(self.manifest['_manifest_path']).read_bytes(), manifest_bytes)
-        self.assertEqual(R._rows(self.jobs.read_text().splitlines())[original][1]['note'], 'dead-exact-pid')
-
-    def test_live_replacement_keeps_original_slot_unfinished(self):
-        original = self.manifest['sessions'][0]['attempt_id']
-        replace_row(self.jobs, self.route, original, status='open', note='')
-        self.assertEqual(SERIAL.ADVANCE.resume_index(self.jobs, self.manifest), 1)
-
-    def test_changed_slice_scope_and_claim_fail_closed(self):
-        original = self.manifest['sessions'][0]['attempt_id']
-        target, record = replace_row(self.jobs, self.route, original)
-        lines = self.jobs.read_text().splitlines()
-        lines[-1] = lines[-1].replace('subsession_index=1', 'subsession_index=2')
-        self.jobs.write_text('\n'.join(lines)+'\n')
-        proof = SERIAL.ADVANCE.prove_serial_chain(self.jobs, self.manifest['chain_id'], parent_attempt_id=SERIAL.PARENT_ATTEMPT)
-        self.assertIsInstance(proof, SERIAL.ADVANCE.ChainProofRefusal)
-        self.assertEqual(proof.reason, 'serial-chain-replacement-invalid')
-        R._record_path(self.jobs, record['family_id']).write_text('{}')
-        with self.assertRaises(R.DC.DispatchContractError):
-            SERIAL.ADVANCE.resume_index(self.jobs, self.manifest)
+        fixture = SUBDIVISION.SubdivisionContractTest()
+        _, self.route, node, path = fixture._fixture(self.root, session_count=3)
+        self.manifest = SUBDIVISION.SSC.load_manifest(path, route=self.route, node=node)
+        self.jobs = self.root / "jobs.log"
+        fixture._write_jobs(self.jobs, self.route, self.manifest)
 
     def test_projection_follows_replaced_parent_and_route_hash(self):
         # The slot's own work binds the replacement. Who answers for the parent, the route file it runs
@@ -108,7 +75,8 @@ class ReplacementSubsessionTest(unittest.TestCase):
             lines[-1] = (lines[-1].replace(f"{key}={meta[key]}", f"{key}={value}") if key in meta
                          else lines[-1] + f",{key}={value}")
             self.jobs.write_text('\n'.join(lines)+'\n')
-            rows = SERIAL.ADVANCE._registry_rows_for_chain(self.jobs, self.manifest['chain_id'])
+            rows = [{'fields': fields, 'metadata': metadata, 'status': fields[1]}
+                    for fields, metadata in R._rows(lines).values()]
             return RS.project(self.jobs, self.manifest, rows)
 
         for key, value in {'harness': 'opencode', 'parent': 'replacement-owner-label',
@@ -129,9 +97,10 @@ class ReplacementSubsessionTest(unittest.TestCase):
         for i,line in enumerate(lines):
             fields=line.split('\t'); meta=R.DC.parse_registry_metadata(fields[-1])
             if meta.get('attempt_id') == second:
-                fields[1]='done'
-                fields[5]+=(',note=dead-exact-pid,fallback_hop=same-harness-headless,'
-                            'phase_brief_sha256='+'a'*64+',state_ledger='+str(self.root/'second.md'))
+                meta.update(note='dead-exact-pid', failure_class='contract',
+                            transport='headless', execution_surface='registered-headless',
+                            registered_worker='1', fallback_hop='same-harness-headless')
+                fields[5]=','.join(key+'='+value for key,value in meta.items())
                 lines[i]='\t'.join(fields)
         self.jobs.write_text('\n'.join(lines)+'\n')
         with mock.patch.object(R, '_route', return_value=(self.root/'route.json', self.route)), \
@@ -140,86 +109,7 @@ class ReplacementSubsessionTest(unittest.TestCase):
                 R.claim(self.jobs, second)
         self.assertEqual(caught.exception.reason, 'replacement-input-unproven')
 
-    def _row_outcome(self, attempt, *, failed=False):
-        lines=self.jobs.read_text().splitlines()
-        for i,line in enumerate(lines):
-            fields=line.split('\t'); meta=R.DC.parse_registry_metadata(fields[-1])
-            if meta.get('attempt_id') != attempt:
-                continue
-            fields[1]='done'
-            meta.update(note='dead-exact-pid' if failed else 'completed-subsession',
-                        failure_class='contract' if failed else 'pass')
-            fields[-1]=','.join(key+'='+value for key,value in meta.items())
-            lines[i]='\t'.join(fields)
-        self.jobs.write_text('\n'.join(lines)+'\n')
-
-    def _refresh(self, selected):
-        rows=R._rows(self.jobs.read_text().splitlines())
-        return [SimpleNamespace(attempt_id=aid,status=rows[aid][0][1],metadata=rows[aid][1])
-                for aid in selected]
-
-    def test_predecessor_replay_waits_existing_replacement_without_starting_original(self):
-        first, second = [s['attempt_id'] for s in self.manifest['sessions'][:2]]
-        self._row_outcome(first)
-        target, _record=replace_row(self.jobs,self.route,second,status='open',note='')
-        first_row=self._refresh({first})[0]
-        with mock.patch.object(SERIAL.ADVANCE,'flush_chain_handoff_for_row'), \
-             mock.patch.object(SERIAL.ADVANCE,'coordinate_subsession_advance') as start:
-            observed=SERIAL.ADVANCE.coordinate_chain_advance_from_joined_rows(
-                self.jobs,SERIAL.PARENT_ATTEMPT,{first:first_row})
-        self.assertEqual(observed,target)
-        start.assert_not_called()
-
-    def _later_slice_driver(self, *, replacement_fails):
-        first, second, third=[s['attempt_id'] for s in self.manifest['sessions']]
-        self._row_outcome(first)
-        launches=[]; joins=[]; advanced=[]; target=None
-        def join(selected):
-            joins.append(set(selected))
-            for aid in selected:
-                self._row_outcome(aid,failed=aid==second or (replacement_fails and aid==target))
-            return {'state':'ready','children':[{'attempt_id':aid} for aid in selected]}
-        def checkpoint(selected):
-            nonlocal target
-            if second in selected and target is None:
-                target,_record=replace_row(self.jobs,self.route,second)
-                launches.append(target)
-                return (*R.effective_attempts(self.jobs,selected),[])
-            return R.advance_batch(self.jobs,selected)
-        def step(_jobs,_parent,joined):
-            row=next(iter(joined.values()))
-            advanced.append(row.attempt_id)
-            index=int(row.metadata['subsession_index'])
-            return SERIAL.ADVANCE.ChainAdvanceStep(
-                'complete' if index==3 else 'advanced',chain_id=self.manifest['chain_id'],
-                predecessor_index=index,successor_index=index+1,
-                attempt_id=third if index==2 else second)
-        with mock.patch.object(SERIAL.ADVANCE,'advance_chain_step',side_effect=step):
-            result=SERIAL.ADVANCE.drive_serial_chain(
-                jobs=self.jobs,parent_attempt_id=SERIAL.PARENT_ATTEMPT,attempts={first},
-                receipt={'state':'ready','children':[{'attempt_id':first}]},
-                refresh=self._refresh,join=join,reconcile=lambda *_:False,max_reparks=1,
-                replacement_checkpoint=checkpoint)
-        return result,launches,joins,advanced,target,third
-
-    def test_later_slice_death_replaced_once_before_next_slice(self):
-        result,launches,joins,advanced,target,third=self._later_slice_driver(replacement_fails=False)
-        self.assertEqual(launches,[target])
-        self.assertEqual(result.attempts,frozenset({third}))
-        self.assertIn(target,advanced)
-        self.assertIn({target},joins)
-        self.assertIn(target,result.traversed)
-
-    def test_later_replacement_keeps_parent_authority_protection(self):
-        result,launches,joins,advanced,target,third=self._later_slice_driver(replacement_fails=True)
-        self.assertEqual(launches,[target])
-        self.assertNotIn(target,advanced)
-        self.assertNotIn({third},joins)
-        self.assertEqual(result.refusal.reason,'replacement-parent-identity-unproven')
-        self.assertEqual(result.attempts,frozenset({target}))
-        self.assertIn('replacement_attention',result.receipt)
-
-    def test_serial_and_parallel_aggregation_use_effective_pass_and_preserve_source_failure(self):
+    def test_aggregation_uses_effective_pass_and_preserves_source_failure(self):
         fixture = SUBDIVISION.SubdivisionContractTest()
         for mode in ('serial', 'parallel'):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:

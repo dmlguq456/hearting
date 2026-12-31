@@ -71,7 +71,7 @@ PROMPT_REPLACED = 2                      # one that took over this many of its o
 PROMPT_WORK_DAYS = 1                     # open work: the day it was made, and this many after
 PROMPT_LEFT_OUT = ("place", "title", "bundle", "old_work")
 
-# How much a worker's first text takes; ``mem bootstrap-context --limit`` (4) bounds its bodies together.
+# How much a worker's first text takes; ``mem bootstrap-context --limit`` bounds its bodies together.
 WORKER_ALWAYS = 3                        # bodies
 WORKER_LATEST = 4                        # titles
 WORKER_LATEST_TYPES = ("preference",)    # a correction often held only where it was said

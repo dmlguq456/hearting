@@ -1015,6 +1015,32 @@ know it only by the first. `--json` adds `cairn.reached`: `status`, `at`,
 it) or through an inbox, and a Cairn that does not answer in time or does not
 know the question (exit 2, or a receiving Hearting from before it) adds no line
 and fails nothing.
+**A question about a handed page**: `hearting run questions ask … --about <id or
+name>` (repeat for several) says which hand-over the question is about, by the ID
+`hearting show` prints (`[3b9d8c8e]`) or its name. The agent says it; nothing is
+linked because a name or a time is alike. A page that is not found, a name
+several pages have, or a page without a registration is one line and the question
+is not asked; without a Cairn setting that can be used, or with an inbox, the
+option is taken and nothing is sent. A hand-over with `--ask select` or `--ask
+approve` that was registered prints that question command with its `--about`, as
+one line for the agent; `--ask review` prints none, since it mostly ends in the
+conversation. Cairn then hears how the question stands with `cairn told --request
+<file>` (contract `cairn.told/v1`), one request for each registration and
+question, each time the whole of it: `registration_id`, and `question` with `id`,
+`state` (`asked`, `answered`, `withdrawn`), `asked_at`, `ended_at` once it ended,
+and for an answered one `where` (`panel`, or `session` for the asking window) and
+`answer`, what was chosen and the note beside it on one line of at most 200
+characters. A `--secret` question sends no `answer`, nor does one without choices
+that ended with the next words typed in its window: whether those answered it is
+not known. An answer checks nothing off in Cairn; only the person does. A process
+of its own sends it (`human_wait_state.flush_message_decisions` starts it, where
+ended questions are handed to memory; no daemon, no polling), so no question
+command, panel or hook waits for Cairn. It goes only when `cairn contracts` names
+the contract (a `cli_path` setting is asked and told through this computer's
+`cairn` command, as above) and once Cairn has received the page. What Cairn took
+is noted on the question and not sent again; the rest is tried again no sooner
+than five minutes later and for a week. A registration Cairn does not know is
+told no more.
 **Keeping the laptop copy beside it**: `"laptop_copy": "keep"` in the same file,
 on a host with a Cairn server or with either way below, leaves the laptop copy
 and its one-page list exactly as they are without the file, and each hand-over

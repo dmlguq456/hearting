@@ -17,6 +17,7 @@ ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 
 import codex_queue_delivery  # noqa: E402
+import context_alert  # noqa: E402
 import delivery_first_line  # noqa: E402
 import dispatch_completion_join as join  # noqa: E402
 import dispatch_recipient_receipt as recipient_receipt  # noqa: E402
@@ -46,6 +47,13 @@ def markers(text):
 
 
 class Catalog(unittest.TestCase):
+    @staticmethod
+    def rewake_lines():
+        """The words the shipped Claude settings carry for a hook that wakes a window."""
+        hooks = json.loads((ROOT / "adapters/claude/settings.json").read_text(encoding="utf-8"))["hooks"]
+        return {"notice.rewake.work": hook["rewakeSummary"]
+                for groups in hooks.values() for group in groups for hook in group["hooks"] if hook.get("asyncRewake")}
+
     def test_every_english_entry_is_the_literal_the_code_falls_back_to(self):
         messages = json.loads((ROOT / "tools/i18n/messages.json").read_text(encoding="utf-8"))["messages"]
         literals = {
@@ -54,7 +62,9 @@ class Catalog(unittest.TestCase):
             "notice.header.completion": sweep.COMPLETION_DELIVERY_HEADER,
             "notice.header.overflow": sweep.OVERFLOW_HEADER,
             "notice.header.supervision_attention": dispatch_supervision.NEEDS_ATTENTION_HEAD,
-            "notice.header.stop": _load("notice_carrier", HERE / "codex_turn_carrier.py").STOP_HEADER,
+            "notice.header.stop": (carrier := _load("notice_carrier", HERE / "codex_turn_carrier.py")).STOP_HEADER,
+            **{"notice.open_work." + kind: words for kind, words in carrier._OPEN_WORK.items()},
+            **self.rewake_lines(),
             "notice.followup.finished_summary": join.RUNTIME_V1_FOLLOWUP_PREFIXES[True],
             "notice.followup.finished": join.RUNTIME_V1_FOLLOWUP_PREFIXES[False],
             "notice.peer.secret_answer": peer._SECRET_ANSWER_NOTE,
@@ -74,6 +84,7 @@ class Catalog(unittest.TestCase):
                         and isinstance(english, ast.Constant)):
                     self.assertEqual(literals.setdefault(key.value, english.value), english.value, key.value)
         self.assertEqual({key for key in messages if key.startswith("notice.")}, set(literals))
+        literals |= {**dict(context_alert.LINES.values()), "context.compaction_near": context_alert.COMPACTION_NEAR}
         for key, english in literals.items():
             with self.subTest(key=key):
                 self.assertEqual(messages[key]["en"], english)

@@ -52,9 +52,7 @@ class ContinuationBudget:
         object.__setattr__(self, "ordinary", self.limit)
         object.__setattr__(self, "limit", self.limit + self.reserved)
         # Finite and route-derived when a route is bound; otherwise generous
-        # enough that the pre-existing `max_identical_redeliveries` /
-        # `max_join_reparks` bounds -- not this counter -- remain the actual
-        # enforcement point for those patterns (G47 no-regression).
+        # enough to leave repeated receipts to `max_identical_redeliveries`.
         object.__setattr__(self, "stall", max(COMPATIBILITY_FLOOR, self.retry_slots + 1))
 
 

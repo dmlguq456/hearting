@@ -15,6 +15,7 @@ import json
 import os
 import re
 import signal
+import sys
 import threading
 import time
 from pathlib import Path
@@ -65,6 +66,41 @@ _RETIRED_SESSION_END_MEM_SYNC = re.compile(
 _OWNED_ROOT_HOOK_PATH = re.compile(
     r"""/hearting/(?:current/|releases/[^/\s"']+/)?hooks/"""
 )
+
+
+# The one line a Claude window shows when an `asyncRewake` hook wakes it is fixed in the hook's
+# registration (`rewakeSummary`; "Stop hook feedback" without one). The shipped settings carry the
+# English words; an install writes the declared language's.
+_REWAKE_LINE = "notice.rewake.work"
+
+
+def rewake_lines() -> dict[str, str]:
+    """Every wording of Hearting's rewake line to the declared language's; {} when unreadable."""
+    try:
+        catalog = str(Path(__file__).resolve().parents[1] / "i18n")
+        if catalog not in sys.path:
+            sys.path.insert(0, catalog)
+        import ui_text
+        lang = ui_text.language()
+        return {ui_text.text(_REWAKE_LINE, each): ui_text.text(_REWAKE_LINE, lang)
+                for each in ui_text.LANGUAGES}
+    except Exception:  # words never block an install: the shipped English stays
+        return {}
+
+
+def in_user_language(hook, lines: dict[str, str]):
+    """``hook`` with Hearting's own rewake line in the declared language; any other hook as it is."""
+    line = hook.get("rewakeSummary") if isinstance(hook, dict) else None
+    words = lines.get(line) if isinstance(line, str) else None
+    return hook if words in (None, line) else {**hook, "rewakeSummary": words}
+
+
+def hooks_in_user_language(hooks: dict, lines: dict[str, str]) -> dict:
+    """The same over a settings file's whole ``hooks`` object."""
+    return {event: [{**group, "hooks": [in_user_language(hook, lines) for hook in group["hooks"]]}
+                    if isinstance(group, dict) and isinstance(group.get("hooks"), list) else group
+                    for group in groups] if isinstance(groups, list) else groups
+            for event, groups in hooks.items()}
 
 
 def retire_hook_registrations(path: Path, *, dry_run: bool = False) -> dict:

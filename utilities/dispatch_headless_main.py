@@ -21,7 +21,8 @@ import signal
 import subprocess
 import sys
 import threading
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -29,6 +30,7 @@ from typing import Any, Callable, Mapping
 import dispatch_parent_completion as parent_completion
 import dispatch_registry_cache
 from dispatch_contract_base import line_may_hold, parse_registry_metadata, row_has_attempt
+from dispatch_contract_launch import _launch_serialization_lock
 from dispatch_lifecycle import timeout_by_end
 from launch_receipt import timed_start_call
 # The inheritance rule lives in its own small module so the summary owner and the
@@ -912,13 +914,15 @@ def apply_worker_fields(env: dict, args, *, worker_mode: bool = True) -> None:
 class GovernorClaim:
     """The model governor claim of one registered attempt.
 
-    `rc` is set when the wrapper must return it before any launch.
+    `rc` is set when the wrapper must return it before any launch. `launch` holds the
+    attempt's launch lock from here until its worker runs or its row is closed.
     """
 
     rc: int | None
     governor: Path | None = None
     governor_root: Path | None = None
     reservation_token: str = ""
+    launch: ExitStack = field(default_factory=ExitStack)
 
 
 def begin_clean_head_read(args) -> None:
@@ -984,7 +988,11 @@ def claim_registered_attempt(h, args, action: str, *, jobs: Path, prompt_path: P
         args.input_sha256 = input_digest(prompt_text)
         try:
             args.attempt_claimed = h.append_job(jobs, args)
-            if action == "start" and not args.attempt_claimed:
+            if action == "start":
+                # One caller at a time prepares and launches a registered attempt: two at once
+                # build the same worker home, and the one that fails closes the row of the other.
+                timed_start_call("attempt-launch-lock", claim.launch.enter_context,
+                                 _launch_serialization_lock(jobs, args.attempt_id))
                 args.attempt_claimed = h.attempt_launch_is_available(
                     jobs, args.attempt_id
                 )
@@ -1030,6 +1038,7 @@ def claim_registered_attempt(h, args, action: str, *, jobs: Path, prompt_path: P
         args.attempt_claimed = False
 
     if action == "start" and not args.attempt_claimed:
+        claim.launch.close()
         h.cancel_governor_reservation(governor, governor_root, claim.reservation_token)
     return claim
 
@@ -1051,13 +1060,18 @@ class LaunchSpec:
     after_foreground_settle: Callable[[Any, dict, bool], None] | None = None
 
 
-def launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, command: str,
-                           claim: GovernorClaim, log_path: Path, prompt_path: Path,
-                           agent_home: Path, default_roots) -> int | None:
+def launch_claimed_attempt(h, spec: LaunchSpec, args, *, claim: GovernorClaim, **launch) -> int | None:
     """Launch a claimed attempt and follow it to its lifecycle's return point.
 
     Returns the wrapper's exit code when the launch stops early, else None.
     """
+    with claim.launch:  # a launch that stops early closes its row first, then lets the next caller look
+        return _launch_claimed_attempt(h, spec, args, claim=claim, **launch)
+
+
+def _launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, command: str,
+                            claim: GovernorClaim, log_path: Path, prompt_path: Path,
+                            agent_home: Path, default_roots) -> int | None:
     governor, governor_root = claim.governor, claim.governor_root
     reservation_token = claim.reservation_token
     timed_start_call("completion-sidecar", h.launch_parent_completion_sidecar, args, jobs)
@@ -1200,7 +1214,9 @@ def launch_claimed_attempt(h, spec: LaunchSpec, args, *, jobs: Path, env: dict, 
                 args, log_path, prompt_path, identity
             ),
             post_claim=lambda identity: h.acquire_review_lease_after_claim(args, jobs, identity),
+            launch_locked=True,
         )
+        claim.launch.close()
     except h.DispatchContractError as exc:
         close_fence_failure_write()
         os.close(fence_failure_read_fd)

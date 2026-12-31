@@ -2900,7 +2900,7 @@ def require_resource_predecessors(rows, candidate, *, observations=None):
 
 # Same work, another launcher. Never-started work may be taken over by a launcher that runs
 # somewhere else: inside the parent's OS sandbox (a Codex owner's tool shell) or on the host
-# beside it (the session supervisor advancing a serial chain). Where a launcher runs decides
+# beside it (the host launcher). Where a launcher runs decides
 # these realized values -- the wrapper's lifetime scope and, for Codex, whether its own sandbox
 # nests inside the parent's -- while the work and the permissions granted to it (argv with
 # `--sandbox` and the parent tuple, network, the access grant, Claude/OpenCode permissions)

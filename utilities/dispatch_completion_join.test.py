@@ -4234,10 +4234,6 @@ class FinishedChildClosure(unittest.TestCase):
             replay = JOIN.exact_attempt_row(self.jobs, attempt_id)
             self.assertEqual(replay.metadata.get("terminal_conflicts_b64"), conflicts)
 
-    def test_pass_verdict_behaviour_unchanged(self):
-        reason = JOIN.close_finished_child(self.child(artifact=None), jobs=self.jobs)
-        self.assertTrue(reason.startswith("evidence-"), reason)
-
     def test_codex_turn_completed_blocked_envelope_closes_typed_same_as_claude(self):
         # SD-72/SD-77 require both adapter terminal forms (round_1 graft):
         # Codex's `item.completed` + `turn.completed` pair must classify and
@@ -4932,20 +4928,6 @@ class StageAdvanceReceiptNegotiationTest(unittest.TestCase):
         )
         self.assertIs(out, receipt)
         self.assertEqual(json.dumps(out, sort_keys=True), golden)
-        # SD-119: the chain-advance path exists but a join with no
-        # sub-session chain metadata is a no-op -- this receipt never carries
-        # a chain key, byte-identical to pre-SD-119.
-        import dispatch_subsession_advance as subsession_advance
-        from types import SimpleNamespace
-
-        no_chain = subsession_advance.coordinate_chain_advance_from_joined_rows(
-            Path("/nonexistent/jobs.registry"), "att-parent", {
-                "att-child": SimpleNamespace(
-                    attempt_id="att-child", status="done", metadata={},
-                )
-            },
-        )
-        self.assertIsNone(no_chain)
         self.assertNotIn("chain_id", golden)
 
     def test_no_negotiated_kwarg_exists(self):

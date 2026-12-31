@@ -39,10 +39,10 @@ from pathlib import Path
 harness=os.environ['SUCC_HARNESS'];sid=sys.argv[1]
 codex_model=os.environ.get('SUCC_CODEX_MODEL','')
 Path(os.environ['SUCC_PID']).write_text(json.dumps({'pid':os.getpid()}))
-def event(kind):
+def event(kind,seq=0):
     raw=open('/proc/self/stat').read(); start=raw.rsplit(') ',1)[1].split()[19]
     request={'op':'event','event':kind,'harness':harness,'sid':sid,'native_model':'NATIVE_SELECTED_MODEL',
-        'pid':os.getpid(),'start':start,'token':os.environ['HEARTING_SHELL_TOKEN'],'seq':time.monotonic_ns()//1000}
+        'pid':os.getpid(),'start':start,'token':os.environ['HEARTING_SHELL_TOKEN'],'seq':seq or time.monotonic_ns()//1000}
     registry=Path(os.environ['CLAUDE_CONFIG_DIR'])/'sessions'/str(os.getpid())
     registry=registry.with_suffix('.json');registry.parent.mkdir(parents=True,exist_ok=True)
     registry.write_text(json.dumps({'pid':os.getpid(),'procStart':start,'sessionId':sid,'status':'busy' if kind=='prompt' else 'idle'}))
@@ -82,6 +82,10 @@ def reload(signum,frame):
     event('deselect');event('select');event('idle')
 import signal
 signal.signal(signal.SIGUSR1,reload)
+def crossed(signum,frame):
+    # The same reload, the new plugin's select arriving before the old one's deselect.
+    left=time.monotonic_ns()//1000;event('select');event('deselect',left);event('idle')
+signal.signal(signal.SIGUSR2,crossed)
 print('\x1b[?2004hREADY\r\n'+composer(),end='',flush=True)
 pending=''
 while True:
@@ -91,6 +95,7 @@ while True:
     if not data or data==b'\x03':break
     with open(os.environ['SUCC_READ'],'ab') as f:f.write(data)
     pending+=data.decode()
+    if os.environ.get('SUCC_ECHO') and '\r' not in pending:print(data.decode(),end='',flush=True)
     while '\r' in pending:
         line,pending=pending.split('\r',1)
         line=line.replace('\x1b[200~','').replace('\x1b[201~','')
@@ -187,7 +192,7 @@ def with_question(*args,**kwargs):
     value['panel']['resources']=[]
     if os.path.exists(os.path.join(os.environ['SUCC_DIR'],'question')):
         value['questions']=[{{'id':'owned-question','revision':'0'*64,'answerable':True,
-            'questions':[{{'id':'q','question':'Pending demo question','choices':['Yes','No']}}]}}]
+            'questions':[{{'id':'q','question':'Pending demo question','choices':['Yes','No'],'free_text':os.environ.get('SUCC_FREE')=='1'}}]}}]
     return value
 m.panel_projection=with_question
 def answer(binding,request):
@@ -854,6 +859,19 @@ class SessionShellSuccessionTest(unittest.TestCase):
             window.pump(.1)
         self.assertTrue(any('New release waiting: input?' in line for line in lines), lines)
 
+    def test_text_left_in_the_box_is_named_as_what_holds_the_new_release(self):
+        # A letter left in the box held one window on its old release for a day, under "input?" alone.
+        window = self.window(extra={'SUCC_CARET': '1', 'SUCC_ECHO': '1'})
+        first = window.wait_binding(); self.settle(window)
+        window.type('w'); self.until_read(window, b'w'); window.pump(2.3)
+        self.assertEqual(window.status().get('hold'), 'draft')
+        window.point('rel-b')
+        end, lines = time.monotonic() + 20, []
+        while not any('New release waiting: draft' in line for line in lines) and time.monotonic() < end:
+            window.pump(.1); lines = window.screen()['lines']
+        self.assertTrue(any('New release waiting: draft' in line for line in lines), lines)
+        self.assertEqual(window.binding()['host_pid'], first['host_pid'])
+
     def test_a_pending_question_does_not_hold_the_hand_over_and_is_still_answerable_after_it(self):
         # A question left open for days must not keep the window on an old release. The new host draws
         # the QUESTIONS box again from the next projection, and the same keys answer it.
@@ -1027,6 +1045,30 @@ class SessionShellSuccessionTest(unittest.TestCase):
         window.type(b'\x1b')
         self.wait_empty_then_switch(window, first)
         self.assert_keeps_native(window, native)
+
+    def test_an_opencode_plugin_reload_keeps_the_question_popup_and_the_answer_being_typed(self):
+        window = self.window('opencode', extra={'SUCC_FREE': '1'})
+        (window.root/'question').write_text('1')
+        first = window.wait_binding(); self.settle(window)
+        window.until('Pend', 60); window.pump(.5)
+        native = process_row(window.native_pid()); read_before = (window.root/'native-read').read_bytes()
+        window.type(b'\x1d'); window.pump(.3)
+        window.type('half an ans'); window.pump(.3)
+        window.point('rel-b')
+        for order in (signal.SIGUSR1, signal.SIGUSR2):
+            os.kill(native['pid'], order); window.pump(2.0)
+            with self.subTest(order):
+                self.assertTrue(window.status()['focused'])
+                self.assertTrue(any('half an ans' in row for row in window.screen()['lines']), window.screen()['lines'])
+        self.assertEqual(window.binding()['host_pid'], first['host_pid'])
+        window.type('wer\r')
+        end = time.monotonic()+15
+        while not (window.root/'answers').exists() and time.monotonic() < end:
+            window.pump(.1)
+        self.assertIn("'half an answer'", (window.root/'answers').read_text())
+        self.assertEqual((window.root/'native-read').read_bytes(), read_before, 'the answer keys stay out of the native')
+        window.type(b'\x1d')
+        self.wait_empty_then_switch(window, first)
 
     def test_a_window_an_older_host_handed_over_takes_a_message_and_the_next_release(self):
         # 12-23: what an older host's keys left is not known to the new one, and it held an empty box as

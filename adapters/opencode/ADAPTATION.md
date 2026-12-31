@@ -593,7 +593,9 @@ skipped) and the `limit.context` last seen for that same provider/model (V1
 --record-accounting`. The shared code keeps the band rule, transition state and
 bounded accounting; the plugin appends the directive to that turn's system
 context and copies no rule. The 500K/700K notice reads the same record (before
-this, V2 read user rows only and the notice never fired). There is no projected
+this, V2 read user rows only and the notice never fired). The person sees it as a
+toast: the V1 SDK call, or on V2 the plugin RPC event the terminal plugin shows
+(README, runtime boundary; seen on 2.0.32). There is no projected
 `token-budget-experiment.py` and no production dynamic-policy import,
 activation flag or config mutation. A timed-out helper records nothing, where
 the Codex parent counts `timeout_or_error`.
@@ -757,9 +759,7 @@ loopback model: the receipt reached the same session (its first prompt still in
 the request) and the next start ran, on both. The runtime-owned advance
 of SD-110 (`attempt_stage_advance`) sits at the same call site for an OpenCode
 owner; its `--enable-stage-advance` flag is off by default and no wrapper of any
-harness passes it, so no harness advances without the owner's turn. The SD-119
-serial sub-session chain advance is in the same controller with no harness
-condition, so it applies to an OpenCode owner too (not measured here). Interactive OpenCode
+harness passes it, so no harness advances without the owner's turn. Interactive OpenCode
 depth-0 parent completion follows the `opencode-turn` carrier (bounded wait only
 for a parent running the pre-carrier plugin).
 

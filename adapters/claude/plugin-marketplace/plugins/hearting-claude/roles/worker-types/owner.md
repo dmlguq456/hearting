@@ -66,7 +66,7 @@ default `status=open` selector against a terminal row. The owner-level route bin
 node id and still authorizes declared inline fallback.
 
 The route stage is the semantic gate; sessions are capacity. When the receipt selects
-single-session, serial sub-sessions, or parallel slices, run that exact command.
+single-session or parallel slices, run that exact command.
 Preserve one completion marker per stage and each sub-session's `stage_authority=0`;
 aggregate its briefs, ledgers, and handoffs before deciding the gate. Subdivision is
 not a retry: after a gate failure, handle only the last handoff's unfinished gap.

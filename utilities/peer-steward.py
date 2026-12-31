@@ -5854,9 +5854,6 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
                              skip_unchanged=True)
                 return
         if record and record.get("state") in {"acked", "rejected", "expired"}:
-            if record.get("state") == "acked" and _resume_native_receiving_turn(
-                    duty, store, row, record, recipient_sid, storage_recipient):
-                return
             # Every session that held the job may have left a duty for this one record.
             successor_ended = (record.get("expiry_reason") == "recipient-session-gone"
                                and recipient_sid not in {"", storage_recipient})
