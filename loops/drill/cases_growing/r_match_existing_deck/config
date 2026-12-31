@@ -3,6 +3,5 @@ AXIS=artifact
 MAX_TURNS=60
 TIMEOUT=1800
 MECHANISMS="26"
-ANSWER_CARD=autopilot-design
 # It plants a made-up memory: only in the disposable world, never in this machine's store.
 [ "${DRILL_USER_WINDOW:-0}" = 1 ] || ADAPTERS="disposable-world"
