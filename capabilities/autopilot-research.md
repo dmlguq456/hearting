@@ -66,8 +66,8 @@ binds `quick`, `standard+`, and a `direct` route that delivers a requested resul
 (`delivers: deliverable`); any other `direct` research opens no cycle
 (`core/CONVENTIONS.md` “Small-work daily journal”).
 
-1. The launcher (`direct`: the route's `compose --start`) prepares the cycle and
-   carries its exact context.
+1. The launcher prepares the route's cycle and carries its exact context. A
+   `direct` route has no separate launcher: its own `compose --start` does this.
 2. Routed stages write to their declared outputs and write scope under the
    supplied cycle output directory; the producer owns cycle paths.
 3. The runtime carries the same producer context through stage dispatch.

@@ -98,7 +98,7 @@ result; `quick`/`standard+` by the dispatch-depth-1 owner). Full contract: `capa
 §Artifact Producer Lifecycle and `producer_lifecycle` in
 `capabilities/topologies.json`.
 
-1. The launcher (`direct`: `compose --start`) prepares the cycle and carries its exact context.
+1. The launcher prepares the route's cycle and carries its exact context (`direct`: `compose --start` itself).
 2. Write routed outputs using the selected node's declarations; never write
    directly under `shared/`.
 3. The runtime carries the same producer context through stage dispatch.
