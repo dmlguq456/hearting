@@ -322,10 +322,6 @@ def owner_process_observation(metadata: dict[str, str]) -> tuple[str, tuple[int,
     return "unknown", None
 
 
-def owner_process_state(metadata: dict[str, str]) -> str:
-    return owner_process_observation(metadata)[0]
-
-
 def _read_owner_state(path: Path) -> tuple[dict[str, Any] | None, str]:
     """Read one owner record without following links or trusting unbounded input."""
     try:
@@ -863,15 +859,6 @@ def _log_signature(path: Path) -> tuple[int, int]:
         return stat.st_size, stat.st_mtime_ns
     except OSError:
         return 0, 0
-
-
-def _claude_projects_root(home: str | Path | None = None) -> Path:
-    home = home or os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
-    return Path(home) / "projects"
-
-
-def _encoded_cwd(cwd: str) -> str:
-    return encode_project_dir(cwd)
 
 
 def _plain_runtime_warning(raw: bytes) -> bool:

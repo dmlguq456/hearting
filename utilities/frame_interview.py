@@ -106,47 +106,6 @@ MIN_OPTIONS, MAX_OPTIONS = 2, 4
 KINDS = ("yes-no", "choice")
 BRIEF_FIELDS = ("problem", "outcome", "affected", "constraints", "open")
 
-# Terms that writing guidance can flag for an author. They are not validation
-# errors; technical names may help a person understand a particular choice.
-JARGON = (
-    "route", "routes", "dispatch", "dispatched", "owner", "attempt", "attempts",
-    "worker", "workers", "gate", "gates", "ledger", "supervisor", "node", "nodes",
-    "shard", "shards", "intensity", "harness", "carrier", "marker", "receipt",
-    "registry", "depth", "topology", "recipe", "frame-review", "plan-check",
-    "impl-review", "parallel group", "worktree", "hook", "hooks", "sidecar",
-    "quiescent", "asyncrewake", "sweep", "envelope", "pipeline", "conductor",
-    "라우트", "디스패치", "오너", "어템프트", "워커", "게이트", "레저", "슈퍼바이저",
-    "노드", "샤드", "하네스", "캐리어", "마커", "리시트", "레지스트리", "토폴로지",
-    "워크트리", "사이드카", "파이프라인", "컨덕터",
-)
-# 훅 is not in the Korean list: as an adverb ("suddenly") it is ordinary
-# Korean, and the English `hook` still catches the harness sense.
-_KOREAN_PARTICLES = ("을", "를", "이", "가", "은", "는", "의", "에", "에서", "로", "으로", "와", "과",
-                     "도", "만", "까지", "부터", "처럼", "마다", "보다", "에게", "께", "한테", "이라",
-                     "라고", "이나", "나", "이며", "며", "이고", "고", "든", "이든", "이란", "란")
-JARGON_IDS = re.compile(r"(?<![A-Za-z0-9])(?:SD-\d+|rt-[0-9a-f]{6,}|att-[0-9a-f]{6,}|cyc_[0-9a-f]{6,}|camp_[0-9a-f]{6,}|rrev_[0-9a-f]{6,})(?![A-Za-z0-9])", re.I)
-
-
-def _jargon_pattern(term: str) -> "re.Pattern[str]":
-    """English terms are bounded by ASCII letters only, so `route_id`, `owner-side`
-    and `sub-node` are hits while `gateway` is not. Korean terms are plain
-    substrings: Korean is agglutinative, so a term almost always carries a
-    particle (`게이트를`, `오너가`) and a word boundary would never fire."""
-
-    if re.search(r"[가-힣]", term):
-        # A harness term followed by a particle (`게이트를`, `오너가`) or by a
-        # non-Hangul character; a term that continues into another Hangul
-        # syllable is a different word (`게이트볼`, `마커펜` -- review round 2, N2).
-        particles = "|".join(sorted(map(re.escape, _KOREAN_PARTICLES), key=len, reverse=True))
-        return re.compile(re.escape(term) + r"(?:(?![가-힣])|(?:" + particles + r")(?![가-힣]))")
-    return re.compile(r"(?<![A-Za-z])" + re.escape(term) + r"(?![A-Za-z])", re.I)
-
-
-_JARGON_PATTERNS = [_jargon_pattern(term) for term in JARGON]
-# A name written as code (`capability_route.test.py`) is shown to the person as
-# a name, not as a word to decode, so harness terms inside backticks are not
-# hits. Internal ids stay hits anywhere: a person never needs `rt-…` to decide.
-_CODE_SPAN = re.compile(r"`[^`\n]+`")
 _ABBREVIATIONS = re.compile(r"\b(?:e\.g|i\.e|etc|vs|cf|Mr|Mrs|Ms|Dr|No)\.", re.I)
 _SENTENCE_END = re.compile(r"[.!?。？！]+(?:\s|$)")
 MAX_NOTE_CHARS = 500
@@ -447,13 +406,6 @@ def load_json_file(path, *, max_bytes=MAX_INTERVIEW_BYTES, kind="interview", ret
 
 def _text(value) -> str:
     return value if isinstance(value, str) else ""
-
-
-def jargon_hits(text: str) -> list[str]:
-    words = _CODE_SPAN.sub(" ", text)
-    hits = [term for term, pattern in zip(JARGON, _JARGON_PATTERNS) if pattern.search(words)]
-    hits += [m.group(0) for m in JARGON_IDS.finditer(text)]
-    return hits
 
 
 def writing_guidance() -> tuple[str, ...]:

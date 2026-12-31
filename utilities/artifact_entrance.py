@@ -76,7 +76,6 @@ except Exception:  # pragma: no cover - a missing catalog never blocks the entra
 
 
 RECENT_LIMIT = 20
-CAMPAIGN_LIMIT = 10  # `campaign_groups`' own default; the entrance uses ENTRANCE_CAMPAIGN_LINES
 ENTRANCE_SPEC_LINES = 3
 ENTRANCE_CAMPAIGN_LINES = 3
 ENTRANCE_DELIVERABLE_LINES = 5
@@ -496,20 +495,6 @@ def _campaign_meta(root: Path, campaign_id: Optional[str], locator: str, campaig
     return _nfc(locator), summary
 
 
-def _document_rows(manifest: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Join the manifest's artifact rows with their revisions by artifact_id."""
-    revisions: Dict[str, str] = {}
-    for row in manifest.get("artifact_revisions") or []:
-        if not isinstance(row, dict):
-            continue
-        locator = row.get("locator") if isinstance(row.get("locator"), dict) else {}
-        path = locator.get("path")
-        artifact_id = row.get("artifact_id")
-        if isinstance(path, str) and isinstance(artifact_id, str):
-            revisions.setdefault(artifact_id, path)
-    return _join_document_rows(revisions, manifest.get("artifacts") or [])
-
-
 def _join_document_rows(revisions: Dict[str, str], artifacts: Iterable[Any]) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
     for row in artifacts:
@@ -923,11 +908,6 @@ def recent_rows(root: Path, limit: int = RECENT_LIMIT) -> List[Dict[str, Any]]:
 
     Not the entrance's numbered lines (`entrance_sections` owns those)."""
     return scan(root, recent_limit=limit)["recent"]
-
-
-def campaign_groups(root: Path, limit: int = CAMPAIGN_LIMIT) -> List[Dict[str, Any]]:
-    """Recent campaign groups (title, cycle count, latest date, already-found documents)."""
-    return scan(root, campaign_limit=limit)["campaigns"]
 
 
 def all_campaigns(root: Path) -> List[Dict[str, Any]]:
@@ -1838,13 +1818,6 @@ def _command_reports(root: Path) -> int:
     for name in result["foreign"]:
         print(t("reports.foreign", name=name))
     return 0
-
-
-def _open_target(root: Path) -> Path:
-    entrance = root / "index.html"
-    if not entrance.is_file():
-        refresh(root)
-    return entrance
 
 
 def _command_open(root: Path, args: Sequence[str]) -> int:

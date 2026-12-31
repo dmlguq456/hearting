@@ -437,14 +437,6 @@ def completion_snapshot(root, record):
     return document, None
 
 
-def completion_time(root, record):
-    """Use only a verified completion binding's recorded event time."""
-    document, _ = completion_snapshot(root, record)
-    if document is None:
-        return None
-    return record["completion"].get("at")
-
-
 def apply_check(route):
     """Check approved cycle copies against their sealed digests; write nothing."""
     if route.get("route_hash") != route_identity.route_hash(route):

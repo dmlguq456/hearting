@@ -1422,11 +1422,9 @@ class IdleObserverTests(unittest.TestCase):
             st.run_hook("claude", "prompt", "sid-A", cwd=str(self.cwd), prompt_text=request, now=clock[0])
             clock[0] += 1
             st.run_hook("claude", "prompt", "sid-A", cwd=str(self.cwd), prompt_text=request, now=clock[0])
-            self.assertFalse(clear.idle_clear_armed(seat, "claude", "sid-A"))
             clock[0] += 1
             st.run_hook("claude", "prompt", "sid-A", cwd=str(self.cwd),
                         prompt_text="actual user input", now=clock[0])
-            self.assertTrue(clear.idle_clear_armed(seat, "claude", "sid-A"))
 
             prompt_state = st.prompt_state(seat)
             with st.seat_lock(seat.key):

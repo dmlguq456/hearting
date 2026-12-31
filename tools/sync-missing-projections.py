@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -64,29 +63,6 @@ def walk(domain: Path):
 def sync(check: bool) -> int:
     missing: list[str] = []
     created = 0
-
-    def counterpart_copy(domain: str) -> int:
-        nonlocal created
-        n = 0
-        for src in walk(Path(domain)):
-            rel = src.relative_to(ROOT / domain)
-            dst = ROOT / "adapters" / "claude" / domain / rel
-            if dst.exists() or dst.is_symlink():
-                continue
-            if check:
-                missing.append(str(dst.relative_to(ROOT)))
-                continue
-            if src.is_dir():
-                dst.mkdir(parents=True, exist_ok=True)
-            elif src.is_file():
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
-            else:
-                continue
-            print(f"created {dst.relative_to(ROOT)}")
-            created += 1
-            n += 1
-        return n
 
     def counterpart_symlink(domain: str) -> int:
         nonlocal created

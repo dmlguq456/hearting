@@ -589,23 +589,6 @@ def resolve_path(root, relative):
             'error': error.code}
 
 
-def revision_created_on(root, reference_id, revision_id):
-    """`created_on` of one revision's own header, or None when it cannot be read.
-
-    Reads only that revision's metadata (no roster, no payload bytes) and closes
-    its descriptor; a failed read never raises."""
-    snapshot = None
-    try:
-        snapshot = _Snapshot(root, reference_id, revision_id)
-        value = snapshot.header(revision_id)[0].get('created_on')
-        return value if isinstance(value, str) else None
-    except (StorageError, OSError, RuntimeError, ValueError, TypeError, KeyError):
-        return None
-    finally:
-        if snapshot is not None:
-            snapshot.close()
-
-
 def _first_h1(data):
     """The first `# ` heading in the first 16 KiB of already-read bytes (front matter skipped)."""
     lines = data[:16 * 1024].decode('utf-8', 'replace').splitlines()

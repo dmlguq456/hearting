@@ -74,8 +74,6 @@ class PendingForCycleTest(unittest.TestCase):
             with self.subTest(state=state):
                 _, row = self.slot("rt-unknown", state)
                 self.assertEqual(inline_finish.pending_for_cycle(self.root, "cyc-current"), row)
-                with self.assertRaisesRegex(inline_finish.InlineFinishError, "finish-in-progress"):
-                    inline_finish.assert_not_pending(self.root, "rt-unknown")
 
     def test_symlink_slots_and_route_directories_are_still_refused(self):
         path, _ = self.slot("rt-old")

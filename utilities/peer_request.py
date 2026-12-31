@@ -2190,11 +2190,6 @@ def recipient_load(harness, sid):
     return 'load="open %d · %s"' % (open_n, life)
 
 
-def load_any(request_id):
-    """Same as :func:`load` (kept for retention readers)."""
-    return load(request_id)
-
-
 # --- rendering ---------------------------------------------------------------
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]+")

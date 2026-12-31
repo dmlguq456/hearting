@@ -581,23 +581,13 @@ def _approval_rows(approvals, leg_count) -> tuple:
 
 
 def question_renames(source) -> list:
-    """The approval question ids `parse_proposal_with_source` normalized in a brief's proposal block
+    """The approval question ids `parse_proposal_with_notes` normalized in a brief's proposal block
     (`[{leg, key, question, original}]`, display only); `[]` when none or the block does not parse."""
     try:
         body = _load_yaml(source)[PROPOSAL_SCHEMA]
         return _approval_rows(body.get("entry_approvals") or [], len(body["legs"]))[1]
     except (ProposalError, AttributeError, KeyError, TypeError, StopIteration):
         return []
-
-
-def parse_proposal(text: str) -> dict:
-    """The one `route_proposal_v1` of a brief's section 8, normalized; ProposalError when none."""
-    return parse_proposal_with_source(text)[0]
-
-
-def parse_proposal_with_source(text: str) -> tuple:
-    """`(proposal, source)`: the normalized proposal and the fenced block's own text."""
-    return parse_proposal_with_notes(text)[:2]
 
 
 def _readable_block(blocks):

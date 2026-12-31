@@ -287,15 +287,14 @@ class LifecycleTest(unittest.TestCase):
             comm = base / "comm"
             status.write_text("Name:\tpython\nNSpid:\t400\n", encoding="utf-8")
             comm.write_text("systemd\n", encoding="utf-8")
-            self.assertFalse(L.pid_namespace_scoped(status, comm))
+            self.assertEqual(L.pid_namespace_evidence(status, comm)["lifecycle_selector_source"], "host-like")
             status.write_text("Name:\tpython\nNSpid:\t400\t1\n", encoding="utf-8")
-            self.assertTrue(L.pid_namespace_scoped(status, comm))
             evidence = L.pid_namespace_evidence(status, comm)
             self.assertEqual(evidence["lifecycle_selector_source"], "nspid-vector")
             self.assertEqual(evidence["lifecycle_nspid_width"], "2")
             status.write_text("Name:\tpython\nNSpid:\t1\n", encoding="utf-8")
             comm.write_text("bwrap\n", encoding="utf-8")
-            self.assertTrue(L.pid_namespace_scoped(status, comm))
+            self.assertEqual(L.pid_namespace_evidence(status, comm)["lifecycle_selector_source"], "pid1-class")
 
     def test_selection_preserves_detached_compatibility(self):
         self.assertEqual(

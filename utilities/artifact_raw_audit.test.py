@@ -1093,8 +1093,6 @@ class RemoteTests(RemoteFixture):
         for forbidden in ("sync", "delete", "purge", "copy", "move", "mkdir", "lsf-files; rm -rf /", "cleanup"):
             with self.assertRaises(A.AuditError):
                 A.build_remote_script(forbidden, "onedrive:x")
-        self.assertFalse(A.remote_verb_allowed("sync"))
-        self.assertTrue(A.remote_verb_allowed("lsf"))
 
     def test_ssh_argv_comes_from_ssh_prefix_with_user_port_and_one_quoted_word(self):
         A.remote_json("gpu-a", "size", "onedrive:artifact_backup_trash")

@@ -177,7 +177,6 @@ if len(sys.argv) > 4:  # a process that is there and shows nothing
     process_row.observed = lambda pid: ("inaccessible", None)
 rewake = load("rewake", "hooks/dispatch-owner-rewake.py")
 cleanup = load("cleanup", "utilities/worktree-cleanup.py")
-governor = load("governor", "utilities/model-worker-governor.py")
 opencode = load("opencode_liveness", "adapters/opencode/bin/dispatch-liveness.py")
 ns = D.process_namespace_identity()
 main = SimpleNamespace(meta={"main_runtime_harness": "claude", "main_runtime_pid": str(pid),
@@ -191,7 +190,6 @@ print(json.dumps({
         "pid_ns": ns, "pid_observer_ns": ns}).state,
     "waiter": rewake._holder_alive([str(pid), start, ns]),
     "worktree": cleanup.pid_is_live(pid, start),
-    "lease": governor.lease_is_active({"pid": pid, "starttime": start}),
     "observer": B._proc_lifetime(pid)[0],
     "main session": H._main_runtime_state(main),
     "opencode": None if state is None else state["proc_start_match"],
@@ -205,15 +203,15 @@ print(json.dumps({
         worker = self.start(sys.executable, "-c", "import time; time.sleep(120)", start_new_session=True)
         start = self.identity(worker.pid)["pid_start"]
         self.assertEqual(self.judge(worker.pid, start), {
-            "disposition": "live", "governed": "live", "waiter": True, "worktree": True, "lease": True,
+            "disposition": "live", "governed": "live", "waiter": True, "worktree": True, 
             "observer": "live", "main session": "live", "opencode": True})
         self.assertEqual(self.judge(worker.pid, start, "unread"), {
-            "disposition": "unresolved", "governed": "unverifiable", "waiter": True, "worktree": True, "lease": True,
+            "disposition": "unresolved", "governed": "unverifiable", "waiter": True, "worktree": True, 
             "observer": "unknown", "main session": "unknown", "opencode": None})
         worker.kill()
         worker.wait(10)
         self.assertEqual(self.judge(worker.pid, start), {
-            "disposition": "dead", "governed": "quiescent", "waiter": False, "worktree": False, "lease": False,
+            "disposition": "dead", "governed": "quiescent", "waiter": False, "worktree": False, 
             "observer": "gone", "main session": "dead", "opencode": False})
 
     def test_a_batch_issuer_and_a_parent_close_find_their_exact_processes(self):

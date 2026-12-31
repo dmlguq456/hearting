@@ -240,25 +240,6 @@ def orphan_status(agent_home: Path, jobs: Path, attempt_id: str) -> dict | None:
     return {"route_id": fields.get("route_id", "-"), "resume_boundary": fields.get("resume_boundary", "-")}
 
 
-def sessions_dir_for(pipe: str, slug: str, agent_home: Path, default_sessions: Path) -> Path:
-    """Resolve the Codex session store for one job.
-
-    A ``--profile`` dispatch runs under CODEX_HOME=.dispatch/homes/<slug>.<profile>
-    (dispatch-headless.py), so its transcripts land in that home's ``sessions/``,
-    not ~/.codex/sessions. Isomorphic to portable dispatch-liveness.sh:22-28 and
-    fleet collectors/dispatch.py, adapted to the Codex ``sessions/`` layout (the
-    sh helper's ``projects/<enc>`` is Claude-shaped). Non-profile jobs keep the
-    default store (byte-behavior for existing callers).
-    """
-    actual_home = parse_registry_metadata(pipe).get("runtime_home")
-    if actual_home:
-        return Path(actual_home) / "sessions"
-    prof = parse_profile(pipe)
-    if prof:
-        return resolve_dispatch_state_root(agent_home) / "homes" / f"{slug}.{prof}" / "sessions"
-    return default_sessions
-
-
 def sessions_dirs_for(
     pipe: str,
     slug: str,

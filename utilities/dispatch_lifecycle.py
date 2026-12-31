@@ -626,23 +626,6 @@ def bounded_foreground_timeout(timeout: float) -> float:
     return begin_finite_watchdog(timeout).timeout_seconds
 
 
-def pid_namespace_scoped(
-    status_path: Path = Path("/proc/self/status"),
-    init_comm_path: Path = Path("/proc/1/comm"),
-) -> bool:
-    """Detect a transient nested PID namespace conservatively.
-
-    A nested ``NSpid`` vector is authoritative. When proc is remounted inside
-    the namespace, a non-init PID 1 is the fallback signal. An unreadable proc
-    fails safe because a detached child cannot then be proven durable.
-    """
-
-    evidence = pid_namespace_evidence(status_path, init_comm_path)
-    return evidence["lifecycle_selector_source"] in {
-        "nspid-vector", "pid1-class", "proc-unreadable"
-    }
-
-
 TRANSIENT_SELECTOR_SOURCES = ("nspid-vector", "pid1-class", "proc-unreadable")
 HOST_LIKE_SELECTOR_SOURCE = "host-like"
 SANDBOXED_PARENT_SANDBOXES = ("workspace-write",)

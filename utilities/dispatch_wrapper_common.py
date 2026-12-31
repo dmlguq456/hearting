@@ -340,12 +340,6 @@ def prepare_raw_data_root_with_source(
     return prepared, reason
 
 
-def prepare_raw_data_root(artifact_root: str, runtime_dir: str, environ=None, *, source_root=None) -> str:
-    """The launch's raw_data_dir (see ``prepare_raw_data_root_with_source``)."""
-    return prepare_raw_data_root_with_source(
-        artifact_root, runtime_dir, environ, source_root=source_root)[0]
-
-
 def raw_data_grant(args) -> str:
     """The raw_data_dir a launch grants beside its runtime_dir, or "" when it is that dir."""
     raw = getattr(args, "raw_data_dir", "") or ""

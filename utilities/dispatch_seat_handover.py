@@ -1761,16 +1761,6 @@ def binding_of(jobs, meta: dict) -> dict:
             "parent": str(meta.get("parent_sid") or "")}
 
 
-def _binds(bindings: Iterable[dict], jobs, meta: dict) -> bool:
-    """A binding is exact on registry file, route id, route hash and node.  A replacement
-    attempt of the same logical node shares all four, so the lineage follows it; the attempt
-    id in the binding is the audit record, not a key."""
-    key = _jobs_key(jobs)
-    route, digest, node = route_identity(meta)
-    return any(b.get("jobs") == key and b.get("route") == route and b.get("hash") == digest
-               and b.get("node") == node for b in bindings if isinstance(b, dict))
-
-
 class RecipientResolution(NamedTuple):
     session_id: str
     harness: str
@@ -2043,12 +2033,6 @@ def _lineage_seats(extra=(), *, read_context=None) -> dict:
     graph = _pass_lineage_graph(read_context)
     return {key: [dict(row) for row in rows if row.get("event") in {"handover", "succession"}]
             for key, rows in graph.ledger_rows.items()}
-
-
-def _lineage_successor(rows_by_seat: dict, sid: str, harness: str) -> str:
-    """Legacy private wrapper; unresolved is explicitly the original SID."""
-    end, state = chain_end(harness, sid)
-    return sid if state == "unresolved" else end
 
 
 def _lineage_holder(graph: LineageGraph, key: tuple, registered: str, harness: str, *,
@@ -2672,25 +2656,6 @@ def record_recipient_binding(record: dict, storage_key: str, *, harness: str,
         return (name, sid) if sid else target
     return target
 
-_OWN_SEATS: dict = {}
-
-
-def _own_seat(session: str):
-    """The caller's own seat, only when ``session`` is the caller; resolved once per process.
-
-    Another session's seats come from handover snapshots, so a check over many registry rows
-    never probes panes for sessions that cannot be proven from here."""
-    try:
-        if _st().session_from_env(None, os.environ)[1] != session:
-            return None
-        key = (session, os.environ.get("HERDR_PANE_ID", ""), os.environ.get("HERDR_SOCKET_PATH", ""))
-        if key not in _OWN_SEATS:
-            _OWN_SEATS[key] = pane_seat(None, None, session)
-        return _OWN_SEATS[key]
-    except Exception:  # noqa: BLE001
-        return None
-
-
 def owns(meta: dict, session: str, jobs=None, *, read_context=None) -> Optional[bool]:
     """Whether this exact session is the shared reader's confirmed current holder.
 
@@ -2801,76 +2766,6 @@ def storage_recipients(session: str, env=None, harness: Optional[str] = None, *,
     except (OSError, ValueError, TypeError, KeyError, RuntimeError):
         # Unreadable authority is not an empty, complete enumeration.
         return RecipientScopes(complete=False)
-
-def _chain_to(rows: list, session: str, *, graph=None) -> list:
-    """Authority handovers plus tidy edges on the unique ancestry to ``session``.
-
-    Binding-carrying handover rows are explicit authority regardless of source.
-    Tidy succession/handover edges remain available where a row has no binding.
-    """
-    graph = graph if graph is not None else lineage_graph()
-    candidates = []
-    for ledger_key, ledger_rows in graph.ledger_rows.items():
-        for index, row in enumerate(ledger_rows):
-            if row.get("event") != "handover":
-                continue
-            edge = _st().tidy_lineage_edge(row)
-            has_bindings = any(isinstance(binding, dict)
-                               for binding in row.get("bindings") or ())
-            if edge is None and not has_bindings:
-                continue
-            source = _st()._handover_origin(row)
-            harness, origin, target = edge or (
-                row.get("harness"), source[1] if source else None, row.get("sid"))
-            if all(isinstance(value, str) and value for value in (harness, origin, target)):
-                candidates.append((harness, origin, target, ledger_key, index, row))
-    # Succession is a tidy edge with no handover row counterpart.
-    handover_pairs = {(h, origin, target) for h, origin, target, *_ in candidates}
-    for harness, origin, target in graph.edges:
-        if (harness, origin, target) in handover_pairs:
-            continue
-        matches = []
-        for ledger_key, ledger_rows in graph.ledger_rows.items():
-            for index, row in enumerate(ledger_rows):
-                if _st().tidy_lineage_edge(dict(row)) == (harness, origin, target):
-                    matches.append((harness, origin, target, ledger_key, index, row))
-        if matches:
-            candidates.append(max(matches, key=lambda item: (float(item[5].get("ts", 0) or 0), item[4])))
-    harnesses = {harness for harness, _origin, target, *_ in candidates if target == session}
-    if not harnesses:
-        harnesses = {str(row.get("harness")) for row in rows
-                     if row.get("sid") == session and row.get("harness")}
-    if len(harnesses) != 1:
-        return []
-    harness = next(iter(harnesses))
-    if (harness, session) in graph.unresolved:
-        return []
-    reverse = {}
-    for edge_harness, origin, target, ledger_key, index, row in candidates:
-        if edge_harness == harness:
-            reverse.setdefault(target, {}).setdefault(origin, []).append(
-                (float(row.get("ts", 0) or 0), index, ledger_key, row))
-    chain, cursor, seen = [], session, {session}
-    if len(reverse.get(cursor, {})) > 1:
-        return []
-    while len(reverse.get(cursor, {})) == 1:
-        origin = next(iter(reverse[cursor]))
-        if ((harness, origin) in graph.unresolved
-                or (harness, origin) in graph.seat_unresolved):
-            break
-        if origin in seen:
-            return []
-        matches = reverse[cursor][origin]
-        # Publications on one edge can carry disjoint exact binding scopes.
-        # Recency resolves a logical binding's holder in _lineage_holder, not
-        # which scopes discovery may see. Keep every row on this ancestry;
-        # candidate admission still rechecks each binding's current authority.
-        chain.extend(dict(match[3]) for match in matches)
-        seen.add(origin)
-        cursor = origin
-        if len(reverse.get(cursor, {})) > 1:
-            return []
-    return chain
 
 
 def record_for_session(record: dict, allowed: Optional[frozenset], *, session=None, harness=None,
@@ -3105,34 +3000,6 @@ def _handover_candidates(harness: str, sid: str, jobs, rows=None, *, read_contex
         if choice.allowed:
             found.append((binding_of(jobs, meta), status))
     return found
-
-
-def _bindings_with_current_status(bindings: Iterable[dict]) -> list[tuple[dict, Optional[str]]]:
-    """Attach status only when the current registry row exactly matches a kept binding."""
-    cache: dict[str, object] = {}
-    result = []
-    for binding in bindings:
-        if not isinstance(binding, dict):
-            continue
-        jobs = str(binding.get("jobs") or "")
-        if jobs not in cache:
-            try:
-                from dispatch_registry_cache import registry_view
-                cache[jobs] = registry_view(Path(jobs)) if jobs else None
-            except OSError:
-                cache[jobs] = None
-        view = cache[jobs]
-        current = view.handover_attempt(str(binding.get("attempt") or "")) if view else None
-        status = None
-        if current:
-            current_status, meta = current
-            try:
-                if _binding_identity(binding) == _binding_identity(binding_of(jobs, meta)):
-                    status = current_status
-            except (KeyError, TypeError):
-                pass
-        result.append((binding, status))
-    return result
 
 
 def current_bindings(harness: str, sid: str, jobs=None, *, read_context=None) -> list:

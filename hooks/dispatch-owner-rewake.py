@@ -1027,10 +1027,6 @@ def _reclaim_refusal(existing: dict[str, Any], jobs: Path, session: str, *, now:
     return None  # waiting with a dead holder, lapsed, or a gate that has closed
 
 
-def _reclaimable(existing: dict[str, Any], jobs: Path, session: str) -> bool:
-    return _reclaim_refusal(existing, jobs, session) is None
-
-
 def _prune_arm_directory(directory: Path, now: float) -> None:
     """Bounded retention for the ledger (review R1 M3), run under the ledger
     lock by a process that just took a claim. An `ended` record older than
@@ -2456,7 +2452,7 @@ def _run_carrier_once(launch, claim, payload, observation, holder, deadline) -> 
             # this process's one wake and record which gate record it spent
             # it on: once that record closes (the release retires it, or the
             # next-prompt sweep acks it) the next Bash call in this session
-            # re-arms the wait (`registry_launch` -> `_reclaimable`). A probe
+            # re-arms the wait (`registry_launch` -> `_reclaim_refusal`). A probe
             # that another carrier beat to the record (nothing left to
             # announce) sleeps one interval and resumes waiting -- never a
             # tight loop (review round 1, B3).

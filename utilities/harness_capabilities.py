@@ -205,12 +205,6 @@ def sub_session_roots() -> dict[str, str]:
             for harness, declared in _readable_identities().items()}
 
 
-def herdr_verified_harnesses() -> frozenset[str]:
-    """Harnesses whose herdr ``agent_session`` value is a proven session id."""
-    return frozenset(harness for harness, declared in _readable_identities().items()
-                     if declared["herdr_session_id"] == "verified")
-
-
 def access(harness: str) -> dict:
     """How ``harness`` realizes an execution access request (see the module doc)."""
     return json.loads(json.dumps(capabilities(harness)["access"]))

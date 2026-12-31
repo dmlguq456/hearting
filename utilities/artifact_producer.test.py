@@ -752,7 +752,6 @@ class ActivateAndBeginTest(ProducerTestBase):
         target = renamed / "artifacts" / "spec" / "prd.md"
         verdict = P.check_write(self.root, target)
         self.assertEqual((verdict["verdict"], verdict["cycle_id"]), ("allow", result["cycle_id"]))
-        self.assertEqual(P.cycle_bucket(self.root, target), ("spec", result["cycle_id"]))
         resumed = P.begin(
             self.root, route_file=route_file, capability="autopilot-code", intensity="direct")
         self.assertEqual(resumed["cycle_id"], result["cycle_id"])
@@ -1618,7 +1617,6 @@ class CheckWriteTest(ProducerTestBase):
                                  ("allow", "open-cycle-artifacts"))
         unknown = P.check_write(self.root, base.parent / "2026-09-04_unknown" / "artifacts" / "x.md")
         self.assertEqual(unknown["reason"], "cycle-unknown")
-        self.assertEqual(P.cycle_bucket(self.root, base / "artifacts" / "spec" / "prd.md"), ("spec", cyc))
 
     def test_cycle_root_internal_is_admitted_without_becoming_an_output_bucket(self):
         self.activate()
@@ -2502,29 +2500,29 @@ class SelfExclusionPayloadTest(ProducerTestBase):
             root.mkdir()
             checkout = root / "source-tree"
             (checkout / ".git").mkdir(parents=True)
-            self.assertFalse(artifact_payload.self_excluded_directory(checkout))
-            self.assertTrue(artifact_payload.self_excluded_directory(checkout, payload_root=root))
+            self.assertFalse(artifact_payload.observe_directory(checkout)[0])
+            self.assertTrue(artifact_payload.observe_directory(checkout, payload_root=root)[0])
             env = root / "conda-env"
             (env / "conda-meta").mkdir(parents=True)
             self.assertFalse((env / "conda-meta" / "history").exists())
-            self.assertTrue(artifact_payload.self_excluded_directory(env, payload_root=root))
+            self.assertTrue(artifact_payload.observe_directory(env, payload_root=root)[0])
             packages = root / "node_modules"
             packages.mkdir()
-            self.assertTrue(artifact_payload.self_excluded_directory(packages, payload_root=root))
+            self.assertTrue(artifact_payload.observe_directory(packages, payload_root=root)[0])
             hf = root / "models--org--model"
             (hf / "blobs").mkdir(parents=True)
             (hf / "snapshots").mkdir()
-            self.assertTrue(artifact_payload.self_excluded_directory(hf, payload_root=root))
+            self.assertTrue(artifact_payload.observe_directory(hf, payload_root=root)[0])
             pip = root / "pip"
             (pip / "http-v2").mkdir(parents=True)
             (pip / "selfcheck").mkdir()
-            self.assertTrue(artifact_payload.self_excluded_directory(pip, payload_root=root))
+            self.assertTrue(artifact_payload.observe_directory(pip, payload_root=root)[0])
             torch = root / "torch" / "hub"
             (torch / "checkpoints").mkdir(parents=True)
-            self.assertTrue(artifact_payload.self_excluded_directory(torch, payload_root=root))
+            self.assertTrue(artifact_payload.observe_directory(torch, payload_root=root)[0])
             ordinary = root / "models"
             ordinary.mkdir()
-            self.assertFalse(artifact_payload.self_excluded_directory(ordinary, payload_root=root))
+            self.assertFalse(artifact_payload.observe_directory(ordinary, payload_root=root)[0])
 
     def test_marker_predicates_are_independent_exact_and_no_follow(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2532,28 +2530,28 @@ class SelfExclusionPayloadTest(ProducerTestBase):
             directory.mkdir()
             cachedir = directory / "CACHEDIR.TAG"
             cachedir.write_bytes(artifact_payload.CACHEDIR_SIGNATURE)
-            self.assertTrue(artifact_payload.self_excluded_directory(directory))
+            self.assertTrue(artifact_payload.observe_directory(directory)[0])
             cachedir.write_bytes(artifact_payload.CACHEDIR_SIGNATURE + b"description\n")
-            self.assertTrue(artifact_payload.self_excluded_directory(directory))
+            self.assertTrue(artifact_payload.observe_directory(directory)[0])
             for invalid in (artifact_payload.CACHEDIR_SIGNATURE[:-1], b"Signature: wrong" + b"x" * 32):
                 cachedir.write_bytes(invalid)
-                self.assertFalse(artifact_payload.self_excluded_directory(directory))
+                self.assertFalse(artifact_payload.observe_directory(directory)[0])
 
             cachedir.unlink()
             (directory / "pyvenv.cfg").write_bytes(b"")
-            self.assertTrue(artifact_payload.self_excluded_directory(directory))
+            self.assertTrue(artifact_payload.observe_directory(directory)[0])
             (directory / "pyvenv.cfg").unlink()
             (directory / "pyvenv.cfg").mkdir()
-            self.assertFalse(artifact_payload.self_excluded_directory(directory))
+            self.assertFalse(artifact_payload.observe_directory(directory)[0])
             (directory / "pyvenv.cfg").rmdir()
 
             gitignore = directory / ".gitignore"
             for allowed in (b"*", b"*\n", b"*\r\n"):
                 gitignore.write_bytes(allowed)
-                self.assertTrue(artifact_payload.self_excluded_directory(directory), allowed)
+                self.assertTrue(artifact_payload.observe_directory(directory)[0], allowed)
             for invalid in (b"", b"* ", b"*\n\n", b"# comment\n*", b"*\n!keep", b"*\r"):
                 gitignore.write_bytes(invalid)
-                self.assertFalse(artifact_payload.self_excluded_directory(directory), invalid)
+                self.assertFalse(artifact_payload.observe_directory(directory)[0], invalid)
 
             gitignore.unlink()
             marker_contents = {"CACHEDIR.TAG": artifact_payload.CACHEDIR_SIGNATURE,
@@ -2562,16 +2560,16 @@ class SelfExclusionPayloadTest(ProducerTestBase):
             for name, content in marker_contents.items():
                 target.write_bytes(content)
                 (directory / name).symlink_to(target)
-                self.assertFalse(artifact_payload.self_excluded_directory(directory), name)
+                self.assertFalse(artifact_payload.observe_directory(directory)[0], name)
                 (directory / name).unlink()
             if hasattr(os, "mkfifo"):
                 for name in marker_contents:
                     os.mkfifo(directory / name)
-                    self.assertFalse(artifact_payload.self_excluded_directory(directory), name)
+                    self.assertFalse(artifact_payload.observe_directory(directory)[0], name)
                     (directory / name).unlink()
             alias = Path(tmp) / "alias"
             alias.symlink_to(directory, target_is_directory=True)
-            self.assertFalse(artifact_payload.self_excluded_directory(alias))
+            self.assertFalse(artifact_payload.observe_directory(alias)[0])
 
     def test_payload_root_marker_is_scoped_and_does_not_hide_cycle_controls(self):
         cycle = self.root / "cycle"
@@ -2612,7 +2610,7 @@ class SelfExclusionPayloadTest(ProducerTestBase):
                 return real_open(path, flags, *args, **kwargs)
 
             with mock.patch.object(artifact_payload.os, "open", side_effect=replace_before_open):
-                self.assertFalse(artifact_payload.self_excluded_directory(directory))
+                self.assertFalse(artifact_payload.observe_directory(directory)[0])
             self.assertTrue(replaced)
             self.assertTrue(marker.is_symlink())
 

@@ -1362,7 +1362,6 @@ print(json.dumps({"returncode": result.returncode, "stderr": result.stderr}))
                 "unverifiable", reason="permission-denied"
             ),
         ):
-            self.assertTrue(GOVERNOR.lease_is_active(lease))
             with tempfile.TemporaryDirectory() as temp_dir:
                 Path(temp_dir, "state.json").write_text(json.dumps({
                     "schema_version": 2,

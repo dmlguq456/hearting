@@ -928,18 +928,6 @@ class BareGitExchangeTest(unittest.TestCase):
                 self.root / "nul.git", "ssh://example.invalid/repo\x00tail", ref=REF
             )
 
-    def test_snapshot_confirmation_refuses_a_ref_that_changed_after_fold(self):
-        op_a = self._op(REPLICA_A, "record-a", "alpha")
-        op_b = self._op(REPLICA_B, "record-b", "bravo")
-        first = new_exchange(self.root / "snapshot-a.git", self.remote, REF)
-        second = new_exchange(self.root / "snapshot-b.git", self.remote, REF)
-        exchange_publish(first, [op_a])
-        folded = exchange_fetch_validate(first)
-        exchange_publish(second, [op_b])
-
-        with self.assertRaises(Exception):
-            first.confirm_snapshot(folded.tip)
-
 
 if __name__ == "__main__":
     unittest.main()

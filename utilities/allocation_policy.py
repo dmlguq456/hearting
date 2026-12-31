@@ -131,10 +131,6 @@ def read_section(config_path) -> dict:
         return {"found": None, "full": None, "reason": None, "truncated": ()}
 
 
-def read_sentences(config_path) -> list[str] | None:
-    return read_section(config_path)["found"]
-
-
 def text_sha(found: list[str]) -> str:
     import hashlib
     return hashlib.sha256("\n".join(found).encode("utf-8")).hexdigest()

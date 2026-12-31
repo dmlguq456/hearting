@@ -213,11 +213,6 @@ def _claude_capacity_reading(now: float, stale_after: int) -> tuple[float | None
     }
 
 
-def _claude_score(now: float, stale_after: int) -> float | None:
-    """Return Claude headroom while preserving the existing score API."""
-    return _claude_capacity_reading(now, stale_after)[0]
-
-
 # Why the last live probe produced no reading, per harness; `_codex_probe` /
 # `_opencode_probe` turn it into the `unknown:<reason>` source a receipt prints.
 _LAST_PROBE_REASON: dict[str, str] = {}

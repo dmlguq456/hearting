@@ -1373,15 +1373,6 @@ class GitExchange:
             self._run(*args)
         return snapshot
 
-    def confirm_snapshot(self, expected_tip: str | None) -> ExchangeSnapshot:
-        """Freshly confirm the exact folded snapshot and advance rewind evidence."""
-        snapshot = self.fetch_validate()
-        if snapshot.tip != expected_tip:
-            raise ExchangeUnavailable(
-                "authoritative ref changed after fold; retry before confirmation"
-            )
-        return self.confirm_validated_snapshot(snapshot)
-
     confirm_operation = fresh_confirm
     confirm = fresh_confirm
 

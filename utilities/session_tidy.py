@@ -4158,11 +4158,6 @@ def runtime_turn_source(prompt_text: str) -> str:
     return "peer" if "agent-message" in kinds else "runtime"
 
 
-def is_task_notification(prompt_text: str) -> bool:
-    """A turn the runtime started for a finished background task (Claude ``<task-notification>``)."""
-    return runtime_turn_source(prompt_text) == "notification"
-
-
 def _bound_delivery_source(prompt_text: str, sid: str) -> str:
     """``runtime`` when the whole prompt is a Hearting delivery stored for this exact session.
 

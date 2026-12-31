@@ -51,13 +51,10 @@ from split_module_fixture import patch_split, split_patch  # noqa: E402
 MISSING_WATCHER_ATTEMPT = unique_attempt_id("att-missing-watcher")
 PARENT_ATTEMPT = unique_attempt_id("att-parent")
 
-# D-42 hermeticity: `classify_supervised_shell_command` and the supervisor
-# state readers consult the LIVE session's dispatch environment on purpose, so
-# running this suite from inside a supervised registered worker used to change
-# its verdicts (`AGENT_DISPATCH_COMPLETION_MODE=supervised` alone turns the
-# strict owner binding on and makes every unbound dispatch case classify as
-# None). Each case supplies its own bindings as explicit arguments; drop the
-# ambient ones so the suite measures the code, not its host session.
+# D-42 hermeticity: the supervisor state readers consult the LIVE session's
+# dispatch environment on purpose. Each case supplies its own bindings as
+# explicit arguments; drop the ambient ones so the suite measures the code, not
+# its host session.
 for _leaked in (
     "AGENT_DISPATCH_COMPLETION_MODE",
     "AGENT_DISPATCH_COMPLETION_STATE_FILE",
@@ -115,39 +112,6 @@ def session_row(
     if status == "done":
         meta += ",launch_outcome=never-launched"
     return f"2026-07-23T00:00:00Z\t{status}\t/repo\t/wt\t{slug}\t{meta}\n"
-
-
-def parallel_row(
-    *,
-    attempt: str,
-    parent: str,
-    node: str,
-    group: str,
-    declared_size: int,
-    route_id: str,
-    route_file: Path,
-) -> str:
-    return row(
-        "open",
-        attempt,
-        parent,
-        node,
-        process_metadata={
-            "worktree": str(route_file.parent),
-            "route_file": str(route_file),
-            "route_id": route_id,
-            "route_node": node,
-            "parallel_group": group,
-            "replica_group": group,
-            "reservation_kind": "parallel-batch",
-            "batch_declared_size": str(declared_size),
-            "batch_group": group,
-            "batch_route_id": route_id,
-            "batch_parent_attempt_id": parent,
-            "batch_attempt_id": attempt,
-            "batch_route_node": node,
-        },
-    )
 
 
 class DispatchCompletionJoinTest(unittest.TestCase):
@@ -2457,20 +2421,6 @@ class DispatchCompletionJoinTest(unittest.TestCase):
         self.assertEqual(
             JOIN.supervisor_outbox_row_state(first, [advanced]), "row-advanced"
         )
-        self.assertTrue(
-            JOIN.consume_supervisor_outbox_attempts(
-                state_path, "att-parent", {"att-a"}
-            )
-        )
-        consumed = JOIN.read_supervisor_phase_state(state_path, "att-parent")
-        self.assertIsNotNone(consumed)
-        self.assertIsNone(consumed.outbox)
-        self.assertEqual(consumed.phase, "running-turn")
-        self.assertFalse(
-            JOIN.consume_supervisor_outbox_attempts(
-                state_path, "att-parent", {"att-a"}
-            )
-        )
         transitions = [
             json.loads(line)
             for line in state_path.with_name(
@@ -2479,8 +2429,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
         ]
         self.assertEqual(
             [(event["previous_phase"], event["phase"]) for event in transitions],
-            [("absent", "deliverable"), ("deliverable", "deliverable"),
-             ("deliverable", "running-turn")],
+            [("absent", "deliverable"), ("deliverable", "deliverable")],
         )
         self.assertTrue(all(event["outer_pid"] == os.getpid() for event in transitions))
         self.assertTrue(all(event["outer_pid_start"] for event in transitions))
@@ -2526,66 +2475,6 @@ class DispatchCompletionJoinTest(unittest.TestCase):
         with self.assertRaisesRegex(JOIN.JoinContractError, "receipt-mismatch"):
             JOIN.begin_supervisor_turn(path, "att-parent", set(), receipt_id=prepared.outbox.receipt_id)
         self.assertEqual(JOIN.read_supervisor_phase_state(path, "att-parent"), replacement)
-
-    def test_supervisor_outbox_partial_consume_preserves_same_receipt(self):
-        state_path = self.root / "runtime" / "parent-batch.json"
-        children = [
-            JOIN.ChildRow(
-                index,
-                "done",
-                f"child-{index}",
-                attempt,
-                row("done", attempt, "att-parent", f"child-{index}").rstrip("\n"),
-                {
-                    "attempt_schema_version": "2",
-                    "attempt_id": attempt,
-                    "parent_attempt_id": "att-parent",
-                    "failure_class": "fail",
-                },
-            )
-            for index, attempt in enumerate(("att-a", "att-b"))
-        ]
-        receipt = {
-            "schema_version": 2,
-            "state": "ready",
-            "parent_attempt_id": "att-parent",
-            "children": [
-                {
-                    "attempt_id": child.attempt_id,
-                    "status": "done",
-                    "required_action": "inspect-done-failure",
-                }
-                for child in children
-            ],
-        }
-        prepared = JOIN.prepare_supervisor_outbox(
-            state_path, "att-parent", set(), receipt, children
-        )
-        self.assertTrue(
-            JOIN.consume_supervisor_outbox_attempts(
-                state_path, "att-parent", {"att-a"}
-            )
-        )
-        partial = JOIN.read_supervisor_phase_state(state_path, "att-parent")
-        self.assertEqual(partial.outbox.receipt_id, prepared.outbox.receipt_id)
-        self.assertEqual(partial.outbox.receipt_digest, prepared.outbox.receipt_digest)
-        self.assertEqual(partial.outbox.receipt, receipt)
-        self.assertEqual(partial.outbox.consumed_attempt_ids, frozenset({"att-a"}))
-        JOIN.begin_supervisor_turn(state_path, "att-parent", set(),
-                                   receipt_id=prepared.outbox.receipt_id)
-        receiving = JOIN.read_supervisor_phase_state(state_path, "att-parent")
-        self.assertEqual(receiving.phase, "running-turn")
-        self.assertEqual(receiving.outbox, partial.outbox)
-        self.assertFalse(
-            JOIN.consume_supervisor_outbox_attempts(
-                state_path, "att-parent", {"att-a"}
-            )
-        )
-        self.assertTrue(
-            JOIN.consume_supervisor_outbox_attempts(
-                state_path, "att-parent", {"att-b"}
-            )
-        )
 
     def test_supervisor_outbox_refresh_preserves_identity_and_advances_action(self):
         state_path = self.root / "runtime" / "parent-refresh.json"
@@ -2780,276 +2669,6 @@ class DispatchCompletionJoinTest(unittest.TestCase):
         self.assertTrue(JOIN.consume_parent_session_attempt(state, session, "att-b"))
         self.assertFalse(state.exists())
 
-    def test_supervised_command_classifier_admits_only_exact_phase_actions(self):
-        open_attempts = {"att-a", "att-b"}
-        harvest = JOIN.classify_supervised_shell_command(
-            base=JOIN.ROOT,
-            command=(
-                "adapters/codex/bin/preflight.sh harvest "
-                "--attempt-id att-a --status open"
-            ),
-            open_attempt_ids=open_attempts,
-            parent_slug="owner",
-        )
-        self.assertEqual(
-            harvest,
-            JOIN.SupervisorShellAction("harvest", "att-a", status="open"),
-        )
-        absolute_harvest = JOIN.classify_supervised_shell_command(
-            base=JOIN.ROOT,
-            command=(
-                f"{JOIN.ROOT / 'adapters/codex/bin/preflight.sh'} harvest "
-                "--attempt-id att-b --status open --mark-done"
-            ),
-            open_attempt_ids=open_attempts,
-            parent_slug="owner",
-        )
-        self.assertEqual(
-            absolute_harvest,
-            JOIN.SupervisorShellAction(
-                "harvest", "att-b", status="open", mark_done=True
-            ),
-        )
-        harvest_all = JOIN.classify_supervised_shell_command(
-            base=JOIN.ROOT,
-            command=(
-                "adapters/codex/bin/preflight.sh harvest "
-                "--attempt-id att-a --status all"
-            ),
-            open_attempt_ids=open_attempts,
-            parent_slug="owner",
-        )
-        self.assertEqual(
-            harvest_all,
-            JOIN.SupervisorShellAction("harvest", "att-a", status="all"),
-        )
-        dispatch = JOIN.classify_supervised_shell_command(
-            base=JOIN.ROOT,
-            command=(
-                "python3 utilities/dispatch-node.py --route /tmp/route.json "
-                "--node implement --adapter claude --action start --slug worker-b "
-                "--parent owner -- --jobs /tmp/jobs.log"
-            ),
-            open_attempt_ids=open_attempts,
-            parent_slug="owner",
-        )
-        self.assertEqual(dispatch, JOIN.SupervisorShellAction("dispatch"))
-        batch = JOIN.classify_supervised_shell_command(
-            base=JOIN.ROOT,
-            command=(
-                "adapters/codex/bin/preflight.sh dispatch-batch "
-                "--route /tmp/route.json --replica-group plan "
-                "--action start --slug-prefix review --parent owner "
-                "--jobs /tmp/jobs.log"
-            ),
-            open_attempt_ids=open_attempts,
-            parent_slug="owner",
-        )
-        self.assertEqual(batch, JOIN.SupervisorShellAction("dispatch-batch"))
-        for command in (
-            "adapters/codex/bin/preflight.sh harvest --attempt-id att-c --status open",
-            "adapters/codex/bin/preflight.sh harvest --attempt-id att-a --status open; git status",
-            (
-                "utilities/dispatch-node.py --route /tmp/route.json --node implement "
-                "--adapter codex --action start --slug worker-b --parent foreign"
-            ),
-            (
-                "/tmp/python3 utilities/dispatch-node.py --route /tmp/route.json "
-                "--node implement --adapter codex --action start --slug worker-b "
-                "--parent owner"
-            ),
-            "git status --short",
-            (
-                "adapters/codex/bin/preflight.sh dispatch-batch "
-                "--route /tmp/route.json --replica-group plan --action start "
-                "--slug-prefix review --parent foreign"
-            ),
-            (
-                "adapters/codex/bin/preflight.sh dispatch-batch "
-                "--route /tmp/route.json --replica-group plan --action start "
-                "--slug-prefix review --parent owner --jobs /tmp/a.log "
-                "--jobs /tmp/b.log"
-            ),
-        ):
-            with self.subTest(command=command):
-                self.assertIsNone(
-                    JOIN.classify_supervised_shell_command(
-                        base=JOIN.ROOT,
-                        command=command,
-                        open_attempt_ids=open_attempts,
-                        parent_slug="owner",
-                    )
-                )
-
-    def test_supervised_env_alone_turns_on_the_strict_owner_binding(self):
-        # Production behaviour the hermeticity block above exists for: the live
-        # session's completion mode is a real input, so any suite that lets it
-        # leak in measures its host instead of the code.
-        self.assertFalse(
-            JOIN._strict_supervisor_binding_requested(
-                jobs=None, parent_attempt_id="", route_file=None, route_id=""
-            )
-        )
-        with mock.patch.dict(
-            JOIN.os.environ, {"AGENT_DISPATCH_COMPLETION_MODE": "supervised"}
-        ):
-            self.assertTrue(
-                JOIN._strict_supervisor_binding_requested(
-                    jobs=None, parent_attempt_id="", route_file=None, route_id=""
-                )
-            )
-            self.assertIsNone(
-                JOIN.classify_supervised_shell_command(
-                    base=JOIN.ROOT,
-                    command=(
-                        "python3 utilities/dispatch-node.py "
-                        "--route /tmp/route.json --node implement "
-                        "--adapter claude --action start --slug worker-b "
-                        "--parent owner -- --jobs /tmp/jobs.log"
-                    ),
-                    open_attempt_ids={"att-a"},
-                    parent_slug="owner",
-                )
-            )
-
-    def test_strict_supervisor_admits_only_one_missing_leg_of_three_way_group(self):
-        parent = "att-parent"
-        route_id = "route-n3"
-        group = "frame"
-        route_file = self.root / "route.json"
-        route_file.write_text(
-            json.dumps(
-                {
-                    "route_id": route_id,
-                    "nodes": [
-                        {
-                            "id": node,
-                            "dispatch_depth": 2,
-                            "parallel_group": group,
-                            "replica_group": group,
-                        }
-                        for node in ("frame-a", "frame-b", "frame-c")
-                    ],
-                }
-            ),
-            encoding="utf-8",
-        )
-
-        def command() -> str:
-            return (
-                "adapters/codex/bin/preflight.sh dispatch-batch "
-                f"--route {route_file} --parallel-group {group} --action start "
-                f"--slug-prefix frame --parent owner --jobs {self.jobs}"
-            )
-
-        rows = [
-            parallel_row(
-                attempt=f"att-{suffix}",
-                parent=parent,
-                node=f"frame-{suffix}",
-                group=group,
-                declared_size=3,
-                route_id=route_id,
-                route_file=route_file,
-            )
-            for suffix in ("a", "b", "c")
-        ]
-
-        self.jobs.write_text(rows[0], encoding="utf-8")
-        self.assertIsNone(
-            JOIN.classify_supervised_shell_command(
-                base=JOIN.ROOT,
-                command=command(),
-                open_attempt_ids={"att-a"},
-                parent_slug="owner",
-                jobs=self.jobs,
-                parent_attempt_id=parent,
-                route_file=route_file,
-                route_id=route_id,
-            )
-        )
-
-        self.jobs.write_text("".join(rows[:2]), encoding="utf-8")
-        self.assertEqual(
-            JOIN.classify_supervised_shell_command(
-                base=JOIN.ROOT,
-                command=command(),
-                open_attempt_ids={"att-a", "att-b"},
-                parent_slug="owner",
-                jobs=self.jobs,
-                parent_attempt_id=parent,
-                route_file=route_file,
-                route_id=route_id,
-            ),
-            JOIN.SupervisorShellAction("dispatch-batch"),
-        )
-
-        self.jobs.write_text("".join(rows), encoding="utf-8")
-        self.assertIsNone(
-            JOIN.classify_supervised_shell_command(
-                base=JOIN.ROOT,
-                command=command(),
-                open_attempt_ids={"att-a", "att-b", "att-c"},
-                parent_slug="owner",
-                jobs=self.jobs,
-                parent_attempt_id=parent,
-                route_file=route_file,
-                route_id=route_id,
-            )
-        )
-
-    def test_strict_supervisor_rejects_direct_dispatch_of_parallel_leg(self):
-        parent = "att-parent"
-        route_id = "route-n2"
-        group = "plan"
-        route_file = self.root / "route.json"
-        route_file.write_text(
-            json.dumps(
-                {
-                    "route_id": route_id,
-                    "nodes": [
-                        {
-                            "id": node,
-                            "dispatch_depth": 2,
-                            "parallel_group": group,
-                            "replica_group": group,
-                        }
-                        for node in ("plan-a", "plan-b")
-                    ],
-                }
-            ),
-            encoding="utf-8",
-        )
-        self.jobs.write_text(
-            parallel_row(
-                attempt="att-a",
-                parent=parent,
-                node="plan-a",
-                group=group,
-                declared_size=2,
-                route_id=route_id,
-                route_file=route_file,
-            ),
-            encoding="utf-8",
-        )
-        command = (
-            f"python3 utilities/dispatch-node.py --route {route_file} "
-            "--node plan-b --adapter claude --action start --slug plan-b "
-            f"--parent owner -- --jobs {self.jobs}"
-        )
-        self.assertIsNone(
-            JOIN.classify_supervised_shell_command(
-                base=JOIN.ROOT,
-                command=command,
-                open_attempt_ids={"att-a"},
-                parent_slug="owner",
-                jobs=self.jobs,
-                parent_attempt_id=parent,
-                route_file=route_file,
-                route_id=route_id,
-            )
-        )
-
 
 def sealed_cancellation_metadata() -> dict[str, str]:
     # A dead-but-locally-scannable identity: this is the wedge's real shape --
@@ -3236,20 +2855,6 @@ class HarvestVocabularyTest(unittest.TestCase):
         self.codex = load_supervisor("codex-app-server-supervisor")
         self.jobs = "/fixture/jobs.log"
         self.base = {"attempt_id": "att-a"}
-        self.open_ids = {"att-a"}
-
-    def _classify(self, line: str):
-        # base is the worker cwd in production (registered-parent-park.py
-        # derives it the same way); codex's completion_prompt emits a
-        # ROOT-relative path, so base must actually be ROOT for the relative
-        # form to resolve to the real contract path.
-        return JOIN.classify_supervised_shell_command(
-            base=JOIN.ROOT,
-            command=line,
-            open_attempt_ids=self.open_ids,
-            parent_slug="fixture-slug",
-            jobs=Path(self.jobs),
-        )
 
     def test_command_projection_preserves_exact_arguments_without_prose_punctuation(self):
         jobs = "/fixture root/owner's exact jobs.log"
@@ -3268,47 +2873,8 @@ class HarvestVocabularyTest(unittest.TestCase):
         self.assertEqual(tokens[2:], ["observed-status", "--jobs", jobs, "--attempt", "att-exact"])
         self.assertEqual(JOIN.completion_harvest_command("att-exact", "advance-completed", jobs=jobs), "")
 
-    def test_incident_command_with_jobs_now_classifies(self):
-        # D-1: the exact command string the incident denied.
-        line = (
-            f"{self.HARVEST} --jobs {self.jobs} "
-            "--attempt-id att-a --status done --failure-detail"
-        )
-        action = self._classify(line)
-        self.assertIsNotNone(action)
-        self.assertEqual(action.kind, "harvest")
-        self.assertEqual(action.attempt_id, "att-a")
-        self.assertEqual(action.status, "done")
-        self.assertTrue(action.failure_detail)
-
-    def test_open_status_with_jobs_and_mark_done_classifies(self):
-        # D-2
-        line = (
-            f"{self.HARVEST} --jobs {self.jobs} "
-            "--attempt-id att-a --status open --mark-done"
-        )
-        action = self._classify(line)
-        self.assertIsNotNone(action)
-        self.assertTrue(action.mark_done)
-
-    def test_jobs_supplied_twice_or_valueless_is_rejected(self):
-        # D-3: the value-option arity check still rejects malformed --jobs.
-        twice = (
-            f"{self.HARVEST} --jobs {self.jobs} "
-            f"--jobs {self.jobs} --attempt-id att-a --status open --mark-done"
-        )
-        self.assertIsNone(self._classify(twice))
-        valueless = (
-            f"{self.HARVEST} --jobs "
-            "--attempt-id att-a --status open --mark-done"
-        )
-        self.assertIsNone(self._classify(valueless))
-
-    def test_codex_wrapper_line_from_an_earlier_receipt_still_classifies(self):
+    def test_codex_wrapper_line_from_an_earlier_receipt_is_still_read(self):
         line = f"{self.CODEX_WRAPPER} --jobs {self.jobs} --attempt-id att-a --status open --mark-done"
-        action = self._classify(line)
-        self.assertIsNotNone(action)
-        self.assertTrue(action.mark_done)
         self.assertEqual(JOIN.harvest_command_lines(line), [line])
 
     def test_previous_wording_names_the_codex_wrapper_of_the_same_tree(self):
@@ -3329,40 +2895,20 @@ class HarvestVocabularyTest(unittest.TestCase):
         self.assertEqual(len(lines["claude-session"]), 1)
         self.assertTrue(lines["claude-session"][0].startswith(self.HARVEST + " "))
 
-    def test_jobs_pointed_at_another_registry_is_rejected(self):
-        line = (
-            f"{self.HARVEST} --jobs /other/jobs.log "
-            "--attempt-id att-a --status open --mark-done"
-        )
-        self.assertIsNone(self._classify(line))
-
-    def test_precheck_on_satisfiable_receipt_is_the_only_in_tree_outcome(self):
-        # D-6a: with D1 applied, the precheck must never itself find an
-        # unsatisfiable line for any producer/required_action combination.
+    def test_completion_prompt_adds_no_step_for_any_required_action(self):
         for required_action in ("complete-open", "inspect-done-failure", "advance-completed"):
             receipt = {"children": [{"attempt_id": "att-a", "required_action": required_action}]}
             for prompt in (
                 self.claude.completion_prompt(receipt, jobs=self.jobs),
                 self.codex.completion_prompt(receipt, jobs=self.jobs),
             ):
-                lines = JOIN.harvest_command_lines(prompt)
                 self.assertNotIn("--failure-detail", prompt)
                 self.assertNotIn("Run only", prompt)
                 self.assertIn("This receipt creates no new approval step", prompt)
-                satisfiable, reason = JOIN.supervisor_receipt_satisfiable(
-                    lines,
-                    base=JOIN.ROOT,
-                    open_attempt_ids=self.open_ids,
-                    parent_slug="fixture-slug",
-                    jobs=Path(self.jobs),
-                )
-                self.assertTrue(satisfiable, (required_action, lines, reason))
 
-    def test_guarded_attempt_ids_is_the_hooks_own_derivation(self):
-        # D-6a (extension): the precheck's guarded set is the park hook's set.
-        # open|running, plus non-quiescent rows, plus the outbox's unconsumed
-        # attempts -- one function, so a supervisor cannot answer satisfiable
-        # for a command the guard then denies.
+    def test_guarded_attempt_ids_covers_open_rows_and_unconsumed_outbox(self):
+        # D-6a (extension): open|running, plus non-quiescent rows, plus the
+        # outbox's unconsumed attempts.
         rows = [
             # `done` with no terminal evidence is still non-quiescent, so it
             # stays guarded: process liveness alone cannot release the guard at
@@ -3383,26 +2929,6 @@ class HarvestVocabularyTest(unittest.TestCase):
             JOIN.supervisor_guarded_attempt_ids(rows, outbox),
             {"att-a", "att-b", "att-c"},
         )
-
-    def test_producer_guard_parity_no_hand_written_literals(self):
-        # D-4: the durable guard against vocabulary drift. Every line either
-        # producer can emit, for every required_action value, must classify.
-        receipts = [
-            {"children": [{"attempt_id": "att-a", "required_action": action}]}
-            for action in ("complete-open", "inspect-done-failure", "advance-completed")
-        ]
-        prompts = []
-        for receipt in receipts:
-            prompts.append(self.claude.completion_prompt(receipt, jobs=self.jobs))
-            prompts.append(self.codex.completion_prompt(receipt, jobs=self.jobs))
-        checked_any = False
-        for prompt in prompts:
-            for line in JOIN.harvest_command_lines(prompt):
-                checked_any = True
-                self.assertIsNotNone(
-                    self._classify(line), f"guard rejected producer line: {line!r}"
-                )
-        self.assertTrue(checked_any, "no harvest lines were generated to check")
 
 
 class OwnerReleaseJoinTest(unittest.TestCase):
@@ -5015,17 +4541,17 @@ class CanonicalReceiptAndSealTest(unittest.TestCase):
         # delivery_timing is excluded; two independent computations over the
         # same logical receipt must agree exactly (probe 2 reproduction).
         receipt = self._receipt()
-        first = JOIN.canonical_receipt_digest(receipt)
-        second = JOIN.canonical_receipt_digest(json.loads(json.dumps(receipt)))
+        first = JOIN.receipt_digest(receipt)
+        second = JOIN.receipt_digest(json.loads(json.dumps(receipt)))
         self.assertEqual(first, second)
 
     def test_b_digest_unaffected_by_one_sided_timing_stamp(self):
         receipt = self._receipt()
-        untouched = JOIN.canonical_receipt_digest(receipt)
+        untouched = JOIN.receipt_digest(receipt)
         stamped = JOIN.stamp_delivery_receipt(receipt, "join_completed_ns", at_ns=123)
         self.assertIn("delivery_timing", stamped)
         self.assertNotIn("delivery_timing", receipt)
-        self.assertEqual(untouched, JOIN.canonical_receipt_digest(stamped))
+        self.assertEqual(untouched, JOIN.receipt_digest(stamped))
 
     def test_c_armed_and_out_of_vocabulary_keys_never_reach_the_canonical_body(self):
         receipt = self._receipt(
@@ -5033,7 +4559,7 @@ class CanonicalReceiptAndSealTest(unittest.TestCase):
             launch_home="/home/example",
             harvest_command="python3 utilities/dispatch-registry.py --harvest",
         )
-        canonical = JOIN.canonical_delivery_receipt(receipt)
+        canonical = JOIN.canonical_receipt(receipt)
         self.assertNotIn("armed", canonical)
         self.assertNotIn("launch_home", canonical)
         self.assertNotIn("harvest_command", canonical)
@@ -5054,10 +4580,10 @@ class CanonicalReceiptAndSealTest(unittest.TestCase):
         }
         for key, value in optional.items():
             with self.subTest(optional_key=key):
-                projected = JOIN.canonical_delivery_receipt(dict(receipt, **{key: value}))
+                projected = JOIN.canonical_receipt(dict(receipt, **{key: value}))
                 self.assertEqual(projected, dict(self._receipt(), **{key: value}))
-                self.assertNotEqual(JOIN.canonical_receipt_digest(projected),
-                                    JOIN.canonical_receipt_digest(canonical))
+                self.assertNotEqual(JOIN.receipt_digest(projected),
+                                    JOIN.receipt_digest(canonical))
                 self.assertEqual(JOIN.unseal_delivery_receipt(JOIN.seal_delivery_receipt(projected)), projected)
 
     def test_d_seal_unseal_round_trips_the_worst_case_2048_byte_body(self):
@@ -5084,7 +4610,7 @@ class CanonicalReceiptAndSealTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             jobs = Path(tmp) / "jobs.log"
-            digest = JOIN.canonical_receipt_digest(receipt)
+            digest = JOIN.receipt_digest(receipt)
             pipe = ",".join([
                 "attempt_id=att-0000000000000000000000000000aaaa",
                 "delivery_intent=1",
@@ -5102,7 +4628,7 @@ class CanonicalReceiptAndSealTest(unittest.TestCase):
 
             restored = JOIN.unseal_delivery_receipt(metadata["delivery_receipt_b64"])
             self.assertEqual(restored, receipt)
-            self.assertEqual(JOIN.canonical_receipt_digest(restored), digest)
+            self.assertEqual(JOIN.receipt_digest(restored), digest)
 
         tools_dir = str(HERE.parent / "tools")
         if tools_dir not in sys.path:
@@ -5151,7 +4677,7 @@ class NextLegReceiptTest(unittest.TestCase):
         self.assertNotIn("--apply icon.svg", text)
         plain = self._receipt()
         with_info = self._receipt(apply_followup=followup)
-        self.assertEqual(JOIN.canonical_receipt_digest(plain), JOIN.canonical_receipt_digest(with_info))
+        self.assertEqual(JOIN.receipt_digest(plain), JOIN.receipt_digest(with_info))
 
     def test_a_session_on_another_server_reads_no_command_of_this_registry(self):
         summary = ("Finished: move it\nResult: PASS. Checked twice\nTo fix something: /usr/bin/python3.11 /home/u/.local/share/h/utilities/"
@@ -5186,17 +4712,17 @@ class NextLegReceiptTest(unittest.TestCase):
         old_body["children"] = [{k: v for k, v in c.items() if k in self.OLD_CHILD_KEYS} for c in receipt["children"]]
         reference = hashlib.sha256(json.dumps(old_body, ensure_ascii=True, separators=(",", ":"),
                                               sort_keys=True).encode()).hexdigest()
-        self.assertEqual(JOIN.canonical_receipt_digest(receipt), reference)
-        self.assertEqual(JOIN.canonical_delivery_receipt(receipt)["children"], old_body["children"])
+        self.assertEqual(JOIN.receipt_digest(receipt), reference)
+        self.assertEqual(JOIN.canonical_receipt(receipt)["children"], old_body["children"])
 
     def test_the_field_survives_the_canonical_projection_and_the_seal_and_joins_the_identity(self):
         plain, with_leg = self._receipt(), self._receipt(next_leg=self.NEXT_LEG)
-        projected = JOIN.canonical_delivery_receipt(with_leg)
+        projected = JOIN.canonical_receipt(with_leg)
         self.assertEqual(projected["children"][0]["next_leg"], self.NEXT_LEG)
         self.assertEqual(JOIN.unseal_delivery_receipt(JOIN.seal_delivery_receipt(projected)), projected)
-        self.assertNotEqual(JOIN.canonical_receipt_digest(with_leg), JOIN.canonical_receipt_digest(plain))
-        self.assertEqual(JOIN.canonical_receipt_digest(with_leg),
-                         JOIN.canonical_receipt_digest(json.loads(json.dumps(with_leg))))
+        self.assertNotEqual(JOIN.receipt_digest(with_leg), JOIN.receipt_digest(plain))
+        self.assertEqual(JOIN.receipt_digest(with_leg),
+                         JOIN.receipt_digest(json.loads(json.dumps(with_leg))))
 
     def test_the_observability_pass_adds_it_for_a_success_and_drops_it_otherwise(self):
         from types import SimpleNamespace
@@ -7777,8 +7303,8 @@ class CachedBatchDeliveryStateTest(unittest.TestCase):
             parent_attempt_id="parent-session-digest",
             parent_completion_delivery="codex-native-queue")
         # The whole-body digest never matched this legacy record.
-        self.assertNotEqual(JOIN.canonical_receipt_digest(current),
-                            JOIN.canonical_receipt_digest(self.cached))
+        self.assertNotEqual(JOIN.receipt_digest(current),
+                            JOIN.receipt_digest(self.cached))
         self.assertEqual(self.state(), "current")
 
     def test_conflicting_shared_field_is_a_different_delivery(self):

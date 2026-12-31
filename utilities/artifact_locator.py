@@ -1875,18 +1875,6 @@ def _unindexed_campaign_probe(root: Path, campaign_id: str) -> Optional[Path]:
     return found[0] if found else None
 
 
-def _locate_owner_campaign(
-    root: Path, campaign_id: str, candidates: Optional[Callable[[], Iterable[Path]]]
-) -> Optional[Path]:
-    """Find campaign `campaign_id`'s directory on its own: hint, then
-    candidates, then (only on miss) the un-indexed probe."""
-
-    found = _campaign_dir_via_hint_or_candidates(root, campaign_id, candidates)
-    if found is not None:
-        return found
-    return _unindexed_campaign_probe(root, campaign_id)
-
-
 _UNRESOLVED_OWNER = object()  # sentinel: 3a made no determination -- fall through to the lenient scan
 
 

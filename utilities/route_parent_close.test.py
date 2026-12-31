@@ -2601,9 +2601,7 @@ class ParentCloseTest(unittest.TestCase):
                     "worker_type=stage,note=history\n")
         CACHE.clear_cache()
         CACHE.reset_metrics()
-        with mock.patch.object(OWNER, "_registry_snapshot",
-                               side_effect=AssertionError("full registry snapshot")), \
-             patch_split(DC, "parse_registry_metadata",
+        with patch_split(DC, "parse_registry_metadata",
                                side_effect=AssertionError("full metadata reparse")):
             self.assertFalse(CLOSE.row_requested(child, self.jobs))
         metrics = CACHE.metrics_snapshot()

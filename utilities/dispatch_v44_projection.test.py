@@ -397,7 +397,7 @@ class DispatchV44ProjectionTest(unittest.TestCase):
                 # controller attaches registry-proved metadata afterwards.
                 self.assertEqual(CLAUDE_SUPERVISOR.typed_receipt(extended, "att-parent", {"att-v44"}), claude)
                 self.assertEqual(CODEX_SUPERVISOR._typed_receipt(extended, "att-parent", {"att-v44"}), codex)
-                canonical = JOIN.canonical_delivery_receipt(extended)
+                canonical = JOIN.canonical_receipt(extended)
                 self.assertEqual(canonical[key], value)
                 self.assertEqual(JOIN.unseal_delivery_receipt(JOIN.seal_delivery_receipt(canonical)), canonical)
         timing = JOIN.delivery_timing_fields(join_completed_ns=17)

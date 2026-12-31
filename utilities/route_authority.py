@@ -316,13 +316,6 @@ def unfinished_pass_owner(status, meta, jobs) -> dict:
         return {}
 
 
-def _replacement_terminal_absent(fields, meta, *, capacity=False, runtime=False):
-    import dispatch_replacement as replacement
-    terminal = replacement.terminal_observation(fields, meta)
-    return decide_continuation(action="replacement-result", facts={"terminal": terminal,
-        "kind": "capacity" if capacity else "runtime" if runtime else "silent"}).allowed
-
-
 def _attempt_decision(status: str, metadata: Mapping[str, str], *, process_state: str | None,
                       process_reason="", terminal_observed=False, result_state=None, record_only=False,
                       require_quiescent=False):
@@ -3856,12 +3849,6 @@ def bind_access_request(*args, **kwargs):
     """Resolve, validate, constrain and grade an explicit execution access request."""
     from execution_access import bind_request
     return bind_request(*args, **kwargs)
-
-
-def access_grant(*args, **kwargs):
-    """The effective explicit grant for one runtime; never creates runtime argv."""
-    from execution_access import build_grant
-    return build_grant(*args, **kwargs)
 
 
 def contract_read_roots(agent_home: str | Path, route: dict | None = None) -> tuple[Path, ...]:

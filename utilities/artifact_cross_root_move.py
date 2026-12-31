@@ -363,19 +363,6 @@ def _fault(phase):
     """Internal injection seam for the isolated transaction tests."""
 
 
-def _copy_exact(source, target):
-    if source.is_symlink():
-        _error("symlink control: " + str(source))
-    data = source.read_bytes()
-    if target.exists():
-        if target.is_symlink() or target.read_bytes() != data:
-            _error("support identity collision: " + str(target))
-        return
-    P._ensure_dir(target.parent)
-    P._write_exclusive(target, data)
-    P._fsync_dir(target.parent)
-
-
 def _manifest_copy(relative):
     return (relative.parent.parent == P.artifact_lifecycle.MANIFEST_SNAPSHOT_REL
             and P.artifact_identity.is_well_formed(relative.parent.name, "cycle")

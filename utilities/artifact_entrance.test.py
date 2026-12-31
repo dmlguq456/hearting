@@ -783,9 +783,6 @@ class LimitTests(EntranceFixture):
         self.assertEqual(len(snapshot["campaigns"]), E.ENTRANCE_CAMPAIGN_LINES)
         self.assertEqual(E.ENTRANCE_CAMPAIGN_LINES, 3)
         self.assertEqual(len(snapshot["all_campaigns"]), 13)
-        # another caller keeps its own, unchanged line count
-        self.assertEqual(E.CAMPAIGN_LIMIT, 10)
-        self.assertEqual(len(E.campaign_groups(self.root)), 10)
 
     def test_a_manifest_past_the_old_bound_still_reaches_recent(self):
         # A manifest grows with its file count and the writer has no cap: at exactly
@@ -1656,9 +1653,7 @@ class SectionTests(SectionFixture):
     def test_a_topic_is_not_opened_a_second_time_for_its_title_or_its_date(self):
         self.spec(12)
         self.refresh()
-        with mock.patch.object(E, "_read_head", side_effect=AssertionError("titles come from the verified bytes")), \
-                mock.patch("artifact_spec_storage.revision_created_on",
-                           side_effect=AssertionError("dates come from the headers already read")):
+        with mock.patch.object(E, "_read_head", side_effect=AssertionError("titles come from the verified bytes")):
             snapshot = E.scan(self.root)
         self.assertEqual([row["date"] for row in snapshot["topics"][:3]], ["2026-11-18", "2026-11-18", "2026-11-10"])
         self.assertEqual(snapshot["topics"][1]["title"], "Component c01")

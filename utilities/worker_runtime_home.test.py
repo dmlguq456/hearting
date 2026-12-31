@@ -1772,7 +1772,6 @@ class WorkerHomes(unittest.TestCase):
         actual = self.base / 'actual-worker'
         pipe = 'profile=legacy-profile,runtime_home=' + str(actual)
         default = self.base / 'other-session/sessions'
-        self.assertEqual(mod.sessions_dir_for(pipe, 'job', ROOT, default), actual / 'sessions')
         self.assertEqual(mod.sessions_dirs_for(pipe, 'job', ROOT, default, str(ROOT)), [actual / 'sessions'])
 
     def test_concurrent_home_builders_reuse_the_same_link_in_every_harness(self):

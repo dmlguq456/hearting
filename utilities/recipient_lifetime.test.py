@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import recipient_lifetime
-from recipient_lifetime import RecipientCensus, recipient_state
+from recipient_lifetime import RecipientCensus
 import claude_process_identity
 from claude_process_identity import claude_session_census, invocation_kind
 
@@ -66,34 +66,18 @@ class RecipientLifetimeTest(unittest.TestCase):
             self.assertEqual(holders, set())
             self.assertEqual(reasons, {"observer-not-in-initial-pid-namespace"})
 
-    def test_exact_positive_evidence_and_successor_precedence(self):
-        self.assertEqual(recipient_state(
-            harness="claude", session_id="sid", seat_state="ended",
-            successor_state="alive"), "alive")
-        self.assertEqual(recipient_state(
-            harness="codex", session_id="sid", lifetime_state="ended"), "ended")
-        self.assertEqual(recipient_state(
-            harness="opencode", session_id="sid", lifetime_state="ended"), "ended")
-
-    def test_seatless_codex_and_opencode_without_existing_lifetime_stay_unknown(self):
-        for harness in ("codex", "opencode"):
-            with self.subTest(harness=harness):
-                self.assertEqual(recipient_state(harness=harness, session_id="sid"), "unknown")
-
     def test_claude_census_is_pass_local_and_exceptions_are_unknown(self):
         calls = []
         census = RecipientCensus(lambda harness, sid: calls.append((harness, sid)) or "ended")
-        self.assertEqual(recipient_state(harness="claude", session_id="sid", census=census), "ended")
-        self.assertEqual(recipient_state(harness="claude", session_id="sid", census=census), "ended")
+        self.assertEqual(census.state("claude", "sid"), "ended")
+        self.assertEqual(census.state("claude", "sid"), "ended")
         self.assertEqual(calls, [("claude", "sid")])
         broken = RecipientCensus(lambda *_args: (_ for _ in ()).throw(OSError("unreadable")))
-        self.assertEqual(recipient_state(harness="claude", session_id="sid", census=broken), "unknown")
+        self.assertEqual(broken.state("claude", "sid"), "unknown")
 
     def test_unknown_probe_values_never_authorize_end(self):
         census = RecipientCensus(lambda *_args: "complete-but-unrecognized")
-        self.assertEqual(recipient_state(harness="claude", session_id="sid", census=census), "unknown")
-        self.assertEqual(recipient_state(harness="claude", session_id="sid",
-                                         successor_state="conflict", census=census), "unknown")
+        self.assertEqual(census.state("claude", "sid"), "unknown")
 
     def test_initial_namespace_complete_empty_census_requires_prior_existence(self):
         with tempfile.TemporaryDirectory() as temp:

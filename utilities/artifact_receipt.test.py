@@ -737,17 +737,9 @@ class LedgerBoundaryTests(unittest.TestCase):
 
         self.assertEqual(write_verdict.reason, read_verdict.reason)
         self.assertEqual(write_verdict.exit_code(), read_verdict.exit_code())
-        self.assertEqual(
-            r.publication_result_for_sink_exit(write_verdict.exit_code()),
-            r.publication_result_for_sink_exit(read_verdict.exit_code()),
-        )
 
 
 class MiscTests(unittest.TestCase):
-    def test_publication_result_mapping_is_closed(self):
-        words = {r.publication_result_for_sink_exit(code) for code in (None, 69, 0, 1, 64, 70)}
-        self.assertLessEqual(words, set(lc.PUBLICATION_RESULTS))
-        self.assertEqual(words, {"not-offered", "skipped", "succeeded", "failed"})
 
     def test_cli_decode_reports_typed_reason(self):
         good = subprocess.run(

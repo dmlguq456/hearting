@@ -94,11 +94,11 @@ class ExtractionTest(unittest.TestCase):
         self.assertEqual(signals(None), [])
 
     def parse(self, text):
-        return RP.parse_proposal(text)
+        return RP.parse_proposal_with_notes(text)[0]
 
     def reason(self, text):
         with self.assertRaises(RP.ProposalError) as caught:
-            RP.parse_proposal(text)
+            RP.parse_proposal_with_notes(text)[0]
         return str(caught.exception)
 
     def test_a_valid_block_is_read_and_normalized(self):
@@ -225,7 +225,7 @@ class ExtractionTest(unittest.TestCase):
 
     def test_the_original_question_id_stays_in_the_source_and_is_listed_for_display(self):
         text = self.approvals_of("'문서시작'", "run-ok", "'Docs Start'")
-        proposal, source = RP.parse_proposal_with_source(text)
+        proposal, source = RP.parse_proposal_with_notes(text)[:2]
         self.assertIn("문서시작", source)
         self.assertEqual(proposal["entry_approvals"][0], {"key": "full-run", "leg": 0, "question": "full-run-leg0"})
         self.assertEqual(RP.question_renames(source), [

@@ -2003,11 +2003,6 @@ def validate_events(document: Mapping[str, Any]) -> ValidationReport:
     return _report(violations)
 
 
-# ---------------------------------------------------------------------------
-# fold_events
-# ---------------------------------------------------------------------------
-
-
 def _authorized_supersession(row: Any, target_row: Any) -> bool:
     """D-11 user-correction precedence.
 
@@ -2022,32 +2017,6 @@ def _authorized_supersession(row: Any, target_row: Any) -> bool:
         return True
     actor = row.get("actor") if isinstance(row, dict) else None
     return isinstance(actor, dict) and actor.get("kind") == "user"
-
-
-def fold_events(document: Mapping[str, Any]) -> Tuple[Dict[str, Any], ...]:
-    events = [r for r in document.get("events", []) or [] if isinstance(r, dict)]
-
-    events_by_id = {row.get("event_id"): row for row in events}
-    superseded_or_revoked = set()
-    for row in events:
-        for key in ("supersedes_event_id", "revokes_event_id"):
-            target = row.get(key)
-            if target is None:
-                continue
-            # Fold defends user-correction precedence even standalone: an
-            # unauthorized supersession link never removes the user event.
-            if _authorized_supersession(row, events_by_id.get(target)):
-                superseded_or_revoked.add(target)
-
-    live = [row for row in events if row.get("event_id") not in superseded_or_revoked]
-    ordered = sorted(
-        live,
-        key=lambda r: (
-            r.get("stream_id") or "",
-            r.get("stream_sequence") if isinstance(r.get("stream_sequence"), int) else 0,
-        ),
-    )
-    return tuple(dict(row) for row in ordered)
 
 
 # ---------------------------------------------------------------------------

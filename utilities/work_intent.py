@@ -188,10 +188,6 @@ def _split_header(text: str) -> tuple[dict, str]:
     return {}, text or ""
 
 
-def parse_header(text: str) -> dict:
-    return _split_header(text)[0]
-
-
 def draft(text: str) -> dict:
     """Intent fields from the prompt file alone: its header, else its first sentence."""
     found, body = _split_header(text)
@@ -353,10 +349,6 @@ def frame_correction_view(route):
     omitted = len(retained) - len(items)
     return {"requests": items, "total": len(retained), "omitted": omitted,
             "truncated": shortened or omitted > 0, "reference": str(path)}
-
-
-def frame_corrections(route):
-    return frame_correction_view(route)["requests"]
 
 
 def frame_correction_coverage(view):

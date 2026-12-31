@@ -301,32 +301,6 @@ def read_archive(state_root, archive_id) -> tuple:
     return tuple(_read_jsonl(_archive_root(state_root) / archive_id / "rows.jsonl"))
 
 
-def attempt_ids_under(root_path) -> frozenset:
-    """Pure: extract the `attempt_id=` set from a `jobs.log`-shaped registry
-    file at `<root_path>/jobs.log`. Absence is an empty set, not a failure."""
-
-    jobs = Path(root_path) / "jobs.log"
-    if not jobs.is_file():
-        return frozenset()
-    try:
-        text = jobs.read_text(encoding="utf-8")
-    except OSError:
-        return frozenset()
-    ids: set = set()
-    for line in text.splitlines():
-        if not line.strip():
-            continue
-        fields = line.split("\t")
-        if len(fields) < 6:
-            continue
-        for item in fields[5].split(","):
-            if item.startswith("attempt_id="):
-                value = item[len("attempt_id="):]
-                if value:
-                    ids.add(value)
-    return frozenset(ids)
-
-
 def _intersects(a_from, a_to, b_from, b_to) -> bool:
     return a_from <= b_to and b_from <= a_to
 

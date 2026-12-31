@@ -175,7 +175,6 @@ class BoundEvidenceTest(unittest.TestCase):
             path.parent.mkdir(parents=True)
             path.write_text(json.dumps(document))
             self.assertEqual(d.completion_snapshot(root, record), (document, None))
-            self.assertEqual(d.completion_time(root, record), "2026-12-14T00:00:00Z")
             path.write_text(json.dumps({**document, "extra": "changed"}))
             self.assertEqual(d.completion_snapshot(root, record), (None, "refreshed-after-seal"))
             self.assertEqual(d.completion_snapshot(root, {"cycle_id": cycle}), (None, "unbound-completion"))

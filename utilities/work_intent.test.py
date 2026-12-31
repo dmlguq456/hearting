@@ -105,7 +105,7 @@ class DraftTest(unittest.TestCase):
                 self.assertTrue(task.startswith("## Agreed intent"))
                 self.assertLess(task.index("Only train E"), task.index("## Original work request"))
                 self.assertEqual(WI.draft(task), WI.draft(request))
-                self.assertEqual(WI.parse_header(task), WI.parse_header(request))
+                self.assertEqual(WI._split_header(task)[0], WI._split_header(request)[0])
 
     def test_a_header_after_a_title_and_person_words_is_read(self):
         # A task file may open with a title or the person's words; the first

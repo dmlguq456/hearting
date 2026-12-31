@@ -1235,8 +1235,3 @@ def tap_sids_by_pid(home: str | os.PathLike, pid, proc_start: str,
         return set()
     claims = tap_claim_index(home) if index is None else index
     return set(claims.get((str(pid), str(proc_start)), ()))
-
-
-def tap_sid_by_pid(home: str | os.PathLike, pid, proc_start: str) -> str | None:
-    claims = tap_sids_by_pid(home, pid, proc_start)
-    return next(iter(claims)) if len(claims) == 1 else None

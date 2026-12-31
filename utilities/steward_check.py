@@ -390,23 +390,6 @@ def _session_liveness(harness: str, session_id: str, agents=None, observation=No
     return result if result in {"live", "ended", "unknown"} else "unknown"
 
 
-def _holder_seat_keys(harness: str, session_id: str):
-    """Seat keys of the unreleased roles this session holds, or None when unknown."""
-    try:
-        relations = _relations()
-    except Exception:  # noqa: BLE001
-        return None
-    keys = set()
-    for relation in relations:
-        holder = relation.get("holder") or {}
-        if (relation.get("released") is not True
-                and (holder.get("harness"), holder.get("sid")) == (harness, session_id)):
-            if not relation.get("seat_key"):
-                return None
-            keys.add(str(relation["seat_key"]))
-    return keys
-
-
 def _window_closed(harness: str, session_id: str, observation=None) -> bool:
     """Release a holder only on positive native proof of exact session end.
 

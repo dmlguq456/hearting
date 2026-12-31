@@ -1945,7 +1945,7 @@ class FallbackTest(unittest.TestCase):
    path=self.route(same_status="supported",intensity="standard",tuples=[self.tuple("codex","supported")])
    route=json.loads(path.read_text()); nodes={n["id"]:n for n in route["nodes"]}
    self.seed_parent(); self.seed_predecessor_markers(path,"execute")
-   parent=F.parent_attempt_generation(self.jobs,"owner",route)
+   parent=F.parent_attempt_row(self.jobs,"owner",route)[0]
    common={"attempt_schema_version":"2","dispatch_depth":"2","transport":"headless",
      "execution_surface":"registered-headless","registered_worker":"1","fallback_hop":"same-harness-headless",
      "harness":"codex","route_id":route["route_id"],"route_hash":route["route_hash"],
@@ -2009,7 +2009,7 @@ class FallbackTest(unittest.TestCase):
    path=self.route(same_status="supported",intensity="standard",tuples=[self.tuple("codex","supported")])
    route=json.loads(path.read_text()); node=next(n for n in route["nodes"] if n["id"]=="execute")
    self.seed_parent()
-   parent=F.parent_attempt_generation(self.jobs,"owner",route)
+   parent=F.parent_attempt_row(self.jobs,"owner",route)[0]
    artifact=self.art/"execute-partial.md"; artifact.write_text("Remaining implementation: finish tests.\n")
    log=self.art/"execute-log.jsonl"
    log.write_text(json.dumps({"type":"item.completed","item":{"type":"agent_message",
@@ -2046,7 +2046,7 @@ class FallbackTest(unittest.TestCase):
   with self.dispatch_env():
    path=self.route(same_status="supported",intensity="standard",tuples=[self.tuple("codex","supported")])
    route=json.loads(path.read_text()); self.seed_parent(); self.seed_predecessor_markers(path,"execute")
-   parent=F.parent_attempt_generation(self.jobs,"owner",route)
+   parent=F.parent_attempt_row(self.jobs,"owner",route)[0]
    artifact=self.art/"execute-partial.md"; artifact.write_text("Remaining implementation: finish validation.\n")
    log=self.art/"execute-log.jsonl"
    log.write_text(json.dumps({"type":"item.completed","item":{"type":"agent_message",
@@ -2145,7 +2145,7 @@ class FallbackTest(unittest.TestCase):
                                                        self.tuple("claude","supported")])
     route=json.loads(path.read_text());node=next(n for n in route["nodes"] if n["id"]=="execute")
     self.seed_parent();self.seed_predecessor_markers(path,"execute")
-    parent_attempt=F.parent_attempt_generation(self.jobs,"owner",route)
+    parent_attempt=F.parent_attempt_row(self.jobs,"owner",route)[0]
     old_task="Close migration fixtures and import integration."
     prompt=self.art/"same-execute-request.md";prompt.write_text(old_task)
     aid=F.attempt_identity(SimpleNamespace(slug="same-success",parent="owner",

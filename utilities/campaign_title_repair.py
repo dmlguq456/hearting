@@ -734,18 +734,6 @@ def promote(review_path: Path, output: Path, confirmation: str) -> Dict[str, Any
 # ---------------------------------------------------------------------------
 
 
-class AutoTitleError(Exception):
-    def __init__(self, failure_class: str, code: str = "") -> None:
-        super().__init__(f"{failure_class}:{code}" if code else failure_class)
-        self.failure_class = failure_class
-        self.code = code
-
-
-def auto_disabled(env: Optional[Mapping[str, str]] = None) -> bool:
-    env = os.environ if env is None else env
-    return str(env.get(AUTO_DISABLE_ENV, "")).strip().lower() in {"off", "0", "false", "no", "disabled"}
-
-
 def _default_invoke(prompt: str) -> tuple[str, Optional[str]]:
     import artifact_workflow_group_review as R
     return R._invoke_model(prompt)

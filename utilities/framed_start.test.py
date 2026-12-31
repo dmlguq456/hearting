@@ -231,7 +231,7 @@ class CardCopyTest(StartBase):
 
     def test_a_card_that_showed_standard_for_a_strong_brief_starts_standard(self):
         # The runtime that drew the card lowered {solo, strong} to standard; this one reads the brief as strong.
-        self.assertEqual(RP.parse_proposal(brief([self.STRONG]))["legs"][0]["intensity"], "strong")
+        self.assertEqual(RP.parse_proposal_with_notes(brief([self.STRONG]))[0]["legs"][0]["intensity"], "strong")
         self.answer_card("standard")
         result = self.settle()
         self.assertEqual(result["state"], "running", result)
@@ -308,7 +308,7 @@ class CardCopyTest(StartBase):
                 self.setUp()
                 self.answer_copy(CODE_STAGED, copy)
                 decision, route = self.started_leg()
-                self.assertEqual(decision["proposal"]["legs"], RP.parse_proposal(brief([CODE_STAGED]))["legs"])
+                self.assertEqual(decision["proposal"]["legs"], RP.parse_proposal_with_notes(brief([CODE_STAGED]))[0]["legs"])
                 self.assertNotIn("extra_stages", decision["first_leg_compose"])
                 self.assertEqual([n["id"] for n in route["nodes"]], ["plan", "execute", "test", "report"])
                 self.assertNotIn("card-copy-kept", {n for row in decision["proposals"] for n in row.get("read_notes", [])})
@@ -325,7 +325,7 @@ class CardCopyTest(StartBase):
         self.answer_copy(brief_leg, {**self.STRONG, "intensity": "standard", "done_when": ["another end"],
                                      "extra_stages": self.EXTRA_STAGE, "field": RP.field_vocabulary()[0]})
         decision, route = self.started_leg()
-        mine = RP.parse_proposal(brief([brief_leg]))["legs"][0]
+        mine = RP.parse_proposal_with_notes(brief([brief_leg]))[0]["legs"][0]
         self.assertEqual(decision["proposal"]["legs"], [{**mine, "intensity": "standard"}])
         self.assertEqual(route["effective_intensity"], "standard")
         self.assertIn("card-copy-kept", {n for row in decision["proposals"] for n in row.get("read_notes", [])})
@@ -356,7 +356,7 @@ class CardCopyTest(StartBase):
                 self.answer_copy(leg, dict(leg))
                 decision, _ = self.started_leg()
                 self.assertNotIn("card-copy-kept", {n for row in decision["proposals"] for n in row.get("read_notes", [])})
-                self.assertEqual(decision["proposal"]["legs"][0]["intensity"], RP.parse_proposal(brief([leg]))["legs"][0]["intensity"])
+                self.assertEqual(decision["proposal"]["legs"][0]["intensity"], RP.parse_proposal_with_notes(brief([leg]))[0]["legs"][0]["intensity"])
 
     def test_each_read_note_is_listed_once(self):
         # A solo leg has no stage to put an extra stage after: the brief's compile names it, and the kept copy must not name it again.

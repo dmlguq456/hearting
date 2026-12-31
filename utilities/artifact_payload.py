@@ -186,8 +186,3 @@ def observe_directory(directory: Path, *, payload_root: Path | None = None) -> T
     finally:
         if fd is not None:
             os.close(fd)
-
-
-def self_excluded_directory(directory: Path, *, payload_root: Path | None = None) -> bool:
-    """Whether this exact payload directory carries one of the three markers."""
-    return observe_directory(directory, payload_root=payload_root)[0]

@@ -7,7 +7,6 @@ routing projections and deterministic compatibility mirrors.
 from __future__ import annotations
 
 import argparse
-import re
 import shutil
 import sys
 from pathlib import Path
@@ -55,34 +54,6 @@ After approval, read the portable procedure set:
 
 {harness_manifest.ENTRY_GUARD_POINTER}
 '''
-
-
-def relocate_owner_links(text: str) -> str:
-    """Adjust paths copied from ``skills/<entry>/SKILL.md`` into references.
-
-    Owner content moves down exactly one directory.  Keep its existing
-    one-level reference tree: sibling references lose ``references/`` while
-    portable-root links use the runtime-stable ``<agent-home>`` form and
-    sibling-Skill links gain one parent traversal.
-    """
-    text = re.sub(r"\]\(references/", "](", text)
-    text = re.sub(r"`references/([^`]+)`", r"`\1`", text)
-    text = re.sub(
-        r"conventions/(common|doc|paper|presentation)\.md",
-        r"convention-\1.md",
-        text,
-    )
-    text = re.sub(
-        r"\[([^\]]+)\]\(<agent-home>/(core|roles|capabilities)/([^)]+)\)",
-        r"\1 (`<agent-home>/\2/\3`)",
-        text,
-    )
-    text = re.sub(
-        r"\[([^\]]+)\]\(\.\./(?:\.\./)?(?:\.\./)?(core|roles|capabilities)/([^)]+)\)",
-        r"\1 (`<agent-home>/\2/\3`)",
-        text,
-    )
-    return re.sub(r"\]\(\.\./(?!\.\./)", "](../../", text)
 
 
 def expected(manifest: dict) -> dict[Path, str]:

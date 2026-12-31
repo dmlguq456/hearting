@@ -25,7 +25,6 @@ import json
 import os
 import stat
 import sys
-import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -569,13 +568,6 @@ def route_terminal_nodes(route: dict) -> list:
     return [node["id"] for node in route.get("nodes", []) if node.get("terminal") is True]
 
 
-def route_continuation(route: dict, node_id: str):
-    for node in route.get("nodes", []):
-        if node.get("id") == node_id:
-            return node.get("continuation")
-    return None
-
-
 def route_node(route: dict, node_id: str):
     for node in route.get("nodes", []):
         if node.get("id") == node_id:
@@ -586,10 +578,6 @@ def route_node(route: dict, node_id: str):
 def route_successors(route: dict, node_id: str) -> list:
     return [node["id"] for node in route.get("nodes", [])
             if node_id in (node.get("depends_on") or [])]
-
-
-def unix_now() -> float:
-    return time.time()
 
 
 # ---------------------------------------------------------------------------

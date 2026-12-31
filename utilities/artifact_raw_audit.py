@@ -1687,10 +1687,6 @@ def build_remote_script(action: str, target: str = "") -> str:
     return " ".join(parts)
 
 
-def remote_verb_allowed(verb: str) -> bool:
-    return verb in ALLOWED_RCLONE_VERBS
-
-
 def _remote_argv(hosts_module, host: Mapping[str, Any], script: str) -> List[str]:
     prefix = hosts_module.ssh_prefix(host)
     return prefix + [f"bash -lc {shlex.quote(script)}"] if prefix else ["bash", "-lc", script]

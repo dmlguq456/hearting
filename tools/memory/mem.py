@@ -30,7 +30,7 @@ callers that go through this module. `split_module_fixture.patch_split` and
 `set_split` reach this file and every part that binds the name.
 """
 import argparse, contextlib, datetime, fcntl, functools, hashlib, io, json, math, os, re, select, shutil, sqlite3, stat, subprocess, sys, tarfile, tempfile, time, types
-from collections import Counter, namedtuple
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -189,7 +189,6 @@ DUMP = STORE / "dump.jsonl"
 # root after migration and cannot serve as a transcript or auto-memory store.
 PROJECTS = Path(os.environ.get("MEM_PROJECTS", HOME / ".claude" / "projects"))
 CODEX_SESSIONS = Path(os.environ.get("CODEX_SESSIONS", HOME / ".codex" / "sessions"))
-OPENCODE_EXPORT_FILE = os.environ.get("OPENCODE_EXPORT_FILE")
 RECALL_EVENTS = Path(os.environ.get(
     "MEM_RECALL_EVENTS",
     Path(os.environ.get("XDG_STATE_HOME", HOME / ".local" / "state"))
@@ -5428,177 +5427,6 @@ def _recall_opencode_sessions(query, cwd):
     except (OSError, sqlite3.Error):
         return lines
     return lines[:30]
-
-
-# ---------- session distill (Cluster C, D-11~13) ----------
-Msg = namedtuple("Msg", "role ts text uuid is_sidechain")
-
-
-class ClaudeCodeJsonlSource:
-    """Normalize a Claude project-session JSONL stream into messages."""
-
-    def __init__(self, sid, projects=None):
-        self.sid = sid
-        self.projects = projects or PROJECTS
-
-    def locate(self):
-        return next(iter(self.projects.glob(f"*/{self.sid}.jsonl")), None)
-
-    def messages(self):
-        path = self.locate()
-        if path is None:
-            return
-        with path.open(encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    d = json.loads(line)
-                except Exception:
-                    continue
-                t = d.get("type")
-                if t not in ("user", "assistant"):
-                    continue  # Skip non-role records such as attachments and titles.
-                if d.get("isMeta"):
-                    continue  # Drop harness-injected metadata that is not user speech.
-                content = (d.get("message") or {}).get("content")
-                if t == "user":
-                    text = _user_text(content)
-                else:
-                    text = _assistant_text(content)
-                yield Msg(t, d.get("timestamp"), text,
-                          d.get("uuid"), d.get("isSidechain", False))
-
-
-class CodexJsonlSource:
-    """Normalize a Codex rollout JSONL stream into messages."""
-
-    def __init__(self, sid, sessions=None):
-        self.sid = sid
-        self.sessions = sessions or CODEX_SESSIONS
-
-    def locate(self):
-        matches = sorted(self.sessions.glob(f"**/*{self.sid}*.jsonl"))
-        return matches[-1] if matches else None
-
-    def messages(self):
-        path = self.locate()
-        if path is None:
-            return
-        with path.open(encoding="utf-8") as f:
-            for i, line in enumerate(f, 1):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    d = json.loads(line)
-                except Exception:
-                    continue
-                payload = d.get("payload") or {}
-                wrapper_type = d.get("type")
-                ptype = payload.get("type")
-                ts = d.get("timestamp")
-                uuid = payload.get("id") or payload.get("call_id") or f"{ts}:{i}"
-
-                if wrapper_type == "event_msg" and ptype == "user_message":
-                    text = payload.get("message", "")
-                    if text:
-                        yield Msg("user", ts, text, uuid, False)
-                    continue
-
-                if wrapper_type == "response_item" and ptype == "message":
-                    role = payload.get("role")
-                    # Codex also stores user turns as response_item/message, but
-                    # event_msg/user_message is the cleaner user source and avoids
-                    # duplicate distill deltas.
-                    if role != "assistant":
-                        continue
-                    text = _content_text(payload.get("content"))
-                    if text:
-                        yield Msg(role, ts, text, uuid, False)
-                    continue
-
-                if wrapper_type == "response_item" and ptype in ("function_call", "custom_tool_call"):
-                    name = payload.get("name") or "tool"
-                    yield Msg("assistant", ts, f"[tool:{name}]", uuid, False)
-
-
-class OpenCodeExportSource:
-    """Normalize ``opencode export <sid>`` JSON into messages."""
-
-    def __init__(self, sid, export_file=None):
-        self.sid = sid
-        self.export_file = export_file or OPENCODE_EXPORT_FILE
-
-    def load(self):
-        if self.export_file:
-            try:
-                return json.loads(Path(self.export_file).read_text(encoding="utf-8"))
-            except Exception as e:
-                sys.stderr.write(f"[distill] opencode export file read failed: {e}\n")
-                return None
-        # `opencode export` truncates its stdout at a pipe-buffer boundary
-        # (~64-80KB) when the consumer is a pipe — it can exit before flushing
-        # the full payload, so a captured pipe yields invalid/half JSON for any
-        # session larger than the buffer. Redirecting to a real file is reliable,
-        # so capture to a temp file and parse that.
-        import tempfile
-        tmp = None
-        try:
-            fd, tmp = tempfile.mkstemp(prefix="opencode-export-", suffix=".json")
-            with os.fdopen(fd, "wb") as fh:
-                r = subprocess.run(["opencode", "export", self.sid],
-                                   stdout=fh, stderr=subprocess.PIPE, timeout=60)
-            if r.returncode != 0:
-                err = (r.stderr or b"").decode("utf-8", "replace").strip()
-                if err:
-                    sys.stderr.write(f"[distill] opencode export failed: {err}\n")
-                return None
-            try:
-                return json.loads(Path(tmp).read_text(encoding="utf-8"))
-            except Exception as e:
-                sys.stderr.write(f"[distill] opencode export JSON parse failed: {e}\n")
-                return None
-        except Exception as e:
-            sys.stderr.write(f"[distill] opencode export failed: {e}\n")
-            return None
-        finally:
-            if tmp and os.path.exists(tmp):
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-
-    def messages(self):
-        payload = self.load()
-        if payload is None:
-            return
-        for i, item in enumerate(_opencode_items(payload), 1):
-            ts = _opencode_first_str(item, "time", "timestamp", "created", "createdAt", "created_at")
-            uuid = _opencode_first_str(item, "id", "messageID", "message_id", "partID", "part_id")
-            info = item.get("info") if isinstance(item, dict) else None
-            if uuid is None and isinstance(info, dict):
-                # Prefer the real OpenCode 1.x ID under info over a positional fallback.
-                uuid = _opencode_first_str(info, "id", "messageID", "message_id")
-                ts = ts or _opencode_first_str(info, "time", "timestamp", "created", "createdAt", "created_at")
-            if uuid is None:
-                uuid = f"opencode:{self.sid}:{i}"
-
-            tool_name = _opencode_tool_name(item)
-            if tool_name:
-                yield Msg("assistant", ts, f"[tool:{tool_name}]", uuid, False)
-                continue
-
-            role = _opencode_role(item)
-            if role not in ("user", "assistant", "system"):
-                continue
-            text = _opencode_text(item)
-            if text:
-                yield Msg(role, ts, text, uuid, False)
-
-
-# Other runtime adapters need only implement the same ``messages()`` interface.
 
 
 # ---------- export / import ----------

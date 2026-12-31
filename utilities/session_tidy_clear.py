@@ -1225,24 +1225,6 @@ def idle_context_for_enqueue(seat: "st.Seat", harness: str, sid: str) -> Optiona
             "claim_id": request.get("token"), "eligible": eligible}
 
 
-def idle_clear_armed(seat: "st.Seat", harness: str, sid: str) -> bool:
-    """Whether real input after this idle booking has rearmed this exact session."""
-    req = read_reservation(seat.key)
-    if not req or req.get("origin") != "idle" or req.get("harness") != harness:
-        return True
-    idle = req.get("idle") if isinstance(req.get("idle"), dict) else {}
-    frontier = st.real_prompt_frontier(seat, harness, sid)
-    base = int(req.get("prompt_seq", 0) or 0)
-    if req.get("status") == "cleared" and req.get("followup_kind") == "status-only":
-        status_sid = str(idle.get("status_prompt_sid") or req.get("new_session") or "")
-        status_harness = str(idle.get("status_prompt_harness") or req.get("harness") or "")
-        if (status_harness, status_sid) == (harness, sid):
-            base = max(base, int(idle.get("status_prompt_seq", 0) or 0))
-        else:
-            base = 0
-    return bool(frontier and int(frontier.get("sequence", 0) or 0) > base)
-
-
 def _accept_idle_enqueue(seat: "st.Seat", harness: str, sid: str, cwd: str, idle_context: dict,
                          *, operation_id: Optional[str], queue_id: Optional[str],
                          lock_wait: Optional[float], no_continue: bool = False) -> str:

@@ -890,16 +890,6 @@ def normalize_opencode_db_row(row, generation):
     return events
 
 
-def _sqlite_records(path: Path, sid: str):
-    from opencode_runtime import read_session_parts
-    snapshot = read_session_parts(sid, db_path=path)
-    if snapshot.get("state") != "observed":
-        yield {"type": "notice", "text": snapshot.get("reason", "database unavailable")}
-        return
-    for row in snapshot["parts"]:
-        yield from normalize_opencode_db_row(row, snapshot["generation"])
-
-
 def read_new(source: Source, cursor: Cursor, *, max_bytes=None, max_records=None,
              tail: bool = False) -> tuple[list[object], Cursor]:
     """New native rows after ``cursor``. The optional budget bounds one read (see ``Cursor``)."""
@@ -1186,11 +1176,6 @@ def _format_present(harness, raw_rows, state, full=False, prefix=""):
 def announced_sessions(log, attempt):
     """The ``(session id, cwd)`` pairs an attempt's supervisor log announced (whole-log read)."""
     return _announced(log, attempt)
-
-
-def has_session_envelope(rows):
-    """Whether supervisor rows announce a native session (so a missing native source is a cleaned one)."""
-    return _has_session_envelope(rows)
 
 
 def _has_session_envelope(rows):

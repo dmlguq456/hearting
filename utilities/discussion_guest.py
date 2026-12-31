@@ -59,10 +59,6 @@ def asked(target):
     return harness.strip().casefold(), model.strip() if separator else None
 
 
-def is_guest(endpoint):
-    return isinstance(endpoint, dict) and str(endpoint.get("session_id") or "").startswith(SID)
-
-
 # -- who it is ----------------------------------------------------------------------------------------------------
 
 def model_key(name):

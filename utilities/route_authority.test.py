@@ -31,7 +31,7 @@ import dispatch_contract as DC  # noqa: E402
 import dispatch_replacement as DR  # noqa: E402
 import dispatch_seat_handover as HANDOVER  # noqa: E402
 import opencode_runtime  # noqa: E402
-from execution_access import ExecutionAccessRequest  # noqa: E402
+from execution_access import ExecutionAccessRequest, build_grant  # noqa: E402
 from route_identity import route_hash  # noqa: E402
 from split_module_fixture import patch_split  # noqa: E402
 
@@ -1259,7 +1259,7 @@ class Case5ReadRootsTest(unittest.TestCase):
         for runtime, grade in (("claude-cli", "tool-permission"), ("codex-exec", "os-sandbox"),
                                ("opencode", "tool-permission")):
             with self.subTest(runtime=runtime):
-                grant = RA.access_grant(request, runtime=runtime)
+                grant = build_grant(request, runtime=runtime)
                 self.assertEqual(grant.read_roots, (Path("/nas/records"),))
                 self.assertEqual(grant.unwritable_read_roots, (Path("/nas/records"),))
                 self.assertEqual((grant.read_enforcement, grant.unmet), (grade, ()))

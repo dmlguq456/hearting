@@ -410,10 +410,6 @@ def _ledger_routes(chain, identities, own_only: bool = False) -> dict[str, set[s
     return routes
 
 
-def _ledger_roots(chain, identities) -> set[str]:
-    return set(_ledger_routes(chain, identities))
-
-
 def _identities(chain, harness: str, session_id: str, env) -> list[tuple[str, str]]:
     found = [(harness, session_id)] if session_id else []
     writer = chain.writer_identity(env)

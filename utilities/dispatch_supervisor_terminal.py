@@ -668,34 +668,12 @@ def classify_parent_deploy_wait_blocked(reason: str) -> SupervisorTerminal:
         "dispatch.supervisor.terminal", reason[:240].replace(",", ";"), "3")
 
 
-def classify_supervisor_attention_terminal(runtime: str, reason: str) -> SupervisorTerminal:
-    """A supervisor <-> guard contract failure: no admitted command satisfies
-    a receipt the supervisor is about to (or has just) prescribed (D2a proof).
-
-    Sealed only from that proof, never from an exhausted redelivery bound --
-    see ``classify_supervisor_abandonment_terminal`` for that separate ground.
-
-    ``runtime`` is unused today and kept only for signature parity with
-    ``classify_supervisor_error``, so the three constructors stay callable
-    through one shape.
-    """
-
-    return SupervisorTerminal(
-        "owner-attention-unactionable",
-        "protocol",
-        "dispatch.supervisor.redelivery-suppressed",
-        reason[:240].replace(",", ";"),
-        "70",
-    )
-
-
 def classify_supervisor_abandonment_terminal(runtime: str, reason: str) -> SupervisorTerminal:
     """A policy stop: the receipt was proven satisfiable and the owner did
     not act within ``--max-identical-redeliveries`` (D2b bound).
 
     This claims no more than that. It is never sealed from a non-advancing
-    row alone, and it must never be confused with
-    ``classify_supervisor_attention_terminal``'s protocol-failure ground.
+    row alone.
 
     ``runtime`` is unused today, for the same signature-parity reason.
     """
@@ -822,24 +800,6 @@ def _log_api_unreachable(path: str, harness: str, _size: int, _mtime_ns: int) ->
     if _NAME_LOOKUP_RE.search(text):
         return "name lookup failed"
     return "connection failed" if harness == "claude" and _CLAUDE_UNREACHED_RE.search(text) else ""
-
-
-def opencode_last_step_finish_reason(rows: list[dict[str, Any]]) -> str | None:
-    """Return the `part.reason` of the last `step_finish` row, or None if absent.
-
-    Exposed as its own channel (separate from opencode_terminal_boundary) so a
-    caller can record the observed reason as evidence even when it is not
-    "stop" — the opencode `step_finish.reason` enum is not fully enumerated
-    from observed traffic (only `stop`/`tool-calls` confirmed), so unknown
-    values should stay visible rather than collapse into a generic failure.
-    """
-    for index in range(len(rows) - 1, -1, -1):
-        row = rows[index]
-        if row.get("type") == "step_finish":
-            part = row.get("part")
-            reason = part.get("reason") if isinstance(part, dict) else None
-            return reason if isinstance(reason, str) else None
-    return None
 
 
 def opencode_terminal_boundary(

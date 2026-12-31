@@ -179,7 +179,7 @@ class CorrectionDelivery(F.StartBase):
         path = Path(self.route['artifact_root']) / '.runtime/framed-decision' / (self.route['route_id']+'.corrections.json')
         self.assertGreater(path.stat().st_size, 1024*1024)
         self.assertEqual(len(json.loads(path.read_text())['requests']), 17)
-        loaded = work_intent.frame_corrections(self.route)
+        loaded = work_intent.frame_correction_view(self.route)["requests"]
         self.assertTrue(loaded)
         self.assertEqual(loaded[0]['id'], 'condition-16')
         text = work_intent.frame_corrections_text(self.route)
