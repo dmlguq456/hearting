@@ -913,6 +913,26 @@ class Leaderboard(Base):
         self.assertEqual(self.table(root), f"### {group_spec()['goal'].rstrip('.')}\n"
                                            "- **값이 아직 없음** · 대기 0, 대기 1, 대기 2 외 2개")
 
+    def test_a_condition_under_way_is_named_before_the_ones_that_only_wait(self):
+        root = self.make_root()
+        self.register(root, {"groups": [group_spec()], "conditions": [
+            {"display_name": f"대기 {i}", "group": "가상 모델 개선", **({"refs": {"runs": [{"run_id": "run-on"}]}} if i == 3 else {})}
+            for i in range(4)]})
+        self.write_run(root, "run-on", series={}, stagnation={"state": "ok", "seconds_since_anchor": 60.0})
+        self.assertIn("**값이 아직 없음** · 대기 3 진행 중, 대기 0, 대기 1 외 1개", self.table(root))
+
+    def test_points_read_beside_the_control_are_shown_before_points_it_was_not_measured_at(self):
+        root = self.make_root()
+        names = (self.CONTROL, "가", "나", "다", "라")
+        self.register(root, {"groups": [group_spec(target={"kind": "condition", "condition": self.CONTROL})],
+                             "conditions": [{"display_name": n, "group": "가상 모델 개선"} for n in names]})
+        points = {self.CONTROL: (10, 20, 30, 40, 50), "가": (5, 10, 20, 30), "나": (5, 10, 20), "다": (5, 10), "라": (5,)}
+        rows = [scored(n, e, 100.0 - e) for n, epochs in points.items() for e in epochs]
+        E.run_write(root, lambda ctx: E.op_result(ctx, rows, "2026-12-31"), now=NOW + 1)
+        text = self.table(root)
+        self.assertIn("| 조건 | 바꾼 점 | 왜 | epoch 10 | 20 | 30 | 50 |", text)     # 5 has four conditions but no control
+        self.assertIn("**다른 시점에만 값이 있음** · 라: epoch 5에서 95.00", text)
+
     def test_the_command_is_exit_zero_even_for_a_broken_or_missing_catalog(self):
         root = self.setup_root()
         ok = subprocess.run([sys.executable, str(SCRIPT), "leaderboard", "--artifact-root", str(root), "--lang", "ko"],

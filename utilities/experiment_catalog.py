@@ -2217,15 +2217,19 @@ def _put_cell(cells: Dict[str, Dict[Tuple[int, float, str], Mapping[str, Any]]],
         points[_column(row)] = row
 
 
-def _columns(cells: Mapping[str, Mapping[Tuple[int, float, str], Any]]) -> List[Tuple[int, float, str]]:
-    """The latest time point, then those the most conditions share (a later one first on a tie)."""
+def _columns(cells: Mapping[str, Mapping[Tuple[int, float, str], Any]],
+             control: Optional[str] = None) -> List[Tuple[int, float, str]]:
+    """The latest time point, then those where another condition can be read beside the control, then
+    those the most conditions share (a later one first on a tie)."""
+    beside = set(cells.get(control) or ())
     counts: Dict[Tuple[int, float, str], int] = {}
     for points in cells.values():
         for column in points:
             counts[column] = counts.get(column, 0) + 1
     numeric = [c for c in counts if c[0] == 0]
     latest = max(numeric or counts, key=lambda c: (c[0], c[1], counts[c], c[2]))
-    rest = sorted((c for c in counts if c != latest), key=lambda c: (counts[c], c), reverse=True)
+    rest = sorted((c for c in counts if c != latest), key=lambda c: (c in beside and counts[c] > 1, counts[c], c),
+                  reverse=True)
     return sorted([latest, *rest[:TABLE_POINTS - 1]])
 
 
@@ -2309,7 +2313,7 @@ def _group_sections(group: Mapping[str, Any], statuses: Mapping[str, Tuple[Mappi
 
     title = _first_sentence(group.get("goal")) or group.get("display_name") or t("experiment.no_group")
     valued = {cid for _sample, cells in methods.values() for cid in cells}
-    missing = [cid for cid in ids if cid not in valued]
+    missing = sorted((cid for cid in ids if cid not in valued), key=lambda cid: cid not in running)
     no_value = ""
     if missing:
         more = len(missing) - TABLE_NAMES
@@ -2319,7 +2323,7 @@ def _group_sections(group: Mapping[str, Any], statuses: Mapping[str, Tuple[Mappi
     first_order: List[str] = []
     for index, method in enumerate(ordered):
         sample, cells = methods[method]
-        columns = _columns(cells)
+        columns = _columns(cells, control)
         catalog_order = [cid for cid in ([control] if control in cells and control not in ids else []) + ids if cid in cells]
         shown = sorted((cid for cid in catalog_order if any(c in cells[cid] for c in columns)), key=lambda cid: (
             cid != control, first_order.index(cid) if cid in first_order else len(first_order),

@@ -68,7 +68,7 @@ broken catalog).
 
 - One table per way of measuring (metric, unit, direction, split, scoring, `measured_on`), headed by the group
   goal's first sentence. The first table adds what changed and why (`changes`, `problem`: first sentence); the
-  columns are up to four time points, and a cell is the value alone (`–` not measured there).
+  columns are up to four time points (the latest, then those with a value beside the control), and a cell is the value alone (`–` not measured there).
 - The control leads, then the conditions measured furthest along; no difference is computed. Under the table:
   conditions with a value only at another time point, and those with none yet.
 - A condition with no scored value shows its run record's latest value of the group's metric, in a table that
