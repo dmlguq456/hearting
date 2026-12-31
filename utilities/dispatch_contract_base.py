@@ -1236,6 +1236,9 @@ def work_root_identity(path: str | Path, *, route: dict | None = None,
     return str(candidate)
 
 
+SOURCE_MUTATING_ROUTE = "source-mutating route"
+
+
 def launch_repository_identity(path: str | Path, route_file: str | Path | None) -> tuple[str, str]:
     """Resolve launch identity while admitting only a validated artifact-only non-Git route."""
     candidate = Path(path).expanduser().resolve(strict=False)
@@ -1250,7 +1253,7 @@ def launch_repository_identity(path: str | Path, route_file: str | Path | None) 
         if sealed.get("source_commit") != "unversioned":
             raise ValueError("route is not sealed unversioned")
         if _route_module()._isolates_worktree(sealed):
-            raise ValueError("source-mutating route")
+            raise ValueError(SOURCE_MUTATING_ROUTE)
         expected_id = os.environ.get("AGENT_ROUTE_ID") or os.environ.get("AGENT_OWNER_ROUTE_ID")
         expected_hash = os.environ.get("AGENT_ROUTE_HASH") or os.environ.get("AGENT_OWNER_ROUTE_HASH")
         if expected_id and expected_id != sealed.get("route_id"):

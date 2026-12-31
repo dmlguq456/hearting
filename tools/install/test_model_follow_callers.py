@@ -191,6 +191,23 @@ class OverlapWithContextWindowTests(Fixture):
                 thread.join(30)
         return out, [thread.is_alive() for thread in threads]
 
+    def test_native_window_change_is_reported_once_even_with_a_different_label(self):
+        project = native_context.project_context_window
+        def capture(*args, **kwargs):
+            change = project(*args, **kwargs)
+            projected.extend(change["report_lines"])
+            return change
+
+        for harness in ("claude", "codex"):
+            projected = []
+            with self.subTest(harness=harness), mock.patch.object(native_context, "CONTEXT_PREFIX", "길이 →"), \
+                    mock.patch.object(native_context, "project_context_window", side_effect=capture):
+                result = model_settings.set_model(harness, "context-window", "650000",
+                                                  runtime=self.homes[harness], source_root=ROOT)
+                self.assertEqual(result["status"], "changed")
+                self.assertTrue(any(line.startswith("길이 →") and "650000" in line for line in projected), projected)
+                self.assertEqual(sum("650000" in line for line in result["lines"]), 1, result["lines"])
+
     def test_the_activation_and_model_set_context_window_both_end(self):
         for harness in ("claude", "codex"):
             with self.subTest(harness=harness):
@@ -279,15 +296,19 @@ class RedrawLinesTests(Fixture):
         self.assertEqual(result["report_lines"], [self.LINE])
 
     def test_an_activation_that_failed_after_editing_the_table_still_tells_what_was_edited(self):
-        line = f"model follow: codex tier/deep {slug(1)} -> {slug(2)} (high) · backup models.conf.bak"
+        generated = model_follow.lines([{"harness": "codex", "backup": "models.conf.bak", "written": [
+            {"target": "tier/deep", "current": {"model": slug(1)},
+             "successor": {"model": slug(2), "effort": "high", "fit_from": None}}]}])
+        line = "변경 내역 · " + generated[0]
         failed = SimpleNamespace(returncode=3, stderr="", stdout=json.dumps(
-            {"command": "activate", "runtimes": [{"runtime": "codex"}, {"error": "boom"}],
-             "lines": [line, "runtime activate: blocked: boom"]}))
+            {"command": "activate", "runtimes": [{"runtime": "codex", "model_follow_lines": [line, line]},
+                                                   {"error": "boom"}],
+             "lines": ["runtime activate: blocked: boom"]}))
         with mock.patch.object(distribution.subprocess, "run", return_value=failed):
             with self.assertRaises(distribution.DistributionError) as caught:
                 distribution._activate_release(ROOT, ["codex"])
         self.assertIn("blocked: boom", str(caught.exception))
-        self.assertIn(line, str(caught.exception))
+        self.assertEqual(str(caught.exception).count(line), 1)
 
 
 class UpToDateUpdateTests(Fixture):

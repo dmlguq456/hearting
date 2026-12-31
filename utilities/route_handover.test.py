@@ -1359,8 +1359,16 @@ class Cases:
         meta = self.resting("r1")
         slot = terminal_slot(self.root / "artifacts", self.ids["rt-r1"], "att-r1")
         slot.mkdir(parents=True)
-        (slot / work_intent.SUMMARY_NAME).write_text(
-            "%s autopilot-code · route rt-r1\n의도: 로그인\n산출물: /synthetic/report.md" % work_intent.summary_heads()[0])
+        ui = work_intent._ui_text()
+        catalog = mock.patch.object(work_intent, "_ui_text", return_value=ui)
+        catalog.start()
+        self.addCleanup(catalog.stop)
+        ui._messages()["completion.artifact"]["ko"] = "열어 볼 결과 → {path}"
+        report = self.root / "인계 자료.md"
+        report.write_text("# Result\n")
+        summary = work_intent.completion_summary(handover.route_document(meta), report, t=ui.translator("ko"))
+        self.assertIn(f"열어 볼 결과 → {report}", summary)
+        (slot / work_intent.SUMMARY_NAME).write_text(summary)
         self.assertTrue(work_intent.sealed_summary(meta, "att-r1"))
         card = st.card_json_path(handover._assignment_seat(h, A))
         card.parent.mkdir(parents=True, exist_ok=True)
@@ -1368,8 +1376,8 @@ class Cases:
         rc, out = self.hand(B, "rt-r1")
         self.assertEqual(rc, 0, out)
         body = self.body_of(out.split()[0].split("=")[1])
-        self.assertIn("마지막 완료 요약: %s · 산출물: /synthetic/report.md\n이제 [bb]가 받음: 완료 · 주의 알림 · "
-                      "start/correct/close\n" % self.named(str(slot / work_intent.SUMMARY_NAME)), body)
+        self.assertIn(f"마지막 완료 요약: {self.named(str(slot / work_intent.SUMMARY_NAME))} · 산출물: {report}\n"
+                      "이제 [bb]가 받음: 완료 · 주의 알림 · start/correct/close\n", body)
         self.assertRegex(body, r"\n감독 카드: %s \(갱신 \d\d-\d\d \d\d:\d\d\) — 이 흐름에 맞는 것만 따르세요$"
                          % re.escape(str(card)))
         me = {"harness": h, "session_id": A}

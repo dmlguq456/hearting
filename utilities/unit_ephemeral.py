@@ -14,6 +14,7 @@ from pathlib import Path
 
 SCRATCH_DIR = "ephemeral"
 MARKER = ".ephemeral"
+READ_REST = "read the rest in "
 ANSWER_CHARS = 6000   # what one completion notice carries of an answer; the rest stays in the report file
 
 
@@ -103,7 +104,7 @@ def answer_summary(route, primary, *, head: str, seen: str = "") -> str:
              *([seen] if seen else []), "Answer:"]
     if len(text) > ANSWER_CHARS:
         lines.append(text[:ANSWER_CHARS].rstrip())
-        lines.append(f"[answer cut at {ANSWER_CHARS} of {len(text)} characters; read the rest in {primary}]")
+        lines.append(f"[answer cut at {ANSWER_CHARS} of {len(text)} characters; {READ_REST}{primary}]")
     else:
         lines.append(text)
     return "\n".join(lines)

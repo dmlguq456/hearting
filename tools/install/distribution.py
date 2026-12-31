@@ -1579,7 +1579,8 @@ def _model_follow_lines_of(report) -> list[str]:
         for row in rows:
             for key in ("model_follow_lines", "lines"):
                 for line in row.get(key, ()) if isinstance(row.get(key), list) else ():
-                    if isinstance(line, str) and line.startswith("model follow:") and line not in found:
+                    if (isinstance(line, str) and line not in found
+                            and (key == "model_follow_lines" or line.startswith("model follow:"))):
                         found.append(line)
     return found
 

@@ -581,7 +581,7 @@ def set_model(adapter: str, target_name: str, requested: str, *, runtime: str | 
     projection_lines = []
     if target["kind"] == "scalar" and adapter in {"claude", "codex"}:
         try:
-            from native_context import project_context_window
+            from native_context import CONTEXT_PREFIX, project_context_window
             if adapter == "claude":
                 import runtime_activation
                 projected = project_context_window(
@@ -594,7 +594,7 @@ def set_model(adapter: str, target_name: str, requested: str, *, runtime: str | 
                 projected = project_context_window(adapter, runtime=runtime_path,
                                                    source_root=source_root)
             projection_lines = [line for line in projected.get("report_lines", [])
-                                if not line.startswith("context window:")]
+                                if not line.startswith(CONTEXT_PREFIX)]
             if projected.get("path"):
                 projection_lines.append(f"native context: {projected['path']}")
         except Exception as exc:

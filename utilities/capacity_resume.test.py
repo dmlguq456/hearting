@@ -37,6 +37,23 @@ FREE = "resets 2020-01-01 00:00 (UTC)"
 
 
 class CapacityResumeTest(unittest.TestCase):
+    def test_resumed_completion_keeps_the_report_before_the_notice_limit(self):
+        import session_notice as notice
+        import work_intent
+        report = self.root / "작업 결과.md"
+        report.write_text("# Result\n")
+        for lang in ("ko", "en"):
+            with self.subTest(lang=lang), mock.patch("session_identity.identity", return_value=SimpleNamespace(
+                    known=True, session_id="session", harness="claude")), mock.patch.object(notice, "_retain") as retain:
+                summary = work_intent.completion_summary(self.route, report,
+                    t=work_intent._ui_text().translator(lang), seen="x" * notice.MAX_TEXT)
+                self.assertNotIn(str(report), summary[:notice.MAX_TEXT])
+                CA._notify({"route_id": "rt-cap", "retry_at": lang, "jobs": str(self.jobs)},
+                           {"state": "completed", "unit_attempt_id": "att-resumed", "summary": summary})
+                shown = retain.call_args.args[-1]["receipt"]["text"]
+                self.assertIn(str(report), shown)
+                self.assertLess(shown.index(str(report)), shown.index("xxx"))
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
