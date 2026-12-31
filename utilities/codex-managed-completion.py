@@ -469,6 +469,13 @@ class NoticeWatcher:
                 expected_attempts=expected_attempts,
                 expected_sealed_batch_id=str(receipt.get("sealed_batch_id") or ""),
             )
+            # A queued item cannot be taken back: the queue lets a person edit it and deletes it by
+            # id alone. A supervision notice it never had waits here while the thread's turn runs.
+            if (queue_socket and receipt.get("kind") == "supervision"
+                    and (record.get(pending_delivery.SUBMISSION_FENCE_FIELD) or {}).get("state")
+                    in {None, "not-accepted"}
+                    and codex_queue_delivery.turn_running(queue_socket, target)):
+                return
             if record.get("state") in {"claimed", "sent-ambiguous"}:
                 record = pending_delivery.reclaim(
                     self.root, storage_key, record["delivery_id"],

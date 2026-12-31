@@ -4412,18 +4412,15 @@ def _shell_seat_turn(payload, target):
 
 
 def _codex_turn_in_progress(thread_id):
-    """The thread's latest native turn is running (App Server ``thread/turns/list``).
+    """The thread's latest native turn is running (``codex_queue_delivery.turn_running``).
 
-    A window that runs its thread itself is outside that service (``session_resume.codex_turn_runs``).
     Unknown (no socket, an RPC error) is not running: the courier keeps its
     existing path.
     """
     try:
         from codex_queue_dispatch import resolve_queue_socket
         import codex_queue_delivery
-        import session_resume
-        status = codex_queue_delivery._latest_turn_status(resolve_queue_socket(), thread_id, timeout=2.0)
-        return status == "inProgress" or status == "interrupted" and session_resume.codex_turn_runs(thread_id)
+        return codex_queue_delivery.turn_running(resolve_queue_socket(), thread_id, timeout=2.0)
     except Exception:  # noqa: BLE001
         return False
 
@@ -6002,8 +5999,12 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
         if fresh_row is None:
             return _HELD_HERE
         row = fresh_row
-        if gate and recipient_harness == "codex" and _codex_turn_in_progress(recipient_sid):
-            return _HELD_HERE  # Its queue would show the question after this turn, answered or not; the rest that follows gets it.
+        if ((gate or record and (record.get("receipt") or {}).get("kind") == "supervision")
+                and recipient_harness == "codex" and _codex_turn_in_progress(recipient_sid)):
+            # A gate's queue would show the question after this turn, answered or not; the rest that
+            # follows gets it. A supervision notice may settle before the turn ends, so it is not
+            # put into the turn either.
+            return _HELD_HERE
         if recipient_harness == "claude" and (gate or not notice_id and row.status == "done"):
             # A Claude completion or gate is injected only through a resting shell. Anywhere
             # else the record stays pending: holding it under this 30 s claim would

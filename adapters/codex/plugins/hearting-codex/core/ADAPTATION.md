@@ -931,6 +931,15 @@ while `thread/turns/list` reports the thread's latest turn `inProgress`, and que
 before once the turn has ended. Under Herdr the courier no longer turns a mid-turn notice
 into the next automatic turn, and one notice never has two carriers.
 
+A supervision notice the queue never had waits in Hearting while that turn runs, so one
+that resolves meanwhile is never said. A queued item cannot be taken back for it: the
+queue lets a person edit a waiting item and deletes by id alone. Until the turn ends the
+completion observer does not queue it, the peer courier does not prompt it, and the
+`PostToolUse` carrier leaves it. At the turn boundary the in-turn carrier's `Stop` or the
+next send judges it again: a resolved one closes unsent, a current one is delivered. A
+turn that cannot be read counts as not running. A notice the queue already accepted stays
+there.
+
 The four differences the 2026-11-10 review left open were measured on the real TUIs
 (`notice-mid-turn`, `completion-mid-turn`, `completion-mid-turn-nosocket`,
 `follow-through-unrelated`; plain terminal and private Herdr) and fixed as

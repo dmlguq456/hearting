@@ -6,6 +6,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
 import contextlib
+import copy
 import functools
 import importlib.util
 import hashlib
@@ -4111,6 +4112,82 @@ class NoticeWatcherIdentityTest(unittest.TestCase):
         watcher = module.NoticeWatcher(args, {meta["attempt_id"]})
         path = module.pending_delivery.record_path(self.root, sid, record["delivery_id"])
         return module, watcher, path, sid, target, meta
+
+    def test_a_stop_for_a_working_thread_waits_until_its_turn_ends(self):
+        """12-31: the job had ended at 09:03, yet the notice queued at 09:02 opened a turn at 09:28.
+        A queued item can be edited in place and cannot be deleted on a condition, so it is not queued."""
+        import codex_queue_delivery
+        import codex_queue_dispatch
+        import codex_turn_carrier as carrier
+        cases = (  # who is left at the turn's end, what became of the job, copies the thread gets
+            ("observer", "resolved", 0), ("observer", "current", 1),
+            ("hooks", "resolved", 0), ("hooks", "current", 1),     # the observer ended first
+            ("observer", "turn-unknown", 1),                       # unread is neither working nor resolved
+        )
+        # A window of its own runs its turn outside the shared service, which calls that turn interrupted.
+        for said, (left, job, copies) in [(said, case) for said in ("inProgress", "interrupted") for case in cases]:
+            with self.subTest(left=left, job=job, said=said):
+                self.tearDown()
+                self.setUp()
+                module, watcher, path, sid, target, _meta = self.notice()
+                pending = module.pending_delivery
+                waiting = [{"id": "item-person", "clientUserMessageId": "person-message",
+                            "input": [{"type": "text", "text": "my own words"}]},
+                           {"id": "item-edited", "clientUserMessageId": "delivery-" + "9" * 64,
+                            "input": [{"type": "text", "text": "an earlier notice\nand what I added"}]}]
+                queue, methods, shown = copy.deepcopy(waiting), [], []
+                turn = [] if job == "turn-unknown" else [{"id": "turn-1", "status": said}]
+
+                def rpc(_path, method, params, **_kwargs):
+                    methods.append(method)
+                    if method == "thread/queue/list":
+                        return {"data": list(queue)}
+                    if method == "thread/queue/add":
+                        queue.append({"id": "item-notice", "clientUserMessageId": params["clientUserMessageId"],
+                                      "input": params["input"]})
+                        return {"queuedSubmission": queue[-1]}
+                    return {"data": list(turn)}
+
+                def hook(event):
+                    out = io.StringIO()
+                    event({"session_id": target, "turn_id": "turn-1"}, out)
+                    if "Needs attention" in out.getvalue() or "join-deadline" in out.getvalue():
+                        shown.append(event.__name__)
+
+                with mock.patch.object(codex_queue_delivery, "_rpc", side_effect=rpc), \
+                     mock.patch.object(codex_queue_delivery, "_known_consumed", return_value=None), \
+                     mock.patch.object(codex_queue_dispatch, "resolve_queue_socket",
+                                       return_value=watcher.args.queue_socket), \
+                     mock.patch("session_resume.codex_turn_runs", side_effect=lambda _sid: turn[0]["status"] == said), \
+                     mock.patch.object(carrier, "_roots", return_value=[self.root]), \
+                     mock.patch.object(carrier, "is_worker", return_value=False):
+                    watcher._one(path)
+                    if job != "turn-unknown":
+                        _meta, beside = self.ordinary(sid)
+                        hook(carrier.post_tool)                     # the stop is not put into the running turn,
+                        self.assertEqual(pending.read(              # and holds back nothing beside it
+                            self.root, sid, beside["delivery_id"])["state"], "acked")
+                        watcher._one(path)
+                        self.assertEqual((queue, shown), (waiting, []), list(watcher.errors))
+                        self.assertEqual(pending.read(self.root, sid, path.stem)["state"], "pending")
+                        if job == "resolved":
+                            mine, rest = self.jobs.read_text().split("\n", 1)
+                            self.jobs.write_text(mine.replace("\topen\t", "\tdone\t")
+                                                 + ",execution_surface=registered-headless,launch_claimed=1,"
+                                                 "launch_outcome=reaped-before-publish,failure_class=pass,"
+                                                 "note=completed-marker\n" + rest)
+                        if left == "hooks":
+                            hook(carrier.stop)
+                        turn[0]["status"] = "completed"
+                        if left == "observer":
+                            watcher._one(path)
+                            watcher._one(path)
+                record = pending.read(self.root, sid, path.stem)
+                self.assertEqual(len(queue) - len(waiting) + len(shown), copies, list(watcher.errors))
+                self.assertEqual(queue[:len(waiting)], waiting)
+                self.assertFalse({"thread/queue/delete", "thread/queue/update"} & set(methods))
+                self.assertEqual(record["state"], "rejected" if not copies else
+                                 "acked" if shown else "sent-ambiguous", list(watcher.errors))
 
     def ordinary(self, sid, *, label="ordinary"):
         """A route-free notice of ``sid``, with the duty the runner carries it by."""

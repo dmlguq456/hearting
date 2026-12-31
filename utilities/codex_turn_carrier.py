@@ -20,9 +20,10 @@ for queued receipts:
 1. **Owed records in the turn.** A completion receipt or session notice
    (including a due steward check) that is pending for this exact thread is
    rendered at the next tool boundary, or at Stop, instead of waiting for the
-   turn to end and the native queue to start another one. Each is rendered whole
-   and once, and only the records whose text fits the output budget whole are
-   ACKed; the rest stay pending for the next boundary. A Stop continuation
+   turn to end and the native queue to start another one. A supervision notice
+   waits for Stop: the job it is about may settle before the turn ends. Each is
+   rendered whole and once, and only the records whose text fits the output budget
+   whole are ACKed; the rest stay pending for the next boundary. A Stop continuation
    therefore always ends: an ACKed record is gone.
 2. **One follow-through pass.** When this turn received a Hearting record whose
    required action is not plain reading (or a verified peer message addressed to
@@ -477,21 +478,26 @@ def fit(batches, render, max_chars: int):
 
 
 def collect(sid: str, *, budget_seconds: float, skip: set[str] = frozenset(),
-            max_chars: int = MAX_REASON_CHARS):
+            max_chars: int = MAX_REASON_CHARS, mid_turn: bool = False):
     """Claim this thread's owed records; return ``(text, batches)``, the records shown whole and to be ACKed.
 
-    ``skip`` names what this turn was already shown. What does not fit ``max_chars`` is handed back pending."""
+    ``skip`` names what this turn was already shown. What does not fit ``max_chars`` is handed back pending.
+    ``mid_turn`` (a tool boundary) leaves supervision notices unclaimed: one that
+    resolves while the turn runs is then never said. Stop judges and carries them."""
     from dispatch_notice_state import NoticeReadContext
     from dispatch_session_sweep import delivery_context, sweep_deliver
     deadline_ns = time.monotonic_ns() + int(budget_seconds * 1_000_000_000)
     notice_context = NoticeReadContext()
     batches = []
+
+    def owed(record):
+        return record.get("delivery_id") not in skip and not (
+            mid_turn and (record.get("receipt") or {}).get("kind") == "supervision")
     for root in _roots():
         if time.monotonic_ns() >= deadline_ns:
             break
         records, _count = sweep_deliver(root, RECIPIENT_KIND, sid, notice_context=notice_context,
-                                       deadline_ns=deadline_ns,
-                                       select=lambda record: record.get("delivery_id") not in skip)
+                                       deadline_ns=deadline_ns, select=owed)
         if records:
             batches.append((root, records))
     if not batches:
@@ -546,7 +552,7 @@ def post_tool(payload: dict, stream) -> int:
     try:
         state = read_state(sid, tid)
         text, batches = collect(sid, budget_seconds=POST_TOOL_BUDGET_SECONDS,
-                                skip=set(state.get("rendered") or []))
+                                skip=set(state.get("rendered") or []), mid_turn=True)
     except Exception:  # noqa: BLE001
         return 0
     if not text:

@@ -685,6 +685,21 @@ def _latest_turn_status(path: Path, thread_id: str, *, timeout: float,
     return status if isinstance(status, str) else None
 
 
+def turn_running(path: Path, thread_id: str, *, timeout: float = 5.0) -> bool:
+    """Whether the thread's latest native turn runs; one that cannot be read is not known to.
+
+    The service calls every unfinished turn of a thread it does not run itself ``interrupted``, the one a window with
+    its own profile runs now too: there who holds the transcript open tells (``session_resume.codex_turn_runs``)."""
+    try:
+        status = _latest_turn_status(path, thread_id, timeout=timeout)
+        if status != "interrupted":
+            return status == "inProgress"
+        import session_resume
+        return session_resume.codex_turn_runs(thread_id)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _turns_page(path: Path, thread_id: str, cursor: str | None, view: str, limit: int, *, timeout: float,
                 session: DeliverySession | None = None) -> tuple[list[Any], str | None]:
     """``(turns, the next page's cursor)``, newest first."""
