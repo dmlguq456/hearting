@@ -129,8 +129,7 @@ CAPABILITY_CYCLE_CONTRACTS = [
     )),
 ]
 
-# D-86 negative-probe reason tokens: must stay byte-identical (fleet_cutover_gate's
-# negative probe compares them as literal strings).
+# D-86 reason tokens: must stay byte-identical (callers compare them as literal strings).
 REASON_TOKENS = ("legacy-top-level-write-denied", "shared-revision-immutable")
 
 def _normalized(text):

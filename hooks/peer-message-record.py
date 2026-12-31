@@ -26,11 +26,7 @@ Two subcommands, dispatched by argv[1]:
                 continuation ran (Stop with ``stop_hook_active``, or a tool
                 boundary); a new prompt hands it back pending instead.
   prompt     -- UserPromptSubmit hook. Records one `notice` peer_message_v1
-                when the injected prompt carries a cross-session message, and
-                sweeps up to five un-acked detached-watch receipts into
-                `additionalContext` (SD-122 (10) fallback carrier: the
-                `asyncRewake` hook may die or the session may restart, but the
-                receipt on disk does not).
+                when the injected prompt carries a cross-session message.
 
 Fail-soft over its entire body: any exception is swallowed and the process
 exits 0. Never prints permissionDecision/deny. Stdout carries only the one
@@ -45,14 +41,12 @@ prompt or tool call, the Stop path, the asyncRewake hook or the runner,
 instead of making the user wait. What was claimed or shown is still settled.
 
 After the flush the hook must also end in time, because a cancelled hook's
-output is discarded even when its rows were already marked received. The
-watch ACKs therefore run in a child with a hard timeout, and a run started
-as a script exits on its own `_EXIT_AFTER_FLUSH_S` after spawn once its
+output is discarded even when its rows were already marked received. A run
+started as a script therefore exits on its own `_EXIT_AFTER_FLUSH_S` after spawn once its
 output is flushed.
 """
 import contextlib
 import importlib.util
-import io
 import json
 import os
 import re
@@ -92,18 +86,9 @@ _STARTED = time.monotonic()
 _HOOKS_DIR = Path(__file__).resolve().parent
 _UTILITIES_DIR = _HOOKS_DIR.parent / "utilities"
 _PEER_MESSAGE_PY = _UTILITIES_DIR / "peer-message.py"
-_PEER_STEWARD_PY = _UTILITIES_DIR / "peer-steward.py"
-_SWEEP_MAX = 5
 # Reading and claiming before the flush (the hook timeout is 10 s). A normal
 # prompt needs well under a second of it; a loaded disk stops here.
 _HOOK_BUDGET_S = 2.5
-# The watch sweep is the fallback carrier: it runs after the exact peer-message
-# claims and may use at most this much of what they left.
-_SWEEP_SHARE_S = 1.0
-# ACKs for receipts already shown run in a child that must end this long after
-# spawn. One left undone shows its line again on the next prompt, which is
-# better than a cancelled hook losing the whole context.
-_ACK_END_S = 4.0
 # A script run that is still busy settling this long after spawn exits once its
 # output is flushed, so the harness (10 s) never discards what it showed.
 _EXIT_AFTER_FLUSH_S = 8.5
@@ -155,11 +140,6 @@ def _peer_request_module():
     """`peer_request` (the message-kind table), loaded like the other tools."""
     return _load_module("peer_request", _UTILITIES_DIR / "peer_request.py", "_peer_request")
 
-
-def _steward_module():
-    """`peer-steward.py` in this process: a second interpreter and import per
-    prompt cost more than the sweep itself once the machine was loaded."""
-    return _load_module("peer-steward", _PEER_STEWARD_PY, "_peer_record_steward")
 
 def _read_stdin_json():
     data = sys.stdin.read()
@@ -534,111 +514,6 @@ def _record(args_list, body):
     )
 
 
-def _typed_watch_line(row):
-    agent = row.get("agent") if isinstance(row.get("agent"), dict) else {}
-    head = f"{row['notice_head']}\n" if row.get("notice_head") else ""
-    return (
-        f"{head}state={row.get('receipt_state') or 'unknown'} agent={agent.get('harness', '-')} "
-        f"session_id={agent.get('session_id', '-')} name={agent.get('name') or row.get('target', '-')} "
-        f"pane={agent.get('pane', '-')} watch_id={row.get('watch_id', '-')} "
-        f"receipt={row.get('receipt', '-')}"
-    )
-
-
-@contextlib.contextmanager
-def _steward_call(session_id):
-    """Run in-process `peer-steward.py` code as the prompt's own session, with
-    stdout (and any child's fd 1) kept out of the hook's JSON output."""
-    previous = os.environ.get("CLAUDE_CODE_SESSION_ID")
-    os.environ["CLAUDE_CODE_SESSION_ID"] = str(session_id)
-    saved = None
-    try:
-        sys.stdout.flush()
-        saved = os.dup(1)
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(devnull, 1)
-        os.close(devnull)
-    except (OSError, ValueError):
-        if saved is not None:
-            os.close(saved)
-        saved = None
-    try:
-        with contextlib.redirect_stdout(io.StringIO()):
-            yield
-    finally:
-        if saved is not None:
-            os.dup2(saved, 1)
-            os.close(saved)
-        if previous is None:
-            os.environ.pop("CLAUDE_CODE_SESSION_ID", None)
-        else:
-            os.environ["CLAUDE_CODE_SESSION_ID"] = previous
-
-
-def sweep_undelivered(payload, deadline=None):
-    """List un-acked watch receipts for THIS session (bounded, read-only).
-
-    Fail-soft in its own right: a broken or slow `peer-steward.py` must never
-    cost the user a prompt, so ``deadline`` stops it and an unreached receipt
-    simply waits for the next prompt. Acking is a separate step (`ack_rows`)
-    that runs only AFTER the context has been written: an ack with no display
-    behind it would silence the fallback forever (review M2).
-    """
-    session_id = payload.get("session_id")
-    if not session_id or (deadline is not None and time.monotonic() >= deadline):
-        return []  # Startup already spent the share: the receipts wait on disk.
-    try:
-        steward = _steward_module()
-        if steward is None:
-            return []
-        with _steward_call(session_id):
-            rows = steward.undelivered_watch_rows(deadline=deadline)
-        return [row for row in rows if isinstance(row, dict)][:_SWEEP_MAX]
-    except BaseException:
-        return []
-
-
-_ACK_SCRIPT = """
-import runpy, signal, sys
-signal.alarm(int(float(sys.argv[2])) + 1)  # ends itself even if its parent is gone
-steward = runpy.run_path(sys.argv[1])
-for watch_id in sys.argv[3:]:
-    try:
-        steward["main"](["ack", watch_id, "--carrier", "userprompt-sweep"])
-    except (Exception, SystemExit):
-        continue
-"""
-
-
-def ack_rows(payload, rows, deadline=None):
-    """ACK the receipts just shown through the normal `ack` command.
-
-    Each watch is revalidated by `ack` itself, which may wait on its seat lock,
-    so the ACKs run in one child with a hard timeout ending at ``deadline``
-    (process spawn + `_ACK_END_S` by default). An unacknowledged receipt is
-    listed again on the next prompt.
-    """
-    session_id = payload.get("session_id")
-    if not session_id:
-        return
-    watch_ids = [str(row["watch_id"]) for row in rows[:_SWEEP_MAX] if row.get("watch_id")]
-    if not watch_ids:
-        return
-    deadline = _STARTED + _ACK_END_S if deadline is None else deadline
-    remaining = deadline - time.monotonic()
-    if remaining < 0.5:
-        return
-    env = dict(os.environ)
-    env["CLAUDE_CODE_SESSION_ID"] = str(session_id)
-    try:
-        subprocess.run(
-            [sys.executable, "-c", _ACK_SCRIPT, str(_PEER_STEWARD_PY),
-             str(remaining), *watch_ids],
-            capture_output=True, timeout=remaining, env=env)
-    except Exception:
-        pass
-
-
 class _FlushMark:
     """Stdout that remembers whether the hook output reached the harness."""
 
@@ -768,8 +643,7 @@ def main(exit_guard=False):
     elif mode == "stop":
         handle_stop(payload, out)
     elif mode == "prompt":
-        # The cross-session `notice` record path runs first and unconditionally:
-        # the sweep must never be able to swallow it.
+        # The cross-session `notice` record path runs first and unconditionally.
         try:
             handle_prompt(payload)
         except Exception:
@@ -787,41 +661,15 @@ def main(exit_guard=False):
             guidance = mod.receiver_guidance_once(
                 prompt, {"harness": "claude", "session_id": payload.get("session_id")},
                 cwd=payload.get("cwd") or os.getcwd(), deferred=guidance_seen)
-        rows = []
-
-        def extra_context():
-            # The watch sweep is the fallback carrier (asyncRewake is the primary),
-            # so it runs after the exact peer-message claims, in what they left.
-            found = sweep_undelivered(
-                payload, deadline=min(_deadline(), time.monotonic() + _SWEEP_SHARE_S))
-            sweep = ""
-            if found:
-                sweep = "\n".join(
-                    ["[peer-steward] undelivered watch receipts:"]
-                    + [_typed_watch_line(row) for row in found])
-            # Only receipts whose line was built may be ACKed after the flush
-            # (review M2): an ACK with no display behind it would silence them.
-            rows.extend(found)
-            return "\n".join(filter(None, [sweep, guidance]))
-
         if mod:
             shown = mod.emit_peer_context(
                 {"harness": "claude", "session_id": payload.get("session_id")},
-                "UserPromptSubmit", extra_context=extra_context,
+                "UserPromptSubmit", extra_context=guidance,
                 native_delivery=True, deadline=_deadline(), stream=out)
             if out.flushed:
                 if guidance_seen:        # the fixed guidance counts as delivered only now
                     mod.commit_receiver_guidance(guidance_seen)
                 note_turn_received(payload, [], _peer_items(shown))
-        else:
-            extra = extra_context()
-            if extra:
-                out.write(json.dumps({"hookSpecificOutput": {
-                    "hookEventName": "UserPromptSubmit", "additionalContext": extra}},
-                    ensure_ascii=False) + "\n")
-                out.flush()
-        if rows and out.flushed:
-            ack_rows(payload, rows)
 
 
 if __name__ == "__main__":

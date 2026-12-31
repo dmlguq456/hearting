@@ -272,6 +272,18 @@ class UpdateRuntimeHomesTest(unittest.TestCase):
         self.assertEqual(self.activation(self.claude)["source_root"], str(self.releases / "v2.0.0"))
         self.assertEqual(self.update("v2.0.0")["status"], "up-to-date")
 
+    def test_the_next_update_of_the_same_release_follows_a_changed_language(self):
+        root, = self.install("v1.0.0")
+        for home in (self.claude, self.codex, self.opencode):
+            self.activate(home, root)
+        path = self.claude / ".harness/activation.json"
+        line = "Hearting notice — there is news of work this window gave out"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "managed_config": {"claude_hooks": {
+            "Stop": [{"matcher": "*", "hooks": [{"type": "command", "command": "x", "rewakeSummary": line}]}]}}}))
+        self.assertEqual(self.update("v1.0.0", FLEET_NOW_LANG="en")["status"], "up-to-date")
+        again = self.update("v1.0.0", FLEET_NOW_LANG="ko")
+        self.assertEqual((again["status"], again["runtimes"]), ("repaired", ["claude"]))
+
     def test_a_new_release_takes_a_runtime_from_an_earlier_release_along(self):
         old, current = self.install("v1.0.0", "v1.1.0")
         self.activate(self.claude, old)

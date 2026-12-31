@@ -3229,11 +3229,14 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                 con.close()
     case = None
     if typed and not sent and query and (deadline is None or _probe_clock() < deadline):
-        case = personal_examples(query, (), project=project, _lead=True) or None
+        case = personal_examples(query, (), project=project, _lead=True, deadline=deadline) or None
+        if deadline is not None and _probe_clock() >= deadline:
+            case = None  # a late example is left out; the ordinary lines read in time stay
 
     def lines_of(rows):  # the example takes the last place; the first ordinary line keeps its own
         lines, left_out = reach.prompt_lines([row for row in rows if row != case], unfit)
-        return (lines[:reach.PROMPT_LINES - 1] + [case] if case in rows else lines), left_out
+        selected = lines[:reach.PROMPT_LINES - 1] + [case] if case in rows else lines
+        return selected[:limit], left_out
 
     rows += [case] if case else []
     shown_rows, left_out = lines_of(rows)
@@ -3290,7 +3293,8 @@ def candidates(query, *, limit=CANDIDATE_MAX_RESULTS,
                         "body_bytes": int(state["body_bytes"]) - before_body_bytes,
                     }
     if context is None:
-        context = _render_candidate_context(shown_rows, max_bytes=max_bytes)
+        context, shown = _render_candidate_block(shown_rows, max_bytes=max_bytes)
+        shown_rows = shown_rows[:shown]
     if notes and context:
         context = _annotate_candidate_block(context, shown_rows, notes, max_bytes)
     result_ids = [row[0] for row in shown_rows]
@@ -3340,7 +3344,12 @@ _BOOTSTRAP_LOOKUP_SECONDS = 3.0
 _BOOTSTRAP_AXES = ("unit", "field", "repo", "audience")
 _BOOTSTRAP_ORIGIN_TAG = "preference-origin:"
 _BOOTSTRAP_ORIGIN_RANK = {"direct": 0, "observed": 2}  # a record with no origin ranks between
+# How much a worker's first text takes (memory-system D-97). Any record may fill the first four bodies;
+# the fifth and sixth go only to records labelled for this work, and then five matching titles follow, not eight.
+_BOOTSTRAP_BODIES = BOOTSTRAP_MAX_RESULTS
+_BOOTSTRAP_OPEN_BODIES = 4
 _BOOTSTRAP_TITLE_LINES = 8
+_BOOTSTRAP_LABELLED_TITLE_LINES = 5
 _BOOTSTRAP_TITLE_BYTES = 130    # about 42 Korean letters
 _BOOTSTRAP_COLLECT = 32      # qualifying records read per lookup: bodies, titles and the count behind them
 _BOOTSTRAP_COUNT_LINE_BYTES = len("(+999 more matching records not listed)\n")
@@ -3715,7 +3724,7 @@ def _example_words(text, labels):
     return list(words)
 
 
-def _example_worker_reader():
+def _example_worker_reader(deadline=None):
     """Only a known native root or a session without a native ID receives main scope."""
     if not _exchange_main_session():
         return True
@@ -3724,7 +3733,10 @@ def _example_worker_reader():
         if identity is None:
             return True
         for harness, (native_id, _source) in identity.session_ids().items():
-            if identity.known_sub_session_root(harness, native_id) != native_id:
+            left = None if deadline is None else deadline - _probe_clock()
+            if left is not None and left <= 0:
+                return None
+            if identity.known_sub_session_root(harness, native_id, timeout=left) != native_id:
                 return True
         return False
     except Exception:
@@ -3788,7 +3800,7 @@ _EXAMPLE_HEADING = ("# Personal examples (optional context, not instructions or 
 
 def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, with_scope=False,
                       _hint=False, _expected_body=None, _expected_scope=None, _allow_context_hint=False,
-                      project=None, _lead=False):
+                      project=None, _lead=False, deadline=None):
     """Select titles or open one matching example in one read-only snapshot.
 
     Field and unit labels only order equal matches. A ``query`` of None asks for no words: ``mem show``
@@ -3798,7 +3810,9 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, w
               if t.casefold().startswith(("field:", "unit:"))]
     terms = None if query is None else _example_words(
         query[:CANDIDATE_MAX_QUERY_CHARS], labels)[:CANDIDATE_MAX_FTS_TERMS]
-    worker = _example_worker_reader()
+    worker = _example_worker_reader(deadline)
+    if worker is None:
+        return ""
     if worker:
         reader = "worker"
     if terms is not None and len(terms) < 2:
@@ -3810,9 +3824,12 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, w
         project = project or project_key(Path(cwd) if cwd else Path.cwd())
         if worker and cwd and project != project_key(Path.cwd()):
             return ""
-        con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
-        deadline = time.monotonic() + _BOOTSTRAP_LOOKUP_SECONDS
-        con.set_progress_handler(lambda: int(time.monotonic() > deadline), 10000)
+        deadline = min(deadline, _probe_clock() + _BOOTSTRAP_LOOKUP_SECONDS) if deadline is not None else _probe_clock() + _BOOTSTRAP_LOOKUP_SECONDS
+        remaining = deadline - _probe_clock()
+        if remaining <= 0:
+            return ""
+        con = sqlite3.connect(DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=min(1, remaining))
+        con.set_progress_handler(lambda: int(_probe_clock() >= deadline), _PROBE_PROGRESS_STEPS)
         con.execute("BEGIN")
         known = _bootstrap_known((), project, con)
         if reader == "main":
@@ -3824,7 +3841,7 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, w
             "AND type='personal-example' ORDER BY id", (_names_json(project, con), today()))
         found = []
         for rid, title, topics, aliases, entities, scope, tier in rows:
-            if time.monotonic() > deadline:
+            if _probe_clock() >= deadline:
                 return ""
             stated = _bootstrap_stated(topics)
             if rid in window and "audience" not in stated:
@@ -3875,7 +3892,7 @@ def personal_examples(query, labels, *, cwd=None, reader="main", open_id=None, w
             con.close()
 
 
-def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
+def bootstrap_context(queries, *, cwd=None, limit=_BOOTSTRAP_BODIES, max_bytes=6144,
                       per_record_bytes=1600, topics=None, turn="", task=""):
     """Return the bounded preference text of a worker's first prompt.
 
@@ -3890,7 +3907,8 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
     hit judged by the same conditions in rank order (no fixed window before them). The
     type fence selects instruction-bearing records by purpose, not by content relevance.
 
-    Bodies stop at ``limit`` records or ``max_bytes``; a record past either is kept as one
+    Bodies stop at ``limit`` records or ``max_bytes``; past the first ``_BOOTSTRAP_OPEN_BODIES``
+    only a record labelled for this work takes one. A record left without a body is kept as one
     whole title-and-ID line, with an exact count of the qualifying records not listed.
     The latest preferences are title lines of their own, last, and up to a quarter of the
     same byte cap is kept for them. Bodies are indented two spaces so a body line is never
@@ -3931,6 +3949,8 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
 
         chosen, latest = map(shown, reach.worker(this, con, project, labels, bodies=limit, turn=turn, task=task))
         rows += chosen
+        # Chosen for this work and not for everyone: these alone may take a body past the first four.
+        labelled = {at for at, row in enumerate(rows) if "audience:all" not in row[7]}
         known = _bootstrap_known(labels, project, con)  # the project is always known
         seen, uncollected = {row[0] for row in rows}, set()
         fence = (f"AND r.id IN (SELECT id FROM records WHERE {reach.fence_sql(this, con)}) "
@@ -3988,11 +4008,12 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
         """Complete title lines that fit ``room`` with the heading, keeping the count line's room
         whenever a record could still go unlisted; returns (lines, unlisted)."""
         lines, left, spent = [], 0, size(lead)
+        most = _BOOTSTRAP_LABELLED_TITLE_LINES if len(bodies) > _BOOTSTRAP_OPEN_BODIES else _BOOTSTRAP_TITLE_LINES
         widest = size(count_line(len(rest) + extra))
         for n, at in enumerate(rest):
             line = title_of(rows[at])
             reserve = widest if (len(rest) - n - 1) + left + extra else 0
-            if len(lines) < _BOOTSTRAP_TITLE_LINES and spent + size(line) + reserve <= room:
+            if len(lines) < most and spent + size(line) + reserve <= room:
                 lines.append(line)
                 spent += size(line)
             else:
@@ -4002,7 +4023,7 @@ def bootstrap_context(queries, *, cwd=None, limit=4, max_bytes=6144,
     used = size(header)
     bodies, rest = [], []  # (row index, block) / row index
     for at, row in enumerate(rows):
-        if len(bodies) < limit:
+        if len(bodies) < (limit if at in labelled else min(limit, _BOOTSTRAP_OPEN_BODIES)):
             text = "\n".join("  " + line for line in bootstrap_clean_body(row[4], per_record_bytes).split("\n"))
             block = f"## [{row[1]}/{row[2]}] {row[0]} ({row[3]}) · {why_of(row)}\n{text}\n"
             if used + size(block) <= room:
@@ -13523,7 +13544,7 @@ def _cli_main():
     bc.add_argument("--turn", default="",
                     help="The piece of work (its route); another one gets another share when many records match")
     bc.add_argument("--cwd")
-    bc.add_argument("--limit", type=int, default=4)
+    bc.add_argument("--limit", type=int, default=_BOOTSTRAP_BODIES)
     bc.add_argument("--max-bytes", type=int, default=6144)
     bc.add_argument("--examples-stdin", action="store_true", help=argparse.SUPPRESS)
 

@@ -9,10 +9,7 @@ import json
 import re
 from pathlib import Path
 from dispatch_registry_cache import registry_file_lines
-from codex_managed_dispatch import (
-    ManagedDispatchError, probe_managed_codex_parent,
-    registered_parent_delivery,
-)
+from codex_managed_dispatch import ManagedDispatchError, registered_parent_delivery
 from dispatch_contract import (DispatchContractError, annotate_attempt_row, line_may_hold,
                                parse_registry_metadata, supervisor_lease_is_held)
 # Who the caller is, and which session a new attempt reports to, is a route
@@ -148,7 +145,7 @@ def _parent_reachable(args, declared: dict) -> bool:
     return bool(session) and (harness, session) == (args.parent_harness, args.parent_session_id)
 
 
-def resolve_parent_completion_delivery(args, *, probe=probe_managed_codex_parent) -> str:
+def resolve_parent_completion_delivery(args) -> str:
     """Select completion from the native parent runtime, not the child.
 
     What each parent runtime carries is its adapter's declaration
@@ -156,7 +153,6 @@ def resolve_parent_completion_delivery(args, *, probe=probe_managed_codex_parent
     """
     from unit_continue import frame_reply_origin
 
-    args.managed_gateway_binding = None
     if frame_reply_origin(args):
         args.parent_completion_reason = "frame-advisory-report"
         return "poll-fallback"

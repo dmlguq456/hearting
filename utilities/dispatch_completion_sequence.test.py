@@ -114,7 +114,7 @@ class ExactCompletionSequenceTest(unittest.TestCase):
         self.assertEqual(self.jobs.read_bytes(), original_jobs)
 
         # The native queue courier must retire the same notice before enqueue,
-        # with no gateway/queue RPC at all for an already received exact result.
+        # with no queue RPC at all for an already received exact result.
         spec = importlib.util.spec_from_file_location("native_cleanup_courier",
                                                      ROOT / "utilities/codex-managed-completion.py")
         courier = importlib.util.module_from_spec(spec)
@@ -123,7 +123,7 @@ class ExactCompletionSequenceTest(unittest.TestCase):
         native_notice = supervision.materialize(self.jobs, {self.attempts[0]}, reason="process-unverifiable")[0]
         watcher = courier.NoticeWatcher(SimpleNamespace(jobs=self.jobs, parent_session_id=self.recipient,
             queue_socket=Path("/isolated-never-contact.sock"), sealed_batch_id="", interval=0.1),
-            {self.attempts[0]}, None)
+            {self.attempts[0]})
         with mock.patch.object(courier.codex_queue_delivery, "send_at_least_once") as send:
             watcher._one(pending.record_path(self.root, self.recipient, native_notice["delivery_id"]))
         send.assert_not_called()

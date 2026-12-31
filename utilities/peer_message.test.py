@@ -498,7 +498,7 @@ class PeerMessageTest(_TmpRootMixin, unittest.TestCase):
             {"ref": ref, "body_digest": pending["body_sha256"], "from": sender, "to": pending["to"]})
         evidence = {"kind": "recipient-session-ended", "server": "default", "harness": "codex",
                     "session_id": "ended-session", "lifetime": "ended",
-                    "recipient_binding": peer_message.pending_delivery_binding(pending, include_acked=True)}
+                    "recipient_binding": peer_message.pending_delivery_binding(pending)}
         # (lineage, end proof) -> (answer, whether the end proof is read)
         cases = (("successor", "ended", "changed", False),
                  ("ambiguous", "ended", "unknown", False),
@@ -828,7 +828,7 @@ class F100cSenderAndStewardTest(unittest.TestCase):
             harness="claude", session_id="sid-a")), 0)
         self.assertEqual(peer_message.read_steward_markers(), {})
 
-    def _closed_session_fixture(self, relations_by_call, watches=()):
+    def _closed_session_fixture(self, relations_by_call):
         import dispatch_seat_handover as handover
         released = []
 
@@ -841,12 +841,11 @@ class F100cSenderAndStewardTest(unittest.TestCase):
             mock.patch.object(handover, "resolved_steward_relations",
                               side_effect=lambda *a, **k: next(calls)),
             mock.patch.object(handover, "record_steward_release", side_effect=fake_release),
-            mock.patch.object(handover, "resolved_watch_references", return_value=list(watches)),
             mock.patch.object(peer_message, "_steward_check")]
         mocks = [patch.start() for patch in patches]
         for patch in patches:
             self.addCleanup(patch.stop)
-        return released, mocks[3]
+        return released, mocks[2]
 
     @staticmethod
     def _role(holder, origin="sid-a", released=False):
@@ -858,19 +857,13 @@ class F100cSenderAndStewardTest(unittest.TestCase):
         ts = "2026-11-02T00:00:00Z"
         self.assertTrue(peer_message.mark_steward("claude", "sid-a", {"harness": "unknown", "name": "-"},
                                                   "explicit", ts, source="explicit"))
-        root = str(peer_message.peer_state_root())
         # Calls: the choice, the re-read under the seat lock, the remaining-role check.
         released, check = self._closed_session_fixture(
-            [[self._role("sid-a")], [self._role("sid-a")], []],
-            watches=[{"watch_id": "w1", "storage_root": root},
-                     {"watch_id": "w2", "storage_root": "/elsewhere"}])
-        settle = mock.Mock(return_value=True)
-        summary = peer_message.release_closed_session("claude", "sid-a", reason="retired",
-                                                      settle_watch=settle)
+            [[self._role("sid-a")], [self._role("sid-a")], []])
+        summary = peer_message.release_closed_session("claude", "sid-a", reason="retired")
         self.assertEqual(released, [("claude", "sid-a", "g1")])
-        self.assertEqual(summary, {"roles": 1, "marker": "removed", "watches": 1, "skipped": 1})
+        self.assertEqual(summary, {"roles": 1, "marker": "removed"})
         self.assertFalse(peer_message.steward_marker_path("claude", "sid-a").exists())
-        settle.assert_called_once_with("w1")
         check.assert_called_once_with("settle_session", "claude", "sid-a", reason="retired")
 
     def test_release_closed_session_leaves_a_role_already_handed_to_a_successor(self):
@@ -879,8 +872,7 @@ class F100cSenderAndStewardTest(unittest.TestCase):
                                                   "explicit", ts, source="explicit"))
         released, check = self._closed_session_fixture(
             [[self._role("sid-new")], [self._role("sid-new")]])
-        summary = peer_message.release_closed_session("claude", "sid-a", reason="retired",
-                                                      settle_watch=mock.Mock())
+        summary = peer_message.release_closed_session("claude", "sid-a", reason="retired")
         self.assertEqual(released, [])
         self.assertEqual((summary["roles"], summary["marker"]), (0, "kept"))
         self.assertTrue(peer_message.steward_marker_path("claude", "sid-a").exists())
@@ -895,8 +887,7 @@ class F100cSenderAndStewardTest(unittest.TestCase):
         handed = dict(self._role("sid-new"), lineage=[{"from": "sid-a", "to": "sid-new"}])
         released, check = self._closed_session_fixture(
             [[self._role("sid-a")], [handed], [handed]])
-        summary = peer_message.release_closed_session("claude", "sid-a", reason="cleared",
-                                                      settle_watch=mock.Mock())
+        summary = peer_message.release_closed_session("claude", "sid-a", reason="cleared")
         self.assertEqual(released, [])
         self.assertEqual((summary["roles"], summary["marker"]), (0, "kept"))
         check.assert_not_called()
@@ -905,9 +896,7 @@ class F100cSenderAndStewardTest(unittest.TestCase):
         import dispatch_seat_handover as handover
         released, _check = self._closed_session_fixture([[self._role("sid-a")], [self._role("sid-a")]])
         with mock.patch.object(handover, "record_steward_release", return_value=False):
-            watch = mock.Mock(return_value=True)
-            summary = peer_message.release_closed_session("claude", "sid-a", reason="retired",
-                                                          settle_watch=watch)
+            summary = peer_message.release_closed_session("claude", "sid-a", reason="retired")
         self.assertEqual(summary["roles"], "unresolved")
         self.assertEqual(released, [])
 
@@ -5028,7 +5017,7 @@ class SupervisedHandoffTest(_TmpRootMixin, unittest.TestCase):
             self.steward._mark_seat_successor(
                 args.pane, args.beside, args.kind, self.successor_sid or "")
             print(f"started=true agent={args.kind} name={args.name} pane={args.pane} "
-                  f"permission_mode=bypass session_id={self.successor_sid or '-'} managed=-")
+                  f"permission_mode=bypass session_id={self.successor_sid or '-'}")
             return 0
 
         patches = [

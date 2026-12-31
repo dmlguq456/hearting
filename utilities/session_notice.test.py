@@ -118,7 +118,7 @@ class SessionNoticeTest(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "runner unavailable"):
                 N.notify("claude", "sid-1", key=receipt["key"], subject=receipt["subject"],
                          text=receipt["text"], jobs=self.jobs)
-            stored = pending.read(self.jobs.parent, "sid-1", N.gateway_delivery_id(receipt))
+            stored = pending.read(self.jobs.parent, "sid-1", N.notice_delivery_id(receipt))
             duties = peer_obligations.ObligationStore(self.jobs.parent).list(kinds={"run-notice"})
         self.assertEqual(ensure.call_count, 1)
         self.assertEqual(len(duties), 1)

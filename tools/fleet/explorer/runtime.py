@@ -146,6 +146,7 @@ class ExplorerRuntime:
         self._order_path = None
         self._order_signature = object()
         self._order_value = None
+        self._unread_items = {}             # source: (the pass, what it could not read, whether that may stand)
         self._state_home = Path(state_home).expanduser() if state_home is not None else None
         self._strict_readiness = bool(strict_readiness)
         self._cache_context = None
@@ -689,7 +690,7 @@ class ExplorerRuntime:
                         stable = "sid:" + harness + ":" + str(sid)
                     elif source is not None:
                         stable = "process:" + ":".join(str(live._get(source, key, default=""))
-                                                           for key in ("harness", "pid", "proc_start", "managed_dir"))
+                                                           for key in ("harness", "pid", "proc_start"))
                     else:
                         # Unknown identity remains ephemeral for this generation and is never
                         # persisted as a display-tag key.
@@ -752,6 +753,8 @@ class ExplorerRuntime:
                     for flag in ("attempted", "all_new", "continuation_validated"):
                         if isinstance(item.get(flag), bool):
                             source_states[str(name)][flag] = item[flag]
+                    if item.get("unread"):
+                        source_states[str(name)]["unread"] = tuple(item["unread"])
                     for identity_key in ("generation_identity", "identity"):
                         identity = item.get(identity_key)
                         if isinstance(identity, (str, int)) and not isinstance(identity, bool):
@@ -790,6 +793,8 @@ class ExplorerRuntime:
                         complete = state in (_COMPLETE_STATES - {"continued"})
                     else:
                         complete = state in _OBSERVED_STATES
+                    if name in ("required-details", "resource-runs"):
+                        complete = self._failures_settled(name, item or {}, complete)
                     if not complete:
                         incomplete.append(name)
                 basic_identity = (source_states.get("basic", {}).get("generation_identity")
@@ -830,6 +835,22 @@ class ExplorerRuntime:
                              "pending": pending, "sources": source_states,
                              "observed_at": now if now is not None else time.time()}
         return model, readiness
+
+    def _failures_settled(self, name, item, complete):
+        """Whether one source may stand on the screen, though single items of it could not be read.
+
+        An item that fails for the first time holds the screen for one pass, so a short read error does not blink a
+        row out. One that failed in the last pass too would hold every later screen, and an old one would stay for
+        good. The first pass has no screen of its own to protect.
+        """
+        failed = item.get("unread", () if complete else None)
+        if failed is None:
+            return False                    # not read yet, or not read as a whole
+        identity, last, settled = self._unread_items.get(name, (None, None, True))
+        if identity is None or identity != item.get("generation_identity"):
+            settled = last is None or last.issuperset(failed)
+            self._unread_items[name] = (item.get("generation_identity"), frozenset(failed), settled)
+        return settled
 
     @staticmethod
     def observed_only(readiness):

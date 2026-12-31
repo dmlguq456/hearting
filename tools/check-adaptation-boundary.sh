@@ -1050,7 +1050,7 @@ check_codex_bin_wrappers() {
     || ! grep -Fq 'native Codex records `codex-native-queue`' adapters/codex/README.md \
     || ! grep -Fq 'actual parent runtime, not the child' adapters/codex/ADAPTATION.md \
     || ! grep -Fq '`codex-native-queue`' adapters/codex/ADAPTATION.md \
-    || ! grep -Fq 'a gateway-free Codex parent is admitted with its calling CODEX_THREAD_ID' adapters/codex/README.md \
+    || ! grep -Fq 'a Codex parent is admitted with its calling CODEX_THREAD_ID' adapters/codex/README.md \
     || ! grep -Fq '`dispatch-owner` and model routes cannot select it' adapters/codex/README.md \
     || ! grep -Fq 'Registry writes and harvest rewrites are serialized with a `.lock` file' adapters/codex/README.md \
     || ! grep -Fq 'Registry writes and harvest rewrites are serialized with a `.lock` file' adapters/codex/ADAPTATION.md \
@@ -1403,7 +1403,6 @@ check_codex_bin_wrappers() {
   if ! grep -Fq 'loop-info <oncall|note|study|drill|runtime-watch>' adapters/codex/README.md \
     || ! grep -Fq 'preflight.sh loop-info <loop>' adapters/codex/ADAPTATION.md \
     || ! grep -Fq 'Arbitrary detached shell output' adapters/codex/README.md \
-    || ! grep -Fq 'The interactive launcher and managed gateway are retired.' adapters/codex/README.md \
     || ! grep -Fq 'Interactive completion uses Codex' adapters/codex/README.md \
     || ! grep -Fq '`CODEX_THREAD_ID`' adapters/codex/README.md \
     || ! grep -Fq 'ambiguous sends may repeat.' adapters/codex/README.md; then
@@ -3075,7 +3074,7 @@ check_claude_tool_projection() {
     rel=${p#tools/}
     adapter_p=adapters/claude/tools/$rel
     case "$rel" in
-      generate.py|harness_manifest.py|sync-skill-invocation-policy.py|sync-entry-skill-layer.py|entry-skill-layer.test.py|generated-projections.test.sh|native-skill-discovery.test.py|opencode-text-request.test.py|sync-missing-projections.sh|sync-missing-projections.py|context-footprint-baseline.json|surface-budget.json|install/projection-completeness.test.sh|install/test_compute_hosts_launcher.py|release|release/*|render-landing.py|render-fleet-svg.py|lab-config-provenance.py|lab_config_provenance.test.py|artifact-w8-handoff.py|artifact_w8_handoff.test.py|git-hooks|git-hooks/*)
+      generate.py|harness_manifest.py|sync-skill-invocation-policy.py|sync-entry-skill-layer.py|entry-skill-layer.test.py|generated-projections.test.sh|native-skill-discovery.test.py|opencode-text-request.test.py|sync-missing-projections.sh|sync-missing-projections.py|context-footprint-baseline.json|surface-budget.json|install/projection-completeness.test.sh|install/test_compute_hosts_launcher.py|release|release/*|render-landing.py|render-fleet-svg.py|lab-config-provenance.py|lab_config_provenance.test.py|git-hooks|git-hooks/*)
         # Harness-development, profile acceptance, repository release, Git
         # maintainer hooks, and GitHub Pages docs automation tools are
         # intentionally not runtime projections.

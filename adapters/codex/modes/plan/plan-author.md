@@ -125,7 +125,7 @@ semantics and are not mandatory literal headings):
      list of `{"id", "files", "verify", "brief"?}`. `files` is exhaustive for that
      slice (exact paths; use a codemod slice for a broad mechanical change rather
      than an unbounded glob). Otherwise add no block; the stage runs as one session.
-   - Add optional phase hints `session_hint: single|serial|parallel` and
+   - Add optional phase hints `session_hint: single|parallel` and
      `ownership` for non-overlapping parallel files. These are advisory inputs to
      the dispatch-depth-1 owner, which retains the decision to split or combine
      sessions while preserving one gate for the stage.

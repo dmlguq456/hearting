@@ -485,13 +485,6 @@ class Case1ParentSessionTest(unittest.TestCase):
         self.assertFalse(RA.decide_continuation(action="identity-refusal-reentry", status="open",
             metadata=metadata, facts=facts).allowed)
 
-    def test_replacement_lineage_compares_the_registered_parent_exactly(self):
-        self.assertTrue(RA.lineage_parent_matches(self.OWNER, thread_id="codex-sid", parent_attempt_id=None))
-        self.assertFalse(RA.lineage_parent_matches(self.OWNER, thread_id="claude-sid", parent_attempt_id=None))
-        stage = {"dispatch_depth": "2", "parent_attempt_id": "att-owner"}
-        self.assertTrue(RA.lineage_parent_matches(stage, thread_id="x", parent_attempt_id="att-owner"))
-        self.assertFalse(RA.lineage_parent_matches(stage, thread_id="x", parent_attempt_id="att-other"))
-
     def test_replacement_parent_attempt_and_depth2_session_remain_exact(self):
         stage={**self.OWNER,'dispatch_depth':'2','parent_attempt_id':'att-owner'}
         self.assertTrue(RA.replacement_parent_matches(stage,stage,None))

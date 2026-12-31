@@ -954,7 +954,6 @@ print(json.dumps(result))
         with mock.patch.object(obligations, "__file__",
                                str(self.a / "utilities/peer_obligations.py")), \
              mock.patch.dict(os.environ, lifecycle_env, clear=True), \
-             mock.patch.object(peer_steward, "_ensure_watch_observers"), \
              mock.patch.object(peer_steward.dispatch_batch_obligations, "ensure_observers"):
             self.assertEqual(peer_steward.cmd_ensure_obligations(
                 SimpleNamespace(lifecycle_root=str(self.a))), 0)

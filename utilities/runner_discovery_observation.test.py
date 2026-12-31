@@ -106,7 +106,7 @@ class RunnerDiscoveryObservationTest(peer._TmpRootMixin, unittest.TestCase):
         unavailable = True
         ordinary_passes, discoveries, messages, delays, workers, contexts = [], [], [], [], [], []
         prepared_messages = []
-        watch_calls, batch_calls, external_passes, read_contexts = [], [], [], []
+        batch_calls, external_passes, read_contexts = [], [], []
         started = threading.Event()
         real_read, real_stat, real_lstat, real_iterdir = tidy.read_bytes, Path.stat, Path.lstat, Path.iterdir
         real_text = Path.read_text
@@ -220,9 +220,7 @@ class RunnerDiscoveryObservationTest(peer._TmpRootMixin, unittest.TestCase):
             self.assertTrue(started.wait(3), "existing readiness worker started")
             external_passes.append(len(external_passes) + 1)
             active = not legacy and len(external_passes) < 4
-            return {"watch_root": self.tmp_root / "watch", "jobs_stamps": {},
-                    "watches": (("watch-external", {}),) if active else (),
-                    "batches": {"signature": (("batch-external",),) if active else ()}}
+            return {"batches": {"signature": (("batch-external",),) if active else ()}}
 
         def service_exec(fd, root, current, **kwargs):
             # A replacement was selected: the real exec_service_runner runs its
@@ -302,13 +300,10 @@ class RunnerDiscoveryObservationTest(peer._TmpRootMixin, unittest.TestCase):
                     mock.patch.object(steward, "_resume_message_obligation", side_effect=resume_message),
                     patch_split(steward, "_external_obligation_snapshot", side_effect=snapshot),
                     mock.patch.object(steward, "_external_obligation_snapshot_unchanged", return_value=True),
-                    mock.patch.object(steward, "_ensure_watch_observers", side_effect=lambda **kw: watch_calls.append(kw)),
                     mock.patch.object(steward.dispatch_batch_obligations, "ensure_observers",
                                       side_effect=lambda **kw: batch_calls.append(kw)),
                     mock.patch.object(steward.dispatch_batch_obligations, "OwnerSettlementReadContext",
                                       side_effect=make_context),
-                    mock.patch.object(steward, "_publish_watch_readiness"),
-                    mock.patch.object(steward, "_runner_readiness_fds", return_value=[]),
                     mock.patch.object(steward, "_HERDR_SESSION", "runner-endpoint"),
                     mock.patch.object(steward.time, "sleep", side_effect=wait),
                     peer.peer_session_fixture.notices_in_step(steward, self.tmp_root),
@@ -356,7 +351,6 @@ class RunnerDiscoveryObservationTest(peer._TmpRootMixin, unittest.TestCase):
         self.assertLessEqual(len(read_contexts), 2 * len(discoveries))
         self.assertEqual(len({id(context) for context in read_contexts}), len(read_contexts))
         self.assertEqual(len(batch_calls), len(discoveries))
-        self.assertEqual(len(watch_calls), min(3, len(discoveries)) if not legacy else 0)
         self.assertEqual(len(workers), len(discoveries) + 1 if service else 1)
         self.assertEqual(len({incarnation for _, incarnation, _ in workers}), 1)
         marker = json.loads((store.root / "readiness-v1/runner.json").read_text())
@@ -717,8 +711,7 @@ class ScannerInventoryObservationTest(peer._TmpRootMixin, unittest.TestCase):
                         patch_split(steward, "_external_obligation_snapshot", return_value={}),
                         mock.patch.object(steward, "_external_obligation_signature", return_value=()),
                         mock.patch.object(steward, "_external_obligation_snapshot_unchanged", return_value=True),
-                        mock.patch.object(steward, "_reconcile_external_obligations"),
-                        mock.patch.object(steward, "_publish_watch_readiness")):
+                        mock.patch.object(steward, "_reconcile_external_obligations")):
                     stack.enter_context(patch)
                 sleep = stack.enter_context(mock.patch.object(steward.time, "sleep"))
                 self.assertTrue(steward._discover_session_notice_duties(store))
@@ -750,7 +743,7 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
         self.store = steward.peer_obligations.ObligationStore(self.tmp_root)
         forget_recipients()
         self.old = self.duty("message-old", "message", {"ref": "0" * 32})
-        self.passes, self.rests, self.ran, self.published = [], [], [], []
+        self.passes, self.rests, self.ran = [], [], []
         self.running = []
         self.resting = threading.Event()
 
@@ -798,13 +791,11 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
         self.assertTrue(contract.close_attempt_row(self.jobs_path, "att-" + name, "fixture-complete"))
         self.assertIsNotNone(join.materialize_after_terminal_close(self.jobs_path, "att-" + name))
 
-    def run_loop(self, *, took, on_rest, during_pass=None, on_duty=None, watch_waits=False,
-                 watched=None, rest_cap=4.0, wake_every=None, real_messages=False):
+    def run_loop(self, *, took, on_rest, during_pass=None, on_duty=None, rest_cap=4.0, wake_every=None, real_messages=False):
         """Run the real loop until a hook raises `Stop`. ``took``: how long each pass is, or a
         function of its number.
 
-        ``watched``: the native agent every armed watch reads; its publishing and waiting are
-        then the real ones. ``wake_every``: a wake comes each so many seconds (`math.inf`: none
+        ``wake_every``: a wake comes each so many seconds (`math.inf`: none
         does), and the runner's clock goes on by them instead of the test waiting.
         ``real_messages``: messages go to their own consumer, and the time of day goes on too."""
         clock = self.clock = SimpleNamespace(offset=0.0)
@@ -875,12 +866,6 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
                 mock.patch.object(steward, "_publish_run_states"),
                 mock.patch.object(steward, "_resume_session_notice_obligations", side_effect=notices),
                 mock.patch.object(steward, "_reconcile_external_obligations"),
-                *((mock.patch.object(steward, "native_agent",
-                                     side_effect=lambda *_a, **_kw: {"result": {"agent": dict(watched)}}),)
-                  if watched else
-                  (mock.patch.object(steward, "_watch_readiness_pending", return_value=watch_waits),
-                   mock.patch.object(steward, "_publish_watch_readiness",
-                                     side_effect=lambda *_a, **_kw: self.published.append(len(self.passes))))),
                 mock.patch.object(steward, "_runner_maintenance_pass", side_effect=maintain),
             ):
                 stack.enter_context(patch)
@@ -897,7 +882,7 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
     def test_a_duty_made_while_the_runner_rests_runs_within_a_second(self):
         for kind in ("message", "session-notice"):
             with self.subTest(kind=kind):
-                self.passes, self.rests, self.ran, self.published = [], [], [], []
+                self.passes, self.rests, self.ran = [], [], []
                 self.resting = threading.Event()
                 made, seen = [], []
                 duty_id = kind + "-made-while-resting"
@@ -927,7 +912,6 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
                 self.assertEqual(len(self.passes), 1, "the wake ran the new duty, not a whole pass")
                 self.assertEqual(self.ran.count(self.old["id"]), 1,
                                  "a duty whose recipient cannot take it waits for the next pass")
-                self.assertEqual(self.published, [1, 1], "a wake asks the armed watches again")
                 self.assertGreater(self.rests[1], 28.0, "the rest goes on after the wake")
 
     def test_a_duty_made_during_a_long_pass_does_not_cost_the_rest_after_it(self):
@@ -961,48 +945,13 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
         self.run_loop(took=40.0, on_rest=on_rest)
         self.assertEqual(sorted(self.ran), sorted([waiting, gone]))
 
-    def test_the_rest_follows_the_pass_and_a_waiting_watch_shortens_it(self):
-        for took, watch_waits, expected in ((12.0, False, 12.0), (100.0, False, 30.0),
-                                            (0.0, False, 1.0), (40.0, True, 5.0)):
-            with self.subTest(took=took, watch_waits=watch_waits):
+    def test_the_rest_follows_the_pass(self):
+        for took, expected in ((12.0, 12.0), (100.0, 30.0), (0.0, 1.0)):
+            with self.subTest(took=took):
                 self.passes, self.rests = [], []
-                self.run_loop(took=took, on_rest=self.stop_after(0), watch_waits=watch_waits)
+                self.run_loop(took=took, on_rest=self.stop_after(0))
                 self.assertGreaterEqual(self.rests[0], expected)
                 self.assertLess(self.rests[0], expected + 5.0)
-
-    def armed_watch(self):
-        """One armed watch of this very process: ``(arm, paths, the agent it reads)``."""
-        start = str(steward.process_start_ticks(os.getpid()))
-        namespace = os.readlink("/proc/self/ns/pid")
-        arm = {"watch_id": "w" * 24, "observer_protocol": 3, "server": "default", "target": "sid-target",
-               "initial_state": "working", "until": [],
-               "steward": {"harness": "claude", "session_id": "sid-steward", "project": "p"},
-               "agent": {"harness": "claude", "session_id": "sid-target", "pane": "w1:p9",
-                         "pid": os.getpid(), "pid_start": start, "pid_namespace": namespace}}
-        paths = steward._watch_paths(arm["watch_id"], steward._watch_root())
-        self.assertTrue(paths.arm.is_relative_to(self.tmp_root))
-        steward._write_json_atomic(paths.arm, arm)
-        target = {"agent": "claude", "agent_session": {"value": "sid-target"}, "pane_id": "w1:p9",
-                  "pid": os.getpid(), "pid_start": start, "pid_namespace": namespace,
-                  "agent_status": "working"}
-        return arm, paths, target
-
-    def test_a_watch_result_a_wake_loads_ends_the_rest_as_soon_as_one_a_pass_loads(self):
-        _arm, paths, target = self.armed_watch()
-
-        def on_rest(number, _timeout):
-            if number == 3:
-                raise self.Stop
-            target["agent_status"] = "idle"  # its turn ends while the runner rests
-            self.assertTrue(steward.shared_readiness.wake_runner(self.store.root))
-
-        self.run_loop(took=40.0, on_rest=on_rest, watched=target)
-        native = steward._read_json(paths.observation)["native_wait"]
-        self.assertEqual((native["state"], native["agent_state"], paths.receipt.exists()),
-                         ("result", "idle", False))
-        self.assertEqual(self.rests[0], 30.0)
-        self.assertLessEqual(self.rests[1], 5.0)
-        self.assertLess(self.rests[2], self.rests[1], "a later wake does not start the five seconds again")
 
     def test_a_completion_recorded_while_the_runner_rests_runs_within_a_second(self):
         # OpenCode parents, and Claude ones whose hook is gone, have no other carrier.
@@ -1255,7 +1204,8 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
                 self.store.update(duty_id, state="complete", delivery="not-required", cleanup="complete")
         with self.subTest("what follows a retire's end"):
             self.store.update("retire-old", result="normal-exit")
-            self.assertAlmostEqual(self.pass_gaps(2)[1], 12.0, delta=1.5)
+            with mock.patch.object(steward, "_retire_followup_ready", return_value=False):
+                self.assertAlmostEqual(self.pass_gaps(2)[1], 12.0, delta=1.5)
             self.store.update("retire-old", observation={"terminal_followup": "complete"})
             self.assertGreater(self.pass_gaps(2)[1], 23.0)
 
@@ -1290,24 +1240,6 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
         self.assertLess(gaps[1], 6.0 + woken[1] + 2.5)
         self.assertLessEqual(max(self.rests[woken[0] + 1:-1]), 6.0)
 
-    def test_a_waiting_watch_is_asked_again_only_once_something_came_up(self):
-        """Its result waits on bound work: the runner's own look sees that work end, and answers nothing till then."""
-        self.completion("runs", "opencode")
-        self.running = [{"harness": "opencode", "sid": "sid-parent-runs"}]
-        asked, ended = [], []
-
-        def at_rest(passes, seconds):
-            if passes == 2 and not ended:
-                asked.append(self.published.count(2))
-                if seconds > 8.0:
-                    ended.append(seconds)
-                    self.close("runs")
-
-        gaps = self.pass_gaps(2, at_rest=at_rest, wake_every=math.inf, watch_waits=True)
-        self.assertGreater(len(asked), 3, "it looks by itself")
-        self.assertEqual(set(asked), {1}, "the pass asked, and no look did")
-        self.assertLess(gaps[1], 6.0 + ended[0] + 2.5)
-
     def test_a_wake_tries_what_waits_for_a_window_that_opened_or_a_seat_that_went_on(self):
         import dispatch_recipient_inbox as inbox
         reopened, moved = self.message("sid-reopened"), self.message(
@@ -1339,50 +1271,6 @@ class RunnerRestTest(peer._TmpRootMixin, unittest.TestCase):
                 self.run_loop(took=40.0, on_rest=on_rest, on_duty=lambda _ran, at: seen.append(at))
                 self.assertEqual(sorted(self.ran), sorted(expected))
                 self.assertLess(seen[-1] - made[0], 1.0)
-
-    def test_a_watched_seat_that_could_not_be_read_is_asked_again(self):
-        import dispatch_seat_handover as handover
-        from peer_read_context import PeerReadContext
-        arm, paths, target = self.armed_watch()
-        snapshot = {"watch_root": steward._watch_root(), "watches": ((arm["watch_id"], arm),)}
-        unread = SimpleNamespace(state="unreadable", harness="", session_id="")
-        gone_on = SimpleNamespace(state="confirmed", harness="claude", session_id="sid-onward")
-        seats = {}
-        with mock.patch.object(handover, "resolve_recipient", side_effect=[unread, gone_on]) as asked, \
-             mock.patch.object(steward, "native_agent", return_value={"result": {"agent": target}}):
-            for _ in range(3):
-                steward._publish_watch_readiness(
-                    self.store, snapshot, read_context=PeerReadContext(registry_append_only=True),
-                    incarnation="fixture", seats=seats)
-        self.assertEqual(asked.call_count, 2)
-        native = steward._read_json(paths.observation)["native_wait"]
-        self.assertEqual((native["terminal_reason"], native["successor_session_id"]), ("session-replaced", "sid-onward"))
-
-    def test_a_wake_publishes_an_armed_watch_again_only_when_what_it_reads_changed(self):
-        arm, paths, target = self.armed_watch()
-        published, counts, publish = [], [], steward._publish_watch_readiness
-
-        def on_rest(number, _timeout):
-            counts.append(len(published))
-            if number == 6:
-                self.assertEqual(counts[-3:], [counts[-1]] * 3, "nothing changed for some wakes")
-                target["agent_status"] = "idle"
-            if number == 9:
-                raise self.Stop
-            steward.shared_readiness.wake_runner(self.store.root)
-
-        def watched(*args, **kwargs):
-            published.append(target["agent_status"])
-            if published.count("idle") == 1:
-                raise OSError("no space left for a moment")
-            return publish(*args, **kwargs)
-
-        with mock.patch.object(steward, "_publish_watch_readiness", side_effect=watched):
-            self.run_loop(took=40.0, on_rest=on_rest, watched=target)
-        self.assertLessEqual(published.count("working"), 3, "the pass, the first wake, and the word it wrote")
-        self.assertGreaterEqual(published.count("idle"), 2, "the next wake says so, and again when that failed")
-        self.assertEqual(steward._read_json(paths.observation)["native_wait"]["agent_state"], "idle")
-
 
 class AwayRecipientTest(peer._TmpRootMixin, unittest.TestCase):
     """What waits for a session that does not run on this server is tried again when something it

@@ -5,9 +5,9 @@ The three wrappers run their real `--start` against a registry that also holds r
 How often those rows are parsed is the number of whole-registry parses one launch costs: it grew
 with every check (16 for an owner start), so a large registry was slowed many times over.
 
-Two looks still read every row, because they refuse an attempt id held by two rows anywhere in the
-registry, which no single line's text can show: `validate_owned_launch`, and `exited_native_capacity`
-once a worker has already exited.
+Two looks still go over every row, because they refuse an attempt id held by two rows anywhere in the
+registry, which no single line's text can show: `validate_owned_launch`, which reads only each row's
+attempt id, and `exited_native_capacity` once a worker has already exited.
 
 The second class holds the narrowed looks to the rows the full scans chose.
 """

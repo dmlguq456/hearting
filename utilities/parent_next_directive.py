@@ -39,11 +39,10 @@ NEXT_BOUNDED_WAIT = "bounded-wait"
 NEXT_VALUES = frozenset({NEXT_END_TURN, NEXT_BOUNDED_WAIT})
 
 # Every value the three adapter wrappers' `resolve_parent_completion_delivery`
-# returns, plus the two legacy recipient kinds older rows still carry.
+# returns, plus the legacy recipient kind older rows still carry.
 CARRIER_DELIVERIES = {
     "codex-native-queue": "carrier-codex-native-queue",
     "claude-parent-runtime": "carrier-claude-async-rewake",
-    "codex-managed-gateway": "carrier-codex-managed-gateway",
     "codex-stop-hook": "carrier-codex-stop-hook",
     "opencode-turn": "carrier-opencode-turn",
     "parent-runtime-supervised": "carrier-session-supervisor",
@@ -59,27 +58,6 @@ RUNTIME_READER_ENV = "AGENT_START_READ_BY_RUNTIME"
 # The disclosed finite fallback (`core/DESIGN_PRINCIPLES.md`, OPERATIONS §5.10).
 # Bounded on purpose: an unbounded wait is not a fallback, it is a hang.
 WAIT_MAX_SECONDS = 600
-
-# Margin so a join outlives the watch deadline it is joining (review round 5).
-JOIN_SLACK_MS = 5_000
-
-# The one steward wake mechanism that actually carries a watch to a wake. Every
-# other value (`none`, or `auto` resolved with no Claude session) leaves the
-# receipt on disk with nothing to deliver it -- ending the turn there loses it.
-STEWARD_CARRIER_WAKE = "hook"
-# A Codex steward's watch: the observer queues its receipt as an exact notice to
-# the steward thread, and the steward's own App Server queue (the one that wakes
-# an idle Codex for completions and peer reports) carries it into a turn. Chosen
-# by `watch --wake auto` only while that queue socket exists.
-STEWARD_QUEUE_WAKE = "queue"
-# An OpenCode steward's watch: its plugin wakes the idle session with the receipt through
-# `promptAsync`. Chosen by `watch --wake auto` only while a plugin that can do so says it on the
-# calling command (`AGENT_STEWARD_WATCH_WAKE=opencode`; an older plugin does not).
-STEWARD_OPENCODE_WAKE = "opencode"
-STEWARD_WAKES = {STEWARD_CARRIER_WAKE: "carrier-steward-watch",
-                 STEWARD_QUEUE_WAKE: "carrier-steward-watch-codex-queue",
-                 STEWARD_OPENCODE_WAKE: "carrier-steward-watch-opencode-turn"}
-
 
 def command_home(agent_home) -> str:
     """The harness root a printed command names, or "" when the root is unknown.
@@ -247,66 +225,6 @@ def parent_next(
     return NEXT_BOUNDED_WAIT, reason, command
 
 
-def steward_next(
-    wake: str | None,
-    watch_id: str | None,
-    *,
-    agent_home=None,
-    arms_hook: bool = True,
-    timeout_ms: int | None = None,
-) -> tuple[str, str, str]:
-    """Same contract for a steward watch line.
-
-    Two things must both hold before this line may say `end-turn`:
-
-    * `arms_hook` -- *this line* is one the rewake hook arms from. The hook only
-      accepts the initial and repeated `watch`/`rearm` states and validates
-      the exact current recipient before arming.
-    * `wake` names a carrier: Claude's rewake hook (`hook`) or a Codex
-      steward's native thread queue (`queue`) or an OpenCode steward's plugin
-      carrier (`opencode`). A watch armed with `wake=none`
-      (or `auto` resolved where neither exists) leaves its receipt on disk with
-      nothing to deliver it.
-
-    Otherwise this is a `bounded-wait` on the steward's own foreground surface.
-    That surface is `join <watch_id>`, not `wait <target>`: join waits on *this
-    watch*, reads its receipt, and exits with the receipt's state, while a wait
-    on the target only watches herdr's own state, ignores the watch's `until`
-    set, and opens a second ledger row. (Neither acks: the next prompt's sweep
-    surfaces the receipt once more either way.) Never a dispatch attempt wait,
-    which does not take a watch at all. The bound is explicit, because both
-    surfaces wait forever without one.
-    """
-    if arms_hook and (wake or "").strip() in STEWARD_WAKES:
-        return NEXT_END_TURN, STEWARD_WAKES[(wake or "").strip()], ""
-    if not arms_hook:
-        reason = "steward-line-does-not-arm"
-    else:
-        reason = f"steward-wake-{(wake or 'unset').strip() or 'unset'}"
-    entry = entrypoint(agent_home, "utilities/peer-steward.py")
-    if not entry or not watch_id or watch_id == "-":
-        return NEXT_BOUNDED_WAIT, f"{reason}-entrypoint-unknown", ""
-    # A watch's own deadline may be hours (the hook budget is ~6 h). Waiting that
-    # long in the foreground is not "bounded": it outlives the caller's own tool
-    # limit and would be cut mid-wait, so the printed bound is the smaller of the
-    # two. `0` is a real value (expire at once), not a missing one.
-    # The watch expires at its own `timeout`, then writes its receipt and only
-    # then releases the lock. Joining with exactly that deadline loses the race
-    # by milliseconds and reports `join-timeout` for a watch that just finished,
-    # so the join outlives it by a small margin -- still capped, because a bound
-    # the caller cannot actually run is not a bound.
-    bound = (
-        min(int(timeout_ms) + JOIN_SLACK_MS, WAIT_MAX_SECONDS * 1000)
-        if timeout_ms is not None
-        else WAIT_MAX_SECONDS * 1000
-    )
-    return (
-        NEXT_BOUNDED_WAIT,
-        reason,
-        f"python3 {entry} join {watch_id} --timeout {bound}",
-    )
-
-
 def _lines(triple: tuple[str, str, str]) -> list[str]:
     next_action, reason, command = triple
     return [
@@ -321,28 +239,3 @@ def receipt_lines(
 ) -> list[str]:
     """The three receipt lines, in the order every adapter prints them."""
     return _lines(parent_next(delivery, attempt_id, agent_home=agent_home))
-
-
-def steward_fields(
-    wake: str | None,
-    watch_id: str | None,
-    *,
-    agent_home=None,
-    arms_hook: bool = True,
-    timeout_ms: int | None = None,
-) -> str:
-    """The same three fields as one directive line for steward output.
-
-    The steward prints this on its *own* line, after the watch line: the wait
-    command contains spaces, and a whitespace-splitting reader of the watch line
-    would otherwise take only its first token. `parent_next_command` is last, so
-    even such a reader can take it as the rest of the line.
-    """
-    return " ".join(
-        _lines(
-            steward_next(
-                wake, watch_id, agent_home=agent_home,
-                arms_hook=arms_hook, timeout_ms=timeout_ms,
-            )
-        )
-    )

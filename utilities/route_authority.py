@@ -1234,9 +1234,8 @@ def caller_identity(environ=None) -> tuple[str, str]:
 def default_parent_session_id(environ=None) -> str | None:
     env = os.environ if environ is None else environ
     # A directly running interactive host is the authority for its own TUI
-    # thread. Managed entry used to export a second parent id after observing
-    # an App Server sibling, which could override the real Codex thread and
-    # strand every completion. Preserve the explicit binding only for nested
+    # thread: a second exported parent id could override the real Codex thread
+    # and strand every completion. Preserve the explicit binding only for nested
     # workers, whose environment marks that dispatch boundary.
     if env.get("AGENT_DISPATCH_CHILD") != "1":
         native_session = caller_identity(env)[1]
@@ -1545,14 +1544,6 @@ def resource_owner_consumer_matches(jobs, *, source_attempt_id, consumer_attempt
         return snapshot.matches_jobs(jobs_path)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         return False
-
-
-def lineage_parent_matches(metadata, *, thread_id, parent_attempt_id) -> bool:
-    """A replacement lineage row belongs to this receipt's parent: the exact
-    registered session at depth 1, the exact parent attempt below it."""
-    if metadata.get("dispatch_depth") == "1":
-        return metadata.get("parent_sid") == thread_id
-    return metadata.get("parent_attempt_id") == parent_attempt_id
 
 
 LIVE_ROW_STATUSES = frozenset({"open", "running"})
@@ -2909,7 +2900,7 @@ def require_resource_predecessors(rows, candidate, *, observations=None):
 
 # Same work, another launcher. Never-started work may be taken over by a launcher that runs
 # somewhere else: inside the parent's OS sandbox (a Codex owner's tool shell) or on the host
-# beside it (the session supervisor advancing a serial chain). Where a launcher runs decides
+# beside it (the host launcher). Where a launcher runs decides
 # these realized values -- the wrapper's lifetime scope and, for Codex, whether its own sandbox
 # nests inside the parent's -- while the work and the permissions granted to it (argv with
 # `--sandbox` and the parent tuple, network, the access grant, Claude/OpenCode permissions)
@@ -3814,6 +3805,9 @@ def answers_launch(event: object) -> bool:
     kind = event.get("type")
     if kind == ANSWER_MARKER_TYPE:
         return True
+    if kind == "system":
+        # Claude counts the thinking tokens it is receiving while its first message is still open.
+        return event.get("subtype") == "thinking_tokens" and bool(event.get("estimated_tokens"))
     if kind == "assistant":
         message = event.get("message")
         return (isinstance(message, dict) and message.get("model") not in (None, "", "<synthetic>")

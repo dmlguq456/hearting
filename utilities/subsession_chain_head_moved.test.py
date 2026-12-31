@@ -1,30 +1,16 @@
 #!/usr/bin/env python3
-"""SD-119 WP5/WP6 (plan.md §4.6): the exact ci-green regression --
-
-1/4 slices commit and move HEAD before slice 2 registers/starts. Two
-separate surfaces are exercised against tmpdir fixtures only (no live
-state, no live artifact root):
-
-* `stage-session-chain.py`'s serial register loop (WP5 all-or-nothing).
-* `worker-route-guard.py`'s launch guard, which accepts the moved HEAD on
-  the plain first-parent descendant lineage verdict (SD-156 retires the
-  WP6 registry-note acceptance this class originally exercised --
-  `planned_subsession_ok` and `_qualifying_subsession_lineage` are gone, and
-  a descendant HEAD now passes for any node with no registry row needed).
-"""
+"""A descendant HEAD remains valid for a route sub-session."""
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
 import importlib.util
-import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
-from types import SimpleNamespace
 from pathlib import Path
 from unittest import mock
 
@@ -42,7 +28,6 @@ def _load(name, path):
 
 ROUTE = _load("capability_route_for_head_moved_fixture", ROOT / "utilities" / "capability-route.py")
 GUARD = _load("worker_route_guard_for_head_moved_fixture", ROOT / "utilities" / "worker-route-guard.py")
-CHAIN = _load("stage_session_chain_for_head_moved_fixture", ROOT / "utilities" / "stage-session-chain.py")
 
 ALL = [
     "atomic-outcome", "known-scope", "no-shared-contract", "no-resource-run",
@@ -168,139 +153,6 @@ class ChainHeadMovedGuardAcceptanceTest(unittest.TestCase):
                     path, "execute", repo, repo, current_attempt="att-slice-2",
                 )
             self.assertEqual(node["id"], "execute")
-
-
-class ChainSerialRegisterAtomicityTest(unittest.TestCase):
-    """`stage-session-chain.py`'s serial register loop side (WP5)."""
-
-    def _manifest(self, base: Path, session_count: int = 4) -> dict:
-        sessions = [
-            {
-                "subsession_id": f"ss-{i}", "index": i, "count": session_count,
-                "adapter": "claude", "slug": f"slug-{i}", "phase_brief": f"brief-{i}",
-                "narrow_verify": "true", "expected_round_trips": 1,
-                "attempt_id": f"att-stage-session-{i}", "fixed_files": [],
-            }
-            for i in range(1, session_count + 1)
-        ]
-        return {
-            "route_file": str(base / "route.json"), "route_node": "execute",
-            "route_id": "rt-fixture", "route_hash": "sha256:" + "1" * 64,
-            "worktree": str(base), "chain_id": "chain-fixture", "mode": "serial",
-            "sessions": sessions, "_manifest_path": str(base / "chain.json"),
-            "_manifest_sha256": "deadbeef",
-        }
-
-    def _run(self, base: Path, manifest: dict, action: str, *, run_checked_side_effect):
-        envelope = base / "chain.json"
-        envelope.write_text(json.dumps({
-            "route_file": manifest["route_file"], "route_node": "execute",
-        }))
-        (base / "route.json").write_text(json.dumps({"nodes": [{"id": "execute"}]}))
-        with mock.patch.object(CHAIN, "load_manifest", return_value=manifest), \
-                mock.patch.object(CHAIN.subprocess, "run", return_value=mock.Mock(returncode=0)), \
-                mock.patch.object(CHAIN, "resolve_global_registry") as registry, \
-                mock.patch.object(CHAIN, "probe_owner_supervision", return_value=mock.Mock(state="held", reason="")), \
-                mock.patch.object(CHAIN, "run_checked", side_effect=run_checked_side_effect), \
-                mock.patch.dict(os.environ, {"AGENT_DISPATCH_ATTEMPT_ID": "att-owner"}), \
-                mock.patch.object(sys, "argv", [
-                    "stage-session-chain.py", action,
-                    "--manifest", str(envelope), "--parent", "owner",
-                    "--jobs", str(base / "jobs.log"),
-                ]):
-            registry.return_value = mock.Mock(path=str(base / "jobs.log"))
-            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
-                result = CHAIN.main()
-                printed = out.getvalue()
-        return result, printed
-
-    def test_full_registration_then_single_start_evidence_unchanged(self):
-        with tempfile.TemporaryDirectory() as td:
-            base = Path(td)
-            manifest = self._manifest(base)
-            started = []
-
-            def launch(command):
-                started.append(command[command.index("--action") + 1])
-                action = command[command.index("--action") + 1]
-                attempt_id = command[command.index("--attempt-id") + 1]
-                stdout = ""
-                if action == "start":
-                    stdout = (
-                        f"check=ok\nattempt_id={attempt_id}\nregistered=1\nstarted=1\n"
-                        "duplicate_attempt=0\nchild_spawned=1\n"
-                    )
-                return mock.Mock(returncode=0, stdout=stdout, stderr="")
-
-            result, printed = self._run(base, manifest, "start", run_checked_side_effect=launch)
-            self.assertEqual(result, 0)
-            self.assertEqual(started, ["register"] * 4 + ["start"])
-            lines = [line for line in printed.splitlines() if line]
-            self.assertEqual(lines, [
-                "chain_id=chain-fixture",
-                "chain_manifest_sha256=deadbeef",
-                "registered_sessions=4",
-                "registered=1",
-                "started=1",
-                "started_subsession_index=1",
-                "child_spawned=1",
-                "runtime_wait=registered-children",
-            ])
-
-    def test_third_register_forced_failure_cancels_prior_rows_and_refuses(self):
-        with tempfile.TemporaryDirectory() as td:
-            base = Path(td)
-            manifest = self._manifest(base)
-            (base / "jobs.log").write_text("")
-            calls = {"n": 0}
-            cancelled_ids = []
-
-            def launch(command):
-                calls["n"] += 1
-                if calls["n"] == 3:
-                    return mock.Mock(returncode=65, stdout="", stderr="register-failed\n")
-                return mock.Mock(returncode=0, stdout="", stderr="")
-
-            def fake_close(jobs, attempt_ids, *, note, reconcile_reason):
-                cancelled_ids.extend(attempt_ids)
-                return SimpleNamespace(
-                    cancelled=tuple(attempt_ids), already_closed=(),
-                    unclosed=(), unclosed_delivery=(),
-                )
-
-            with mock.patch.object(CHAIN, "close_refused_chain_rows", side_effect=fake_close):
-                result, printed = self._run(base, manifest, "register", run_checked_side_effect=launch)
-            self.assertEqual(result, 65)
-            self.assertEqual(cancelled_ids, ["att-stage-session-1", "att-stage-session-2"])
-            payload = json.loads(printed.splitlines()[0])
-            self.assertEqual(payload["state"], "subdivision-batch-refused")
-            self.assertEqual(
-                payload["reason"], CHAIN.SUBDIVISION_ADMISSION.BATCH_REGISTRATION_INCOMPLETE,
-            )
-            self.assertEqual(payload["admitted_rows"], 0)
-            self.assertEqual(payload["admitted_models"], 0)
-            self.assertEqual(payload["cancelled_rows"], 2)
-
-    def test_normal_path_still_prints_registered_one_and_evidence_eight_lines(self):
-        # A-5 invariant (SD-119 (2)): the WP5 change must not touch the
-        # already-correct `registered=1` evidence line.
-        with tempfile.TemporaryDirectory() as td:
-            base = Path(td)
-            manifest = self._manifest(base)
-
-            def launch(command):
-                attempt_id = command[command.index("--attempt-id") + 1]
-                stdout = (
-                    f"check=ok\nattempt_id={attempt_id}\nregistered=1\nstarted=1\n"
-                    "duplicate_attempt=0\nchild_spawned=1\n"
-                ) if command[command.index("--action") + 1] == "start" else ""
-                return mock.Mock(returncode=0, stdout=stdout, stderr="")
-
-            result, printed = self._run(base, manifest, "start", run_checked_side_effect=launch)
-            self.assertEqual(result, 0)
-            self.assertIn("registered=1", printed)
-            lines = [line for line in printed.splitlines() if line]
-            self.assertEqual(len(lines), 8)
 
 
 if __name__ == "__main__":

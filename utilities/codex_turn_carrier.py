@@ -76,7 +76,6 @@ NON_ACTION_NOTICE = frozenset({"read-notice", "report-to-user", "report-capacity
 _HANDLE_RE = re.compile(r"\b(?:rt-[0-9a-f]{16}|att-[0-9a-f]{8,})\b")
 SESSION_STATE_DIR = "codex-turn-carrier-session"
 STOP_HEADER = "[hearting] Arrived before this turn ended:"
-WATCH_HEADER = "[peer-steward] undelivered watch receipts:"
 
 
 def is_worker() -> bool:
@@ -466,6 +465,25 @@ def follow_through(sid: str, tid: str, root: Path | None = None) -> str:
     return nudge_text(owed)
 
 
+# What the turn still owes, said to the person in the line above the continuation.
+_OPEN_WORK = {
+    "line": "Work that reached this turn is still open: {what}",
+    "completion": "the result of work this window gave out",
+    "request": "a request from another window",
+    "peer": "work another window sent",
+    "notice": "a notice that asks for something to be done",
+}
+
+
+def _open_work_line(items: list[dict]) -> str:
+    from notice_text import text as words
+    kinds = [("request" if item.get("request") else "peer") if item.get("kind") == "peer-report"
+             else "completion" if item.get("kind") == "completion" else "notice" for item in items]
+    what = " · ".join(words("notice.open_work." + kind, _OPEN_WORK[kind]) for kind in dict.fromkeys(kinds))
+    return (words("notice.headline.opening", "Hearting notice — ")
+            + words("notice.open_work.line", _OPEN_WORK["line"], what=what))
+
+
 def nudge_text(items: list[dict]) -> str:
     lines = []
     for item in items[:6]:
@@ -487,6 +505,7 @@ def nudge_text(items: list[dict]) -> str:
         else:
             lines.append(f"- {item.get('kind')} required_action={item.get('required_action')}")
     return "\n".join([
+        _open_work_line(items),
         "[hearting] This turn received work that still names a next action, and no tool ran after it:",
         *lines,
         "Do that action now within the user's already-approved scope (the receipt above has the "
@@ -677,55 +696,6 @@ def _all_records(batches) -> list[dict]:
     return [record for _root, records in batches for record in records]
 
 
-def watch_receipts(sid: str, *, budget_seconds: float):
-    """Un-acked steward watch receipts for this thread: the Claude prompt sweep's rows."""
-    import importlib.util
-    path = Path(__file__).resolve().parent / "peer-steward.py"
-    previous = os.environ.get("CODEX_THREAD_ID")
-    os.environ["CODEX_THREAD_ID"] = sid
-    try:
-        spec = importlib.util.spec_from_file_location("_codex_turn_steward", str(path))
-        module = importlib.util.module_from_spec(spec)
-        with contextlib.redirect_stdout(open(os.devnull, "w")):
-            spec.loader.exec_module(module)
-            # The hook knows the exact receiving thread from its own payload; the
-            # steward's environment-based resolver is not asked to infer it.
-            module._current_session_identity = lambda: (sid, "codex")
-            rows = module.undelivered_watch_rows(deadline=time.monotonic() + budget_seconds)
-        return module, [row for row in rows if isinstance(row, dict)][:5]
-    except BaseException:  # noqa: BLE001 - a broken steward never costs the turn
-        return None, []
-    finally:
-        if previous is None:
-            os.environ.pop("CODEX_THREAD_ID", None)
-        else:
-            os.environ["CODEX_THREAD_ID"] = previous
-
-
-def _watch_line(row: dict) -> str:
-    agent = row.get("agent") if isinstance(row.get("agent"), dict) else {}
-    head = f"{row['notice_head']}\n" if row.get("notice_head") else ""
-    return (f"{head}state={row.get('receipt_state') or row.get('state') or 'unknown'} "
-            f"agent={agent.get('harness', '-')} session_id={agent.get('session_id', '-')} "
-            f"name={agent.get('name') or row.get('target', '-')} pane={agent.get('pane', '-')} "
-            f"watch_id={row.get('watch_id', '-')} receipt={row.get('receipt', '-')}")
-
-
-def ack_watches(module, sid: str, rows: list[dict]) -> None:
-    previous = os.environ.get("CODEX_THREAD_ID")
-    os.environ["CODEX_THREAD_ID"] = sid
-    try:
-        with contextlib.redirect_stdout(open(os.devnull, "w")):
-            for row in rows:
-                with contextlib.suppress(Exception, SystemExit):
-                    module.main(["ack", str(row["watch_id"]), "--carrier", "codex-turn-carrier"])
-    finally:
-        if previous is None:
-            os.environ.pop("CODEX_THREAD_ID", None)
-        else:
-            os.environ["CODEX_THREAD_ID"] = previous
-
-
 # --- hook entry points ------------------------------------------------------
 
 def _emit(obj: dict, stream) -> bool:
@@ -770,48 +740,23 @@ def stop(payload: dict, stream) -> int:
         return 0
     with contextlib.suppress(Exception):
         prune_states()
-    parts: list[str] = []
-    batches = []
+    text, batches = "", []
     shown: list[dict] = []
-    module, watches = None, []
-    # The reason is never cut: each part is sized so that every record and
-    # watch row it names is whole, and only those are ACKed.
+    # The reason is never cut: every record it names is whole, and only those are ACKed.
     from notice_text import headed, text as notice_words
     header = notice_words("notice.header.stop", STOP_HEADER)
-    room = MAX_REASON_CHARS - len(header)
-    watch_block = ""
-    try:
-        module, watches = watch_receipts(sid, budget_seconds=1.5)
-        lines = []
-        for row in watches:
-            line = _watch_line(row)
-            if len(WATCH_HEADER) + sum(len(item) + 1 for item in lines) + len(line) + 1 > room // 2:
-                break
-            lines.append(line)
-        watches = watches[:len(lines)]
-        if lines:
-            watch_block = "\n".join([WATCH_HEADER, *lines])
-    except Exception:  # noqa: BLE001
-        module, watches = None, []
     try:
         state = read_state(sid, tid)
         text, batches = collect(sid, tid, budget_seconds=STOP_BUDGET_SECONDS,
                                 skip=set(state.get("rendered") or []), shown=shown,
-                                max_chars=room - (len(watch_block) + 2 if watch_block else 0) - 2)
-        if text:
-            parts.append(text)
+                                max_chars=MAX_REASON_CHARS - len(header) - 2)
     except Exception:  # noqa: BLE001
-        batches = []
-    if watch_block:
-        parts.append(watch_block)
-    if parts:
-        reason = headed(header, "\n\n".join(parts))
+        text, batches = "", []
+    if text:
+        reason = headed(header, text)
         if _emit({"decision": "block", "reason": reason}, stream):
             with contextlib.suppress(Exception):
                 _settle_shown(sid, tid, batches, shown)
-            if module is not None and watches:
-                with contextlib.suppress(Exception):
-                    ack_watches(module, sid, watches)
         else:
             with contextlib.suppress(Exception):
                 release(sid, batches)

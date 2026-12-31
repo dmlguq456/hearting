@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -443,27 +444,55 @@ def validate_request(
     return {"runtime": runtime, "command": command}
 
 
+def _real_child(parent: str, name: str, links: dict, depth: int = 0) -> str:
+    """The real path of `name` in `parent`, itself a real path; `links` keeps every answer of one digest.
+
+    `Path.resolve` asks about each parent directory again for every link, and a release tree holds
+    thousands of links into a few directories. A loop is left to `Path.resolve`, which names it."""
+    path = f"{parent}/{name}" if parent != "/" else f"/{name}"
+    real = links.get(path)
+    if real is None:
+        try:
+            target = os.readlink(path)
+        except OSError:
+            real = path  # not a link, or nothing there
+        else:
+            if depth >= 40:
+                raise RecursionError(path)
+            real = "/" if target.startswith("/") else parent
+            for part in target.split("/"):
+                if part == "..":
+                    real = os.path.dirname(real)
+                elif part not in ("", "."):
+                    real = _real_child(real, part, links, depth + 1)
+        links[path] = real
+    return real
+
+
 def _sha_path(
     path: Path, digest: "hashlib._Hash", label: str, stack: Optional[set] = None,
-    skip=None,
+    skip=None, links: Optional[dict] = None,
 ) -> None:
     """`skip` is an optional extra per-path filter, applied ON TOP of `_IGNORE_NAMES`.
 
     It defaults to None so every existing caller — notably `_bundle_checksum`, whose
     value is persisted in bundle metadata — keeps its exact previous digest.
+    `links` is one digest's memory of resolved links (`_real_child`).
     """
     stack = set() if stack is None else stack
+    links = {} if links is None else links
     try:
         resolved_key = str(path.resolve(strict=False))
     except RuntimeError:
         digest.update(b"C\0" + label.encode() + b"\0")
         return
     kind = "link" if path.is_symlink() else "file" if path.is_file() else "dir" if path.is_dir() else ""
-    _sha_entry(os.fspath(path), resolved_key, kind, digest, label, stack, skip)
+    _sha_entry(os.fspath(path), resolved_key, kind, digest, label, stack, skip, links)
 
 
 def _sha_entry(
     path: str, resolved_key: str, kind: str, digest: "hashlib._Hash", label: str, stack: set, skip,
+    links: dict,
 ) -> None:
     """One `_sha_path` node whose resolved path and kind are already known.
 
@@ -477,9 +506,14 @@ def _sha_entry(
     stack.add(resolved_key)
     if kind == "link":
         digest.update(b"L\0" + label.encode() + b"\0" + os.readlink(path).encode())
-        target = Path(resolved_key)  # where the link leads: already resolved for the cycle check
-        if target.exists():
-            _sha_path(target, digest, label + "@target", stack)
+        try:  # where the link leads: already resolved for the cycle check
+            mode = os.stat(resolved_key).st_mode
+        except OSError:
+            mode = None
+        if mode is not None:
+            _sha_entry(resolved_key, resolved_key,
+                       "file" if stat.S_ISREG(mode) else "dir" if stat.S_ISDIR(mode) else "",
+                       digest, label + "@target", stack, None, links)
     elif kind == "file":
         digest.update(b"F\0" + label.encode() + b"\0")
         with open(path, "rb") as handle:
@@ -496,15 +530,18 @@ def _sha_entry(
             if child.is_symlink():
                 child_kind = "link"
                 try:
-                    child_key = str(Path(child.path).resolve(strict=False))
-                except RuntimeError:
-                    digest.update(b"C\0" + child_label.encode() + b"\0")
-                    continue
+                    child_key = _real_child(resolved_key, child.name, links)
+                except RecursionError:
+                    try:
+                        child_key = str(Path(child.path).resolve(strict=False))
+                    except RuntimeError:
+                        digest.update(b"C\0" + child_label.encode() + b"\0")
+                        continue
             else:
                 child_kind = ("file" if child.is_file(follow_symlinks=False)
                               else "dir" if child.is_dir(follow_symlinks=False) else "")
                 child_key = os.path.join(resolved_key, child.name)
-            _sha_entry(child.path, child_key, child_kind, digest, child_label, stack, skip)
+            _sha_entry(child.path, child_key, child_kind, digest, child_label, stack, skip, links)
     stack.remove(resolved_key)
 
 
@@ -526,10 +563,11 @@ def _digest_paths(items: Iterable[Path]) -> str:
 def _tree_digest(root: Path, skip=None) -> str:
     digest = hashlib.sha256()
     if root.is_dir():
+        links: dict = {}
         for child in sorted(root.iterdir(), key=lambda item: item.name):
             if child.name in _IGNORE_NAMES or (skip is not None and skip(child)):
                 continue
-            _sha_path(child, digest, child.name, None, skip)
+            _sha_path(child, digest, child.name, None, skip, links)
     elif root.exists() or root.is_symlink():
         _sha_path(root, digest, root.name, None, skip)
     else:
@@ -1986,6 +2024,9 @@ def _merge_claude_settings_once(
     source_hooks = source.get("hooks")
     if not isinstance(source_hooks, dict) or not source_hooks:
         raise ActivationError("Claude hook source has no hooks object")
+    import claude_settings_config
+    rewake_lines = claude_settings_config.rewake_lines()
+    source_hooks = claude_settings_config.hooks_in_user_language(source_hooks, rewake_lines)
     desired_values = _claude_managed_values(source)
     if context_window is not None:
         desired_values["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = str(context_window)
@@ -2043,14 +2084,15 @@ def _merge_claude_settings_once(
                 if drop:
                     stale_hook_events.append(event)
                 else:
+                    # An untouched registration takes the release's; one the user tuned
+                    # only has Hearting's own line follow the declared language.
                     replacement = desired_by_key.get(equivalent)
-                    if (isinstance(command, str) and identity in recorded
-                            and hook == previous_by_key.get(identity)
-                            and replacement is not None and hook != replacement):
-                        stale_hook_events.append(event)
-                        kept.append(dict(replacement))
-                    else:
-                        kept.append(hook)
+                    renewed = hook
+                    if isinstance(command, str) and replacement is not None:
+                        renewed = (dict(replacement) if hook == previous_by_key.get(identity)
+                                   else claude_settings_config.in_user_language(hook, rewake_lines))
+                    changed = changed or renewed != hook
+                    kept.append(renewed)
             if kept == group["hooks"]:
                 remaining.append(group)
             elif kept:
@@ -2229,7 +2271,6 @@ def _merge_claude_settings_once(
         report_lines = []
         if config_path is None:
             # Claude reads this key only from its global config file, not settings.json.
-            import claude_settings_config
             owned, notice = claude_settings_config.apply_left_arrow_default(
                 _claude_global_config_path(),
                 owned=previous_values.get(claude_settings_config.LEFT_ARROW_KEY) is False)

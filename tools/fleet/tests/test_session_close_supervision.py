@@ -208,32 +208,6 @@ class CloseSupervisionBase(unittest.TestCase):
                                                       "requester": {"harness": "codex"}}}
         return self.ps._retire_followup_ready(duty, identity, "completed-retire", None)
 
-    # ------------------------------------------------------------ watch helpers
-
-    def arm_watch(self, watch_id, *, steward_ident, steward_seat, steward_server="default",
-                  target_ident, rearm_count=0):
-        root = Path(os.environ["AGENT_PEER_LEDGER_ROOT"]) / "peer-watches"
-        root.mkdir(parents=True, exist_ok=True)
-        arm = {"schema_version": 1, "watch_id": watch_id, "target": "worker", "server": "default",
-               "steward": steward_ident, "steward_server": steward_server,
-               "agent": target_ident, "until": ["idle"], "armed_ts": NOW, "wake": "-",
-               "refs": [], "observer_generation": 1, "rearm_count": rearm_count, "watcher": {}}
-        if steward_seat is not None:
-            arm["steward_seat"] = steward_seat
-        (root / f"{watch_id}.json").write_text(json.dumps(arm), encoding="utf-8")
-        return arm
-
-    def watch_pass(self, watch_id, arm):
-        """One re-arm pass over a single watch with spawning stubbed; returns (Popen, receipt)."""
-        popen = mock.Mock(return_value=SimpleNamespace(pid=os.getpid()))
-        with mock.patch.object(self.ps.subprocess, "Popen", popen), \
-                patch_split(self.ps, "_herdr_missing", return_value=False):
-            self.ps._ensure_watch_observers(entries=[(watch_id, arm)])
-        root = Path(os.environ["AGENT_PEER_LEDGER_ROOT"]) / "peer-watches"
-        receipt = root / f"{watch_id}.receipt.json"
-        now = json.loads((root / f"{watch_id}.json").read_text())
-        return popen, (json.loads(receipt.read_text()) if receipt.exists() else None), now
-
     def pane_census(self, *panes):
         self.panes = herdr_observation.PaneCensus(
             "default", tuple({"pane_id": pane, **extra} for pane, extra in panes),
@@ -299,19 +273,6 @@ class E72ClearTest(CloseSupervisionBase):
         self.assertEqual(self.holder_state(self.supervision(), "claude", stale), ("live", True))
         self.assertEqual(self.grant("claude", current)["status"], "limited")
 
-    def test_watch_supervised_by_the_stale_sid_ends_without_rearming(self):
-        stale, _current = self.build()
-        arm = self.arm_watch("e72watch00000001", steward_ident={"harness": "claude", "session_id": stale},
-                             steward_seat=None,
-                             target_ident={"harness": "codex", "session_id": sid("01a0e6bd"),
-                                           "pane": "w1:pT"}, rearm_count=3)
-        popen, receipt, now = self.watch_pass("e72watch00000001", arm)
-        self.assertIsNotNone(receipt)
-        self.assertEqual(receipt["reason"], "steward-exited")
-        self.assertEqual(now["rearm_count"], 3)
-        popen.assert_not_called()
-
-
 class E0CodexDetachedTest(CloseSupervisionBase):
     """Codex [e0]: the detached TUI is gone and nobody opens its rollout."""
 
@@ -368,11 +329,6 @@ class HeartingNamedTest(CloseSupervisionBase):
         self.assertEqual(self.supervision()["counted"], 0)
 
     def lost_window_pass(self):
-        seat_key = self.seat_of[("codex", self.E0)]
-        self.arm_watch("namedwatch000001", steward_ident={"harness": "codex", "session_id": self.E0},
-                       steward_seat={"kind": "pane", "key": seat_key, "pane": "w1:pE0"},
-                       target_ident={"harness": "claude", "session_id": sid("77777777"),
-                                     "pane": "w1:pT"})
         store = peer_obligations.ObligationStore(self.base / "obligations")
         duty = store.create(SC.duty_id("codex", self.E0), SC.DUTY_KIND,
                             {"harness": "codex", "session_id": self.E0}, {"carrier": "x", "schema": 1})
@@ -422,9 +378,11 @@ class NativeRegistryCapTest(CloseSupervisionBase):
         self.registry = session_registry
         self.rows.clear()
 
-    def native(self, session, pid):
-        self.registry.write("codex", pid, {"sessionId": session, "cwd": str(self.repo),
-                                           "status": "idle"})
+    def native(self, session, pid, **fields):
+        path = Path(self.registry.registry_path("codex", pid))
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.write_text(json.dumps({"pid": pid, "sessionId": session, "cwd": str(self.repo),
+                                    "status": "idle", **fields}), encoding="utf-8")
 
     def test_a_second_steward_over_the_cap_is_limited_from_registry_rows(self):
         first, second, third = sid("c1c1c1c1"), sid("c2c2c2c2"), sid("c3c3c3c3")
@@ -442,10 +400,7 @@ class NativeRegistryCapTest(CloseSupervisionBase):
         # Birth time that cannot match the running process: the recorded pid was recycled.
         for session, pid, born in ((first, os.getpid(), None), (second, os.getppid(), "1"),
                                    (third, 1, None)):
-            fields = {"sessionId": session, "cwd": str(self.repo), "status": "idle"}
-            if born:
-                fields["procStart"] = born
-            self.registry.write("codex", pid, fields)
+            self.native(session, pid, **({"procStart": born} if born else {}))
         self.holder("codex", first)
         self.holder("codex", second)
         result = self.grant("codex", third)
@@ -574,51 +529,6 @@ class CombinedTest(CloseSupervisionBase):
         self.assertEqual(self.holder_state(result, "codex", named), ("live", True))
         self.assertEqual(self.holder_state(result, "codex", e0), ("ended", False))
         self.assertEqual(self.grant("claude", current)["status"], "granted")
-
-
-class Watch915dTest(CloseSupervisionBase):
-    """Host watch 915d390c…: supervisor pane gone, target pane re-used by a /clear'd session."""
-
-    WATCH = "915d390c1290f6f9"
-
-    def arm(self, target_sid):
-        return self.arm_watch(
-            self.WATCH, steward_ident={"harness": "codex", "session_id": sid("01a1816b")},
-            steward_seat={"kind": "pane", "key": _digest("wB:pAP"), "pane": "wB:pAP"},
-            target_ident={"harness": "claude", "session_id": target_sid, "pane": "wB:pA6"},
-            rearm_count=31)
-
-    def test_closed_supervisor_and_replaced_target_end_the_watch_without_a_socket(self):
-        expected, current = sid("e72c8108"), sid("c0696404")
-        self.succession(expected, sid("aa065c20"), sid("b57cbfd3"), sid("8d7111b4"), current)
-        arm = self.arm(expected)
-        self.pane_census(("wB:pA6", {"agent": "claude", "agent_session": {"value": current}}))
-        popen, receipt, now = self.watch_pass(self.WATCH, arm)
-        self.assertIsNotNone(receipt)
-        self.assertIn(receipt["reason"], {"session-replaced", "steward-exited"})
-        self.assertEqual(now["rearm_count"], 31)
-        popen.assert_not_called()
-
-    def test_ended_supervisor_alone_ends_the_watch(self):
-        # Native form: the supervisor session is proven ended (rollout nobody holds
-        # open under a complete table); no pane census is consulted or needed.
-        target = sid("c0696404")
-        self.codex_rollouts = {sid("01a1816b")}
-        arm = self.arm(target)
-        popen, receipt, now = self.watch_pass(self.WATCH, arm)
-        self.assertEqual(receipt and receipt["reason"], "steward-exited")
-        self.assertEqual(now["rearm_count"], 31)
-        popen.assert_not_called()
-
-    def test_control_unchanged_panes_keep_rearming_the_watch(self):
-        target = sid("c0696404")
-        arm = self.arm(target)
-        self.pane_census(("wB:pA6", {"agent": "claude", "agent_session": {"value": target}}),
-                         ("wB:pAP", {"agent": "codex", "agent_session": {"value": sid("01a1816b")}}))
-        popen, receipt, now = self.watch_pass(self.WATCH, arm)
-        self.assertIsNone(receipt)
-        self.assertEqual(now["rearm_count"], 32)
-        popen.assert_called_once()
 
 
 class ClearedSeatTest(CloseSupervisionBase):

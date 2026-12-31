@@ -2133,137 +2133,16 @@ def process_rollouts(sessions, home):
 
 
 
-def _transfer_managed_rollouts(sessions, paths):
-    """Hand each managed app-server's rollout to the TUI client of the SAME state dir.
+def mark_untagged_app_servers(sessions):
+    """Mark a Codex app-server row that ends without a tag, so its badge can say so.
 
-    Managed (client-server) Codex splits one session across two `codex` processes: the
-    `app-server` holds the rollout fd but is marked a companion and hidden, while the
-    visible row is the `--remote` TUI client, which holds no transcript fd at all. Without
-    this transfer the visible row loses session_id/title/context entirely.
-
-    The join key is the managed-sessions state dir carried in both argv lines — exact path
-    equality, never a heuristic. Fail closed (F-26): a dir without exactly one owning
-    app-server and exactly one TUI client is left alone and degrades to the honest gap.
-    Returns the set of pids that gave their rollout away (F-24: they must not re-claim it).
+    Without the mark the badge stays blank (render `_session_tag_slot`). The mark is
+    ephemeral, never in --json.
     """
-    servers, clients = {}, {}
     for sess in sessions:
-        managed_dir = getattr(sess, "managed_dir", None)
-        if getattr(sess, "harness", None) != "codex" or not managed_dir:
-            continue
-        bucket = servers if getattr(sess, "app_server", False) else clients
-        bucket.setdefault(managed_dir, []).append(sess)
-    donated = set()
-    for managed_dir, owners in servers.items():
-        owning = [s for s in owners if paths.get(s.pid)]
-        peers = clients.get(managed_dir, [])
-        if len(owning) != 1 or len(peers) != 1:
-            continue
-        server, client = owning[0], peers[0]
-        if paths.get(client.pid):
-            continue                       # client already owns a rollout — nothing to fix
-        paths[client.pid] = paths.pop(server.pid)
-        # F-47: a managed session's exec children hang off the app-server, which is a hidden
-        # companion row — move the evidence onto the visible TUI client through the SAME
-        # exact managed-dir join, so the work shows up where the user can see it.
-        if getattr(server, "exec_child", None) and not getattr(client, "exec_child", None):
-            client.exec_child = server.exec_child
-        donated.add(server.pid)
-    return donated
-
-
-def share_managed_tags(sessions):
-    """Give each managed app-server row the `[xx]` tag of its own TUI client.
-
-    A managed Codex session is two `codex` processes on one `--state-dir`: the
-    `--remote .../managed-tui.sock` client owns the rollout after
-    `_transfer_managed_rollouts` (so the thread id and its assigned tag), while the
-    `app-server --listen` sibling holds no rollout of its own and leaves `enrich`
-    before the shared tag reader runs (2026-09-08 audit: 8 Codex rows with a blank badge).
-    The pairing key is the exact managed state dir carried in both argv lines --
-    never the thread id, never a session-id reverse lookup. Exactly one server
-    and exactly one tagged client per dir; anything else stays as it is. A row
-    that already has a tag is never changed. A Codex app-server row that ends
-    without a tag is marked unpaired so the badge can say so instead of staying
-    blank (render `_session_tag_chip`); the mark is ephemeral, never in --json.
-    """
-    servers, clients = {}, {}
-    for sess in sessions:
-        if getattr(sess, "harness", None) != "codex":
-            continue
-        managed_dir = getattr(sess, "managed_dir", None)
-        if not managed_dir:
-            continue
-        key = os.path.normpath(managed_dir)
-        bucket = servers if getattr(sess, "app_server", False) else clients
-        bucket.setdefault(key, []).append(sess)
-    for key, owners in servers.items():
-        tagged = [
-            c for c in clients.get(key, [])
-            if isinstance(getattr(c, "session_tag", None), str) and c.session_tag
-        ]
-        if len(owners) != 1 or len(tagged) != 1:
-            continue
-        server = owners[0]
-        if getattr(server, "session_tag", None):
-            continue
-        server.session_tag = tagged[0].session_tag
-    for sess in sessions:
-        if not (getattr(sess, "harness", None) == "codex" and getattr(sess, "app_server", False)):
-            continue
-        if not getattr(sess, "session_tag", None):
+        if (getattr(sess, "harness", None) == "codex" and getattr(sess, "app_server", False)
+                and not getattr(sess, "session_tag", None)):
             sess._session_tag_unpaired = True
-        # B-6/4: mark whether this app-server row has a live TUI client in the same
-        # managed dir. `model.session_parent_visible` reads this to un-hide an
-        # app-server row that IS the real session (its client died first) instead of
-        # hiding every app-server row unconditionally. Ephemeral — never in --json.
-        managed_dir = getattr(sess, "managed_dir", None)
-        sess._managed_client_present = bool(
-            clients.get(os.path.normpath(managed_dir))
-        ) if managed_dir else False
-
-
-def share_managed_registry_state(sessions):
-    """Copy tier-1 session_registry state from a managed app-server to its TUI client.
-
-    B-2c: the gateway (B-2b) is the only observer of thread lifecycle, and it can only
-    write the app-server's registry record (it never learns the client's pid). The
-    client is the visible row, so its `session_id`/`status` must come from here. This
-    mirrors `share_managed_tags`' exact managed_dir pairing and guards — same bucket
-    build, same "exactly one server, exactly one client" gate, same "never overwrite
-    a row that already has a value" rule — but the copy direction is the OPPOSITE of
-    tags (server → client, not client → server), which is why it is a separate
-    function rather than folded into `share_managed_tags`.
-    """
-    servers, clients = {}, {}
-    for sess in sessions:
-        if getattr(sess, "harness", None) != "codex":
-            continue
-        managed_dir = getattr(sess, "managed_dir", None)
-        if not managed_dir:
-            continue
-        key = os.path.normpath(managed_dir)
-        bucket = servers if getattr(sess, "app_server", False) else clients
-        bucket.setdefault(key, []).append(sess)
-    for key, owners in servers.items():
-        peers = clients.get(key, [])
-        if len(owners) != 1 or len(peers) != 1:
-            continue
-        server, client = owners[0], peers[0]
-        session_id = getattr(server, "session_id", None)
-        if session_id and not getattr(client, "session_id", None):
-            client.session_id = session_id
-        status = getattr(server, "status", None)
-        if status and not getattr(client, "status", None):
-            client.status = status
-            server_updated = getattr(server, "updated_at", None)
-            if server_updated is not None:
-                client.updated_at = server_updated
-        if (getattr(server, "session_id", None) == getattr(client, "session_id", None)
-                and getattr(server, "attempt_id", None) == getattr(client, "attempt_id", None)
-                and not getattr(client, "shell_jobs", None) and getattr(server, "shell_jobs", None)):
-            client.shell_jobs = list(server.shell_jobs)
-            client.shell_job_observation = getattr(server, "shell_job_observation", None)
 
 
 def prepare_tick(sessions, *, wait_timeout=0.0):
@@ -2279,8 +2158,6 @@ def prepare_tick(sessions, *, wait_timeout=0.0):
         for sess in sessions
     )
     paths, claimed = process_rollouts(sessions, home)
-    # Managed Codex: move each app-server's rollout onto its exact TUI client row.
-    _transfer_managed_rollouts(sessions, paths)
     # Herdr's current pane session can move while the process keeps an older
     # rollout open (for example, after /new or resume). Re-read direct TUI pane
     # identities even when process_rollouts already selected a path, then replace
@@ -2288,7 +2165,6 @@ def prepare_tick(sessions, *, wait_timeout=0.0):
     direct_tuis = [s for s in sessions
                    if getattr(s, "harness", None) == "codex"
                    and not getattr(s, "app_server", False)
-                   and not getattr(s, "managed_dir", None)
                    and not getattr(s, "is_child", False)
                    and getattr(s, "cwd", None)]
     pane_ids = {}
@@ -2353,7 +2229,7 @@ def prepare_tick(sessions, *, wait_timeout=0.0):
                 paths[sess.pid] = path
     _PROC_PATHS.clear()
     _PROC_PATHS.update(paths)
-    # Exact parents evidenced this tick (pre-existing, registry, proc-owned
+    # Exact parents evidenced this tick (pre-existing, proc-owned
     # rollout, herdr pane): the subagent index build reads lifecycle details
     # only for their edges. Heuristic fallback attributions are not exact, so
     # they stay out of the upfront scope; enrich widens to the full build on
@@ -2365,14 +2241,6 @@ def prepare_tick(sessions, *, wait_timeout=0.0):
         sid = getattr(sess, "session_id", None)
         if isinstance(sid, str) and sid:
             exact_parent_ids.add(sid)
-        try:
-            record = session_registry.read("codex", sess.pid)
-        except Exception:
-            record = None
-        if record and record.get("kind") != "codex-tui":
-            sid = record.get("sessionId")
-            if isinstance(sid, str) and sid:
-                exact_parent_ids.add(sid)
     for path in paths.values():
         sid = _sid(path)
         if sid:
@@ -2551,7 +2419,7 @@ def _event_timestamp(value, fallback):
 
 
 def _tail_pending_request_user_input(path, chunk=65536):
-    """Full-history, append-cached pending input independent of the gateway.
+    """Full-history, append-cached pending input read from the rollout alone.
 
     The lifecycle cursor pairs blocking calls/outputs and exact async question
     replies. Async acceptance and normal turn completion keep the wait open; a later
@@ -2873,18 +2741,6 @@ def account_usage():
 
 def enrich(sess, tick=None):
     home = tick.default_home if tick is not None else _home()
-    # Keep exact managed/headless registry evidence. A direct shared-daemon TUI
-    # can only get its thread from the current loader resolver, never a stale
-    # launcher record left by an earlier selection.
-    try:
-        rec = session_registry.read("codex", sess.pid)
-        direct_tui = (not getattr(sess, "app_server", False)
-                      and not getattr(sess, "managed_dir", None)
-                      and getattr(sess, "_invocation_mode", "unknown") in {"session", "unknown"})
-        if rec and rec.get("kind") != "codex-tui" and not direct_tui:
-            session_registry.apply_to_session(sess, rec, "codex")
-    except Exception:
-        pass
     if getattr(sess, "_herdr_session_id", None):
         sess.session_id = sess._herdr_session_id
     if not sess.cwd:
@@ -2916,7 +2772,7 @@ def enrich(sess, tick=None):
     # project cwd, so cwd-matched
     # A UUID comes only from an owned fd or a one-candidate fallback; one newest
     # cwd rollout must never be stamped on every live TUI sharing the repository.
-    # B-3: a tier-1 session_registry sessionId (set above) outranks the rollout's —
+    # An id already proven for the row (set above) outranks the rollout's —
     # preserve it instead of unconditionally overwriting with the rollout-derived id.
     sess.session_id = sess.session_id or _sid(path)
     if sess.session_id == _sid(path):

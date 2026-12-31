@@ -55,8 +55,6 @@ class WorkStartTest(unittest.TestCase):
         self.statuses = {}
         self.parent = mock.patch.object(W, "default_parent_session_id", return_value="parent")
         self.parent.start(); self.addCleanup(self.parent.stop)
-        self.environment = mock.patch.dict(os.environ, {"AGENT_CODEX_MANAGED_GATEWAY": "0"})
-        self.environment.start(); self.addCleanup(self.environment.stop)
         self.join = mock.patch.object(W, "join_selected_attempts", side_effect=self.observe)
         self.join.start(); self.addCleanup(self.join.stop)
         self.gate = mock.patch.object(W, "owner_frame_launch_gate", side_effect=self.owner_gate)
@@ -402,7 +400,7 @@ class WorkStartTest(unittest.TestCase):
             "worker_type": "owner" if node == "owner" else "frame", "route_node": node,
             "route_id": self.route["route_id"], "route_hash": self.route["route_hash"],
             "owner_route_hash": self.route["route_hash"] if node == "owner" else "",
-            "parent_completion_delivery": "codex-managed-gateway"}
+            "parent_completion_delivery": "codex-native-queue"}
         with self.jobs.open("a") as stream:
             stream.write("now\topen\t12\tparent\ttask\t" + ",".join(k+"="+v for k,v in meta.items()) + "\n")
         return subprocess.CompletedProcess(command, 0, "registered=1 started=1 child_spawned=1\n", "")
@@ -1904,22 +1902,6 @@ class WorkStartTest(unittest.TestCase):
         W.default_parent_session_id.return_value = "stranger"
         with mock.patch("dispatch_seat_handover.owns", side_effect=lambda meta, session, jobs=None: session == "successor"):
             self.assertEqual(self.start()["reason"], "work-parent-recovery-required")
-
-    def test_resume_keeps_native_parent_when_gateway_transport_has_advanced(self):
-        self.start()
-        with mock.patch.dict(os.environ, {"AGENT_CODEX_MANAGED_GATEWAY": "1", "AGENT_DISPATCH_CHILD": "0"}), \
-             mock.patch.object(W, "interactive_parent_identity", return_value=("codex", "parent")), \
-             mock.patch.object(W, "probe_managed_codex_parent", return_value=SimpleNamespace(thread_id="gateway-successor")) as probe:
-            self.assertEqual(self.start()["state"], "preparing")
-            self.assertEqual(len(self.calls), 2)
-            probe.assert_not_called()
-            probe.return_value = SimpleNamespace(thread_id="sibling")
-            self.assertEqual(self.start()["state"], "preparing")
-            self.assertEqual(len(self.calls), 2)
-            probe.side_effect = W.ManagedDispatchError("managed-gateway-not-ready")
-            self.assertEqual(self.start()["state"], "preparing")
-            probe.assert_not_called()
-            self.assertEqual(len(self.calls), 2)
 
     def test_route_hash_collision_is_never_adopted(self):
         self.start()
@@ -4111,7 +4093,6 @@ class NeverStartedReplacementNormalStartTest(unittest.TestCase):
             "AGENT_ARTIFACT_ROOT": str(self.reports),
             "AGENT_DISPATCH_JOBS": str(self.jobs),
             "AGENT_ARTIFACT_CHECKPOINT": "off",
-            "AGENT_CODEX_MANAGED_GATEWAY": "0",
             "AGENT_DISPATCH_CALLER_HARNESS": "codex",
             "CODEX_THREAD_ID": "parent",
             "XDG_STATE_HOME": str(self.root / "state"),
@@ -5196,7 +5177,7 @@ class ModernNeverStartedOwnerNormalStartTest(NeverStartedReplacementNormalStartT
             "parent_harness": parent_harness, "parent_transport": "headless",
             "capability": route["capability"], "capability_mode": route["capability_mode"],
             "intensity": "standard", "supervisor_lease_nonce": "fixture-" + aid,
-            "parent_completion_delivery": "codex-managed-gateway",
+            "parent_completion_delivery": "codex-native-queue",
         }
         if prior:
             metadata.update(automatic_retry_of=prior,

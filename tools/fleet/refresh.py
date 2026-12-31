@@ -108,8 +108,10 @@ def required_details_all_new(observations):
 
 
 def set_required_details(snapshot, state, *, reason=None, all_new=None, observed_at=None,
-                         continuation_validated=None):
-    """Record required-detail completion without mutating an already published observation."""
+                         continuation_validated=None, unread=()):
+    """Record required-detail completion without mutating an already published observation.
+
+    ``unread``: where only single rows failed, which; the screen decides how long they hold it."""
     observations = dict(getattr(snapshot, "observations", None) or {})
     basic = observations.get("basic")
     identity = _observation_identity(basic)
@@ -124,6 +126,8 @@ def set_required_details(snapshot, state, *, reason=None, all_new=None, observed
         item["all_new"] = bool(all_new)
     if continuation_validated is not None:
         item["continuation_validated"] = bool(continuation_validated)
+    if unread:
+        item["unread"] = list(unread)
     observations["required-details"] = item
     snapshot.observations = observations
     return snapshot

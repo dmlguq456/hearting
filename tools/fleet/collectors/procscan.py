@@ -127,22 +127,6 @@ def _macos_ps_lines():
     return _CensusRows(lines, complete=read[0], reasons=() if read[0] else ("process-unread",))
 
 
-# Managed (client-server) Codex keeps one state dir per session and carries its socket
-# paths in argv: `--listen unix://<dir>/app-server.sock` on the session process that owns
-# the rollout fd, and `--remote unix://<dir>/managed-tui.sock` on the visible TUI client.
-# <dir> is the only deterministic join key between the two halves (see collectors/codex.py
-# prepare_tick). Parsed here because a Session row keeps no argv.
-_MANAGED_DIR_RE = re.compile(r"(?:unix://)?(/[^\s]*/managed-sessions/[^/\s]+)/[^/\s]+\.sock(?:\s|$)")
-
-
-def _managed_dir(args):
-    """Managed-codex session state dir from argv, else None (exact match only, no guessing)."""
-    if not args or "/managed-sessions/" not in args:
-        return None     # most rows carry a whole prompt, which the pattern would try from every slash
-    match = _MANAGED_DIR_RE.search(args)
-    return match.group(1) if match else None
-
-
 # Native CLI command inventories translate argv to modes. The role judgment
 # consumes modes/ownership and has no daemon/proxy-name exclusion branches.
 _COMMANDS = {
@@ -183,11 +167,7 @@ def invocation_mode(harness, argv):
 
 
 def _shared_codex_daemon(args):
-    """The user-wide App Server service, which is not a session process.
-
-    Per-session managed app servers have a concrete managed-sessions socket and
-    remain visible to the existing exact server/client transfer.
-    """
+    """The user-wide App Server service, which is not a session process."""
     words = (args or "").split()
     if len(words) < 2 or words[1] != "app-server":
         return False
@@ -1173,14 +1153,12 @@ def scan(harness_filter=None):
         if claude_observation and (proc_start != claude_observation["proc_start"]
                                   or claude_process_identity.observe_process(pid) != claude_observation):
             continue
-        managed_dir = _managed_dir(args) if harness == "codex" else None
         sess = Session(
             harness=harness,
             pid=pid,
             cwd=cwd,
             orphan=orphan,
             app_server=app_server,
-            managed_dir=managed_dir,
             is_child=is_child,
             detached=detached,
             elapsed_min=etime_to_min(etime),

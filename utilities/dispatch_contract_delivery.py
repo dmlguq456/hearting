@@ -19,7 +19,7 @@ from dispatch_attempt_policy import (
 
 from dispatch_contract_base import (
     _delivery_commit_proven, _delivery_intent_values, _parse_review_metadata,
-    _PROCESS_IDENTITY_METADATA_KEYS, _updated_attempt_metadata, DispatchContractError,
+    _PROCESS_IDENTITY_METADATA_KEYS, _updated_attempt_metadata, DispatchContractError, line_may_hold,
     MarkerBoundCompletionProof, MarkerBoundDeliveryResult, parse_registry_metadata,
     ProcessQuiescence, REVIEW_GOVERNED_LEASE_KIND, REVIEW_GOVERNED_LEASE_NONCE_RE,
     row_is_subsession,
@@ -46,7 +46,7 @@ from dispatch_contract_gates import (
     completion_marker_is_current, review_self_disposition_lineage,
     review_self_disposition_origin,
 )
-from dispatch_registry_cache import registry_scope_active, registry_snapshot
+from dispatch_registry_cache import registry_file_lines, registry_scope_active, registry_snapshot
 
 
 _MARKER_BOUND_PROCESS_KEYS = (
@@ -479,7 +479,9 @@ def attempt_launch_is_available(jobs: Path, attempt_id: str) -> bool:
     with Path(f"{jobs}.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         matches = []
-        for line in jobs.read_text(encoding="utf-8", errors="replace").splitlines():
+        for line in registry_file_lines(jobs):
+            if not line_may_hold(line, attempt_id):
+                continue
             fields = line.split("\t")
             if len(fields) != 6:
                 continue
@@ -502,9 +504,11 @@ def mark_attempt_launch_started(jobs: Path, attempt_id: str, pid: int) -> None:
     ensure_global_registry_writable(jobs)
     with Path(f"{jobs}.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = registry_file_lines(jobs)
         matches = []
         for index, line in enumerate(lines):
+            if not line_may_hold(line, attempt_id):
+                continue
             fields = line.split("\t")
             if len(fields) != 6:
                 continue
@@ -570,9 +574,11 @@ def recover_unstarted_attempt(jobs: Path, attempt_id: str) -> bool:
     ensure_global_registry_writable(jobs)
     with Path(f"{jobs}.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = registry_file_lines(jobs)
         matches = []
         for index, line in enumerate(lines):
+            if not line_may_hold(line, attempt_id):
+                continue
             fields = line.split("\t")
             if len(fields) != 6:
                 continue

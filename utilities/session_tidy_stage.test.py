@@ -307,7 +307,7 @@ class ReservationSeatTests(unittest.TestCase):
             view = {"route_panels": {}, "items": [], "by_session": {}}
             with mock.patch.object(st, "resolve_seat", return_value=project), \
                     mock.patch.object(self.shell, "reservation_pane_seat", return_value=pane), \
-                    mock.patch.object(herdr_projection, "project_panel"), \
+                    mock.patch.object(herdr_projection, "follow_wait"), \
                     mock.patch.object(human_wait_state, "cached_view", return_value=view), \
                     mock.patch.object(human_wait_state, "cached_statusline", return_value=((0, 0), "")):
                 with self.subTest(surface="panel"):

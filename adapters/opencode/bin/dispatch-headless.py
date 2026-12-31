@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "utilities"))
 import opencode_context_window as opencode_context
 import opencode_runtime
+from dispatch_registry_cache import registry_file_lines
 from worker_runtime_home import prepare_worker_home
 from dispatch_contract import (
     _atomic_registry_replace,
@@ -171,8 +172,7 @@ from model_profile import (  # noqa: E402
     validate_registered_profile,
 )
 from codex_managed_dispatch import (
-    MANAGED_PARENT_DELIVERY, ManagedDispatchError, probe_managed_codex_parent,
-    registered_parent_delivery,
+    ManagedDispatchError, registered_parent_delivery,
 )
 import dispatch_parent_completion as parent_completion
 from codex_queue_dispatch import launch_codex_queue_completion_sidecar
@@ -943,15 +943,11 @@ def _effective_parent_cwd(args):
 
 
 def resolve_parent_completion_delivery(args: argparse.Namespace) -> str:
-    return WRAPPER_COMMON.resolve_parent_completion_delivery(
-        args, probe=probe_managed_codex_parent,
-    )
+    return WRAPPER_COMMON.resolve_parent_completion_delivery(args)
 
 
 def bind_parent_completion_delivery(args: argparse.Namespace) -> None:
-    return WRAPPER_COMMON.bind_parent_completion_delivery(
-        args, probe=probe_managed_codex_parent,
-    )
+    return WRAPPER_COMMON.bind_parent_completion_delivery(args)
 
 
 def validate_interactive_parent_launch(args: argparse.Namespace) -> None:
@@ -1015,15 +1011,25 @@ def resolve_agent_home() -> Path:
     )
 
 
-def check_runtime_projection(worktree: str) -> int:
-    result = subprocess.run(
+def run_projection_check(worktree: str,
+                         version_probe: WRAPPER_COMMON.Beside | None = None) -> subprocess.CompletedProcess:
+    """Check the installed projection for the runtime version this launch found (`version_probe`)."""
+    env = dict(os.environ)
+    if version_probe is not None:
+        env["OPENCODE_RUNTIME_VERSION"] = ".".join(str(part) for part in version_probe.result())
+    return subprocess.run(
         [str(ROOT / "adapters" / "opencode" / "bin" / "preflight.sh"), "headless", "--check", worktree],
         cwd=ROOT,
+        env=env,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=False,
     )
+
+
+def check_runtime_projection(worktree: str, started: WRAPPER_COMMON.Beside | None = None) -> int:
+    result = run_projection_check(worktree) if started is None else started.result()
     if result.returncode != 0:
         if result.stdout:
             print(result.stdout, end="")
@@ -1033,8 +1039,8 @@ def check_runtime_projection(worktree: str) -> int:
 
 
 
-def validate_preflight(kind: str, command: str, value: str, reason: str) -> int:
-    result = subprocess.run(
+def run_preflight(command: str, value: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
         [str(ROOT / "adapters" / "opencode" / "bin" / "preflight.sh"), command, value],
         cwd=ROOT,
         text=True,
@@ -1042,6 +1048,11 @@ def validate_preflight(kind: str, command: str, value: str, reason: str) -> int:
         stderr=subprocess.PIPE,
         check=False,
     )
+
+
+def validate_preflight(kind: str, command: str, value: str, reason: str,
+                       result: subprocess.CompletedProcess | None = None) -> int:
+    result = run_preflight(command, value) if result is None else result
     if result.returncode == 0:
         return 0
     rc = fail(reason, result.returncode or 64, **{kind: value})
@@ -1053,17 +1064,11 @@ def validate_preflight(kind: str, command: str, value: str, reason: str) -> int:
 
 
 def validate_dispatch_metadata(args: argparse.Namespace) -> int:
-    rc = validate_preflight("capability", "capability-info", args.capability, "invalid-dispatch-capability")
+    capability_info = run_preflight("capability-info", args.capability)
+    rc = validate_preflight("capability", "capability-info", args.capability, "invalid-dispatch-capability",
+                            capability_info)
     if rc != 0:
         return rc
-    capability_info = subprocess.run(
-        [str(ROOT / "adapters" / "opencode" / "bin" / "preflight.sh"), "capability-info", args.capability],
-        cwd=ROOT,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
     try:
         validate_capability_mode(args.capability, args.capability_mode, capability_info.stdout)
     except DispatchModeContractError as exc:
@@ -1079,6 +1084,23 @@ def validate_dispatch_metadata(args: argparse.Namespace) -> int:
 
 def bind_internal_eligibility_probe(args: argparse.Namespace) -> None:
     WRAPPER_COMMON.bind_internal_eligibility_probe(args, "opencode")
+
+
+def last_applied_limits(jobs: Path, settings: dict) -> dict | None:
+    """What this model was last capped to; a registry that cannot be read leaves only the ordinary questions."""
+    try:
+        rows = registry_file_lines(jobs)
+    except OSError:
+        return None
+    return opencode_context.last_applied_limits(rows, settings["model"], settings["context_window"])
+
+
+def probe_launch_version(args: argparse.Namespace, action: str) -> tuple[int, int, int]:
+    registry = resolve_global_registry(args.agent_home, args.jobs, args.dispatch_depth, action)
+    return opencode_runtime.probe_launch_version(
+        binary="opencode", cwd=args.worktree, state_root=dispatch_state_root(registry.path),
+        environ=dict(os.environ),
+    )
 
 
 def validate_route_record(args: argparse.Namespace) -> int:
@@ -1153,6 +1175,11 @@ def main(argv: list[str]) -> int:
     rc = DISPATCH_MAIN.bind_owner_route(_ADAPTER, args, "opencode")
     if rc is not None:
         return rc
+    # Both ask the installed runtime and wait for it; each is judged at its own place below.
+    version_probe = projection_check = None
+    if args.start and shutil.which("opencode") is not None:
+        version_probe = WRAPPER_COMMON.Beside(probe_launch_version, args, action)
+        projection_check = WRAPPER_COMMON.Beside(run_projection_check, args.worktree, version_probe)
     rc = validate_route_record(args)
     if rc != 0:
         return rc
@@ -1174,11 +1201,7 @@ def main(argv: list[str]) -> int:
         try:
             runtime_registry = resolve_global_registry(
                 args.agent_home, args.jobs, args.dispatch_depth, action)
-            runtime_state = dispatch_state_root(runtime_registry.path)
-            runtime_version = opencode_runtime.probe_launch_version(
-                binary="opencode", cwd=args.worktree, state_root=runtime_state,
-                environ=os.environ,
-            )
+            runtime_version = version_probe.result()
         except opencode_runtime.OpenCodeRuntimeError:
             if args.attempt_id and "runtime_registry" in locals():
                 close_job_row(Path(runtime_registry.path), args.slug, args.worktree,
@@ -1200,7 +1223,7 @@ def main(argv: list[str]) -> int:
     if args.start and shutil.which("opencode") is None:
         return fail("opencode-command-unavailable", 69, worktree=args.worktree)
     if args.start:
-        rc = check_runtime_projection(args.worktree)
+        rc = check_runtime_projection(args.worktree, projection_check)
         if rc != 0:
             return rc
 
@@ -1350,6 +1373,7 @@ def main(argv: list[str]) -> int:
                 config_content=str(dispatch_env.get("OPENCODE_CONFIG_CONTENT") or "{}"),
                 cwd=args.worktree,
                 environ=dispatch_env,
+                likely_limits=last_applied_limits(jobs, args.resolved_model_settings),
             )
             selected_mode = args.resolved_model_settings.get("context_window_execution_mode")
             observed_mode = context_capture.get("execution_mode")

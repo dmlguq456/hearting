@@ -91,6 +91,13 @@ class ReadTest(Base):
         self.assertEqual((goal["end"], goal["premise"]), ("기억이 닿게", ""))
         self.assertNotIn("전제", G.line(goal, str(self.root), korean()))
 
+    def test_words_written_as_a_markdown_quotation_come_without_its_marks(self):
+        ends = "\n\n## 끝의 모습\n\n창고 문이 닫혀 있다.\n"
+        for words, said in (("> 창고 문이 왜\n> 열려 있지?\n>\n> 불도 켜져 있네", "창고 문이 왜 열려 있지?"),
+                            ("> - 「문 닫아」 하신 말씀", "문 닫아"), ("기온이 > 5도면 열어", "기온이 > 5도면 열어")):
+            path = self.goal(text="# 목표 — 문\n\n## 사용자 말씀\n\n" + words + ends)
+            self.assertEqual(G.read_goal(path)["said"], said)
+
     def test_a_long_line_gives_up_the_premise_first_and_keeps_the_path(self):
         t, shown = korean(), "research/topic/inputs/GOAL-SAY-1224.md"
         goal = {"end": "끝" * 40, "premise": "전" * 90, "date": "12-24", "path": str(self.root / shown)}
@@ -453,7 +460,7 @@ class StandsTest(CheckBase):
         # A heading reads as it did, with where it stands added.
         self.assertEqual([{key: value for key, value in goal.items() if key not in ("state", "days", "day")} for goal in goals["mine"]], [
             {"id": G._goal_id(str(path)), "path": str(path), "end": "창고 문이 닫혀 있다.", "said": G.read_goal(path)["said"],
-             "own": {"tag": "74", "key": "hb_other", "me": True}} for path in (paths[5], paths[1])])
+             "own": {"tag": "74", "key": "hb_claude", "me": True}} for path in (paths[5], paths[1])])
         self.assertEqual(self.rows["routes"][0]["goal"], goals["mine"][0]["id"])
         self.assertEqual([(goal["state"], goal["days"]) for goal in goals["mine"]], [("doing", 4), ("doing", 1)])
         still = [("GOAL-REST.md", "resting", 6), ("GOAL-3.md", "stalled", 3), ("GOAL-9.md", "stalled", 9)]      # (no work was ever launched for the last)
@@ -505,6 +512,21 @@ class StandsTest(CheckBase):
         G._launches.clear()                                                       # (rows are added in the order of their times)
         named = self.panel(self.launch(f"목표 글: {path}", at=self.now - 3 * self.DAY))     # this one points at it, and runs
         self.assertEqual([(goal["state"], goal["days"]) for goal in named["mine"]], [("doing", 3)])
+
+    def test_6_work_a_window_did_itself_moves_a_goal(self):
+        path = self.aged("GOAL-LEFT.md", 9)
+        self.launch(f"목표 글: {path}", at=self.now - 8 * self.DAY, status="done")
+        self.assertEqual(self.drawn()[1], [("GOAL-LEFT.md", "stalled", 8)])
+        for days, intensity in ((5, "direct"), (1, "quick")):
+            route = self.route(f"목표 글: {path}")
+            file = self.root / ".runtime/routes" / (route["route_id"] + ".json")
+            file.write_text(json.dumps(route), encoding="utf-8")
+            outcome = file.with_suffix(".outcome.json")
+            outcome.write_text(json.dumps({"effective_intensity": intensity, "closed_at": G._stamp(self.now - days * self.DAY) + "Z"}))
+            os.utime(outcome, (self.now - days * self.DAY,) * 2)
+        G._reads.clear()
+        self.assertEqual(self.drawn()[1], [("GOAL-LEFT.md", "stalled", 5)])
+        self.assertIn("5일째 멈춤", self.stalled()["GOAL-LEFT.md"])                # the steward check says the same
 
     def test_6_a_stalled_drive_does_not_hold_the_panel(self):
         """The project's folder is a reader thread's to list; until it did, the headings are drawn without these values."""
@@ -958,6 +980,47 @@ class PanelGoalsTest(Base):
         self.assertIn("둘째 전제.", text)
         self.assertIsNone(G.popup_rows("/etc/passwd", 60))
         self.assertIsNone(G.popup_rows(str(self.one) + ".gone/GOAL-x.md", 60))
+
+    def direct(self, request, at, intensity="direct", passed=True, root=None):
+        """Work a window did itself, ended at ``at``: a route file and its outcome, no registry row."""
+        route = {**self.route(request), **({"artifact_root": root} if root else {})}
+        path = self.root / ".runtime/routes" / (route["route_id"] + ".json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(route, ensure_ascii=False), encoding="utf-8")
+        outcome = path.with_suffix(".outcome.json")
+        outcome.write_text(json.dumps({"effective_intensity": intensity, "closed_at": G._stamp(at) + ".123456Z", "terminal_gate_proven": passed}))
+        os.utime(outcome, (at, at))
+        return path
+
+    def finished(self, path=None):
+        with mock.patch.object(G.time, "time", return_value=self.now):
+            rows = ["".join(part[0] for part in row) for row in G.popup_rows(str(path or self.one), 60)]
+        return [row.split("  ")[0] for row in rows if row[:2] in ("✓ ", "✕ ")]
+
+    def test_the_popup_shows_the_work_a_window_did_itself(self):
+        """12-31 (the person: "direct도 기록이 남게 하팅에 개선 요청해"): among the launched work, by the time it ended, each once."""
+        for hours, name in ((3, "맡긴 일 하나"), (1, "맡긴 일 둘")):
+            self.launch(f"의도: {name}\n목표 글: {self.one}", at=self.now - hours * 3600, status="done", more=",failure_class=pass")
+        self.assertEqual(self.finished(), ["✓ 맡긴 일 둘", "✓ 맡긴 일 하나"])
+        self.direct(f"의도: 직접 한 일\n목표 글: {self.one}", self.now - 2 * 3600)
+        # Its request may name the folder as another server does.
+        self.direct(f"의도: 다른 서버의 일\n목표 글: /far/.agent_reports/{self.one.relative_to(self.root)}", self.now - 4 * 3600, passed=False,
+                    root="/far/.agent_reports")
+        self.direct(f"의도: 다른 목표의 일\n목표 글: {self.two}", self.now - 3600)
+        self.direct(f"의도: 오래된 일\n목표 글: {self.one}", self.now - 8 * 86400)
+        self.direct(f"의도: 등록부가 잊은 맡긴 일\n목표 글: {self.one}", self.now - 3600, intensity="quick")
+        both = self.direct(f"의도: 등록부에도 있는 일\n목표 글: {self.one}", self.now - 5 * 3600)
+        with self.jobs.open("a", encoding="utf-8") as jobs:
+            jobs.write(f"{G._stamp(self.now - 5 * 3600)}Z\tdone\t/w\t/w\tslug\tdispatch_depth=1,parent_sid={SID},route_file={both},"
+                       f"artifact_root={self.root},failure_class=pass\n")
+        shown = ["✓ 맡긴 일 둘", "✓ 직접 한 일", "✓ 맡긴 일 하나", "✕ 다른 서버의 일", "✓ 등록부에도 있는 일"]
+        G._launches.clear()                                                        # (rows are added in the order of their times)
+        self.assertEqual(self.finished(), shown)
+        with mock.patch.object(G, "_read_ended", side_effect=AssertionError), mock.patch.object(G, "_read_route", side_effect=AssertionError):
+            self.assertEqual(self.finished(), shown)                               # nothing is read again
+        self.direct(f"의도: 방금 한 일\n목표 글: {self.one}", self.now - 60)
+        G._reads["own work", str(self.root), str(self.jobs)] = G._reads["own work", str(self.root), str(self.jobs)][0], 0
+        self.assertEqual(self.finished(), ["✓ 방금 한 일", *shown])
 
 
 WORDS = ("- (12-24 14:4x) 「창고 문이 저녁마다 다시 열려 있어. 왜 그런지부터 봐줘」\n"

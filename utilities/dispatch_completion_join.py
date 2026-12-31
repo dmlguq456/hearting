@@ -77,7 +77,7 @@ from typing import Callable, NamedTuple
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "utilities"))
 from dispatch_attempt_policy import (
-    decide_attempt, required_action, deferred_completion, success_note,
+    decide_attempt, required_action, deferred_completion, success_note, verdict_pass,
     DEFERRED_COMPLETION_NOTE, DEFERRED_COMPLETION_SOURCE, terminal_conflict_pending,
 )
 from dispatch_receipt_identity import (
@@ -118,13 +118,13 @@ from dispatch_contract import (  # noqa: E402
     residue_live_pids,
     resolve_attempt_cleanup,
     resolve_residue_drain,
+    row_is_registered_only,
     row_is_subsession,
     tagged_residue_receipt,
     validate_attempt_metadata,
 )
 import dispatch_pending_delivery as pending_delivery  # noqa: E402
 import notice_text  # noqa: E402
-import dispatch_subsession_advance as subsession_advance  # noqa: E402
 from codex_dispatch_terminal import (  # noqa: E402
     REVIEW_BLOCKING_NOTE,
     blocking_review_evidence,
@@ -180,11 +180,9 @@ MAX_BATCH_ATTEMPTS = 4
 UNVERIFIABLE_NOTICE_SECONDS = 30
 SETTLING_NOTICE_SECONDS = 600
 SESSION_PARENT_DELIVERY = "codex-stop-hook"
-MANAGED_SESSION_PARENT_DELIVERY = "codex-managed-gateway"
 CODEX_QUEUE_PARENT_DELIVERY = "codex-native-queue"
 SESSION_PARENT_DELIVERIES = frozenset(
-    {SESSION_PARENT_DELIVERY, MANAGED_SESSION_PARENT_DELIVERY,
-     CODEX_QUEUE_PARENT_DELIVERY}
+    {SESSION_PARENT_DELIVERY, CODEX_QUEUE_PARENT_DELIVERY}
 )
 RUNTIME_WAIT_SENTINEL = "runtime_wait: registered-children"
 DELIVERY_TIMING_SCHEMA_VERSION = 1
@@ -2383,8 +2381,6 @@ def _received_ack_actor_valid(acked_by: object, carrier: str, recipient_sid: str
         return (acked_by == "codex-native-prompt:" + recipient_sid
                 or isinstance(acked_by, str)
                 and acked_by.startswith("codex-native-queue:delivery-"))
-    if carrier == "codex-managed-gateway":
-        return isinstance(acked_by, str) and acked_by.startswith("codex-managed-gateway:")
     return isinstance(acked_by, str) and bool(acked_by)
 
 
@@ -2938,22 +2934,16 @@ def unstarted_child_attempts(rows: list[ChildRow]) -> set[str]:
 @dataclass(frozen=True)
 class RuntimeWaitPartition:
     joinable: frozenset[str]
-    chain_pending: frozenset[str]
     unstarted: frozenset[str]
     refusal_settled: frozenset[str]
-    frontiers: tuple
 
 
 def partition_runtime_wait_children(
-    jobs: Path, parent_attempt_id: str, rows: list[ChildRow], candidates: set[str]
+    _jobs: Path, _parent_attempt_id: str, rows: list[ChildRow], candidates: set[str]
 ) -> RuntimeWaitPartition:
-    frontiers = subsession_advance.serial_chain_frontiers(jobs, parent_attempt_id, rows, candidates)
-    chain_pending = frozenset(
-        attempt_id for frontier in frontiers for attempt_id in frontier.pending_attempt_ids
-    )
     refusal_settled = frozenset(
         row.attempt_id for row in rows
-        if row.attempt_id in candidates - chain_pending
+        if row.attempt_id in candidates
         and row.status in {"done", "killed", "cancelled"}
         and row.metadata.get("classifier_source") == SUBSESSION_CHAIN_REFUSAL_CLASSIFIER
         and row.metadata.get("launch_outcome") == "never-launched"
@@ -2961,7 +2951,7 @@ def partition_runtime_wait_children(
         and not row.metadata.get("pid")
         and row.metadata.get("launch_started") != "1"
     )
-    rest = [row for row in rows if row.attempt_id in candidates - chain_pending - refusal_settled]
+    rest = [row for row in rows if row.attempt_id in candidates - refusal_settled]
     # Join/partition and terminal proof use the same durable launch fence.
     # A done row is ignorable only when the lock-time claim says no spawn was
     # claimed and there is no PID or start identity; outcome labels alone are
@@ -2978,12 +2968,20 @@ def partition_runtime_wait_children(
         [row for row in rest if row.status not in {"done", "killed", "cancelled"}]
     ))
     joinable = frozenset(
-        candidates - chain_pending - refusal_settled - unstarted - never_launched_terminal
+        candidates - refusal_settled - unstarted - never_launched_terminal
     )
-    if chain_pending and not joinable:
-        unstarted = frozenset(set(unstarted) | set(chain_pending))
-        chain_pending = frozenset()
-    return RuntimeWaitPartition(joinable, chain_pending, unstarted, refusal_settled, tuple(frontiers))
+    return RuntimeWaitPartition(joinable, unstarted, refusal_settled)
+
+
+def unpassed_slices_notice(rows) -> str:
+    """Name the joined slices of one split stage that did not pass, for the owner's next turn."""
+    chain_id = next((row.metadata["session_chain_id"] for row in rows if row.metadata.get("session_chain_id")), "")
+    failed = [
+        f"{row.attempt_id}={row.metadata.get('note') or 'unknown'}" for row in rows
+        if chain_id and row.metadata.get("session_chain_id") == chain_id
+        and not (success_note(row.metadata) and verdict_pass(row.metadata))
+    ][:16]
+    return f"Slices of {chain_id} that did not pass: {','.join(failed)}." if failed else ""
 
 
 def cancel_unstarted_chain_successors(
@@ -3008,7 +3006,7 @@ def cancel_unstarted_chain_successors(
         if row.attempt_id not in delivered
         and row.metadata.get("session_chain_id")
         and row.metadata.get("subsession_mode") == "serial"
-        and subsession_advance.row_is_registered_only(row.status, row.metadata)
+        and row_is_registered_only(row.status, row.metadata)
     ]
     if not attempts:
         return frozenset()
@@ -5788,23 +5786,6 @@ def receipt_with_stage_advance(
         "schema_version": STAGE_ADVANCE_SCHEMA_VERSION,
         STAGE_ADVANCE_RECEIPT_KEY: stage_advance_receipt_block(stage_advance_record),
     }
-
-
-def typed_stage_advance_block(value: object) -> dict[str, object]:
-    """Strict decode of a v3 receipt's `stage_advance` block. Raises
-    `JoinContractError` on any shape deviation -- a negotiated consumer never
-    passes an unvalidated block through to the model."""
-
-    if not isinstance(value, dict) or set(value) != set(STAGE_ADVANCE_RECEIPT_FIELDS):
-        raise JoinContractError("stage-advance-block-shape-invalid")
-    if value.get("schema_version") != 1:
-        raise JoinContractError("stage-advance-block-schema-invalid")
-    if value.get("outcome") not in ("advanced", "refused"):
-        raise JoinContractError("stage-advance-block-outcome-invalid")
-    for flag in ("registered", "started", "child_spawned"):
-        if not isinstance(value.get(flag), bool):
-            raise JoinContractError("stage-advance-block-flags-invalid")
-    return dict(value)
 
 
 def route_completion_evidence(

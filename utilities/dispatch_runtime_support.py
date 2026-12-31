@@ -128,16 +128,25 @@ class _Verdict(dict):
         return bool(self.get("supported"))
 
 
-def _module_symbols(path: Path) -> Optional[set[str]]:
+def _parse_module(path: Path, trees: dict) -> Optional[ast.Module]:
+    """The module's syntax tree, or None; ``trees`` keeps it for the next question of the same census."""
+    if path not in trees:
+        try:
+            trees[path] = ast.parse(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, SyntaxError):
+            trees[path] = None
+    return trees[path]
+
+
+def _module_symbols(path: Path, trees: dict) -> Optional[set[str]]:
     """Top-level defs, classes and UPPER_CASE assignments, or None.
 
     `None` means "could not be read as Python at all" and is distinct from an
     empty set, so a truncated or binary file is never mistaken for a module
     that merely defines nothing.
     """
-    try:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, SyntaxError):
+    tree = _parse_module(path, trees)
+    if tree is None:
         return None
     names: set[str] = set()
     for node in tree.body:
@@ -152,11 +161,10 @@ def _module_symbols(path: Path) -> Optional[set[str]]:
     return names
 
 
-def _function_arguments(path: Path, name: str) -> Optional[set[str]]:
+def _function_arguments(path: Path, name: str, trees: dict) -> Optional[set[str]]:
     """Argument names of one top-level function, or None if it is absent."""
-    try:
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, SyntaxError):
+    tree = _parse_module(path, trees)
+    if tree is None:
         return None
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
@@ -185,8 +193,9 @@ def probe_runtime(runtime_root: Any) -> _Verdict:
     if not root.is_dir():
         return _Verdict(supported=False, reason="runtime-root-unreadable", missing=[])
     missing: list[str] = []
+    trees: dict = {}
     for relative, symbols in REQUIRED_SURFACES:
-        present = _module_symbols(root / relative)
+        present = _module_symbols(root / relative, trees)
         if present is None:
             missing.append(relative)
             continue
@@ -195,7 +204,7 @@ def probe_runtime(runtime_root: Any) -> _Verdict:
         return _Verdict(supported=False, reason="runtime-contract-incomplete",
                         missing=sorted(missing))
     for relative, function, arguments in REQUIRED_SIGNATURES:
-        found = _function_arguments(root / relative, function)
+        found = _function_arguments(root / relative, function, trees)
         if found is None:
             missing.append(f"{relative}:{function}")
             continue

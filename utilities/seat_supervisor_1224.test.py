@@ -1494,7 +1494,7 @@ class CodexRunEndTest(RunEnd, unittest.TestCase):
         self.supervise(boss)
         self.ended(A)
         watcher = jobs.codex_completion.NoticeWatcher(jobs.argparse.Namespace(
-            jobs=self.jobs, parent_session_id=boss, queue_socket=self.socket, interval=0.05, timeout=0.3), set(), None)
+            jobs=self.jobs, parent_session_id=boss, queue_socket=self.socket, interval=0.05, timeout=0.3), set())
         self.assertEqual(watcher._candidate_paths(), [])
         self.assertEqual((self.queue.get(boss, []), list(watcher.errors)), ([], []))
         self.runner_tells()

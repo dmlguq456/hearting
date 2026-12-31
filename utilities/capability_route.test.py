@@ -9300,7 +9300,7 @@ class ComposeRouteTest(TestRoute):
     jobs.write_text("now\topen\trepo\tworktree\towner\t"+
      f"attempt_id={aid},worker_type=owner,parent_sid=parent,launch_started=1,"+
      f"owner_route_id={route['route_id']},owner_route_hash={route['route_hash']},"+
-     "parent_completion_delivery=codex-managed-gateway\n")
+     "parent_completion_delivery=codex-native-queue\n")
     return subprocess.CompletedProcess(command,0,"registered=1 started=1 child_spawned=1\n","")
    with mock.patch.object(W,"default_parent_session_id",return_value="parent"), \
         mock.patch("route_parent_close.owner_continuation_processes",return_value=(D.ProcessQuiescence("live","mock-owner-running"),[])), \
@@ -11365,7 +11365,7 @@ class SealedFrameProfileCompatibilityTest(unittest.TestCase):
      handle.write("now\topen\trepo\tworktree\towner\t"+
       f"attempt_id={aid},worker_type=frame,parent_sid=parent,launch_started=1,"+
       f"owner_route_id={route['route_id']},owner_route_hash={route['route_hash']},"+
-      "parent_completion_delivery=codex-managed-gateway\n")
+      "parent_completion_delivery=codex-native-queue\n")
     return subprocess.CompletedProcess(command,0,"registered=1 started=1 child_spawned=1\n","")
    real=W.start_work
    def at_transport(*a,**k): return real(*a,run=admit,**k)

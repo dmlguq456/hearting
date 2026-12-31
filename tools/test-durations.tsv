@@ -60,8 +60,6 @@ loops/drill/testbed.test.py	24.46
 loops/runtime-watch.test.sh	3.40
 tools/adaptation-guard.test.sh	163.23
 tools/argparse_abbrev_guard.test.py	42.17
-tools/artifact_dedup_hardlink.test.py	1.38
-tools/artifact_w8_handoff.test.py	12.50
 tools/bytecode-cache-tolerance.test.sh	98.95
 tools/capability_topology.test.py	2.88
 tools/check_sd_procedure_hooks.test.py	1.32
@@ -100,6 +98,7 @@ tools/fleet/tests/test_codex_native_display_identity.py	1.30
 tools/fleet/tests/test_codex_nested_home_rollout.py	2.58
 tools/fleet/tests/test_codex_pane_wait.py	2.43
 tools/fleet/tests/test_codex_registry_proof.py	1.05
+tools/fleet/tests/test_codex_tui_attribution.py	1.26
 tools/fleet/tests/test_compaction_pressure.py	0.62
 tools/fleet/tests/test_context_policy.py	0.68
 tools/fleet/tests/test_context_policy_native_producers.py	9.90
@@ -109,6 +108,7 @@ tools/fleet/tests/test_d3_stage_zone.py	1.13
 tools/fleet/tests/test_direct_route_panel.py	2.18
 tools/fleet/tests/test_dispatch.py	4.37
 tools/fleet/tests/test_dispatch_child_titles.py	2.95
+tools/fleet/tests/test_dispatch_parent_edges.py	3.61
 tools/fleet/tests/test_dispatch_parse_cache.py	4.17
 tools/fleet/tests/test_dispatch_tree_recursion.py	1.87
 tools/fleet/tests/test_doer_activity_public_boundary.py	3.96
@@ -255,8 +255,6 @@ tools/fleet/tests/test_job_selection_facts.py	3.26
 tools/fleet/tests/test_light_ground_1222.py	1.50
 tools/fleet/tests/test_macos_observation.py	3.45
 tools/fleet/tests/test_malloc_arena_cap.py	0.71
-tools/fleet/tests/test_managed_codex_attribution.py	1.26
-tools/fleet/tests/test_managed_dispatch_parent.py	3.61
 tools/fleet/tests/test_message_wait_words_1117.py	1.49
 tools/fleet/tests/test_mirror_parity.py	0.29
 tools/fleet/tests/test_model_alias_resolution.py	1.25
@@ -564,7 +562,6 @@ utilities/artifact_index.test.py	0.81
 utilities/artifact_journal.test.py	126.96
 utilities/artifact_lifecycle.test.py	6.37
 utilities/artifact_lifecycle_d9.test.py	4.32
-utilities/artifact_locator_amendment.test.py	1.16
 utilities/artifact_locator_index.test.py	133.05
 utilities/artifact_manifest.test.py	0.47
 utilities/artifact_manifest_copies.test.py	5.07
@@ -578,15 +575,10 @@ utilities/artifact_raw_audit.test.py	18.17
 utilities/artifact_reader.test.py	1.84
 utilities/artifact_receipt.test.py	2.41
 utilities/artifact_records_folder.test.py	5.43
-utilities/artifact_relayout.test.py	14.83
 utilities/artifact_request.test.py	70.80
-utilities/artifact_residue.test.py	31.69
-utilities/artifact_resplit.test.py	156.65
-utilities/artifact_restore_sealed.test.py	152.98
 utilities/artifact_root_relative.test.py	37.90
 utilities/artifact_seal_abolition.test.py	80.22
 utilities/artifact_snapshot.test.py	13.75
-utilities/artifact_spec_backfill.test.py	2.66
 utilities/artifact_spec_current.test.py	11.50
 utilities/artifact_spec_storage.test.py	3.24
 utilities/artifact_tidy_blockers.test.py	39.43
@@ -630,8 +622,6 @@ utilities/codex_jsonl_writer.test.py	0.58
 utilities/codex_launcher.test.py	1.56
 utilities/codex_managed_completion.test.py	115.89
 utilities/codex_managed_dispatch.test.py	12.61
-utilities/codex_managed_entry.test.py	15.19
-utilities/codex_managed_gateway.test.py	10.82
 utilities/codex_parent_id_format.test.py	0.28
 utilities/codex_permission_profile.test.py	3.30
 utilities/codex_queue_delivery.test.py	1.63
@@ -728,9 +718,6 @@ utilities/dispatch_stage_advance_crash.test.py	1.98
 utilities/dispatch_stall_delivery.test.py	6.99
 utilities/dispatch_state_root_rotation.test.py	6.31
 utilities/dispatch_steward_projection.test.py	0.83
-utilities/dispatch_subsession_advance.test.py	2.03
-utilities/dispatch_subsession_advance_crash.test.py	1.05
-utilities/dispatch_subsession_handoff.test.py	0.28
 utilities/dispatch_summary.test.py	41.52
 utilities/dispatch_summary_codex.test.py	1.53
 utilities/dispatch_supervision.test.py	21.47
@@ -756,7 +743,6 @@ utilities/experiment_briefing.test.py	3.82
 utilities/experiment_catalog.test.py	11.72
 utilities/experiment_consumers.test.py	5.17
 utilities/fixture_memory.test.py	5.62
-utilities/fleet_cutover_gate.test.py	18.42
 utilities/foreground_activity.test.py	1.86
 utilities/foreground_activity_namespace.test.py	0.34
 utilities/foreground_terminal.test.py	2.02
@@ -1020,8 +1006,6 @@ utilities/sd161_revision_preview.test.py	4.74
 utilities/seat_supervisor_1224.test.py	58.14
 utilities/seat_takeover_goals_talk_1229.test.py	8.88
 utilities/select_python.test.py	10.40
-utilities/serial_chain_successor_start.test.py	2.65
-utilities/serial_chain_supervisor.test.py	35.82
 utilities/session_handoff_identity_recovers_1229.test.py	12.90
 utilities/session_handoff_same_seat_1222.test.py	30.89
 utilities/session_handoff_team_route_1223.test.py	5.28

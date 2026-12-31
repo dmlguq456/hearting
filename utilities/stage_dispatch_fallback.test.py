@@ -3423,10 +3423,9 @@ class FallbackTest(unittest.TestCase):
  def test_stage_receipt_names_where_each_capacity_reading_came_from(self):
   # The owner receipt prints `capacity_source.<harness>`; the stage receipt used to print the
   # number alone, so a Codex read through a refused login could not say so.
-  now=1_800_000_000
   node=self._depth_affinity_node(2)
   route=self._depth_affinity_route(["claude","codex","opencode"],affinity=False)
-  cache=SimpleNamespace(read=lambda harness,**_: {
+  cache=SimpleNamespace(read=lambda harness,*,now,**_: {
     "payload":{"windows":[["5h",100,now+600]]} if harness=="codex" else {},"observed_at":now-1},
     record_attempt=lambda *a,**k: True)
   with mock.patch.dict(os.environ,{"HARNESS_CAPACITY_SCORES":"claude:80,opencode:80",
@@ -4368,15 +4367,6 @@ class FallbackTest(unittest.TestCase):
                    ["claude","codex"])
   self.assertEqual([h for h in selected if h not in {"claude","codex"}],
                    ["opencode"])
- def test_sd160_affinity_head_is_normal_on_owner_family(self):
-  node=self._gate_node(affinity="opencode")
-  route=self._gate_route(owner="opencode")
-  with mock.patch.object(F,"_usage_states",return_value=self._usage_states()):
-   hops,context=F.ordered_fallback_hops(route,node,self.jobs,
-     parent_identity={"parent_harness":"opencode","parent_transport":"headless","parent_sandbox":"workspace-write"})
-  self.assertEqual(hops[0]["candidates"][0]["child_harness"],"opencode")
-  self.assertEqual(context["parent_cross"],"not-applicable")
-  self.assertEqual(context["parent_cross_cause"],"-")
  def test_sd160_cross_usage_limited_does_not_degrade_parent_family(self):
   node=self._gate_node()
   route=self._gate_route(owner="opencode")

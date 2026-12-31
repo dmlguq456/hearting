@@ -2283,7 +2283,7 @@ class ClaudeSessionSupervisorTest(unittest.TestCase):
         self._assert_unverifiable_child_is_retained("done")
 
     def _assert_unverifiable_child_is_retained(self, child_status):
-        parent = owner_row(self.lease).rstrip("\n") + ",parent_sid=parent-test,parent_completion_delivery=codex-managed-gateway\n"
+        parent = owner_row(self.lease).rstrip("\n") + ",parent_sid=parent-test,parent_completion_delivery=codex-native-queue\n"
         self.jobs.write_text(parent + child_row(status=child_status), encoding="utf-8")
         output = self.base / "controller.jsonl"
         env = {**os.environ, "FAKE_TRACE": str(self.trace), "AGENT_ARTIFACT_ROOT": str(self.artifact_root)}
@@ -2375,16 +2375,6 @@ class TypedReceiptStageAdvanceNegotiationTest(unittest.TestCase):
         self.assertEqual(receipt["schema_version"], 2)
         self.assertNotIn("stage_advance", receipt)
         self.assertEqual(json.dumps(negotiated_but_recordless, sort_keys=True), golden)
-        # SD-119: the chain-advance path is wired into the supervisor, but a
-        # join with no sub-session chain metadata is a no-op -- this join's
-        # receipt bytes stay byte-identical to pre-SD-119, and no chain key
-        # ever appears in it.
-        no_chain = supervisor.subsession_advance.coordinate_chain_advance_from_joined_rows(
-            Path("/nonexistent/jobs.registry"), PARENT, {"att-child": SimpleNamespace(
-                attempt_id="att-child", status="done", metadata={},
-            )},
-        )
-        self.assertIsNone(no_chain)
         self.assertNotIn("chain_id", json.dumps(receipt, sort_keys=True))
 
     def test_negotiated_advanced_record_attaches_v3_block(self):

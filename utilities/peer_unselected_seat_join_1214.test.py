@@ -153,7 +153,7 @@ class UnselectedSeatJoinTest(_Seat):
 
         def start(args, retain_failure=False):
             print(f"started=true agent={kind} name={args.name} pane={self.pane} permission_mode=bypass "
-                  f"session_id={start_sid or '-'} managed=-")
+                  f"session_id={start_sid or '-'}")
             return 0
 
         def send(_seat, pane, *, successor_candidate, **_kwargs):
@@ -256,7 +256,6 @@ class TmuxStartWaitsForItsSessionTest(_Seat):
                               side_effect=lambda _p, _b, _k, sid: marked.update(successor=sid)),
             mock.patch.object(peer, "_read_screen", return_value=None),
             mock.patch.object(peer, "_native_trust_reason", return_value=None),
-            mock.patch.object(peer, "_pane_is_managed", return_value=None),
             mock.patch.object(peer, "_tidy_after_start", return_value=""),
             mock.patch.object(peer, "_TMUX_START_SECONDS", 12),
         )

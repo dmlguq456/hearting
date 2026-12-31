@@ -292,7 +292,7 @@ class OwnerInputTest(unittest.TestCase):
         I._path(self.jobs, self.attempt).unlink()
         self.jobs.write_text(self.jobs.read_text().rstrip() +
             ",parent_sid=0100000c-0000-7000-8000-000000000014,"
-            "parent_completion_delivery=codex-managed-gateway,managed_sealed_batch_id=batch-test\n")
+            "parent_completion_delivery=codex-native-queue,managed_sealed_batch_id=batch-test\n")
         control = I.OwnerInput(self.jobs, self.attempt, 'thread-1', 'codex-active-turn', self.events.append)
         I.submit(self.jobs, self.attempt, 'preserve this correction')
         control.take('active-turn')
@@ -315,7 +315,7 @@ class OwnerInputTest(unittest.TestCase):
         lease = supervisor_lease_path(jobs, self.attempt)
         jobs.write_text(owner_row(lease).rstrip() +
             ",parent_sid=0100000c-0000-7000-8000-000000000014,"
-            "parent_completion_delivery=codex-managed-gateway,managed_sealed_batch_id=batch-test\n")
+            "parent_completion_delivery=codex-native-queue,managed_sealed_batch_id=batch-test\n")
         script = child_root/'consumer.py'
         script.write_text("""import sys
 from pathlib import Path
@@ -641,23 +641,6 @@ print(json.dumps({'type':'result','is_error':False,'result':'artifact: -\\nverdi
         copy = Path(got[0].split('full text: ')[1].split(']')[0])
         self.assertEqual(copy.read_text(), whole)
 
-    def test_pending_input_yields_serial_successor_decision_to_existing_owner(self):
-        import dispatch_subsession_advance as advance
-        from unittest import mock
-        I.submit(self.jobs,self.attempt,'change the remaining implementation')
-        row=SimpleNamespace(attempt_id='att-slice',status='done',metadata={
-            'session_chain_id':'chain-1','subsession_mode':'serial'})
-        receipt={'state':'ready','children':[]}
-        with mock.patch.object(advance,'advance_chain_step') as launch:
-            result=advance.drive_serial_chain(jobs=self.jobs,parent_attempt_id=self.attempt,
-                attempts={'att-slice'},receipt=receipt,refresh=lambda attempts:[row],
-                join=lambda attempts:receipt,reconcile=lambda rows,attempts:False,max_reparks=1,
-                allow_advance=lambda:not self.control.pending())
-        launch.assert_not_called()
-        self.assertEqual(result.receipt,receipt)
-        self.assertIsNone(result.refusal)
-        self.assertTrue(self.control.pending())
-
     def test_real_pipe_cli_submission_reaches_only_exact_active_turn(self):
         script = self.root / 'server.py'
         ready = self.root / 'ready'
@@ -778,7 +761,7 @@ class RegisteredOwnerInputTest(unittest.TestCase):
     def test_consumer_that_attached_and_died_stores_for_parent_recovery(self):
         self.jobs.write_text(self.jobs.read_text().rstrip() +
             ",parent_sid=0100000c-0000-7000-8000-000000000014,"
-            "parent_completion_delivery=codex-managed-gateway,managed_sealed_batch_id=batch-test\n")
+            "parent_completion_delivery=codex-native-queue,managed_sealed_batch_id=batch-test\n")
         I.initialize_owner_input(self.jobs, self.attempt, 'codex-active-turn')
         with hold_supervisor_lease(self.jobs, self.attempt, self.lease):
             I.OwnerInput(self.jobs, self.attempt, 'thread-1', 'codex-active-turn', self.events.append)
@@ -811,7 +794,7 @@ class RegisteredOwnerInputTest(unittest.TestCase):
     def test_non_parent_stores_once_and_leaves_existing_parent_notice(self):
         self.jobs.write_text(self.jobs.read_text().rstrip() +
             ",parent_sid=0100000c-0000-7000-8000-000000000014,"
-            "parent_completion_delivery=codex-managed-gateway,managed_sealed_batch_id=batch-test\n")
+            "parent_completion_delivery=codex-native-queue,managed_sealed_batch_id=batch-test\n")
         I.initialize_owner_input(self.jobs, self.attempt, 'codex-active-turn')
         I.OwnerInput(self.jobs, self.attempt, 'thread-1', 'codex-active-turn', self.events.append)
         import route_authority
@@ -830,7 +813,7 @@ class RegisteredOwnerInputTest(unittest.TestCase):
         # RV-OWNS-TRI: unknown is neither the parent nor "awaiting" another one.
         self.jobs.write_text(self.jobs.read_text().rstrip() +
             ",parent_sid=0100000c-0000-7000-8000-000000000014,"
-            "parent_completion_delivery=codex-managed-gateway,managed_sealed_batch_id=batch-test\n")
+            "parent_completion_delivery=codex-native-queue,managed_sealed_batch_id=batch-test\n")
         I.initialize_owner_input(self.jobs, self.attempt, 'codex-active-turn')
         I.OwnerInput(self.jobs, self.attempt, 'thread-1', 'codex-active-turn', self.events.append)
         import route_authority
@@ -1003,8 +986,7 @@ class OwnerFinishCorrectionRegressionTest(OwnerInputTest):
         self.assertIn('effective parent', notice)
         self.assertIn('never replayed', notice)
         self.assertNotIn('does not wake or cancel', notice)
-        # BC rt-96bab699: read as "after the whole chain"; the chain stops at the running sub-session.
-        self.assertIn('starts no further sub-session', notice)
+        self.assertIn('children keep running', notice)
         self.assertNotIn('private correction text', json.dumps(result))
 
     def test_codex_active_turn_without_exact_phase_reports_unavailable_timing(self):

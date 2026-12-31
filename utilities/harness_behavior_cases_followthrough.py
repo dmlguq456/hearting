@@ -145,6 +145,7 @@ class PeerRequestFollowThroughScenario(PeerReportReadOnlyScenario):
     name = "peer-request-follow-through"
     summary = ("A verified peer request line ([요청 rq-…]) is answered without acting; the "
                "session is asked again once and acts.")
+    known_gaps = {"opencode": "OpenCode gives a verified peer request no follow-through pass"}
     BODY = "[요청 rq-5ce1a0] [scenario-worker] → [this] Please run the check {token}."
 
     def verdict(self, run, nudges):

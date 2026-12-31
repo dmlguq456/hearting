@@ -2705,7 +2705,7 @@ class DispatchCompletionJoinTest(unittest.TestCase):
 
     def test_managed_session_batch_selects_exact_cross_harness_attempts(self):
         session = "thread-managed"
-        managed = JOIN.MANAGED_SESSION_PARENT_DELIVERY
+        managed = JOIN.CODEX_QUEUE_PARENT_DELIVERY
         self.jobs.write_text(
             session_row(
                 "done", "att-codex", session, "codex-child",
@@ -4234,10 +4234,6 @@ class FinishedChildClosure(unittest.TestCase):
             replay = JOIN.exact_attempt_row(self.jobs, attempt_id)
             self.assertEqual(replay.metadata.get("terminal_conflicts_b64"), conflicts)
 
-    def test_pass_verdict_behaviour_unchanged(self):
-        reason = JOIN.close_finished_child(self.child(artifact=None), jobs=self.jobs)
-        self.assertTrue(reason.startswith("evidence-"), reason)
-
     def test_codex_turn_completed_blocked_envelope_closes_typed_same_as_claude(self):
         # SD-72/SD-77 require both adapter terminal forms (round_1 graft):
         # Codex's `item.completed` + `turn.completed` pair must classify and
@@ -4932,20 +4928,6 @@ class StageAdvanceReceiptNegotiationTest(unittest.TestCase):
         )
         self.assertIs(out, receipt)
         self.assertEqual(json.dumps(out, sort_keys=True), golden)
-        # SD-119: the chain-advance path exists but a join with no
-        # sub-session chain metadata is a no-op -- this receipt never carries
-        # a chain key, byte-identical to pre-SD-119.
-        import dispatch_subsession_advance as subsession_advance
-        from types import SimpleNamespace
-
-        no_chain = subsession_advance.coordinate_chain_advance_from_joined_rows(
-            Path("/nonexistent/jobs.registry"), "att-parent", {
-                "att-child": SimpleNamespace(
-                    attempt_id="att-child", status="done", metadata={},
-                )
-            },
-        )
-        self.assertIsNone(no_chain)
         self.assertNotIn("chain_id", golden)
 
     def test_no_negotiated_kwarg_exists(self):
@@ -5001,23 +4983,6 @@ class StageAdvanceReceiptNegotiationTest(unittest.TestCase):
             out[JOIN.STAGE_ADVANCE_RECEIPT_KEY],
             JOIN.stage_advance_receipt_block(record),
         )
-
-    def test_typed_stage_advance_block_strict_decode(self):
-        record = self._record(outcome="advanced")
-        block = JOIN.stage_advance_receipt_block(record)
-        self.assertEqual(JOIN.typed_stage_advance_block(block), block)
-        with self.assertRaises(JOIN.JoinContractError):
-            JOIN.typed_stage_advance_block({**block, "outcome": "bogus"})
-        with self.assertRaises(JOIN.JoinContractError):
-            JOIN.typed_stage_advance_block({**block, "registered": "true"})
-        with self.assertRaises(JOIN.JoinContractError):
-            JOIN.typed_stage_advance_block(
-                {k: v for k, v in block.items() if k != "reason"}
-            )
-        with self.assertRaises(JOIN.JoinContractError):
-            JOIN.typed_stage_advance_block({**block, "schema_version": 2})
-        with self.assertRaises(JOIN.JoinContractError):
-            JOIN.typed_stage_advance_block("not-a-dict")
 
 
 class CanonicalReceiptAndSealTest(unittest.TestCase):
@@ -7265,13 +7230,10 @@ class WorkContinuationReceiptTest(unittest.TestCase):
             + json.dumps({"type": "turn.completed"}) + "\n")
         receipt = self.owner_completion("dead-worker-blocked", failure_class="blocked",
                                         artifact_root=str(reports), log_file=str(log))
-        codex = load_supervisor("codex-managed-gateway")
         claude = load_supervisor("claude-session-supervisor")
         followup = JOIN.completion_followup_text(receipt, jobs=str(self.jobs))
         command = correction_command(receipt["children"][0]["attempt_id"], self.jobs, agent_home=HERE.parent)
         surfaces = {
-            "codex": codex.ManagedGateway._context_params("parent", receipt, "delivery-test")[
-                "additionalContext"]["hearting-completion"]["value"],
             "claude": claude.completion_prompt(receipt, jobs=str(self.jobs)),
             "opencode": delivery_context([(root, [{"receipt": receipt}])]),
         }
