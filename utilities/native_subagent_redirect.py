@@ -428,6 +428,11 @@ def require_sole_decision(harness: str, tool: str, cwd: str, worker: bool = Fals
     owner's call (`worker`) the layers its launch adds count only when they decide it, and its wait must run: a hook on
     Bash decides that wait as one on the call would (Hearting's own pass a worker), so it is judged the same way."""
     argv = _harness_argv()[1:]
+    # Claude's print mode ends with its one answer, before a route's could come back (a supervised owner's call is
+    # told a wait to run instead). `-c` can share the short flag; after `--` stands the prompt.
+    options = argv[:argv.index("--")] if "--" in argv else argv
+    if harness == "claude" and not worker and {"-p", "-cp", "-pc", "--print"} & set(options):
+        raise Skip("one-shot-run")
     for index, arg in enumerate(argv):
         if arg.split("=", 1)[0] in _LAUNCH_LAYERS[harness] or (harness == "codex" and re.match(r"-[cp].", arg)):
             if not worker or not _worker_layer(arg.split("=", 1)[0], _values(argv, index)):

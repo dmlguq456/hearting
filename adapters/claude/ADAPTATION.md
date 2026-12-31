@@ -471,7 +471,8 @@ name), because matching hooks run in parallel
 is registered once; no deny/ask rule names `Agent`/`Task`, because those apply whatever a hook returns
 (https://code.claude.com/docs/en/permissions#precedence-among-rules-hooks-and-mods); and the `claude`
 process that runs the hook (read from `/proc`) was started without `--settings`, `--agents`, `--add-dir`,
-`--plugin-dir`, `--setting-sources` or a tool rule. Skill or subagent frontmatter hooks and server-managed
+`--plugin-dir`, `--setting-sources` or a tool rule, and, for a person's session, without `-p`/`--print` (that
+run ends before a route's answer could come back). Skill or subagent frontmatter hooks and server-managed
 settings are not visible to the hook; the hook reads what it can, and a host without `/proc` keeps every
 call native. A call naming a `model` is taken the same way when a searched grade of the selected model
 config runs that model (deep, balanced-deep, balanced, light, then mini as light; `top` never searched; the

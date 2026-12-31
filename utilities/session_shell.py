@@ -1552,22 +1552,39 @@ def answer_attachment_shape(value):
 
 
 def answer_attachment_current(value):
-    """The same attachment and current root immediately before an answer effect.
+    """The same window and current root immediately before an answer effect.
+
+    The window is its Codex process and the thread it shows, not the shell drawn around it: a new
+    release hands the same Codex to a new shell, and an answer given in the old one stands.
 
     Three values: True (proved current), False (proved changed or different), and
-    None (could not be read this once: a lookup raised, or the published attachment
-    itself could not be read). Permission callers treat None as not current, as
-    before; refusing a delivery is reserved for the proved False."""
+    None (could not be read this once: a lookup raised, the attachment could not be read,
+    or the shell changed during the reading). Between two shells no shell holds this Codex:
+    its own native proof decides, unless another Codex's shell has the thread by then.
+    Permission callers treat None as not current, as before; refusing a delivery is
+    reserved for the proved False."""
     try:
-        if not answer_attachment_shape(value) or not valid_binding(value):
+        if not answer_attachment_shape(value):
             return False
+        native = process(value["native_pid"])
+        if native is None or native["start"] != value["native_start"]:
+            return False
+
+        def holders():
+            rows = bindings(harness="codex")
+            mine = [row for row in rows if (row["native_pid"], row["native_start"]) == (native["pid"], native["start"])]
+            return mine, bool(mine) or not any(row["sid"] == value["sid"] for row in rows)
         try:
-            published = read_binding(binding_path("codex", value["host_pid"]), raise_unread=True)
+            read_binding(binding_path("codex", value["host_pid"]), raise_unread=True)
         except OSError:
             return None
-        if published != value:
+        held = holders()
+        mine, free = held
+        if not free or any(row["sid"] != value["sid"] for row in mine):
             return False
-        return _codex_current_root(value["native_pid"], value["native_start"], value["sid"])
+        current = _codex_current_root(value["native_pid"], value["native_start"], value["sid"])
+        # A shell that let go of this Codex, or took it, during the reading: that reading proves no change.
+        return None if current is False and holders() != held else current
     except Exception:
         return None
 
