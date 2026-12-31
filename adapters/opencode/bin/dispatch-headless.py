@@ -1008,10 +1008,16 @@ def resolve_agent_home() -> Path:
     )
 
 
-def run_projection_check(worktree: str) -> subprocess.CompletedProcess:
+def run_projection_check(worktree: str,
+                         version_probe: WRAPPER_COMMON.Beside | None = None) -> subprocess.CompletedProcess:
+    """Check the installed projection for the runtime version this launch found (`version_probe`)."""
+    env = dict(os.environ)
+    if version_probe is not None:
+        env["OPENCODE_RUNTIME_VERSION"] = ".".join(str(part) for part in version_probe.result())
     return subprocess.run(
         [str(ROOT / "adapters" / "opencode" / "bin" / "preflight.sh"), "headless", "--check", worktree],
         cwd=ROOT,
+        env=env,
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1075,6 +1081,15 @@ def validate_dispatch_metadata(args: argparse.Namespace) -> int:
 
 def bind_internal_eligibility_probe(args: argparse.Namespace) -> None:
     WRAPPER_COMMON.bind_internal_eligibility_probe(args, "opencode")
+
+
+def last_applied_limits(jobs: Path, settings: dict) -> dict | None:
+    """What this model was last capped to; a registry that cannot be read leaves only the ordinary questions."""
+    try:
+        rows = registry_file_lines(jobs)
+    except OSError:
+        return None
+    return opencode_context.last_applied_limits(rows, settings["model"], settings["context_window"])
 
 
 def probe_launch_version(args: argparse.Namespace, action: str) -> tuple[int, int, int]:
@@ -1163,7 +1178,7 @@ def main(argv: list[str]) -> int:
     version_probe = projection_check = None
     if args.start and shutil.which("opencode") is not None:
         version_probe = WRAPPER_COMMON.Beside(probe_launch_version, args, action)
-        projection_check = WRAPPER_COMMON.Beside(run_projection_check, args.worktree)
+        projection_check = WRAPPER_COMMON.Beside(run_projection_check, args.worktree, version_probe)
     rc = validate_route_record(args)
     if rc != 0:
         return rc
@@ -1359,9 +1374,7 @@ def main(argv: list[str]) -> int:
                 config_content=str(dispatch_env.get("OPENCODE_CONFIG_CONTENT") or "{}"),
                 cwd=args.worktree,
                 environ=dispatch_env,
-                likely_limits=opencode_context.last_applied_limits(
-                    registry_file_lines(jobs), args.resolved_model_settings["model"],
-                    args.resolved_model_settings["context_window"]),
+                likely_limits=last_applied_limits(jobs, args.resolved_model_settings),
             )
             selected_mode = args.resolved_model_settings.get("context_window_execution_mode")
             observed_mode = context_capture.get("execution_mode")

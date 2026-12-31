@@ -196,6 +196,34 @@ class OpenCodeV2ContextTest(unittest.TestCase):
                 self.assertEqual(launch["applied_limits"], {"context": 800000, "input": None, "output": 8192})
                 self.assertEqual(launch["final_limits"]["context"], 800000)
 
+    def test_a_wrong_guess_whose_server_may_still_run_starts_no_other(self):
+        before = model_info(context_limit=900000, input_limit=..., output_limit=8192)
+        for cleared, starts in ((False, 2), (True, 4)):   # gone: its own retry, then the real question
+            calls, lock = [], threading.Lock()
+
+            def answer(_path, *, env, **_options):
+                capped = json.loads(env["OPENCODE_CONFIG_CONTENT"]).get("providers")
+                with lock:
+                    calls.append(capped)
+                if capped and capped["fixture"]["models"]["catalog-name"]["limit"]["context"] == 500000:
+                    raise context.OpenCodeInspectionUnavailable("stalled", timeout_like=True, probe_cleared=cleared)
+                return self.model_response(model_info(context_limit=800000, input_limit=..., output_limit=8192)
+                                           if capped else before)
+
+            with self.subTest(cleared=cleared), \
+                    mock.patch.object(context, "_installed_version", return_value="2.0.32"), \
+                    mock.patch.object(context, "_api_json", side_effect=answer):
+                launch = lambda: context.prepare_launch_context(  # noqa: E731
+                    model="fixture/catalog-name", context_window="800000", config_content="{}", cwd=str(self.cwd),
+                    environ={}, command="opencode-fixture",
+                    likely_limits={"context": 500000, "input": None, "output": 8192})
+                if cleared:
+                    self.assertEqual(launch()["applied_limits"]["context"], 800000)
+                else:
+                    with self.assertRaises(context.OpenCodeInspectionUnavailable):
+                        launch()
+                self.assertEqual(len(calls), starts)
+
     def test_the_last_launch_s_limits_are_read_for_the_same_model_and_window_only(self):
         def row(model, window, limit, extra=""):
             return ("t\tdone\tr\tw\ts\t" + f"opencode_context_window_native_model={model},opencode_context_window_request={window},"

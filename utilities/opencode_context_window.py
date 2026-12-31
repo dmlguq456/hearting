@@ -10,7 +10,7 @@ import shutil
 import signal
 import subprocess
 import time
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Mapping
 
@@ -953,7 +953,10 @@ def prepare_launch_context(*, model: str, context_window: str | int,
             provider_key="providers", provider_keys=("providers", "provider"),
         )
         if likely is not None and updated != likely:
-            wait([likely_after])   # its server has ended before another is started
+            # Its answer is not used, but its server must have ended before another is started.
+            unused = likely_after.exception()
+            if getattr(unused, "probe_cleared", None) is False:
+                raise unused
         final_env = {**env, "OPENCODE_CONFIG_CONTENT": updated}
         after_info = likely_after.result() if updated == likely else _v2_snapshot(
             cwd=cwd, env=final_env, command=native_command,

@@ -120,10 +120,14 @@ def _main(argv: list[str] | None = None) -> int:
     set_parent_death_signal(post_release_signal)
     if post_release_signal and os.getppid() != args.parent_pid:
         return 70
-    if refusal is not None:
-        raise refusal
-    if args.route_file and (current := _read_route(args.route_file)) != checked:
-        _check_route(current, args.launch_phase)   # rewritten since it was checked
+    if args.route_file:
+        # Only the same bytes keep the early answer: a route that could not be read then,
+        # or was rewritten since, is judged as it is now.
+        current = _read_route(args.route_file)
+        if current != checked:
+            _check_route(current, args.launch_phase)
+        elif refusal is not None:
+            raise refusal
     # Detached fences must clear the short-lived launcher's PDEATHSIG before
     # committing launch_started; if the launcher disappears after this point,
     # the detached fence remains the exact governed process and can still exec.

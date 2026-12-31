@@ -90,6 +90,23 @@ class LaunchFenceTest(Folder):
         self.assertEqual(self.fence(b"1", checks=rewrite)[1], ["check", "gate", "check", "exec"])
         self.assertEqual(self.fence(b"1", checks=lambda *_a: None)[1], ["check", "gate", "exec"])
 
+    def test_a_route_that_was_unreadable_or_bad_only_before_the_gate_is_not_refused(self):
+        def bad_then_good(count, route):
+            if count == 1:
+                route.write_text('{"whole": 1}', encoding="utf-8")
+                raise ValueError("route-half-written")
+        self.assertEqual(self.fence(b"1", checks=bad_then_good)[1], ["check", "gate", "check", "exec"])
+        real, reads = Path.read_bytes, []
+
+        def unreadable_once(path):
+            reads.append(path)
+            if len(reads) == 1:
+                raise OSError("stale file handle")
+            return real(path)
+
+        with mock.patch.object(Path, "read_bytes", unreadable_once):
+            self.assertEqual(self.fence(b"1", checks=lambda *_a: None)[1], ["gate", "check", "exec"])
+
 
 class ClaimWaitTest(Folder):
     TOKEN = "a" * 32
@@ -300,6 +317,32 @@ class SideBySideTest(Folder):
                 self.assertEqual(check(SimpleNamespace(capability="no-such", capability_mode="dev", worker_mode=None)), 64)
                 self.assertEqual(run.call_count, 1)
                 fail.assert_called_once_with("invalid-dispatch-capability", 64, capability="no-such")
+
+
+class OpenCodeLaunchTest(Folder):
+    def setUp(self):
+        super().setUp()
+        self.wrapper = load("opencode_launch_under_test", "adapters/opencode/bin/dispatch-headless.py")
+
+    def test_the_projection_is_checked_for_the_version_this_launch_found(self):
+        found = threading.Event()
+
+        def probe():
+            found.wait(timeout=20)
+            return (2, 0, 32)
+
+        with mock.patch.dict(os.environ, {"OPENCODE_RUNTIME_VERSION": "1.19.0"}), \
+                mock.patch.object(self.wrapper.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run:
+            check = self.wrapper.WRAPPER_COMMON.Beside(
+                self.wrapper.run_projection_check, str(self.folder), self.wrapper.WRAPPER_COMMON.Beside(probe))
+            run.assert_not_called()
+            found.set()
+            self.assertEqual(self.wrapper.check_runtime_projection(str(self.folder), check), 0)
+        self.assertEqual(run.call_args.kwargs["env"]["OPENCODE_RUNTIME_VERSION"], "2.0.32")
+
+    def test_a_registry_that_cannot_be_read_only_leaves_the_guess_out(self):
+        settings = {"model": "p/m", "context_window": "100"}
+        self.assertIsNone(self.wrapper.last_applied_limits(self.folder / "none.log", settings))
 
 
 class AnswerSignTest(Folder):
