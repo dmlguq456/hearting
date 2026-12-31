@@ -1364,7 +1364,10 @@ def _activation_source(runtime: str) -> Optional[Path]:
 
 def _claude_words_outdated() -> bool:
     """The hook lines this install recorded are not in the declared language."""
-    import claude_settings_config
+    try:
+        import claude_settings_config
+    except ImportError:  # the standalone copy in install.sh; the next `hearting update` follows it
+        return False
     managed = (_activation_state("claude") or {}).get("managed_config")
     hooks = managed.get("claude_hooks") if isinstance(managed, dict) else None
     return isinstance(hooks, dict) and hooks != claude_settings_config.hooks_in_user_language(
