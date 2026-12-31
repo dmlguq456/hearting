@@ -219,9 +219,9 @@ class WiredAcquisitionSiteTests(unittest.TestCase):
         """Count from the acquisition side.
 
         A rank is only complete if every module that opens its physical lock
-        file declares the rank. `artifact_restore_sealed` re-implements the
-        admission acquisition against the identical path, and counting
-        declarations alone would never have shown that."""
+        file declares the rank. A module that re-implements the admission
+        acquisition against the identical path would not show in a count of
+        declarations alone."""
         for name in sorted(L.ENFORCED_COMPLETE):
             lock_file = L.ENFORCED_LOCK_FILES[name]
             undeclared = []

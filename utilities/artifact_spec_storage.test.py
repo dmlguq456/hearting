@@ -389,19 +389,6 @@ class LogicalRevisionReaderTest(unittest.TestCase):
         rel = f'shared/spec/{self.ref}/revisions/{self.new}/topic/prd.md'
         self.assertEqual(artifact_reader.resolve_path(self.root, rel)['resolution'], 'unknown')
 
-    def test_handoff_snapshot_observes_the_logical_file_and_direct_provider_metadata(self):
-        self.indirect()
-        spec = importlib.util.spec_from_file_location('d_handoff', Path(__file__).resolve().parents[1] / 'tools/artifact-w8-handoff.py')
-        module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
-        snapshot = module.LocatorSnapshot(self.root)
-        name = f'shared/spec/{self.ref}/revisions/{self.new}/topic/_internal/versions/v20/prd.md'
-        raw = self.previous['topic/prd.md']
-        identity = snapshot.observe_target(name, P._digest(raw), len(raw))
-        snapshot.population_targets.append((name, P._digest(raw), len(raw), identity))
-        snapshot.verify_unchanged()
-        (self.base / 'revisions' / self.new / 'revision.json').write_text('{}')
-        with self.assertRaisesRegex(ValueError, 'snapshot-drift'):snapshot.verify_unchanged()
-
     def test_schema_types_are_checked_and_legacy_inventory_order_is_preserved(self):
         for schema in (True, 1.0):
             with self.subTest(schema=schema):

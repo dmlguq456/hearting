@@ -8575,9 +8575,8 @@ class LocatorDateDuplicationTest(ProducerTestBase):
         """A migration locator dates the move, its slug dates the content.
 
         `core/CORE.md`'s W7H relocation table records exactly this shape
-        (``2026-09-05_2026-08-24-artifact-knowledge-index-w7/``), and
-        relayout/residue/resplit all name through `locator_base`. Normalising
-        there would erase when the content was originally made.
+        (``2026-09-05_2026-08-24-artifact-knowledge-index-w7/``), made
+        through `locator_base`. Normalising there would erase when the content was originally made.
         """
 
         self.assertEqual(
