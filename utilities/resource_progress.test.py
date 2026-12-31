@@ -824,7 +824,7 @@ class DeclaredResourceProgressTest(unittest.TestCase):
 
 
 class ExperimentObservationTest(unittest.TestCase):
-    def test_consecutive_validation_events_change_unit_without_stagnation(self):
+    def test_consecutive_validation_events_change_unit_and_keep_the_clock(self):
         def sample(n):
             return {"epoch": n, "unit": "step", "split": "valid", "format": "tfevents",
                     "metrics": {"loss": 1.0}, "source_generation": "source"}
@@ -834,7 +834,12 @@ class ExperimentObservationTest(unittest.TestCase):
         self.assertEqual((first["unit"], later["unit"]), ("step", "epoch"))
         tracker, _, result = progress._advance_progress_tracker(tracker, later, 9000)
         self.assertIsNone(result["stagnation"])
-        self.assertIsNone(tracker["last_increase_at"])
+        self.assertEqual((tracker["unit"], tracker["first_observed_at"], tracker["last_increase_at"],
+                          tracker["longest_quiet_seconds"]), ("epoch", 100, 9000, 8900))    # the same stream, better named
+        counter = {"completed": 5, "total": None, "unit": "step", "stream_id": "counter", "generation": "g"}
+        other, _, _ = progress._advance_progress_tracker(
+            progress._advance_progress_tracker(None, counter, 100)[0], {**counter, "completed": 6, "unit": "epoch"}, 9000)
+        self.assertIsNone(other["last_increase_at"])                                       # a counter that counts something else
         gaps = progress._progress_signal(None, [sample(1), sample(3)], None, {}, "loss", 9000)
         self.assertEqual(gaps["unit"], "step")
         huge = progress._progress_signal(None, [sample(1), sample(2 ** 60)], None, {}, "loss", 9000)
@@ -850,6 +855,17 @@ class ExperimentObservationTest(unittest.TestCase):
         signal = progress._progress_signal(
             None, [sample(1, 500.0), sample(2, 500.0), sample(3, 8990.0)], None, {"started_at": 8000.0}, "loss", 9000)
         self.assertEqual((signal["completed"], signal["recorded"], signal["unit"]), (3, 1, "epoch"))
+
+    def test_a_comparison_that_began_in_mid_epoch_does_not_take_the_rest_of_it_for_an_epoch(self):
+        epoch = 128 * 60
+        signal = lambda value: {"completed": value, "recorded": value, "total": None, "unit": "epoch",  # noqa: E731
+                                "stream_id": "tfevents|valid|step|loss", "generation": "g"}
+        tracker, _, _ = progress._advance_progress_tracker(None, signal(41), 41.9 * epoch, None, 0.0)
+        tracker, _, _ = progress._advance_progress_tracker(tracker, signal(42), 42 * epoch, None, 0.0)
+        stopped = lambda minutes: progress._advance_progress_tracker(  # noqa: E731
+            tracker, signal(42), 42 * epoch + minutes * 60, None, 0.0)[2]["stagnation"]
+        self.assertIsNone(stopped(125))                 # the next epoch is still running
+        self.assertIsNotNone(stopped(200))              # half an epoch late: it stopped
 
     def test_a_followed_training_stream_counts_epochs_when_validation_numbers_them_alike(self):
         def rows(split, last):
