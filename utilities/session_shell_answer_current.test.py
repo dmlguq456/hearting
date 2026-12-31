@@ -166,8 +166,40 @@ class CurrentAnswerTests(unittest.TestCase):
         with mock.patch.object(codex,'session_id_of_process',side_effect=OSError('unavailable')):
             # Could not read: unknown (None), never current -- and not a proved change.
             self.assertIsNone(shell.answer_attachment_current(self.binding))
-        self.assertTrue(shell.publish_binding(dict(self.binding,incarnation='b'*48)))
-        self.assertFalse(shell.answer_attachment_current(self.binding))
+
+    def test_an_answer_stands_when_a_new_shell_takes_the_same_codex_and_only_then(self):
+        # A new release hands the running Codex to a new shell right after the popup closes.
+        def child():
+            made = subprocess.Popen([sys.executable, '-c', 'import sys;sys.stdin.buffer.read()'], stdin=subprocess.PIPE)
+            self.addCleanup(lambda: (made.stdin.close(), made.wait(timeout=3)))
+            return shell.process(made.pid)
+        def seat(host, mark, native=None, sid=None):
+            native = native or shell.process(self.native.pid)
+            return dict(self.binding, sid=sid or self.sid, incarnation=mark*48, host_pid=host['pid'], host_start=host['start'],
+                        native_pid=native['pid'], native_start=native['start'], broker_pid=os.getpid(),
+                        broker_start=shell.process(os.getpid())['start'])
+        def held_by(binding):
+            for row in shell.bindings(harness='codex'):
+                shell.binding_path('codex', row['host_pid']).unlink()
+            self.assertTrue(shell.publish_binding(binding))
+        old, new = child(), child()
+        self.binding = seat(old, 'a'); held_by(self.binding)
+        self.ask(); self.assertTrue(self.answer()['ok'])
+        record = self.fx.record(self.signal)
+        for what, binding in (('another conversation', seat(new, 'c', sid='00000000-0000-4000-8000-000000000099')),
+                              ('another conversation, not named yet', seat(new, 'c', sid='-'))):
+            held_by(binding)
+            with self.subTest(what):
+                self.assertFalse(session_notice.notice_is_current(record))
+        held_by(seat(new, 'b'))
+        self.assertTrue(session_notice.notice_is_current(record))
+        _text, ref, _recipient = self.fx.prepare(self.signal)
+        self.deliver(ref)
+        self.assertEqual(self.rpcs.count('thread/queue/add'), 1)
+        # Another Codex on the same conversation, once the answered one has ended.
+        held_by(seat(new, 'b', native=child()))
+        self.native.stdin.close(); self.native.wait(timeout=3)
+        self.assertIs(shell.answer_attachment_current(self.binding), False)
 
     def test_answer_attachment_is_retained_and_cannot_be_retargeted(self):
         self.ask(); self.answer()

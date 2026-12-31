@@ -1552,22 +1552,36 @@ def answer_attachment_shape(value):
 
 
 def answer_attachment_current(value):
-    """The same attachment and current root immediately before an answer effect.
+    """The same window and current root immediately before an answer effect.
+
+    The window is its Codex process and the thread it shows, not the shell drawn around it: a new
+    release hands the same Codex to a new shell, and an answer given in the old one stands.
 
     Three values: True (proved current), False (proved changed or different), and
-    None (could not be read this once: a lookup raised, or the published attachment
-    itself could not be read). Permission callers treat None as not current, as
-    before; refusing a delivery is reserved for the proved False."""
+    None (could not be read this once: a lookup raised, the attachment could not be read,
+    or the shell changed during the reading). Between two shells no shell holds this Codex, and its own native proof decides
+    alone. Permission callers treat None as not current, as before; refusing a delivery is
+    reserved for the proved False."""
     try:
-        if not answer_attachment_shape(value) or not valid_binding(value):
+        if not answer_attachment_shape(value):
             return False
+        native = process(value["native_pid"])
+        if native is None or native["start"] != value["native_start"]:
+            return False
+
+        def holders():
+            return [row for row in bindings(harness="codex")
+                    if (row["native_pid"], row["native_start"]) == (native["pid"], native["start"])]
         try:
-            published = read_binding(binding_path("codex", value["host_pid"]), raise_unread=True)
+            read_binding(binding_path("codex", value["host_pid"]), raise_unread=True)
         except OSError:
             return None
-        if published != value:
+        held = holders()
+        if any(row["sid"] != value["sid"] for row in held):
             return False
-        return _codex_current_root(value["native_pid"], value["native_start"], value["sid"])
+        current = _codex_current_root(value["native_pid"], value["native_start"], value["sid"])
+        # A shell that let go of this Codex, or took it, during the reading: that reading proves no change.
+        return None if current is False and holders() != held else current
     except Exception:
         return None
 

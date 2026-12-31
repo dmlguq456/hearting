@@ -2374,7 +2374,9 @@ function queueLayout(){
   if(layoutQueued)return;layoutQueued=true;
   setImmediate(()=>{layoutQueued=false;try{applyLayout();}catch{rawRelay();}});
 }
-const block=require('./block-input.cjs')({changed:queueDisplay,cellWidth,hold:()=>empty||!resting()?'':lastHold,
+const block=require('./block-input.cjs')({
+  // A question popup that outlived its session (`deselect`, and no selection since) lets its question go as it closes.
+  changed:()=>{if(!sid&&!block.focused&&block.references().length)block.update([]);else queueDisplay();},cellWidth,hold:()=>empty||!resting()?'':lastHold,
   answer:async fields=>{const result=await source('answer',fields);queueProjection();return result;},
   action:key=>blockAction(key)});
 let actionLines=[];
@@ -3469,12 +3471,12 @@ async function lifecycle(req) {
       ...(cleared?{selected:panelModel.selected,model_value:panelModel.model_value,effort_value:panelModel.effort_value}:{})};panelSections=undefined;panelLines=[];
     projectionKey='';footer='';footerSegments=[];
     // A popup reads one session's values: another selection closes it; the same session selected again
-    // with no key between (an OpenCode plugin reload) keeps it, read again for the session as it is now. The popup's held
-    // backend ends with it either way (its collection is not this session's).
+    // with no key between (an OpenCode plugin reload) keeps it, read again for the session as it is now (the question
+    // popup with its place and the text being typed). The popup's held backend ends with it either way (its collection is not this session's).
     const again=unselected&&unselected.sid===req.sid&&unselected.nativeEpoch===nativeEpoch;
     heldStop();table=again?unselected.table:null;routeScroll=again?unselected.routeScroll:0;unselected=null;if(table)setImmediate(askTable);
     if(routePopup&&routePopup.sid!==req.sid)routePopup=null;
-    sequence=req.seq;selection++;native=reporter;sid=req.sid;state='unknown';stoppedAt=0;nativeTurn='';turnMark=0;seenTurn=null;turnRecord='';formSeen=false;eventMark=++clock;empty=false;block.leave();block.update([]);
+    sequence=req.seq;selection++;native=reporter;sid=req.sid;state='unknown';stoppedAt=0;nativeTurn='';turnMark=0;seenTurn=null;turnRecord='';formSeen=false;eventMark=++clock;empty=false;if(!again){block.leave();block.update([]);}
     publishNativeDisplay();queueDisplay();
     // The screen reading that fills the context row runs now, not at the next unrelated redraw.
     schedule();
@@ -3497,7 +3499,9 @@ async function lifecycle(req) {
     // the Enter that chose it were taken, so the reading of the home composer can settle that
     // frontier. Keys or clicks after it still wait for the next submitted turn.
     submitted=Math.max(submitted,lastEnter);
-    selection++;sid='';state=harness==='opencode'?'idle':'unknown';stoppedAt=0;nativeTurn='';turnMark=0;seenTurn=null;turnRecord='';formSeen=false;eventMark=++clock;empty=false;footer='';footerSegments=[];panelLines=[];panelSections=undefined;panelModel={};displayValues={};nativeContext=undefined;table=null;heldStop();block.update([]);
+    selection++;sid='';state=harness==='opencode'?'idle':'unknown';stoppedAt=0;nativeTurn='';turnMark=0;seenTurn=null;turnRecord='';formSeen=false;eventMark=++clock;empty=false;footer='';footerSegments=[];panelLines=[];panelSections=undefined;panelModel={};displayValues={};nativeContext=undefined;table=null;heldStop();
+    // The question popup has the keys: it keeps its question and what is being typed until it is known who comes next.
+    if(!block.focused)block.update([]);
     for(const row of watchers.values())row.watch.close();watchers.clear();
     source('register');rebuildDisplay();return {ok:true};
   }

@@ -187,7 +187,7 @@ def with_question(*args,**kwargs):
     value['panel']['resources']=[]
     if os.path.exists(os.path.join(os.environ['SUCC_DIR'],'question')):
         value['questions']=[{{'id':'owned-question','revision':'0'*64,'answerable':True,
-            'questions':[{{'id':'q','question':'Pending demo question','choices':['Yes','No']}}]}}]
+            'questions':[{{'id':'q','question':'Pending demo question','choices':['Yes','No'],'free_text':os.environ.get('SUCC_FREE')=='1'}}]}}]
     return value
 m.panel_projection=with_question
 def answer(binding,request):
@@ -1027,6 +1027,28 @@ class SessionShellSuccessionTest(unittest.TestCase):
         window.type(b'\x1b')
         self.wait_empty_then_switch(window, first)
         self.assert_keeps_native(window, native)
+
+    def test_an_opencode_plugin_reload_keeps_the_question_popup_and_the_answer_being_typed(self):
+        window = self.window('opencode', extra={'SUCC_FREE': '1'})
+        first = window.wait_binding(); self.settle(window)
+        (window.root/'question').write_text('1')
+        window.until('Pend', 60); window.pump(.5)
+        native = process_row(window.native_pid()); read_before = (window.root/'native-read').read_bytes()
+        window.type(b'\x1d'); window.pump(.3)
+        window.type('half an ans'); window.pump(.3)
+        window.point('rel-b')
+        os.kill(native['pid'], signal.SIGUSR1); window.pump(2.0)
+        self.assertTrue(window.status()['focused'])
+        self.assertTrue(any('half an ans' in row for row in window.screen()['lines']), window.screen()['lines'])
+        self.assertEqual(window.binding()['host_pid'], first['host_pid'])
+        window.type('wer\r')
+        end = time.monotonic()+15
+        while not (window.root/'answers').exists() and time.monotonic() < end:
+            window.pump(.1)
+        self.assertIn("'half an answer'", (window.root/'answers').read_text())
+        self.assertEqual((window.root/'native-read').read_bytes(), read_before, 'the answer keys stay out of the native')
+        window.type(b'\x1d')
+        self.wait_empty_then_switch(window, first)
 
     def test_a_window_an_older_host_handed_over_takes_a_message_and_the_next_release(self):
         # 12-23: what an older host's keys left is not known to the new one, and it held an empty box as

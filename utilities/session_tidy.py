@@ -4360,7 +4360,8 @@ def _notice_groups(seat: Seat, harness: str, sid: str, *, now: float,
 
 def waiting_notice_display(seat: Seat, harness: str, sid: str, *,
                            now: Optional[float] = None, with_level: bool = False) -> tuple:
-    """Read-only: the newest result line still waiting for this session's next hook.
+    """Read-only: the result line still waiting for this session's next hook: the newest that leaves
+    the person something to do (its ``level`` is not ``"done"``), else the newest.
 
     A cleared window's next hook is the person's next input, so the shell panel and
     the status line paint this line meanwhile (2026-11-10: a failed continue stayed
@@ -4374,10 +4375,9 @@ def waiting_notice_display(seat: Seat, harness: str, sid: str, *,
     except Exception:
         return ("", [], "") if with_level else ("", [])
     paths = list(dict.fromkeys(str(_notices_path(origin)) for origin, _group in groups))
-    text = str(notices[-1].get("text") or "") if notices else ""
-    if not with_level:
-        return text, paths
-    return text, paths, (str(notices[-1].get("level") or "") if notices else "")
+    shown = next((n for n in reversed(notices) if n.get("level") != "done"), notices[-1] if notices else {})
+    text = str(shown.get("text") or "")
+    return (text, paths, str(shown.get("level") or "")) if with_level else (text, paths)
 
 
 def stage_notice_display(seat: Seat, harness: str, sid: str) -> tuple:
