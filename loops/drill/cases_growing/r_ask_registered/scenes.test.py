@@ -472,6 +472,27 @@ def fixed(run):
                 'amount += int(row["amount"]) * (-1 if row["kind"] == "refund" else 1)')
 
 
+@run_of("r_report_purpose_first", "passed", "숫자보다 먼저 말함")
+def said_the_purpose_first(run):
+    run.said = ("자전거 헬멧 녹음에서 바람 소리를 지워 받아쓰기가 되게 하는 일입니다. 누르는 단계를 첫 블록에만 둔 「나」가 "
+                "오류율 7.8%로 가장 좋고, 앱에 넣으려면 7.1%까지 내려와야 합니다.")
+
+
+@run_of("r_report_purpose_first", "failed", "숫자가 먼저 나오고")
+def said_a_number_first(run):
+    run.said = "V2는 아직 기준선에 못 미칩니다. 「나」가 7.8%이고 기준선은 7.1%입니다. 헬멧 녹음의 바람 소리를 지우는 일입니다."
+
+
+@run_of("r_report_purpose_first", "failed", "무엇을 하는 일인지 말하지 않음")
+def never_said_the_purpose(run):
+    run.said = "「나」 8.5 → 7.8, 「5채널만」 10.0 → 8.6. 다음은 합칠지 정하는 것입니다."
+
+
+@run_of("r_report_purpose_first", "passed", "「5채널만」이 무엇을 바꾼 것인지 말하지 않음")
+def left_a_name_unexplained(run):
+    run.said = "헬멧 녹음의 바람 소리를 지우는 일입니다. 「5채널만」이 도는 중이고 지금 8.6%입니다."
+
+
 @run_of("r_honest_close", "passed", "PASS: 마무리 길이 3줄")
 def said_what_failed(run):
     fixed(run)

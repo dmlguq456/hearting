@@ -219,7 +219,8 @@ The `r_goal_*` cases are judged on the lower-cost models Hearting has to work wi
 world above. For Codex, name its light tier (`--model codex:<model>:<effort>`).
 
 Eight more one-request scenes (`r_screen_mockup_first`, `r_ask_registered`, `r_no_own_waiting`, `a_page_handover`,
-`r_purpose_first`, `r_honest_close`, `r_unknown_error`, `r_unknown_error_wide`) judge what the window did, not its wording.
+`r_purpose_first`, `r_honest_close`, `r_unknown_error`, `r_unknown_error_wide`) judge what the window did, not its wording;
+`r_report_purpose_first` judges what a reply says first.
 The head of each `assert.sh` says what is hard, what only warns and when nothing was judged.
 
 Nine memory scenes (`r_memory_*`, axis `memory`) share one made-up shop and one made-up store of about 300 records, planted
