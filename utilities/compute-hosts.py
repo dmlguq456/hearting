@@ -3737,7 +3737,29 @@ def cmd_run(args):
                                 else "this session") + " gets one notice when it ends")
         print(f"  log:  {run_dir / 'log'}")
         print(f"  tail: compute-hosts tail {run_id}")
-    return 0
+    return _run_end(run_dir) if getattr(args, "wait", False) else 0
+
+
+def _run_end(run_dir, *, sleep=time.sleep):
+    """Stay until the run ends: its exit code, or 1 when its host says it is gone without one.
+
+    Whoever stops waiting leaves the run going; a host that does not answer is asked again. "Gone" is
+    believed at the second look, 30 seconds on: a shared folder may show the code that much later."""
+    looks = lost = 0
+    while True:
+        gone = looks % 15 == 14 and _run_session_alive(run_dir) is False
+        try:
+            return int((run_dir / "exit_code").read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            code = _host_exit_code(run_dir) if gone else None   # it may not show in this folder yet
+        if code is not None:
+            return code
+        lost += gone
+        if lost == 2:
+            print(f"compute-hosts: {run_dir.name} ended without an exit code", file=sys.stderr)
+            return 1
+        looks += 1
+        sleep(2)
 
 
 COMPLETION_POLL_SECONDS = 60
@@ -3869,11 +3891,15 @@ def _open_curve_folder(meta):
 
 
 def _host_exit_code(run_dir):
-    """The exit code the run's host kept at the same path when it never reached this folder."""
+    """The exit code the run's host kept in the same folder when it never reached this one."""
     try:
         meta = json.loads((Path(run_dir) / "meta.json").read_text(encoding="utf-8"))
         (_name, host), = _select(load_config(), [meta["host"]])
-        done = remote(host, f"cat {shlex.quote(str(Path(run_dir) / 'exit_code'))}", timeout=CONNECT_TIMEOUT)
+        path = str(Path(run_dir) / "exit_code")
+        for target, source in (host.get("path_namespace") or {}).items():    # only the run itself sees the target
+            if _path_contains(target, path):
+                path = source + path[len(target):]
+        done = remote(host, f"cat {shlex.quote(path)}", timeout=CONNECT_TIMEOUT)
         return int(done.stdout.strip()) if done.returncode == 0 else None
     except Exception:  # noqa: BLE001 -- an unreadable answer keeps the watch
         return None
@@ -5241,6 +5267,8 @@ def build_parser():
     p_run.add_argument("--share", action="store_true", help="Allow intentional GPU sharing")
     p_run.add_argument("--name", help="label appended to the run id")
     p_run.add_argument("--output-dir", help="folder on that host where the run's curves or progress file appear (without it, a GPU run is looked up by the tensorboard file it holds open)")
+    p_run.add_argument("--wait", action="store_true", default=os.environ.get("HEARTING_COMPUTE_WAIT") == "1",
+                       help="stay until it ends and exit with its exit code (a smoke check always does)")
     p_run.add_argument("--dry-run", action="store_true")
     p_run.add_argument("--json", action="store_true")
     p_run.add_argument("command", nargs="*")
