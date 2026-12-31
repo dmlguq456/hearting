@@ -108,6 +108,9 @@ class ParkedPanel(Scenario):
         return screen
 
     def drive(self, run):
+        if run.harness != "claude":
+            run.note("only Claude sends a conversation to the background and leaves its window as a viewer")
+            return "not-applicable"
         run.prompt("SCENARIO-PARKED hello")
         run.wait_idle(6, 120)
         old = session_id(run)

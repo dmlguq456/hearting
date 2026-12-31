@@ -290,6 +290,25 @@ class OracleTest(unittest.TestCase):
         self.assertEqual((ev["seen"], ev["bodies_seen"]), (20, 0))
         self.assertEqual(len(ev["tail_without_body"]), 20)
 
+    def test_the_model_reads_the_file_a_long_message_names_once(self):
+        answer = ce.ReportBurstScenario().script(None)
+        told = "Preview only; do not act on it:\nRead the complete original before acting: `/s/payloads/a b.txt`\nThe original"
+        first = answer({"text": told, "main_index": 1}, [])
+        self.assertEqual(first.shell, "cat '/s/payloads/a b.txt'")
+        # A file that is gone, or without the body, leaves the body unseen, and its notice reads as lost (`burst` above).
+        self.assertIsNone(answer({"text": told + "\ncat: no such file", "main_index": 2},
+                                 [{"reply": {"shell": "cat /s/payloads/a b.txt"}}]).shell)
+        self.assertIsNone(answer({"text": "a plain notice", "main_index": 1}, []).shell)
+
+    def test_a_pane_that_echoes_its_command_is_not_an_exited_tui(self):
+        pane = ce.HerdrPane.__new__(ce.HerdrPane)
+        pane.started = True
+        for screen, alive in (("$ claude; echo HEARTING-SCENARIO-TUI-EXIT=$?\nready", True),
+                              ("$ claude; echo HEARTING-SCENARIO-TUI-EXIT=$?\nHEARTING-SCENARIO-TUI-EXIT=1\n$", False),
+                              ("HEARTING-SCENARIO-TUI-EXIT=0", False)):
+            pane.screen = lambda screen=screen: screen
+            self.assertIs(pane.alive(), alive, screen)
+
     def test_body_match_ignores_whitespace_reflow(self):
         requests = [{"main_index": 0, "text": "- burst 0: A  b\n c TAIL (x)"}]
         self.assertEqual(ce.seen_bodies(requests, ["A b c TAIL", "A b TAIL"]), {0})
@@ -461,6 +480,38 @@ class RegistrationTest(unittest.TestCase):
         for cls in ce.SCENARIOS:
             self.assertIn(cls.name + "\t", done.stdout)
 
+
+
+class RedirectRequestTest(unittest.TestCase):
+    """`subagent-redirect`: which requests are a native subagent's own."""
+
+    def native(self, last, text=None, kind="user"):
+        import harness_behavior_cases_subagent_redirect as sr
+        scenario = sr.SubagentRedirectScenario()
+        answer = scenario.script(SimpleNamespace(harness="codex"))
+        values = {"sub": f"{scenario.sub}-light", "main": f"{scenario.main}-light", "question": sr.QUESTION}
+        last = last.format(**values)
+        answer({"text": (text or "{main}\n").format(**values) + last, "last_text": last, "last_kind": kind, "at": 1.0,
+                "main_index": 2}, [])
+        return len(scenario.native)
+
+    def test_a_forked_subagent_counts_and_a_notice_that_names_the_work_does_not(self):
+        self.assertEqual(self.native("{sub}: {question}"), 1)                        # a fork: the parent's history before it
+        self.assertEqual(self.native("{sub}: {question}", text="a fresh prompt\n"), 1)
+        self.assertEqual(self.native("Hearting notice — Work done: {sub}: where does…\nAnswer: x"), 0)
+        self.assertEqual(self.native("{main} hand the lookup to a subagent"), 0)
+
+    def test_an_answer_that_never_came_back_still_fails(self):
+        import harness_behavior_cases_subagent_redirect as sr
+        scenario = sr.SubagentRedirectScenario()
+        row = {"model_profile": "light", "harness": "codex", "status": "done"}
+        ev = {"row": row, "refusal": sr.STARTED, "notice": f"Answer: … ({scenario.nonce})"}
+        run = SimpleNamespace(harness="codex")
+        self.assertEqual(scenario.verdict(run, ev, [row], [{"at": 1}]), "pass")
+        self.assertEqual(scenario.verdict(run, ev, [row], None), "fail")             # no notice reached the session
+        self.assertEqual(scenario.verdict(run, dict(ev, notice="no answer here"), [row], [{"at": 1}]), "fail")
+        scenario.native.append((1.0, "light"))
+        self.assertEqual(scenario.verdict(run, ev, [row], [{"at": 1}]), "fail")      # the native one ran too
 
 
 class ExploreInOwnerVerdictTest(unittest.TestCase):

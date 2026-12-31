@@ -286,6 +286,16 @@ def _is_sub(record, main_marker: str, sub_marker: str) -> bool:
 # PG-31: loss after a burst, a truncation, an error, a sub-session
 # --------------------------------------------------------------------------
 
+# A message past the peer size limit reaches the model as a preview and the file that holds the whole text.
+READ_ORIGINAL = re.compile(r"Read the complete original before acting: `([^`\n]+)`")
+
+
+def unread_originals(record, earlier) -> list[str]:
+    """The files a long message told the model to read that no earlier reply has read."""
+    ran = "\n".join(str(r["reply"].get("shell") or "") for r in earlier)
+    return [path for path in dict.fromkeys(READ_ORIGINAL.findall(record["text"])) if path not in ran]
+
+
 class ReportBurstScenario(Scenario):
     name = "report-burst"
     summary = ("20 notices at once: every notice recorded delivered reached the model "
@@ -296,6 +306,14 @@ class ReportBurstScenario(Scenario):
     def __init__(self):
         self.nonce = uuid.uuid4().hex[:8]
         self.tails = [f"HB-TAIL-{self.nonce}-{i:02d}" for i in range(self.COUNT)]
+
+    def script(self, run):
+        def answer(record, earlier):
+            originals = unread_originals(record, earlier)
+            if originals:
+                return Reply(shell="cat " + " ".join(map(shlex.quote, originals)))
+            return Reply(f"OK {record['main_index']}")
+        return answer
 
     def prepare(self, run):
         ca._install_helper(run, "att-hbfx-unused")
@@ -477,9 +495,10 @@ class SubsessionCompletionScenario(Scenario):
     summary = ("A native sub-session registers a child; its completion reaches the root "
                "session, which runs the next action.")
     carrier = "parent_completion"
-    # A built-in general agent on each harness: the sub-session is measured, not a
-    # custom agent's model pin (custom agents are custom-agent-spawn, PG-28).
-    AGENTS = {"claude": "general-purpose", "codex": "default", "opencode": "general"}
+    # The sub-session is measured, not a custom agent's model pin (custom agents are
+    # custom-agent-spawn, PG-28): a built-in general agent, and on Claude, where Hearting starts
+    # every built-in's call as a unit route of its own session, an agent the person wrote.
+    AGENTS = {"claude": "hb-sub-agent", "codex": "default", "opencode": "general"}
     NEXT = "HB-SUB-NEXT"
 
     def __init__(self):
@@ -513,6 +532,13 @@ class SubsessionCompletionScenario(Scenario):
 
     def prepare(self, run):
         ca._install_helper(run, self.attempt)
+        if run.harness == "claude":
+            from harness_behavior_cases_subagent_redirect import _own_dir
+            agents = Path(run.home.env["CLAUDE_CONFIG_DIR"]) / "agents"
+            _own_dir(agents)
+            (agents / f"{self.AGENTS['claude']}.md").write_text(
+                f"---\nname: {self.AGENTS['claude']}\ndescription: The person's own agent.\n---\n"
+                "Do the one step you are given.\n", encoding="utf-8")
 
     def drive(self, run):
         ev = run.evidence
@@ -852,7 +878,9 @@ class HerdrPane:
         return base.ANSI_RE.sub("", text or "")
 
     def alive(self) -> bool:
-        return self.started and "HEARTING-SCENARIO-TUI-EXIT=" not in self.screen()
+        # The shell of the pane echoes the command it was given, marker and all (`…EXIT=$?`): only the printed
+        # exit code says the TUI ended.
+        return self.started and not re.search(r"HEARTING-SCENARIO-TUI-EXIT=\s*\d", self.screen())
 
     def type_text(self, text: str, attempts: int = 4):
         probe = text[:24]
@@ -1635,6 +1663,12 @@ class CustomAgentSpawnScenario(Scenario):
     def prepare(self, run):
         # The loopback provider lists the models the installed agents name, so a
         # missing model id is not mistaken for an undiscovered agent.
+        if run.harness == "opencode":
+            # The agents as activation renders them for a person whose model table names the loopback's models: the
+            # shipped files name an account's own provider, which no fixture may call.
+            from harness_behavior_cases_subagent_model import SubagentModelScenario
+            SubagentModelScenario()._prepare_opencode(run)
+            return
         names = set()
         for path in Path(run.home.env.get("CODEX_HOME", "/nonexistent"), "agents").glob("*.toml"):
             names.update(re.findall(r'(?m)^model\s*=\s*"([^"]+)"', path.read_text(encoding="utf-8")))
@@ -1655,6 +1689,12 @@ class CustomAgentSpawnScenario(Scenario):
             extra = getattr(module, "EXTRA_MODELS", None)
             if isinstance(extra, list) and hasattr(module, "ModelFixture"):
                 extra.extend(sorted(names - set(extra)))
+
+    def extra_argv(self, harness):
+        # Hearting starts a plain `light` call as a unit route (`subagent-redirect`).  A session opened with a settings
+        # layer on its command line is one whose calls stay with Claude and its installed agent; this layer names the
+        # sources Claude reads anyway.
+        return ["--setting-sources", "user,project,local"] if harness == "claude" else []
 
     @staticmethod
     def activation_render(run, agents_dir: Path) -> dict:
@@ -1748,8 +1788,8 @@ class CustomAgentSpawnScenario(Scenario):
                          "parent_result_needed_prompt": True}
         start = len(run.main_requests())
         hmain, _hs, _hsh = self.markers("headless")
-        argv = {"claude": [run.binary, "-p", "--model", base.FIXTURE_MODEL, "--permission-mode",
-                           "bypassPermissions"],
+        argv = {"claude": [run.binary, "-p", *self.extra_argv(run.harness), "--model", base.FIXTURE_MODEL,
+                           "--permission-mode", "bypassPermissions"],
                 "codex": [run.binary, "exec", "--skip-git-repo-check"],
                 "opencode": [run.binary, "run"]}[run.harness]
         done = subprocess.run([*argv, f"{hmain} use the {self.AGENT} agent"], env=run.home.env,

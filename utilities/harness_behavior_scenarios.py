@@ -29,7 +29,9 @@ For scheduled window scenarios, add the session shell::
 Run the Codex rows outside a Codex worker: its sandbox hides /tmp/codex-daemon-<uid>, where the Codex queue server opens its socket.
 
 The JSON result (one row per harness x scenario) is printed and written to
-``DIR/results.json``; ``DIR/results.md`` is the comparison table.
+``DIR/results.json``; ``DIR/results.md`` is the comparison table.  ``pass``, ``not-applicable``
+(the harness has no such thing) and ``known-gap`` (core/ADAPTATION.md writes it down as that
+harness's limit) need nobody; every other verdict is something to look at.
 """
 from __future__ import annotations
 
@@ -1342,6 +1344,9 @@ class Run:
                 if verdict == "gap" and declared:
                     verdict = "fail"
                     self.note(f"declared carrier {declared} did not deliver")
+                elif verdict == "gap" and self.harness in self.scenario.known_gaps and self.scenario.is_known(self):
+                    verdict = "known-gap"
+                    self.note(f"written down in core/ADAPTATION.md: {self.scenario.known_gaps[self.harness]}")
                 row["verdict"] = verdict
             else:
                 row["verdict"] = "inconclusive"
@@ -1438,6 +1443,13 @@ class Scenario:
     # delivery rides.  When that harness declares a carrier and nothing arrived, the
     # row is ``fail`` (a declared carrier that does not deliver), never ``gap``.
     carrier = None
+    # ``{harness: words of core/ADAPTATION.md}`` that write this scenario's gap down as that harness's limit.  Such a
+    # row reads ``known-gap``; every other row that is not ``pass`` or ``not-applicable`` is something to look at.
+    known_gaps: dict[str, str] = {}
+
+    def is_known(self, run: Run) -> bool:
+        """Whether this run's gap is the one written down, where the scenario's ``gap`` covers more than that."""
+        return True
 
     def script(self, run: Run):
         def answer(record, earlier):

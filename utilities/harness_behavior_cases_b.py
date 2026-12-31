@@ -472,8 +472,28 @@ class QuestionAnswerScenario(Scenario):
         rollout = state.get("codex_rollout_wait")
         return bool(state.get("sidecar")) or (isinstance(rollout, dict) and rollout.get("pending"))
 
+    @staticmethod
+    def registered(run):
+        """The id Hearting gave the native question it took over, read from what the hook told the model; else None."""
+        from harness_behavior_cases_answer_lines import AnswerLinesScenario
+        for record in run.main_requests():
+            match = re.search(r"Registered as Hearting question\s+(S4:[\w-]+)", record.get("last_text", ""))
+            if match:
+                return match.group(1)
+        return AnswerLinesScenario._question_id(None, run)
+
+    def give_answer(self, run, qid) -> bool:
+        """The person's written answer, through the same command every answer surface uses."""
+        done = subprocess.run([sys.executable, str(Path(run.home.env["AGENT_HOME"]) / "utilities/questions.py"),
+                               "answer", qid, "--text", self.answer, "--json"],
+                              env=dict(run.home.env), cwd=str(run.home.workspace), text=True,
+                              capture_output=True, timeout=60)
+        run.evidence["answer_exit"] = done.returncode
+        run.evidence["answer_result"] = (done.stdout or done.stderr)[-600:]
+        return not done.returncode
+
     def drive(self, run):
-        from harness_behavior_cases_answer_lines import AnswerLinesScenario, QUESTION_CODE
+        from harness_behavior_cases_answer_lines import QUESTION_CODE
         from harness_behavior_cases_e import prompt_until
         ev = run.evidence
         run.prompt("SCENARIO-QUESTION please ask me")
@@ -484,27 +504,14 @@ class QuestionAnswerScenario(Scenario):
         if not sid:
             run.note("session id not found")
             return "inconclusive"
-        def registered():
-            for record in run.main_requests():
-                text = record.get("last_text", "")
-                match = re.search(r"Registered as Hearting question\s+(S4:[\w-]+)", text)
-                if match:
-                    return match.group(1)
-            return AnswerLinesScenario._question_id(None, run)
-        qid = wait_for(registered, 60)
+        qid = wait_for(lambda: self.registered(run), 60)
         ev["question_id"] = qid
         if not qid:
             run.note("native question was not registered")
             return "fail"
         run.wait_idle(6, 60)
         before = len(run.main_requests())
-        done = subprocess.run([sys.executable, str(Path(run.home.env["AGENT_HOME"]) / "utilities/questions.py"),
-                               "answer", qid, "--text", self.answer, "--json"],
-                              env=dict(run.home.env), cwd=str(run.home.workspace), text=True,
-                              capture_output=True, timeout=60)
-        ev["answer_exit"] = done.returncode
-        ev["answer_result"] = (done.stdout or done.stderr)[-600:]
-        if done.returncode:
+        if not self.give_answer(run, qid):
             return "fail"
         ev["flow"] = prompt_until(run, [self.answer], 2, "SCENARIO-QUESTION anything new?")
         ev["answer_request"] = next((r["main_index"] for r in run.main_requests()[before:]
