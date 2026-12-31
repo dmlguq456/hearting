@@ -1941,7 +1941,7 @@ def _compile_from_recipe(registry, recipe, capability, capability_mode, requeste
                          "terminal_commit_contract":RUNTIME_SUPPORT.TERMINAL_COMMIT_CONTRACT,
                          "terminal_handoff_contract":RUNTIME_SUPPORT.TERMINAL_HANDOFF_CONTRACT,
                          "producer_binding_contract":RUNTIME_SUPPORT.PRODUCER_BINDING_CONTRACT}}
-    if GPU_SANDBOX.fresh_gpu_resource_nodes(payload):
+    if GPU_SANDBOX.fresh_gpu_resource_nodes(payload) or GPU_SANDBOX.one_shot_lab_owner(payload):
         payload["codex_execution_sandbox"] = GPU_SANDBOX.select_fresh(payload)
     payload.update(slug_fields)
     payload.update(_sealed_field(registry, recipe, capability, capability_mode, field, field_source))
