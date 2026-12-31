@@ -39,11 +39,10 @@ NEXT_BOUNDED_WAIT = "bounded-wait"
 NEXT_VALUES = frozenset({NEXT_END_TURN, NEXT_BOUNDED_WAIT})
 
 # Every value the three adapter wrappers' `resolve_parent_completion_delivery`
-# returns, plus the two legacy recipient kinds older rows still carry.
+# returns, plus the legacy recipient kind older rows still carry.
 CARRIER_DELIVERIES = {
     "codex-native-queue": "carrier-codex-native-queue",
     "claude-parent-runtime": "carrier-claude-async-rewake",
-    "codex-managed-gateway": "carrier-codex-managed-gateway",
     "codex-stop-hook": "carrier-codex-stop-hook",
     "opencode-turn": "carrier-opencode-turn",
     "parent-runtime-supervised": "carrier-session-supervisor",

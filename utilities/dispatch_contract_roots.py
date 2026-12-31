@@ -251,16 +251,6 @@ def resolve_global_registry(
         else None
     )
 
-    managed_parent = (
-        env.get("AGENT_CODEX_MANAGED_GATEWAY") == "1"
-        and env.get("AGENT_CODEX_MANAGED_PARENT_RUNTIME") == "codex"
-    )
-    if managed_parent and inherited and explicit and inherited != explicit:
-        raise DispatchContractError(
-            "managed-parent-registry-immutable",
-            f"explicit={explicit} inherited={inherited}",
-        )
-
     if dispatch_depth > 1 and inherited and explicit and inherited != explicit:
         raise DispatchContractError(
             "noncanonical-nested-jobs",
@@ -275,9 +265,7 @@ def resolve_global_registry(
         )
 
     # An ordinary dispatch-depth-1 invocation is the root dispatch boundary and may
-    # choose a new registry over unrelated ambient shell state.  A managed interactive
-    # parent is different: its launcher enrolled one canonical registry, so the check
-    # above makes that inherited path immutable for the entire session.
+    # choose a new registry over unrelated ambient shell state.
     if dispatch_depth <= 1 and explicit:
         return RegistrySelection(explicit, "root-explicit", False)
     if inherited:

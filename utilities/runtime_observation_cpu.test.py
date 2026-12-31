@@ -85,15 +85,15 @@ class _LineProtocol:
         connection.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode())
 
 
-class FakeControlEndpoint:
-    """A live busy recipient: real observer normalization, no delivered turn."""
+class FakeQueueEndpoint:
+    """A live but busy recipient: every observer reaches it and none is served."""
     def __init__(self, path: Path):
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.listener.bind(str(path))
+        path.chmod(0o600)
         self.listener.listen(32)
         self.listener.settimeout(.1)
         self.stop = threading.Event()
-        self.deliveries = set()
         self.requests = 0
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
@@ -109,19 +109,8 @@ class FakeControlEndpoint:
             with connection:
                 try:
                     connection.settimeout(2)
-                    request = _LineProtocol._read_line(connection)
-                    if not isinstance(request, dict):
-                        continue
-                    self.requests += 1
-                    if request.get("op") == "status":
-                        response = {"schema_version": 1, "status": "ready", "capabilities": {
-                            "human_gate_delivery": {"version": 1, "thread_id": "fixture-parent", "epoch": 1}}}
-                    else:
-                        self.deliveries.update(child["attempt_id"]
-                            for child in (request.get("receipt") or {}).get("children", []))
-                        response = {"schema_version": 1, "status": "retryable", "reason": "fixture-recipient-busy"}
-                    _LineProtocol._send(connection, response)
-                except (OSError, ValueError, TypeError, KeyError):
+                    self.requests += bool(connection.recv(4096))  # a bare reachability probe sends nothing
+                except OSError:
                     continue
 
     def close(self):
@@ -993,7 +982,7 @@ class RuntimeObservationCpuFixture(unittest.TestCase):
             foreground_processes = []
             foreground_children = set()
             native_sessions = []
-            control_server = None
+            queue_server = None
             open_successor_locks = contextlib.ExitStack()
             try:
                 sys.path.insert(0, str(source / "utilities"))
@@ -1089,7 +1078,7 @@ class RuntimeObservationCpuFixture(unittest.TestCase):
                 watched_identity = {
                     "pid": watched.pid, "pid_start": watched.birth,
                     "pid_namespace": dispatch_contract.process_namespace_identity()}
-                control_server = FakeControlEndpoint(temp_root / "control.sock")
+                queue_server = FakeQueueEndpoint(temp_root / "queue.sock")
                 binding = peer_obligations.managed_service_binding(source)
                 if binding != str(current):
                     raise AssertionError(f"isolated managed binding unavailable: {binding!r}")
@@ -1155,8 +1144,8 @@ class RuntimeObservationCpuFixture(unittest.TestCase):
                     parent_args = (["--parent-session-id", "fixture-parent", "--thread-id", "fixture-parent"]
                                    if terminal_owner else ["--parent-attempt-id", f"att-parent-{index:02d}"])
                     args = managed.parser().parse_args([
-                        "--jobs", str(jobs_path), "--control-socket",
-                        str(temp_root / "control.sock"), *parent_args, "--sealed-batch-id",
+                        "--jobs", str(jobs_path), "--queue-socket",
+                        str(temp_root / "queue.sock"), *parent_args, "--sealed-batch-id",
                         f"sealed-fixture-{index:02d}", "--attempt-id",
                         selected_attempt, "--interval", "1",
                         "--timeout", "600",
@@ -1212,7 +1201,15 @@ class RuntimeObservationCpuFixture(unittest.TestCase):
                 owners = _wait_for(observer_snapshot, args.launch_ready_timeout, "eight exact managed observers")
                 terminal_attempts = {item["attempt_id"] for item in observer_workloads
                                      if item["phase"] == "terminal-owner-recipient-busy"}
-                _wait_for(lambda: terminal_attempts <= control_server.deliveries,
+                terminal_duties = [item["duty_id"] for item in observer_workloads
+                                   if item["phase"] == "terminal-owner-recipient-busy"]
+
+                def reached_busy_recipient():
+                    records = [batch.read(jobs_path, duty_id) or {} for duty_id in terminal_duties]
+                    return queue_server.requests >= len(records) and all(
+                        record.get("outcome") and record.get("state") == "delivery-pending" for record in records)
+
+                _wait_for(reached_busy_recipient,
                           60, "terminal observers to normalize real history and reach the busy recipient")
                 watcher_pids = {process.pid for _watch_id, process in watch_processes}
                 def pending_watch_readiness():
@@ -1469,8 +1466,8 @@ class RuntimeObservationCpuFixture(unittest.TestCase):
                     "projects": projects,
                     "settled_owner_projects": history_projects,
                     "observer_workloads": observer_workloads,
-                    "busy_recipient_attempts": sorted(control_server.deliveries),
-                    "busy_recipient_requests": control_server.requests,
+                    "busy_recipient_attempts": sorted(terminal_attempts),
+                    "busy_recipient_requests": queue_server.requests,
                     "foreground_waiters": 4,
                     "foreground_parent_loss": parent_loss,
                     "callback_storm": callback_window,
@@ -1636,8 +1633,8 @@ class RuntimeObservationCpuFixture(unittest.TestCase):
                 for native_session in native_sessions:
                     with contextlib.suppress(Exception):
                         native_session.stop()
-                if control_server is not None:
-                    control_server.close()
+                if queue_server is not None:
+                    queue_server.close()
                 open_successor_locks.close()
                 os.environ.clear()
                 os.environ.update(old_env)

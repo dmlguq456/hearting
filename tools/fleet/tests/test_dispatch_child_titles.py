@@ -174,7 +174,7 @@ class AttemptSummaryFallbackTest(unittest.TestCase):
 
     def test_launch_home_dispatch_logs_sibling_of_artifact_root_is_accepted(self):
         # Cross-home regression (2026-08-12): the launcher streamed the worker to
-        # $AGENT_HOME/.dispatch/logs while the managed codex gateway registered the
+        # $AGENT_HOME/.dispatch/logs while the parent registered the
         # row in a DIFFERENT runtime-home registry, so neither the registry-adjacent
         # roots nor the artifact root itself covered the declared log_file.
         with tempfile.TemporaryDirectory() as tmp:

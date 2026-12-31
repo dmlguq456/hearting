@@ -527,7 +527,6 @@ def owned_attempt_log_path(job, *, fallback_home=None):
     if artifact_root:
         ar = os.path.realpath(artifact_root)
         roots.extend((ar, os.path.join(os.path.dirname(ar), ".dispatch", "logs")))
-        # Managed gateway artifacts are nested below the canonical .dispatch/logs root.
     launch_home = getattr(job, "_launch_home", None)
     if launch_home:
         # SD-49 seals launch_home for isolated worker dispatches.

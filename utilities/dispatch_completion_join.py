@@ -180,11 +180,9 @@ MAX_BATCH_ATTEMPTS = 4
 UNVERIFIABLE_NOTICE_SECONDS = 30
 SETTLING_NOTICE_SECONDS = 600
 SESSION_PARENT_DELIVERY = "codex-stop-hook"
-MANAGED_SESSION_PARENT_DELIVERY = "codex-managed-gateway"
 CODEX_QUEUE_PARENT_DELIVERY = "codex-native-queue"
 SESSION_PARENT_DELIVERIES = frozenset(
-    {SESSION_PARENT_DELIVERY, MANAGED_SESSION_PARENT_DELIVERY,
-     CODEX_QUEUE_PARENT_DELIVERY}
+    {SESSION_PARENT_DELIVERY, CODEX_QUEUE_PARENT_DELIVERY}
 )
 RUNTIME_WAIT_SENTINEL = "runtime_wait: registered-children"
 DELIVERY_TIMING_SCHEMA_VERSION = 1
@@ -2383,8 +2381,6 @@ def _received_ack_actor_valid(acked_by: object, carrier: str, recipient_sid: str
         return (acked_by == "codex-native-prompt:" + recipient_sid
                 or isinstance(acked_by, str)
                 and acked_by.startswith("codex-native-queue:delivery-"))
-    if carrier == "codex-managed-gateway":
-        return isinstance(acked_by, str) and acked_by.startswith("codex-managed-gateway:")
     return isinstance(acked_by, str) and bool(acked_by)
 
 
@@ -5788,23 +5784,6 @@ def receipt_with_stage_advance(
         "schema_version": STAGE_ADVANCE_SCHEMA_VERSION,
         STAGE_ADVANCE_RECEIPT_KEY: stage_advance_receipt_block(stage_advance_record),
     }
-
-
-def typed_stage_advance_block(value: object) -> dict[str, object]:
-    """Strict decode of a v3 receipt's `stage_advance` block. Raises
-    `JoinContractError` on any shape deviation -- a negotiated consumer never
-    passes an unvalidated block through to the model."""
-
-    if not isinstance(value, dict) or set(value) != set(STAGE_ADVANCE_RECEIPT_FIELDS):
-        raise JoinContractError("stage-advance-block-shape-invalid")
-    if value.get("schema_version") != 1:
-        raise JoinContractError("stage-advance-block-schema-invalid")
-    if value.get("outcome") not in ("advanced", "refused"):
-        raise JoinContractError("stage-advance-block-outcome-invalid")
-    for flag in ("registered", "started", "child_spawned"):
-        if not isinstance(value.get(flag), bool):
-            raise JoinContractError("stage-advance-block-flags-invalid")
-    return dict(value)
 
 
 def route_completion_evidence(

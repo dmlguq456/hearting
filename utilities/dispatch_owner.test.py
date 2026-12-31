@@ -835,8 +835,6 @@ class DispatchOwnerTests(unittest.TestCase):
             "CODEX_HOME": str(self.home / "codex-home"),
             "CLAUDE_CONFIG_DIR": str(self.home / "claude-home"),
             "HARNESS_CAPACITY_SCORES": "claude:80,codex:80,opencode:80",
-            "AGENT_CODEX_MANAGED_GATEWAY": "0",
-            "AGENT_CODEX_MANAGED_PARENT_RUNTIME": "",
             "AGENT_DISPATCH_JOBS": str(self.jobs),
             "GIT_CONFIG_COUNT": "1",
             "GIT_CONFIG_KEY_0": "safe.directory",
@@ -866,8 +864,6 @@ class DispatchOwnerTests(unittest.TestCase):
             "CODEX_HOME": str(self.home / "codex-home"),
             "CLAUDE_CONFIG_DIR": str(self.home / "claude-home"),
             "HARNESS_CAPACITY_SCORES": "claude:80,codex:80,opencode:80",
-            "AGENT_CODEX_MANAGED_GATEWAY": "0",
-            "AGENT_CODEX_MANAGED_PARENT_RUNTIME": "",
             "AGENT_DISPATCH_JOBS": str(self.jobs),
             "GIT_CONFIG_COUNT": "1",
             "GIT_CONFIG_KEY_0": "safe.directory",
@@ -1471,42 +1467,6 @@ class DispatchOwnerTests(unittest.TestCase):
                 self.assertEqual(calls, [])
                 self.assertEqual(self._snapshot_side_effects(), before)
 
-    def test_managed_parent_rejects_explicit_split_registry_before_usage_or_wrapper(self):
-        canonical = self.home / "canonical" / "jobs.log"
-        canonical.parent.mkdir()
-        canonical.touch()
-        before = self._snapshot_side_effects()
-        rc, stdout, calls = self.run_owner_in_process(
-            self.base_argv(),
-            {
-                **self.base_env(),
-                "AGENT_CODEX_MANAGED_GATEWAY": "1",
-                "AGENT_CODEX_MANAGED_PARENT_RUNTIME": "codex",
-                "AGENT_DISPATCH_JOBS": str(canonical),
-            },
-        )
-        self.assertEqual(rc, 65)
-        self.assertIn("reason=managed-parent-registry-immutable", stdout)
-        self.assertIn("child_spawned=0", stdout)
-        self.assertEqual(calls, [])
-        self.assertEqual(self._snapshot_side_effects(), before)
-
-    def test_managed_parent_accepts_realpath_alias_of_canonical_registry(self):
-        canonical = self.home / "canonical" / "jobs.log"
-        canonical.parent.mkdir()
-        canonical.touch()
-        alias = self.home / "jobs-alias.log"
-        alias.symlink_to(canonical)
-        selected = OWNER._authoritative_jobs(
-            {"--jobs": str(alias)},
-            {
-                "AGENT_CODEX_MANAGED_GATEWAY": "1",
-                "AGENT_CODEX_MANAGED_PARENT_RUNTIME": "codex",
-                "AGENT_DISPATCH_JOBS": str(canonical),
-            },
-        )
-        self.assertEqual(selected, str(canonical))
-
     def test_interactive_claude_parent_may_not_start_into_another_registry(self):
         # rewake review R3 M1: the parent's asyncRewake hook trusts one registry;
         # an explicit --jobs elsewhere is refused before spawn, typed and hinted.
@@ -1528,7 +1488,7 @@ class DispatchOwnerTests(unittest.TestCase):
                                                        {"AGENT_DISPATCH_CALLER_HARNESS": "claude"}), str(canonical))
             with self.assertRaises(OWNER.OwnerError):
                 OWNER._authoritative_jobs({"--jobs": str(other)}, {"AGENT_DISPATCH_CALLER_HARNESS": "claude"})
-        # an unmanaged codex caller keeps the previous behaviour
+        # a codex caller keeps the previous behaviour
         self.assertEqual(OWNER._authoritative_jobs({"--jobs": str(other)},
                                                    {"AGENT_DISPATCH_CALLER_HARNESS": "codex"}), str(other))
 
@@ -1567,8 +1527,7 @@ class DispatchOwnerTests(unittest.TestCase):
         with mock.patch.object(OWNER, "_canonical_jobs", return_value=str(self.home / "not-yet" / "jobs.log")):
             self.assertEqual(OWNER._authoritative_jobs({}, {"AGENT_DISPATCH_CALLER_HARNESS": "claude"}), "")
         self.assertIn("symlink", OWNER.hint_for("canonical-registry-unusable"))
-        # the same symlink is fine for an unmanaged codex caller, and a managed codex
-        # parent still accepts its realpath alias
+        # the same symlink is fine for a codex caller
         self.assertEqual(OWNER._authoritative_jobs({}, {"AGENT_DISPATCH_CALLER_HARNESS": "codex",
                                                         "AGENT_DISPATCH_JOBS": str(alias)}), str(alias))
 

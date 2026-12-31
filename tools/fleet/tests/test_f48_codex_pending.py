@@ -305,7 +305,7 @@ class CodexPendingTest(unittest.TestCase):
         self.assertIsNone(codex._tail_pending_request_user_input(self.path))
         self.assertIsNone(codex._tail_pending_request_user_input(self.path))
 
-    def test_enrichment_blocks_without_gateway_and_unblocks_after_answer(self):
+    def test_enrichment_blocks_and_unblocks_after_answer(self):
         sid = "01234567-89ab-cdef-0123-456789abcdef"
         self.path = os.path.join(self.tmp.name, "rollout-test-%s.jsonl" % sid)
         self.write(self.event("task_started"), self.call())

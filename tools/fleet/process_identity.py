@@ -34,15 +34,12 @@ HARNESS_ONLY = "harness-only"
 _UNPROVEN_SOURCES = {"opencode-argv": STARTED_ON}
 
 
-def process_role(*, tty=None, registered=False, session_backend=False, native_session=False,
-                 invocation="unknown"):
+def process_role(*, tty=None, registered=False, native_session=False, invocation="unknown"):
     """One role from native invocation and observed ownership, without name exceptions.
 
     Native command mode is an adapter translation, not an inherited environment hint.
     Unknown reads and not-yet-published headless conversations remain unknown.
     """
-    if session_backend:
-        return "session-backend"
     if invocation == "command" and not native_session:
         return "service"
     if registered:
@@ -206,8 +203,7 @@ def finalize_process_roles(sessions, jobs):
                     registered = True
                     break
         s.process_role = process_role(
-            tty=getattr(s, "_tty", None), registered=registered,
-            session_backend=bool(s.app_server and s.managed_dir), native_session=proven,
+            tty=getattr(s, "_tty", None), registered=registered, native_session=proven,
             invocation=getattr(s, "_invocation_mode", "unknown"))
     sessions[:] = [s for s in sessions if s.process_role != "service"]
 

@@ -140,13 +140,10 @@ class EveryWindowReadsWhatHappened(Base):
                 body = sweep.delivery_context(self.batch(record))
                 self.assert_says(body, lang, said, under=sweep.delivery_context(self.batch(record), first_line=False))
 
-    def test_the_gateway_and_a_turn_gone_on_with_say_it_too(self):
+    def test_a_turn_gone_on_with_says_it_too(self):
         receipt = self.completion()["receipt"]
-        gateway = load("first_line_gateway", "codex-managed-gateway.py")
         for lang in OPENING:
             with self.subTest(lang=lang), language(lang):
-                value = gateway.ManagedGateway._context_params(SID, receipt, "dlv-x")
-                self.assert_says(value["additionalContext"]["hearting-completion"]["value"], lang, ASKED)
                 followup = join.completion_followup_text(receipt, jobs=str(self.jobs))
                 line = delivery_first_line.turn_goes_on(delivery_first_line.receipt_first_line(receipt, followup, self.jobs))
                 asked = dict(thread_id=SID, turn_id="turn-1", source_turn_id="turn-1", receipt_text="{}", followup=followup,

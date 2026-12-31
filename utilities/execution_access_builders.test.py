@@ -56,7 +56,11 @@ def load_base(name: str, relative: str):
     module = types.ModuleType(name)
     module.__file__ = str(ROOT / relative)
     sys.modules[name] = module
-    exec(compile(source, module.__file__, "exec"), module.__dict__)
+    import codex_managed_dispatch
+    # The base wrappers import three names this module has dropped since; no compared builder uses them.
+    with mock.patch.multiple(codex_managed_dispatch, create=True, MANAGED_PARENT_DELIVERY="",
+                             probe_managed_codex_parent=None, launch_managed_completion_sidecar=None):
+        exec(compile(source, module.__file__, "exec"), module.__dict__)
     return module
 
 

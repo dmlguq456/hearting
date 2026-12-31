@@ -101,11 +101,11 @@ class RunnerEnvironmentTest(unittest.TestCase):
             CLAUDE_CONFIG_DIR=worker, HEARTING_WORKER_HOME=worker, HEARTING_MODEL_CONFIG_HOME=self.alt_claude,
             AGENT_SESSION_ROLE="worker", AGENT_DISPATCH_CHILD="1", AGENT_DISPATCH_DEPTH="2",
             CLAUDE_CODE_SESSION_ID="sid-worker", CLAUDE_PID="123", CLAUDE_SECURESTORAGE_CONFIG_DIR="/x",
-            AGENT_CODEX_MANAGED_CONTROL_SOCKET="/tmp/socket", OPENCODE_DISPATCH_PARENT="p",
+            OPENCODE_DISPATCH_PARENT="p",
             AGENT_DISPATCH_JOBS=self.root / "jobs.log"))
         for key in ("AGENT_SESSION_ROLE", "AGENT_DISPATCH_CHILD", "AGENT_DISPATCH_DEPTH",
                     "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "CLAUDE_SECURESTORAGE_CONFIG_DIR",
-                    "AGENT_CODEX_MANAGED_CONTROL_SOCKET", "OPENCODE_DISPATCH_PARENT"):
+                    "OPENCODE_DISPATCH_PARENT"):
             self.assertNotIn(key, result)
         self.assertFalse(session_tidy.is_worker(result))
         # The state root pointer is not an identity; the runner still finds its store.

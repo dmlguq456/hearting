@@ -3378,14 +3378,11 @@ def cmd_gate(args):
 # One kind, two carriers: asyncRewake and the UserPromptSubmit sweep both
 # deliver to a `claude-parent-runtime` recipient; the OpenCode plugin's turn
 # carrier delivers the same records to an `opencode-turn` recipient.
-GATE_CARRIER_KINDS = frozenset({
-    "claude-parent-runtime", "codex-managed-gateway", "codex-native-queue", "opencode-turn",
-})
-# Carriers that read the parent's records themselves, so a record always reaches
-# the parent: Claude's sweep and rewake, the OpenCode plugin's turn carrier, and the
-# Codex prompt hook's sweep (it also reads the strict gate receipt once the owner's
-# sidecar watcher has ended). Only the managed gateway still needs a live owner.
-GATE_RECORD_CARRIER_KINDS = frozenset({"claude-parent-runtime", "opencode-turn", "codex-native-queue"})
+# Each of them reads the parent's records itself, so a record always reaches the
+# parent: Claude's sweep and rewake, the OpenCode plugin's turn carrier, and the Codex
+# prompt hook's sweep (it also reads the strict gate receipt once the owner's
+# sidecar watcher has ended).
+GATE_CARRIER_KINDS = frozenset({"claude-parent-runtime", "opencode-turn", "codex-native-queue"})
 
 # A parent with no push carrier was told `bounded-wait`: it polls `capability-route.py start`, and that
 # call reads the ledger (`dispatch_replacement.owner_parked_gate`) and answers `waiting-human-gate`.
@@ -3458,21 +3455,6 @@ def gate_delivered_in_receipt():
     """
     from dispatch_contract import GATE_RECEIPT_DELIVERY_ENV
     return os.environ.get(GATE_RECEIPT_DELIVERY_ENV) == "1" and release_actor_kind() == "user"
-
-
-def gate_carrier_holds(recipient_kind, route, jobs_path):
-    """Whether the recipient's push carrier can hold a record for this raise right now.
-
-    A record-reading carrier always can (Claude's sweep and rewake, the OpenCode plugin's turn
-    carrier, the Codex prompt-hook sweep). The managed gateway needs a live sealed owner: after the
-    owner exited it has no carrier, only the parent's own receipt.
-    """
-    if recipient_kind in GATE_RECORD_CARRIER_KINDS:
-        return True
-    if recipient_kind not in GATE_CARRIER_KINDS:
-        return False
-    row = _owner_row(_registry_rows(jobs_path), route["route_id"])
-    return row is not None and row["status"] in {"open", "running"}
 
 
 def gate_recipient(route, jobs_path, *, receipt_delivery=False):
@@ -3684,9 +3666,7 @@ def create_local_frame_gate_delivery(route, gate, artifact, jobs_path, epoch, *,
             note_same_work_drift("frame-gate-parent-binding-mismatch")
         attempts.append(attempt)
     # A pre-owner frame interview is already running in its interactive
-    # parent. Bind its local handback to the native session id; requiring the
-    # retired managed-gateway control socket would make an ordinary Codex TUI
-    # unable to approve its own frame results.
+    # parent. Bind its local handback to the native session id.
     artifact_path = Path(artifact)
     if not artifact_path.is_absolute() or not artifact_path.is_file():
         raise SupervisorError("frame-gate-artifact-unreadable")
@@ -3729,39 +3709,24 @@ def create_gate_delivery(
     recipient_key, recipient_kind, attempt_id, harness = gate_recipient(
         route, jobs_path, receipt_delivery=in_receipt)
     if recipient_kind in GATE_POLLED_KINDS or (
-            in_receipt and not gate_carrier_holds(recipient_kind, route, jobs_path)):
+            in_receipt and recipient_kind not in GATE_CARRIER_KINDS):
         return None, False  # the parent reads the question in its own (polled) start receipt
     delivery_id = gate_delivery_id(
         recipient_key, route["route_id"], gate, attempt_id, epoch
     )
     route_node = _gate_route_node(route, gate)
-    if recipient_kind in {HUMAN_GATE.RECIPIENT_KIND, HUMAN_GATE.LEGACY_RECIPIENT_KIND}:
-        if recipient_kind == HUMAN_GATE.RECIPIENT_KIND:
-            # Native queue binds to the immutable exact thread id. There is no
-            # gateway epoch; 1 is a protocol generation tag in the existing
-            # receipt field, not a claim about a TUI connection generation.
-            capability = {"epoch": 1}
-            session_generation = "1"
-        else:
-            control = os.environ.get("AGENT_CODEX_MANAGED_CONTROL_SOCKET")
-            if not control:
-                raise SupervisorError("gate-carrier-unavailable: managed control socket missing")
-            try:
-                capability = HUMAN_GATE.probe_consumer(
-                    Path(control), expected_thread_id=recipient_key
-                )
-            except HUMAN_GATE.HumanGateReceiptError as exc:
-                raise SupervisorError(f"gate-carrier-unavailable: {exc}") from exc
-            session_generation = str(capability["epoch"])
+    if recipient_kind == HUMAN_GATE.RECIPIENT_KIND:
+        # Native queue binds to the immutable exact thread id. There is no
+        # connection epoch; 1 is a protocol generation tag in the existing
+        # receipt field, not a claim about a TUI connection generation.
+        session_generation = "1"
         owner = _owner_row(_registry_rows(jobs_path), route["route_id"])
         metadata = owner["meta"] if owner is not None else {}
         sealed_batch_id = metadata.get("managed_sealed_batch_id") or ""
         # The native queue's record is read by the parent's prompt sweep as well, so it
-        # outlives the owner's watcher; only the gateway needs the owner alive.
-        live_needed = recipient_kind != HUMAN_GATE.RECIPIENT_KIND
+        # outlives the owner's watcher.
         if (
             owner is None
-            or (live_needed and owner["status"] not in {"open", "running"})
             or metadata.get("attempt_id") != attempt_id
             or not sealed_batch_id
         ):
@@ -3775,10 +3740,9 @@ def create_gate_delivery(
                 owner_attempt_id=attempt_id, sealed_batch_id=sealed_batch_id,
                 jobs=Path(jobs_path).resolve(strict=False),
                 recipient_thread_id=recipient_key,
-                recipient_epoch=capability["epoch"], artifact_path=Path(artifact),
+                recipient_epoch=1, artifact_path=Path(artifact),
                 release_authority=release_authority, interview=bool(interview),
                 questions=int(questions), pending_delivery_id=delivery_id,
-                recipient_kind=recipient_kind,
             )
         except HUMAN_GATE.HumanGateReceiptError as exc:
             raise SupervisorError(f"gate-delivery-refused: {exc}") from exc

@@ -209,32 +209,6 @@ class CreateTest(IsolatedRootMixin, unittest.TestCase):
             claimed = PD.claim(self.root, "sess-abc", kwargs["delivery_id"], claim_owner="sweep", lease_seconds=30)
         self.assertEqual(claimed["state"], "claimed")
 
-    def test_gateway_consumption_requires_durable_accept_and_replays_after_restart(self):
-        import dispatch_replacement as replacement
-        self.root.mkdir(parents=True, exist_ok=True)
-        jobs = self.root / "jobs.log"
-        jobs.write_text("")
-        receipt = _receipt(job_registry=str(jobs), children=[{"attempt_id": "att-new"}],
-            replacement_lineage=[{"original_attempt_id": "att-old", "replacement_attempt_id": "att-new"}])
-        ledger = self.root / "gateway.json"
-        import hashlib
-        digest = "sha256:" + hashlib.sha256(json.dumps(receipt, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
-        value = {"deliveries": {"dlv-proof": {"state": "sent", "thread_id": "sess-abc", "receipt_digest": digest}}}
-        ledger.write_text(json.dumps(value))
-        with unittest.mock.patch.object(replacement, "adopt_receipt", return_value=({"att-new"}, {"att-old"})):
-            with self.assertRaises(ValueError):
-                PD.record_replacement_consumption(self.root, "sess-abc", receipt, ledger_path=ledger, delivery_id="dlv-proof")
-            value["deliveries"]["dlv-proof"]["state"] = "accepted"
-            ledger.write_text(json.dumps(value))
-            PD.record_replacement_consumption(self.root, "sess-abc", receipt, ledger_path=ledger, delivery_id="dlv-proof")
-            PD.record_replacement_consumption(self.root, "sess-abc", receipt, ledger_path=ledger, delivery_id="dlv-proof")
-            self.assertTrue(PD._gateway_consumed(self.root, "sess-abc", "att-old"))
-            self.assertFalse(PD._gateway_consumed(self.root, "foreign", "att-old"))
-            value["deliveries"]["dlv-proof"]["state"] = "sent"
-            ledger.write_text(json.dumps(value))
-            with self.assertRaises(ValueError):
-                PD._gateway_consumed(self.root, "sess-abc", "att-old")
-
     def test_create_persists_schema_v1_record(self):
         kwargs, record = self._create()
         self.assertEqual(record["schema_version"], 1)
@@ -925,7 +899,7 @@ class ClaimCasTest(IsolatedRootMixin, unittest.TestCase):
             claim_owner="carrier-2", lease_seconds=30,
         )
         acked = PD.ack(
-            self.root, "sess-claim", self.kwargs["delivery_id"], acked_by="codex-managed-gateway"
+            self.root, "sess-claim", self.kwargs["delivery_id"], acked_by="codex-native-queue"
         )
         self.assertEqual(acked["state"], "acked")
         self.assertIsNotNone(acked["acked_at_ns"])

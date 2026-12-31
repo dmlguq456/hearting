@@ -1050,7 +1050,7 @@ check_codex_bin_wrappers() {
     || ! grep -Fq 'native Codex records `codex-native-queue`' adapters/codex/README.md \
     || ! grep -Fq 'actual parent runtime, not the child' adapters/codex/ADAPTATION.md \
     || ! grep -Fq '`codex-native-queue`' adapters/codex/ADAPTATION.md \
-    || ! grep -Fq 'a gateway-free Codex parent is admitted with its calling CODEX_THREAD_ID' adapters/codex/README.md \
+    || ! grep -Fq 'a Codex parent is admitted with its calling CODEX_THREAD_ID' adapters/codex/README.md \
     || ! grep -Fq '`dispatch-owner` and model routes cannot select it' adapters/codex/README.md \
     || ! grep -Fq 'Registry writes and harvest rewrites are serialized with a `.lock` file' adapters/codex/README.md \
     || ! grep -Fq 'Registry writes and harvest rewrites are serialized with a `.lock` file' adapters/codex/ADAPTATION.md \
@@ -1403,7 +1403,6 @@ check_codex_bin_wrappers() {
   if ! grep -Fq 'loop-info <oncall|note|study|drill|runtime-watch>' adapters/codex/README.md \
     || ! grep -Fq 'preflight.sh loop-info <loop>' adapters/codex/ADAPTATION.md \
     || ! grep -Fq 'Arbitrary detached shell output' adapters/codex/README.md \
-    || ! grep -Fq 'The interactive launcher and managed gateway are retired.' adapters/codex/README.md \
     || ! grep -Fq 'Interactive completion uses Codex' adapters/codex/README.md \
     || ! grep -Fq '`CODEX_THREAD_ID`' adapters/codex/README.md \
     || ! grep -Fq 'ambiguous sends may repeat.' adapters/codex/README.md; then

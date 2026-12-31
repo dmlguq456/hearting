@@ -34,7 +34,6 @@ from dispatch_completion_join import (
 from dispatch_registry_cache import demand_replacement_rows, registry_scope_active, registry_snapshot
 from route_authority import caller_identity as interactive_parent_identity, default_parent_session_id
 import route_authority
-from codex_managed_dispatch import ManagedDispatchError, probe_managed_codex_parent
 from parent_next_directive import correction_command, entrypoint, parent_next, resume_command, worker_utility
 from execution_access import ExecutionAccessError, prepare_task_request
 import owner_write_advisory as OWNER_WRITE_ADVISORY

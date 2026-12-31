@@ -177,9 +177,7 @@ from model_config import (  # noqa: E402
 )
 from codex_dispatch_terminal import REVIEW_BLOCKING_NOTE, inspect_terminal_attempt  # noqa: E402
 from codex_managed_dispatch import (  # noqa: E402
-    MANAGED_PARENT_DELIVERY,
     ManagedDispatchError,
-    probe_managed_codex_parent,
     registered_parent_delivery,
 )
 import dispatch_parent_completion as parent_completion
@@ -445,15 +443,11 @@ def _bind_runtime_parent(args: argparse.Namespace) -> None:
 
 
 def resolve_parent_completion_delivery(args: argparse.Namespace) -> str:
-    return WRAPPER_COMMON.resolve_parent_completion_delivery(
-        args, probe=probe_managed_codex_parent,
-    )
+    return WRAPPER_COMMON.resolve_parent_completion_delivery(args)
 
 
 def bind_parent_completion_delivery(args: argparse.Namespace) -> None:
-    return WRAPPER_COMMON.bind_parent_completion_delivery(
-        args, probe=probe_managed_codex_parent,
-    )
+    return WRAPPER_COMMON.bind_parent_completion_delivery(args)
 
 
 def validate_interactive_parent_launch(args: argparse.Namespace) -> None:

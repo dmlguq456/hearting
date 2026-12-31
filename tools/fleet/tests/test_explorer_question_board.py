@@ -422,7 +422,7 @@ class DrawnAnswerRules(unittest.TestCase):
         from dataclasses import replace
         for harness, transport, ids in (
             ("claude", "hearting-human-gate", ("_understanding", "q1", "q2", "q3", "q4")),
-            ("codex", "codex-managed-control", ("a", "b")),
+            ("codex", "hearting-message-answer", ("a", "b")),
         ):
             with self.subTest(transport=transport):
                 state, vm = self.setup_question(harness)

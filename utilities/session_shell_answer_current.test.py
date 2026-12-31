@@ -130,37 +130,6 @@ class CurrentAnswerTests(unittest.TestCase):
         self.deliver(ref)
         self.assertEqual(self.rpcs.count('thread/queue/add'), 1)
 
-    def test_native_permission_reply_rechecks_after_its_native_observation(self):
-        gateway={'pid':self.native.pid,'proc_start':self.binding['native_start'],'path':str(self.fx.root/'native.sock'),'epoch':'owned'}
-        ref=dict(transport='codex-managed-control',request={'id':'owned-request'},pid=gateway['pid'],proc_start=gateway['proc_start'],control_path=gateway['path'],epoch='owned')
-        envelope=dict(harness='codex',session_id=self.sid,request_id='owned-request',turn_id='owned-turn',native_ref=ref)
-        def observed(*args,**kwargs):
-            self.selected=None
-            return dict(envelope,state='open',support=True,gateway=gateway)
-        with mock.patch.object(waits,'_selected_base',return_value=({'session_id':self.sid},None)),mock.patch.object(waits,'_codex_current_selected',side_effect=observed),mock.patch.object(waits,'_codex_control_request') as send:
-            state,result=waits._codex_submit(envelope,{'decision':'approve'},'owned-action',answer_attachment=self.binding)
-        self.assertEqual((state,result['status']),('open','not-sent'))
-        send.assert_not_called()
-
-    def test_a_provably_unsent_native_reply_leaves_its_question_editable(self):
-        self.ask()
-        gateway={'pid':self.native.pid,'proc_start':self.binding['native_start'],'path':str(self.fx.root/'native.sock'),'epoch':'owned'}
-        native=dict(transport='codex-managed-control',request={'id':'owned-request'},pid=gateway['pid'],proc_start=gateway['proc_start'],control_path=gateway['path'],epoch='owned')
-        envelope=dict(self.envelope,kind='approval',request_id='owned-request',turn_id='owned-turn',question_id='approval',native_ref=native)
-        flip=[True]
-        def observed(*args,**kwargs):
-            if flip[0]:self.selected=None
-            return dict(envelope,support=True,gateway=gateway)
-        def replied(_path,payload):
-            return {'action_id':payload['action_id'],'request':payload['ref'],'status':'received'}
-        with mock.patch.object(waits,'_selected_base',return_value=(envelope,None)),mock.patch.object(waits,'read_selected_request',return_value=envelope),mock.patch.object(waits,'_codex_current_selected',side_effect=observed),mock.patch.object(waits,'_native_response_error',return_value=None),mock.patch.object(waits,'_codex_control_request',side_effect=replied) as send:
-            result=waits.submit_selected_response(envelope,{'decision':'approve'},action_id='first',answer_attachment=self.binding)
-            self.assertEqual(result['state'],'open');send.assert_not_called()
-            self.assertFalse(waits._selected_entry(envelope).get('action_id'))
-            self.selected=self.sid;flip[0]=False
-            result=waits.submit_selected_response(envelope,{'decision':'approve'},action_id='second',answer_attachment=self.binding)
-            self.assertEqual(result['state'],'received');send.assert_called_once()
-
     def test_unknown_or_changed_attachment_never_grants_current_root(self):
         self.assertTrue(shell.answer_attachment_current(self.binding))
         with mock.patch.object(codex,'session_id_of_process',side_effect=OSError('unavailable')):

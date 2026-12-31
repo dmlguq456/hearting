@@ -492,7 +492,7 @@ class CodexDaemonIdentityTest(unittest.TestCase):
         from fleet import session_registry
         session = SimpleNamespace(pid=PID, harness="codex", cwd="/fixture/work",
                                   session_id=None, _invocation_mode="session",
-                                  app_server=False, managed_dir=None)
+                                  app_server=False)
         tick = SimpleNamespace(default_home="/fake", proc_paths={})
         record = {"sessionId": ROOT, "procStart": "old-start", "kind": "legacy-launcher"}
         with mock.patch.object(session_registry, "read", return_value=record), \
