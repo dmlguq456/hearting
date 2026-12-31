@@ -136,6 +136,10 @@ class MetricSourcesTest(unittest.TestCase):
             *(("tfevents", 3, "", name, 0.5) for name in ("LR", "Grad_norm/max", "loss/validity", "/valid", "valid/")),
             ("epochs-jsonl", 1, "train", "loss", 0.4), ("epochs-jsonl", 1, "valid", "loss", 0.6),
             ("epochs-jsonl", 1, "unknown", "lr", 0.1), ("epochs-jsonl", 2, "test", "val_loss", 0.7)})
+        # The run's record says the file's own names as well: Cairn draws the curve of `Loss/train` only under that name.
+        events = next(source for source in value["sources"] if source["format"] == "tfevents")
+        self.assertEqual(set(events["keys"]), {*tags, "Loss", "Loss_VAD", "Pres_acc", "L_se", "loss"})
+        self.assertFalse([row for row in value["samples"] if "tag" in row])
 
     def test_crc_bad_record_and_symlinked_source_are_reported(self):
         directory = self.root / "tensorboard"

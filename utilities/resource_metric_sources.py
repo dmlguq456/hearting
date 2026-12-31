@@ -503,7 +503,7 @@ def _event_scalars(payload, path):
                         isinstance(tag, str) and tag and isinstance(scalar, float) and not math.isfinite(scalar):
                     split, name = _tag_split(tag)
                     result.append({"epoch": step, "unit": "step", "split": split,
-                        "metrics": {name: float(scalar)},
+                        "metrics": {name: float(scalar)}, "tag": tag,
                         "elapsed_seconds": None, "total_epochs": None,
                         "wall_time": wall, "source_path": str(path), "format": "tfevents"})
     return result
@@ -664,7 +664,8 @@ def read_sources(root: str | Path, *, cursor=None):
         keys = sorted({key for row in epoch_samples for key in row["metrics"]})
         sources.append({"format": "epoch-json-files", "path": epoch_paths, "keys": keys})
     if event_paths:
-        keys = sorted({key for row in event_samples for key in row["metrics"]})
+        # The names the file has (`Loss/train`) beside the ones read from them (`Loss`): Cairn takes a curve by the first.
+        keys = sorted({key for row in event_samples for key in (*row["metrics"], row.pop("tag"))})
         sources.append({"format": "tfevents", "path": event_paths, "keys": keys})
     samples = [*jsonl, *epoch_samples, *event_samples]
     precedence = {"override": 0, "epoch-json-files": 1, "epochs-jsonl": 2, "tfevents": 3}

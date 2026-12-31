@@ -1722,6 +1722,12 @@ class ExperimentObservationTest(unittest.TestCase):
             self.assertEqual(record["metrics"][0]["keys"], ["SISNRi"])
             self.assertEqual(result["observation"]["summary"]["metric"], "SISNRi")
 
+    def test_a_declared_metric_keeps_the_name_its_event_file_has(self):
+        names = ["LR", "Loss", "Loss/train", "Loss/valid", "SISNRi", "SISNRi/valid"]
+        _, kept = progress._apply_declared_metric_keys(
+            {"observation": {"keys": {"valid": ["SISNRi"]}}}, [], [{"format": "tfevents", "path": "x", "keys": names}])
+        self.assertEqual(kept[0]["keys"], ["SISNRi", "SISNRi/valid"])
+
     def test_valid_l_se_worsening_uses_distinct_epoch_transitions(self):
         samples = [{"epoch": epoch, "split": "valid", "metrics": {"L_se": value}}
                    for epoch, value in enumerate((-10.0, -9.0, -8.0, -7.0), 1)]
