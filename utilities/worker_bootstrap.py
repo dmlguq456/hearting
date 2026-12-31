@@ -3721,7 +3721,7 @@ def _bootstrap_memory_block(topics, task, worktree, *, root=None, timeout_s: flo
         q2 = _query_tokens(task, worktree)
         if q2:
             cmd += ["--query", q2]
-    cmd += ["--limit", "4", "--max-bytes", str(_MEMORY_BLOCK_MAX_BYTES)]
+    cmd += ["--max-bytes", str(_MEMORY_BLOCK_MAX_BYTES)]
     context = task[:1200] if task and labels else None
     if context:
         cmd.append("--examples-stdin")
