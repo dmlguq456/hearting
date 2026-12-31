@@ -211,12 +211,12 @@ def owner_continuation_prompt(h, args, prompt: str, recovery: str) -> str:
     session gets only this attempt's facts and what is new."""
     import unit_continue
     from worker_bootstrap import deck_prompt
-    recovery += deck_prompt(args, recovery, already=prompt)  # a deck only a correction names
-    plan = getattr(args, "session_plan", None)
-    if not unit_continue.owner_predecessor(args) or plan is None:
-        return prompt + recovery
-    facts = dispatch_metadata_prompt(h, args) + (launch_policy_prompt(args) if plan.kind == "resumed" else "")
-    return unit_continue.owner_turn_prompt(args, plan, facts, prompt, recovery, args.jobs_path)
+    plan, told = getattr(args, "session_plan", None), prompt + recovery
+    if unit_continue.owner_predecessor(args) and plan is not None:
+        facts = dispatch_metadata_prompt(h, args) + (launch_policy_prompt(args) if plan.kind == "resumed" else "")
+        told = unit_continue.owner_turn_prompt(args, plan, facts, prompt, recovery, args.jobs_path)
+    decks = deck_prompt(args, recovery, already=told)        # a woken session, or a deck only the recovery names
+    return told + (decks and "\n" + decks)
 
 
 def launch_policy_prompt(args) -> str:

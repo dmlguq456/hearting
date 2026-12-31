@@ -10,8 +10,10 @@ import argparse
 import importlib.util
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
+import time
 import unicodedata
 import unittest
 from unittest import mock
@@ -87,11 +89,12 @@ class FirstInstruction(Case):
 
     def test_the_owner_that_makes_the_work_is_told_the_decks_values(self):
         text = self.told(self.args(), BRIEF)
-        self.assertEqual(text.count(f"Values `{self.deck}` draws with, measured from the file (points, most used first):\n{FLOW_ROW}- slide 3: "), 1, text)
+        self.assertEqual(text.count(f"For adding to or editing `{self.deck}`, its values (points, most used first):\n{FLOW_ROW}- slide 3: "), 1, text)
         self.assertNotIn("- slide 1:", text)                     # the cover holds no block
         self.assertIn("the Assignment wins any conflict, except over the deck's own values, in the paragraph below this list. ", text)
-        self.assertIn("fill the slide by arrangement, not by larger shapes", text)
-        self.assertIn("only where it quotes the user's own words setting the shapes of this figure; everywhere else the file's value holds", text)
+        self.assertIn("fill the slide by arrangement, not larger shapes", text)
+        self.assertIn("only where it quotes the user's own words setting this figure's shapes; elsewhere the file's value holds", text)
+        self.assertIn("Redraw those you added or changed, or report why; leave the rest as it is.", text)
         self.assertIn(f"deck_values.py {self.record()} <your .pptx>`", text)
 
     def test_the_design_maker_is_told_them_wherever_the_task_stands(self):
@@ -120,7 +123,7 @@ class FirstInstruction(Case):
 
     def test_a_deck_only_a_correction_names_is_told_after_it(self):
         told = MAIN.owner_continuation_prompt(None, self.args(), "PROMPT\n", f"정정: {self.deck}에 맞춰 줘\n")
-        self.assertTrue(told.startswith(f"PROMPT\n정정: {self.deck}에 맞춰 줘\nValues `{self.deck}` draws with"), told)
+        self.assertTrue(told.startswith(f"PROMPT\n정정: {self.deck}에 맞춰 줘\n\nFor adding to or editing `{self.deck}`, its values"), told)
         prompt = self.told(self.args(), BRIEF)
         self.assertEqual(MAIN.owner_continuation_prompt(None, self.args(), prompt, f"정정: {self.deck}\n"), f"{prompt}정정: {self.deck}\n")
 
@@ -198,7 +201,7 @@ class Beside(Case):
             self.assertIn("13/14", done.stdout.splitlines()[0])
 
 
-class End(Case):
+class Ending(Case):
     def setUp(self):
         super().setUp()
         self.cycle = self.root / "campaigns/one/artifacts"
@@ -208,6 +211,20 @@ class End(Case):
 
     def line(self):
         return V.summary_line(self.route, self.report, KO)
+
+    def ends(self, attempt="att-1"):
+        """The work's own close, and the summary it left."""
+        slot = COMMIT.terminal_slot(self.root, self.route["route_id"], attempt)
+        slot.mkdir(parents=True)
+        request = argparse.Namespace(route_file=self.tmp / "route.json", jobs=self.tmp / "jobs.log", owner_attempt_id=attempt, artifact_root=self.root)
+        time.sleep(.02)
+        with mock.patch.object(COMMIT, "_completion_cost", return_value=None):
+            COMMIT._seal_completion_summary(request, self.route, self.report, slot)
+        time.sleep(.02)
+        return (slot / "completion-summary.md").read_text(encoding="utf-8")
+
+
+class End(Ending):
 
     def test_the_end_is_held_against_the_deck_as_it_was(self):
         self.assertEqual(self.line(), "")                        # the work started from no deck
@@ -234,14 +251,122 @@ class End(Case):
     def test_the_completion_summary_carries_the_line(self):
         W.deck_prompt(self.args(), BRIEF)
         deck.make(self.deck, (*deck.OWN, BIG))
-        slot = COMMIT.terminal_slot(self.root, self.route["route_id"], "att-1")
-        slot.mkdir(parents=True)
-        request = argparse.Namespace(route_file=self.tmp / "route.json", jobs=self.tmp / "jobs.log", owner_attempt_id="att-1", artifact_root=self.root)
-        with mock.patch.object(COMMIT, "_completion_cost", return_value=None):
-            COMMIT._seal_completion_summary(request, self.route, self.report, slot)
-        text, = (path.read_text(encoding="utf-8") for path in slot.glob("completion-summary*"))
+        text = self.ends()
         self.assertEqual(text.count("13/14"), 1, text)
         self.assertIn("108×32→101×180", text)
+
+
+THEIRS = deck.Style(block=(162, 48), store=(162, 48), font=16, gap=4)
+OVERSIZED = deck.flow("예약 주문 흐름", deck.FLOW, deck.Style(block=(101, 180), store=(101, 180)))
+ONE_FIXED = re.sub(r'(name="굽기".*?<a:ext )cx="\d+" cy="\d+"', rf'\1cx="{108 * V.PT}" cy="{32 * V.PT}"', OVERSIZED, count=1)
+
+
+def edited(new=""):
+    """The deck after the person gave every block of every slide another size and type."""
+    return (deck.OWN[0], deck.flow("지금 주문 흐름", ("주문 접수", "재고 장부", "재고 확인", "굽기", "포장", "배달"), THEIRS),
+            deck.flow("빵이 모자랄 때", ("재고 확인", "반죽", "굽기", "포장"), THEIRS), deck.flow("예약 주문 흐름", deck.FLOW, THEIRS) + new)
+
+
+class LaterTurn(Ending):
+    """A correction after the work ended: what changed since then is the person's, what was there is the work's own."""
+
+    def setUp(self):
+        super().setUp()
+        self.first = self.told()
+
+    def told(self, text="", **given):
+        return W.deck_prompt(self.args(continuation_text=text, **given), BRIEF)
+
+    def test_a_deck_the_person_changed_speaks_for_itself(self):
+        deck.make(self.deck, (*deck.OWN, RIGHT))
+        self.assertIn("0/14", self.ends())
+        deck.make(self.deck, edited())
+        for _ in range(2):                                   # a launch may write its instruction more than once
+            told = self.told("블록 하나만 더해 줘")
+            self.assertIn("roundRect 162×48 (border 1.25, text 16)", told)
+            self.assertNotIn("108×32", told)
+        deck.make(self.deck, edited(deck._shape(70, "시식", 40, 400, (162, 48), 16, "roundRect", 1.25)))
+        self.assertRegex(self.ends("att-2"), r"[ :]0/15\b")
+
+    def test_a_result_of_its_own_does_not_become_the_original(self):
+        made = self.cycle / "빵집-흐름_v2.pptx"
+        deck.make(made, (*deck.OWN, OVERSIZED))
+        self.assertIn("7/14", self.ends())
+        said = f"`{made}`의 새 장 블록이 너무 커"
+        self.assertEqual(W.deck_prompt(self.args(), said), self.first)      # only the result is named
+        self.assertEqual(self.told(said), self.first)
+        deck.make(made, (*deck.OWN, ONE_FIXED))
+        self.assertIn("6/14", self.line())
+
+    def test_a_result_the_person_changed_is_held_against_as_they_left_it(self):
+        made = self.cycle / "빵집-흐름_v2.pptx"
+        deck.make(made, (*deck.OWN, RIGHT))
+        self.ends()
+        deck.make(made, (*deck.OWN, deck.flow("예약 주문 흐름", deck.FLOW, THEIRS)))
+        told = self.told(f"`{made}`에 블록 하나만 더해 줘")
+        self.assertIn(f"editing `{made}`, its values (points, most used first):\n- slide 4: roundRect 162×48", told)
+        deck.make(self.cycle / "빵집-흐름_v3.pptx", (*deck.OWN, edited(deck._shape(70, "시식", 40, 400, (162, 48), 16, "roundRect", 1.25))[-1]))
+        self.assertEqual(self.line(), "원본과 다른 도형 0/15 · 원래 장 3/4 그대로")      # the slide it was asked to add to is the other one
+
+    def test_a_result_copied_over_the_original_is_still_the_works_own(self):
+        made = self.cycle / "빵집-흐름.pptx"
+        deck.make(made, (*deck.OWN, OVERSIZED))
+        self.ends()
+        self.deck.write_bytes(made.read_bytes())             # the window applies it after the work ended
+        self.assertEqual(self.told("새 장의 블록이 너무 커"), self.first)
+
+    def test_a_worker_that_takes_over_midway_is_told_the_first_values(self):
+        deck.make(self.deck, (*deck.OWN, OVERSIZED))         # the first worker died here: nothing has ended
+        self.assertEqual(self.told(), self.first)
+        self.ends()
+        deck.make(self.deck, edited())
+        told = self.told("블록 하나만 더해 줘")
+        deck.make(self.deck, edited(OVERSIZED))              # and so did the one of the second turn
+        self.assertEqual(self.told("블록 하나만 더해 줘"), told)
+
+    def test_a_woken_session_is_told_too(self):
+        import unit_continue
+        self.route["work_request"] = {"text": BRIEF}         # as compose seals it: a woken session is not given the task again
+        deck.make(self.deck, (*deck.OWN, RIGHT))
+        self.ends()
+        deck.make(self.deck, edited())
+        args = self.args(continuation_text="블록 하나만 더해 줘", continues_attempt_id="att-1", automatic_retry_of=None, dispatch_depth=1, turn=2,
+                         attempt_id="att-2", route_id=self.route["route_id"], jobs_path=str(self.tmp / "jobs.log"))
+        for plan, full in ((unit_continue.SessionPlan("resumed", "", "s1", ""), ""), (unit_continue.SessionPlan("fresh", "session-missing", "", ""), "FULL")):
+            args.session_plan = plan
+            with mock.patch.object(MAIN, "dispatch_metadata_prompt", return_value="META\n"), mock.patch.object(MAIN, "launch_policy_prompt", return_value=""), \
+                    mock.patch.object(unit_continue, "previous_result", return_value=""):
+                prompt = f"FULL\n{W.deck_prompt(args, BRIEF)}"
+                told = MAIN.owner_continuation_prompt(None, args, prompt, "")
+            self.assertTrue(told.startswith(full), plan.kind)
+            self.assertEqual((told.count("roundRect 162×48 (border 1.25, text 16)"), told.count("For adding to or editing")), (3, 1), told)
+
+
+class Inherited(Case):
+    """A placeholder that names no type size has its layout's: it is not 18, and not known here."""
+
+    TITLE = deck._shape(2, "지금 흐름", 40, 28, (880, 36), 20).replace("<p:nvPr/>", '<p:nvPr><p:ph type="title"/></p:nvPr>').replace(' sz="2000"', "")
+
+    def setUp(self):
+        super().setUp()
+        self.own = (self.TITLE + deck.flow("이름", ("하나", "둘")).partition("</p:sp>")[2],)
+        deck.make(self.deck, self.own)
+
+    def found(self, title):
+        deck.make(self.tmp / "made.pptx", (*self.own, title))
+        return V.compare(V.measure(self.deck), V.measure(self.tmp / "made.pptx"))["different"]
+
+    def test_it_is_neither_told_nor_counted(self):
+        self.assertEqual(self.found(deck._shape(2, "새 흐름", 40, 28, (880, 36), 32)), [])
+        self.assertEqual(self.found(self.TITLE.replace("지금", "새")), [])
+        told = V.prompt(BRIEF, self.repo)
+        self.assertIn("roundRect 108×32 (border 1.25, text 12)", told)
+        self.assertNotIn("18", told.replace(str(self.repo), "").partition("Draw what")[0])
+        self.assertNotIn("text outside blocks", told)
+
+    def test_a_plain_shape_without_a_size_still_shows_eighteen(self):
+        plain = deck._shape(9, "하나", 40, 90, (108, 32), 12, "roundRect", 1.25).replace(' sz="1200"', "")
+        self.assertEqual(self.found(plain), [["하나", {"text": [[12], [18]]}]])
 
 
 if __name__ == "__main__":

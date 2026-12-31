@@ -326,7 +326,7 @@ def user_decisions_prompt(worktree) -> str:
 
 
 def deck_prompt(args, task, *, already="") -> str:
-    """`deck_values.prompt` for an owner that makes the work itself, and for the design maker (its route's request too); else ``""``."""
+    """`deck_values.prompt` on the task, the route's request and a later turn's, for an owner that makes the work and the design maker."""
     unit = getattr(args, "unit", None) == "design/maker"
     route_file = getattr(args, "route_file", None) or getattr(getattr(args, "owner_route_binding", None), "route_file", None)
     try:
@@ -334,7 +334,8 @@ def deck_prompt(args, task, *, already="") -> str:
         route = json.loads(Path(route_file).read_text(encoding="utf-8"))
         if not unit and not (getattr(args, "worker_type", None) == "owner" and one_shot_owner(route)):
             return ""
-        text = "\n".join([task, (route.get("work_request") or {}).get("text") or "", owner_correction_prompt(args)] if unit else [task])
+        text = "\n".join([task, (route.get("work_request") or {}).get("text") or "", getattr(args, "continuation_text", None) or "",
+                          owner_correction_prompt(args) if unit else ""])
         return deck_values.prompt(text, getattr(args, "worktree", None) or route["cwd"], deck_values.record_of(route),
                                   already=already, save=not getattr(args, "dry_run", False))
     except Exception:  # noqa: BLE001 -- the launch goes on without them

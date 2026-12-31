@@ -23,15 +23,15 @@ FIELDS = ("size", "border", "text", "head")
 
 
 def _fonts(shape):
-    """The sizes its text is shown in: a run's own, its paragraph level's in the shape, or PowerPoint's 18."""
+    """The sizes its text is shown in: a run's own, its level's in the shape, or PowerPoint's 18. What a placeholder inherits is left out."""
     scale = next((int(fit.get("fontScale", 100000)) / 100000 for fit in shape.iterfind(".//{*}bodyPr/{*}normAutofit")), 1)
-    found = set()
+    found, usual = set(), [] if shape.find("{*}nvSpPr/{*}nvPr/{*}ph") is not None else [1800]
     for paragraph in shape.iterfind(".//{*}p"):
         level = paragraph.find("{*}pPr")
         default = shape.find(f".//{{*}}lstStyle/{{*}}lvl{int(level.get('lvl', 0)) + 1 if level is not None else 1}pPr/{{*}}defRPr")
         for run in (run for run in paragraph.iterfind("{*}r") if "".join(run.itertext()).strip()):
             given = [one.get("sz") for one in (run.find("{*}rPr"), default) if one is not None and one.get("sz")]
-            found.add(round(int((given or [1800])[0]) / 100 * scale, 1))
+            found |= {round(int(size) / 100 * scale, 1) for size in (given or usual)[:1]}
     return sorted(found)
 
 
@@ -86,7 +86,8 @@ def _near(one, other, slack=0.03):
 
 def _differs(old, new):
     pairs = {field: [old.get(field), new.get(field)] for field in FIELDS}
-    return {field: [a, b] for field, (a, b) in pairs.items() if a != b and not (field == "size" and a and b and _near(a, b))}
+    return {field: [a, b] for field, (a, b) in pairs.items()          # a type size not known on one side is not counted
+            if a != b and not (field == "size" and a and b and _near(a, b)) and not (field == "text" and [] in (a, b))}
 
 
 def compare(before, after):
@@ -152,7 +153,7 @@ def _rows(slides, text):
         parts = [f"{group[0][0] or 'shape'} {most('size', (v['size'] for _, v in group)).split(' / ')[0]} (border {most('border', (v['border'] for _, v in group))}, "
                  f"text {most('text', (v['text'] for _, v in group))})" for group in sorted(groups, key=len, reverse=True)[:3]]
         parts += [f"connectors {most('border', (v['border'] for v in wires))}, head {most('head', (v['head'] for v in wires))}"] if wires else []
-        alone = most("text", (values["text"] for _, kind, _, values in slide["shapes"] if kind == "text"))
+        alone = most("text", (values["text"] for _, kind, _, values in slide["shapes"] if kind == "text" and values["text"]))
         parts += [f"text outside blocks {alone}"] if alone else []
         rows += [(at not in first, -sum(map(len, groups)), at, f"- slide {at}: {'; '.join(parts)}\n")] if groups else []
     return [row for *_, row in sorted(rows)[:MAX_SLIDES]]
@@ -165,49 +166,65 @@ def record_of(route):
 
 
 def _load(record):
+    """`decks`: the measure each deck is held against. `left`: the slides this work left at its ends."""
     with suppress(OSError, ValueError, TypeError):
-        return json.loads(Path(record).read_text(encoding="utf-8"))
-    return {}
+        return {"decks": {}, "left": [], **json.loads(Path(record).read_text(encoding="utf-8"))}
+    return {"decks": {}, "left": []}
+
+
+def _save(record, state):
+    with suppress(OSError):
+        record.parent.mkdir(parents=True, exist_ok=True)
+        part = record.with_suffix(f".{os.getpid()}")
+        part.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        return part.replace(record)
 
 
 def prompt(text, folder, record=None, *, already="", save=True):
-    """The values of each deck the text names, or "". The first measure stays, whatever a worker has since written over the deck."""
-    kept, told, before = _load(record), "", None
+    """The values of each deck the text names, or "". A deck changed after this work last ended is the person's: it is measured anew
+    and held against from then on. Any other keeps its first measure, and one this work made speaks with the deck it came from."""
+    state, told, before, marks = _load(record), "", None, lambda slides: {slide["same"] for slide in slides}
+    kept, old = state["decks"], dict(state["decks"])
+    known = marks(sum(old.values(), [])).union(state["left"])
+    last = max([*record.parent.glob("*/completion-summary.md"), record], key=os.path.getmtime) if old else record
+    ended = float("inf") if last == record else os.path.getmtime(last)       # not yet, when a worker has started from the record since
     for path in named_decks(text, folder):
         with suppress(Exception):                            # a deck that cannot be read adds nothing
-            slides = kept.get(path) or measure(path)
-            if f"Values `{path}`" not in already and (rows := _rows(slides, text)):
+            late = os.path.getmtime(path) > ended
+            slides = measure(path) if late or path not in old else old[path]
+            if not late or marks(slides) <= known:
+                path = path if path in old else next((one for one in old if marks(old[one]) & marks(slides)), path)
+                slides = old.get(path, slides)
+            if f"editing `{path}`" not in already + told and (rows := _rows(slides, text)):
+                kept.pop(path, None)                         # the newest stands last
                 kept[path], before = slides, before or path
-                told += f"Values `{path}` draws with, measured from the file (points, most used first):\n{''.join(rows)}"
-    if told and record and save:
-        with suppress(OSError):
-            record.parent.mkdir(parents=True, exist_ok=True)
-            part = record.with_suffix(f".{os.getpid()}")
-            part.write_text(json.dumps(kept, ensure_ascii=False), encoding="utf-8")
-            before = part.replace(record)
+                told += f"For adding to or editing `{path}`, its values (points, most used first):\n{''.join(rows)}"
+    before = told and record and save and _save(record, state) or before
     return told and (
-        f"{told}Draw what you add with these values, and fill the slide by arrangement, not by larger shapes. Take another number, or a "
-        "word like \"large\", from the task text only where it quotes the user's own words setting the shapes of this figure; everywhere "
-        f"else the file's value holds. Before handing over, run `python3 {shlex.quote(str(Path(__file__).resolve()))} "
-        f"{shlex.quote(str(before))} <your .pptx>`: it names each shape that differs from the original. Redraw those, or report each "
-        "with its reason.\n\n")
+        f"{told}Draw what you add with these values, and fill the slide by arrangement, not larger shapes. Take another number, or a word "
+        "like \"large\", from the task text only where it quotes the user's own words setting this figure's shapes; elsewhere the file's "
+        f"value holds. Before handing over, run `python3 {shlex.quote(str(Path(__file__).resolve()))} {shlex.quote(str(before))} "
+        "<your .pptx>`: it names each shape that differs. Redraw those you added or changed, or report why; leave the rest as it is.\n\n")
 
 
 def against(kept, made):
-    """`made` beside the kept deck it came from: the one most of whose slides it holds."""
+    """`made` beside the kept deck it came from: the one most of whose slides it holds, the newest of equals."""
     after, place = measure(made), os.path.realpath(made)
-    return max(({**compare(before, after), "own": place == path} for path, before in kept.items()), key=lambda one: (one["kept_slides"], one["own"]))
+    found = [{**compare(before, after), "own": place == path, "left": [slide["same"] for slide in after]} for path, before in kept.items()]
+    return max(reversed(found), key=lambda one: (one["kept_slides"], one["own"]))
 
 
 def summary_line(route, report, t):
     """The completion summary's line on the newest deck this work left (over the original, beside the report, or named in it), or ""."""
     with suppress(Exception):                                # the summary is the same without the line
-        kept, report = _load(record_of(route)), Path(report)
+        record, report = record_of(route), Path(report)
+        kept = (state := _load(record))["decks"]
         made = {*kept, *named_decks(report.read_text(encoding="utf-8"), route["cwd"]), *map(str, report.parent.rglob("*.pptx"))} if kept else ()
         for path in sorted(filter(os.path.isfile, made), key=os.path.getmtime, reverse=True):
             with suppress(Exception):                        # another deck may still be readable
                 found = against(kept, path)
                 if found["compared"] and (found["kept_slides"] or found["own"]):
+                    _save(record, {**state, "left": sorted({*state["left"], *found["left"]})})
                     return lines(found, t)[0]
     return ""
 
@@ -215,4 +232,4 @@ def summary_line(route, report, t):
 if __name__ == "__main__":
     from work_intent import ui_translator
     before, made = sys.argv[1:]
-    print("\n".join(lines(against(_load(before) if before.endswith(".json") else {before: measure(before)}, made), ui_translator(), 40)))
+    print("\n".join(lines(against(_load(before)["decks"] if before.endswith(".json") else {before: measure(before)}, made), ui_translator(), 40)))
