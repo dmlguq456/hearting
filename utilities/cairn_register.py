@@ -2594,6 +2594,10 @@ class Turn:
         lines = [line(info, self.t), reached_line(info, self.t)]
         if info.get('stale'):
             lines.append(self.t('show.cairn.stale'))
+        # The question that asks for it says so with `--about`: the command as it is to be run.
+        if (bundle.get('token') in self.own and self.inbox is None and info.get('state') in ('accepted', 'pending')
+                and (bundle.get('asked') or {}).get('ask') in ('select', 'approve')):
+            lines.append(self.t('show.cairn.ask_about', id=bundle['id']))
         if info.get('skipped'):
             lines.append(self.t('show.cairn.skipped_one' if info['skipped'] == 1 else 'show.cairn.skipped',
                                 count=info['skipped']))
@@ -2605,10 +2609,6 @@ class Turn:
                 and (bundle.get('asked') or {}).get('kind', 'document') in ('document', 'other')
                 and Path(bundle['entry']).suffix.lower() in ('.html', '.htm', '.md')):
             lines.append(self.t('show.cairn.kind_unsaid'))
-        # The question that asks for it says so with `--about`: the command as it is to be run.
-        if (bundle.get('token') in self.own and self.inbox is None and info.get('state') in ('accepted', 'pending')
-                and (bundle.get('asked') or {}).get('ask') in ('select', 'approve')):
-            lines.append(self.t('show.cairn.ask_about', id=bundle['id']))
         return [x for x in lines if x]
 
     def head_lines(self) -> list[str]:
