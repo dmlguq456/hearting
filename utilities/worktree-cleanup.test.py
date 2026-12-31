@@ -1136,7 +1136,6 @@ class BatchCleanupTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertEqual((census.call_count, fetch.call_count, proc.call_count), (1, 1, 4))
         self.assertEqual(registry.metrics_snapshot()["content_reads"], 1)
-        self.assertEqual(sum(c.args[0][-2:] == ["worktree", "prune"] for c in commands.call_args_list), 1)
         self.assertEqual(sum("merge-base" in c.args[0] for c in commands.call_args_list), 1)
         self.assertEqual(sum("rev-list" in c.args[0] for c in commands.call_args_list), 1)
         self.assertEqual(output.count("status=removed"), 3)
@@ -1147,7 +1146,19 @@ class BatchCleanupTests(unittest.TestCase):
             run(["git", "-C", str(self.fx.repo), "show-ref", "--verify", f"refs/heads/{path.name}"])
         print("cleanup-batch-counts=" + json.dumps({"K": 3, "census": 1, "fetch": 1,
               "registry_content_reads": 1, "stable_proc": 1, "mutable_proc_rechecks": 3,
-              "prune": 1, "private_worktrees_removed": 3, "branches_removed": 0}))
+              "private_worktrees_removed": 3, "branches_removed": 0}))
+
+    def test_a_folder_this_host_cannot_see_keeps_its_registration(self):
+        # Another server made it under its own path to the same drive.
+        here, elsewhere = self.fx.add_worktree("batch-here"), self.fx.add_worktree("another-servers")
+        away = self.fx.root / "seen-only-there"
+        elsewhere.rename(away)
+        self.register([here])
+        code, output = self.apply()
+        self.assertEqual(code, 0, output)
+        self.assertFalse(here.exists())
+        away.rename(elsewhere)
+        run(["git", "-C", str(elsewhere), "status"])
 
     def test_mid_pass_mutable_changes_preserve_target(self):
         for change in ("dirty", "untracked", "head", "branch", "index-lock", "operation",
@@ -1286,7 +1297,7 @@ class BatchCleanupTests(unittest.TestCase):
                 self.fx = CleanupFixture()
                 self.addCleanup(self.fx.close)
 
-    def test_pass_interrupt_after_first_remove_audits_and_prunes_once(self):
+    def test_pass_interrupt_after_first_remove_audits_it_alone(self):
         paths = [self.fx.add_worktree(f"interrupt-{i}") for i in range(3)]
         self.register(paths)
         original = CLEANUP.CleanupPass.before_remove
@@ -1297,13 +1308,11 @@ class BatchCleanupTests(unittest.TestCase):
                 raise KeyboardInterrupt("fixture pass cancelled")
             return original(context, target, *args)
         with mock.patch.object(CLEANUP.CleanupPass, "before_remove", interrupt), \
-                mock.patch.object(CLEANUP, "run", wraps=CLEANUP.run) as commands, \
                 self.assertRaises(KeyboardInterrupt):
             self.apply()
         self.assertFalse(paths[0].exists())
         self.assertTrue(all(p.exists() for p in paths[1:]))
         self.assertEqual(len(self.fx.audit.read_text().splitlines()), 1)
-        self.assertEqual(sum(c.args[0][-2:] == ["worktree", "prune"] for c in commands.call_args_list), 1)
 
     def test_observation_timeout_drains_detached_owned_child(self):
         pidfile = self.fx.root / "probe.pid"
@@ -1345,14 +1354,13 @@ class BatchCleanupTests(unittest.TestCase):
             if "status" in argv and str(paths[1]) in argv:
                 raise CLEANUP.UnsettledObservation("fixture unreadable owned descendant")
             return original(argv, **kwargs)
-        with mock.patch.object(CLEANUP, "run", side_effect=unknown) as calls:
+        with mock.patch.object(CLEANUP, "run", side_effect=unknown):
             code, output = self.apply()
         self.assertEqual(code, 3, output)
         self.assertIn("observation-descendants-unresolved", output)
         self.assertFalse(paths[0].exists())
         self.assertTrue(all(p.exists() for p in paths[1:]))
         self.assertEqual(len(self.fx.audit.read_text().splitlines()), 1)
-        self.assertFalse(any(c.args[0][-2:] == ["worktree", "prune"] for c in calls.call_args_list))
 
     def test_owner_input_unknown_or_unfinished_state_is_not_deletion_authority(self):
         import dispatch_owner_input as owner_input
