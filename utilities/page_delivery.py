@@ -3141,7 +3141,7 @@ def main(argv=None) -> int:
                         help='with --earlier: preview each outcome without sending or writing')
     parser.add_argument('--json', action='store_true', help='machine-readable output')
     parser.add_argument('--ask', choices=cairn_register.ASKS,
-                        help='what the person is asked about it (Cairn); a new result to look at when left out')
+                        help='what the person is asked to do about it (Cairn); left out, it asks nothing of them')
     parser.add_argument('--reason', help='one line on why the person should look. Without it or --ask, Cairn '
                                          'folds the page away')
     parser.add_argument('--kind', choices=cairn_register.KINDS,
