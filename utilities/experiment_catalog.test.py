@@ -120,6 +120,67 @@ class Base(unittest.TestCase):
         return self.register(root, spec)
 
 
+class LiveEpochHistory(Base):
+    def test_live_records_keep_common_epochs_and_scored_results_take_precedence(self):
+        root = self.make_root()
+        self.two_conditions(root)
+        self.write_run(root, "run-a", series={"wer": [(n, float(n)) for n in range(1, 5)]})
+        self.write_run(root, "run-b", series={"wer": [(n, float(n + 10)) for n in range(1, 4)]})
+        status = E.status(root, now=NOW)
+        metric = group_spec()["metric"]
+        a = self.cond(status, "0.3초 이하 짧은 발화 유지")
+        b = self.cond(status, "짧은 발화 제외")
+        self.assertEqual([x["epoch"] for x in E._table_values(a, metric)], [1, 2, 3, 4])
+        self.assertEqual([x["epoch"] for x in E._table_values(b, metric)], [1, 2, 3])
+        a["results"] = [{"epoch": 9, "value": 99, "metric": metric}]
+        self.assertEqual([x["epoch"] for x in E._table_values(a, metric)], [9])
+
+    def test_a_training_run_still_observed_comes_before_a_later_run_that_ended(self):
+        root = self.make_root()
+        self.register(root, {"groups": [group_spec()], "conditions": [
+            {"display_name": "가", "group": "가상 모델 개선",
+             "refs": {"runs": [{"run_id": "train"}, {"run_id": "score", "row_id": "run"}]}}]})
+        self.write_run(root, "score", status="finished", started=NOW - 600, ended=NOW - 300, series={})
+        self.write_run(root, "train", started=NOW - 9000, at=NOW - 60)
+        row = self.cond(E.status(root, now=NOW), "가")
+        self.assertEqual((row["current_run"]["run_id"], row["run_status"], row["latest"]["epoch"]), ("train", "running", 12))
+        self.write_run(root, "train", started=NOW - 9000, at=NOW - 7200)      # its record only never learned that it stopped
+        self.assertEqual(self.cond(E.status(root, now=NOW), "가")["current_run"]["run_id"], "score")
+
+    def test_existing_scored_column_priorities_remain(self):
+        def points(values):
+            return {(0, float(n), ""): {} for n in values}
+        cells = {"control": points([10, 20, 30, 46, 47, 48, 49, 50]),
+                 "other": points(range(20, 31)), "a": points([5, 10]), "b": points([5, 10])}
+        self.assertEqual([c[1] for c in E._columns(cells, "control")], [10, 20, 30, 50])
+
+    def test_history_uses_common_multiples_and_latest(self):
+        def history(last):
+            samples = [{"split": "valid", "epoch": n, "metrics": {"wer": float(n)}}
+                       for n in range(1, last + 1)]
+            return [p[0] for p in rp.metric_summary(samples)["history_metrics"]["wer"]]
+        a, b = history(75), history(79)
+        self.assertTrue(set(range(5, 76, 5)).issubset(set(a) & set(b)))
+        self.assertEqual((a[-1], b[-1]), (75, 79))
+        self.assertLessEqual(max(len(history(n)) for n in (20, 21, 50, 200, 999)), 21)   # a record of many metrics keeps them
+
+    def test_equal_priority_columns_cover_the_run(self):
+        cells = {"a": {(0, float(n), ""): {} for n in range(1, 51)}}
+        self.assertEqual([c[1] for c in E._columns(cells)], [13, 25, 38, 50])
+
+    def test_record_budget_discards_history_first(self):
+        samples = [{"split": "valid", "epoch": n, "metrics": {"wer": float(n)}} for n in range(1, 5)]
+        summary = rp.metric_summary(samples, decision_metric="wer")
+        record = rp.public_run_record({"run_id": "small"}, observation={"summary": summary})
+        self.assertIn("history_metrics", record["metric_summary"])
+        record["extra"] = "x" * 15000
+        for name in range(16):
+            record["metric_summary"]["history_metrics"][str(name)] = [[n, float(n)] for n in range(32)]
+        compacted = rp._compact_public_record(record)
+        self.assertNotIn("history_metrics", compacted["metric_summary"])
+        self.assertLessEqual(rp._encoded_size(compacted), rp.MAX_PUBLIC_RUN_RECORD_WRITE_BYTES)
+
+
 class RenameFollows(Base):
     def test_t1_rename_reaches_status_describe_and_resolve_without_touching_run_records(self):
         root = self.make_root()
@@ -245,6 +306,26 @@ class Comparison(Base):
     def point(self, value=20.4, epoch=12, key="wer", nonfinite=False):
         return {"key": key, "epoch": epoch, "value": value, "nonfinite": nonfinite}
 
+    def test_named_validation_splits_remain_distinct(self):
+        metric = {**METRIC, "split": "toy-2mix cv 5,000"}
+        target = {"kind": "condition", "condition": "control"}
+        group = group_spec(metric=metric, target=target)
+        self.assertEqual(E.compare(group, self.point(), self.point(21), metric)["state"], "ok")
+        for name in ("cv셋 5,000개", "dev_clean", "CSS validation, loss 256"):
+            named = {**metric, "split": name}
+            self.assertEqual(E.compare(group_spec(metric=named, target=target), self.point(), self.point(21), named)["state"], "ok", name)
+        different = {**metric, "split": "other dev"}
+        self.assertEqual(E.compare(group, self.point(), self.point(21), different)["reason"], "split-mismatch")
+        train = {**metric, "split": "training mean"}
+        self.assertEqual(E.compare(group_spec(metric=train, target=target), self.point(), self.point(21), train)["reason"], "split-not-observed")
+
+    def test_run_row_resolves_run_record(self):
+        root = self.make_root()
+        self.write_run(root, "one", series={"wer": [(2, 12.0)]})
+        view = E._record_view(root, {"run_id": "one", "row_id": "run"}, NOW, "wer")
+        self.assertTrue(view["readable"])
+        self.assertEqual(view["latest"]["value"], 12.0)
+
     def test_t5_compare_gives_a_difference_only_for_values_measured_alike(self):
         group = group_spec()
         ok = E.compare(group, self.point(20.4), None)
@@ -263,7 +344,7 @@ class Comparison(Base):
         # (e) a split the run records do not carry
         dev = group_spec(metric={**METRIC, "split": "AMI Dev"}, target={**FIXED, "split": "AMI Dev"})
         result = E.compare(dev, self.point(), None)
-        self.assertEqual((result["state"], result["reason"], result["delta"]), ("not-comparable", "split-not-observed", None))
+        self.assertEqual(result["state"], "ok")
         # (f) not a finite number
         self.assertEqual(E.compare(group, self.point(None, nonfinite=True), None)["reason"], "nonfinite")
         # (g) only a best value exists: no latest, no difference

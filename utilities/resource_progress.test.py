@@ -824,6 +824,22 @@ class DeclaredResourceProgressTest(unittest.TestCase):
 
 
 class ExperimentObservationTest(unittest.TestCase):
+    def test_consecutive_validation_events_change_unit_without_stagnation(self):
+        def sample(n):
+            return {"epoch": n, "unit": "step", "split": "valid", "format": "tfevents",
+                    "metrics": {"loss": 1.0}, "source_generation": "source"}
+        first = progress._progress_signal(None, [sample(1)], None, {}, "loss", 100)
+        tracker, _, _ = progress._advance_progress_tracker(None, first, 100)
+        later = progress._progress_signal(None, [sample(1), sample(2), sample(3)], None, {}, "loss", 9000)
+        self.assertEqual((first["unit"], later["unit"]), ("step", "epoch"))
+        tracker, _, result = progress._advance_progress_tracker(tracker, later, 9000)
+        self.assertIsNone(result["stagnation"])
+        self.assertIsNone(tracker["last_increase_at"])
+        gaps = progress._progress_signal(None, [sample(1), sample(3)], None, {}, "loss", 9000)
+        self.assertEqual(gaps["unit"], "step")
+        huge = progress._progress_signal(None, [sample(1), sample(2 ** 60)], None, {}, "loss", 9000)
+        self.assertEqual(huge["unit"], "step")
+
     def test_samples_kept_from_before_a_split_was_read_at_the_end_of_a_tag_still_count(self):
         kept = [{"epoch": n, "unit": "step", "split": "", "format": "tfevents",
                  "metrics": {"Loss/valid": 1 / n, "Loss/train": 9.0, "LR": 0.1}} for n in (1, 2, 4)]

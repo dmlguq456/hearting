@@ -87,10 +87,10 @@ class OneTable(Briefing):
         rec, sep = self.block(text, REC).splitlines(), self.block(text, SEP).splitlines()
         self.assertEqual(rec[1], "WER (%), 낮을수록 좋음 · toy-dev · 기준: fix 12.00%")
         self.assertEqual(sep[1], "SDR (dB), 높을수록 좋음 · toy-dev")           # a control is a row, not a line
-        self.assertEqual(rec[2], "| 조건 | 바꾼 점 | 왜 | epoch 12 |")
-        self.assertEqual(rec[4:6], ["| **mix2 long** 진행 중 |  |  | 11.60 |", "| **mix2 기준선** 진행 중 |  |  | 12.30 |"])
-        self.assertEqual(sep[4:6], ["| **기본 구성** 진행 중 |  |  | 8.25 |", "| **drop 0.3** 진행 중 |  |  | 9.05 |"])
-        self.assertIn("| CONDITION | CHANGE | WHY | epoch 12 |", self.table("en"))
+        self.assertEqual(rec[2], "| 조건 | 바꾼 점 | 왜 | epoch 10 | 12 |")
+        self.assertEqual(rec[4:6], ["| **mix2 long** 진행 중 |  |  | 11.90 | 11.60 |", "| **mix2 기준선** 진행 중 |  |  | 12.40 | 12.30 |"])
+        self.assertEqual(sep[4:6], ["| **기본 구성** 진행 중 |  |  | – | 8.25 |", "| **drop 0.3** 진행 중 |  |  | 8.70 | 9.05 |"])
+        self.assertIn("| CONDITION | CHANGE | WHY | epoch 10 | 12 |", self.table("en"))
         words = rec[-1]
         self.assertTrue(words.startswith("- 낱말: "), words)
         for said in ("mix2: 두 화자를 섞은 합성 입력", "long: 학습 길이를 두 배로 늘림", "WER: 단어 오류율",

@@ -654,7 +654,8 @@ def compare(group: Optional[Mapping[str, Any]], cond_point: Optional[Mapping[str
         mismatch = _declaration_mismatch(metric, target_metric)
         if mismatch:
             return result("not-comparable", mismatch, baseline=baseline)
-    if declared_split and _split_name(declared_split) != "validation":
+    if declared_split and _split_name(declared_split) != "validation" and not re.search(
+            r"(?<![a-z])(?:cv|dev|val|valid|validation)(?![a-z])", _fold(declared_split)):
         return result("not-comparable", "split-not-observed", baseline=baseline)
     if not fixed:
         epochs = (cond_point.get("epoch"), target_point.get("epoch"))
@@ -1308,7 +1309,7 @@ def _record_view(root: Path, ref: Mapping[str, Any], now: float, key: Optional[s
     view["status"] = ("running" if status == "working" else status) if isinstance(status, str) else None
     view["started_at"] = _ts(record.get("started_at"))
     source: Mapping[str, Any] = record
-    if row_id is not None:
+    if row_id is not None and row_id != "run":
         rows = [r for r in record.get("rows") or [] if isinstance(r, dict) and r.get("row_id") == row_id]
         if not rows:
             view["readable"] = False  # a dangling row link has no values; it is reported, not used
@@ -1327,6 +1328,12 @@ def _record_view(root: Path, ref: Mapping[str, Any], now: float, key: Optional[s
     summary = source.get("metric_summary") if isinstance(source.get("metric_summary"), dict) else {}
     checkpoint = source.get("last_checkpoint") if isinstance(source.get("last_checkpoint"), dict) else {}
     view["latest"], view["best"] = _observed(summary, key)
+    histories = summary.get("history_metrics") if isinstance(summary.get("history_metrics"), dict) else {}
+    observed_key = (view["latest"] or {}).get("key")
+    points = histories.get(observed_key)
+    view["history"] = [{"key": observed_key, "epoch": point[0], "value": point[1]}
+                       for point in points if isinstance(point, list) and len(point) == 2
+                       and type(point[0]) is int and _num(point[1]) is not None] if isinstance(points, list) else []
     view["nonfinite"] = bool(summary.get("nonfinite")) or bool(view["latest"] and view["latest"].get("nonfinite"))
     progress = source.get("progress") if isinstance(source.get("progress"), dict) else {}
     view["progress"] = ({"reached": progress.get("reached"), "total": progress.get("total"),
@@ -1396,7 +1403,9 @@ def _condition_status(root: Path, group: Optional[Mapping[str, Any]], cond: Mapp
     refs = _run_ref_keys(cond)
     views_for = [_record_view(root, {"run_id": r, "row_id": row}, now, key) for r, row in refs]
     readable = [v for v in views_for if v["readable"]]
-    current = (max(readable, key=lambda v: (v.get("started_at") is not None, v.get("started_at") or 0.0))
+    # A run still observed as running comes first: a scoring run started later may already have ended.
+    current = (max(readable, key=lambda v: (v["status"] == "running" and "observation-stale" not in v["anomalies"],
+                                            v.get("started_at") is not None, v.get("started_at") or 0.0))
                if readable else (views_for[-1] if views_for else None))
     others = [v["run_id"] for v in views_for if current is not None and v is not current]
     out: Dict[str, Any] = {
@@ -1419,7 +1428,7 @@ def _condition_status(root: Path, group: Optional[Mapping[str, Any]], cond: Mapp
                     and anomaly not in out["anomalies"]:
                 out["anomalies"].append(anomaly)
     out["unknown"] = dict(current["unknown"])
-    for name in ("progress", "latest", "best", "expected_at", "observed_at", "observed_age_seconds",
+    for name in ("progress", "latest", "best", "history", "expected_at", "observed_at", "observed_age_seconds",
                  "since_last_progress_seconds"):
         if name in current:
             out[name] = current[name]
@@ -2179,9 +2188,7 @@ def _short(text: Any) -> str:
 
 
 def _table_values(row: Mapping[str, Any], metric: Mapping[str, Any]) -> List[Mapping[str, Any]]:
-    """What one condition's cells come from: its scored results.  A condition with none takes the latest
-    value its run record holds under the group's metric name (the run's own metric when the group
-    declares none); what that was measured on is not known, so it stays unsaid."""
+    """Use scored results, or the public run's validation history and latest value when none exist."""
     if row.get("results"):
         return list(row["results"])
     latest = row.get("latest") or {}
@@ -2190,8 +2197,10 @@ def _table_values(row: Mapping[str, Any], metric: Mapping[str, Any]) -> List[Map
     if metric.get("key") and latest.get("key") != metric["key"]:
         return []
     declared = dict(metric) if metric.get("key") else {"key": latest.get("key")}
-    return [{"metric": declared, "value": latest.get("value"), "epoch": latest.get("epoch"),
-             "nonfinite": bool(latest.get("nonfinite"))}]
+    points = [p for p in row.get("history") or [] if p.get("key") == latest.get("key")]
+    points = [p for p in points if p.get("epoch") != latest.get("epoch")] + [latest]
+    return [{"metric": declared, "value": p.get("value"), "epoch": p.get("epoch"),
+             "nonfinite": bool(p.get("nonfinite"))} for p in points]
 
 
 def _method(row: Mapping[str, Any]) -> Tuple[Any, ...]:
@@ -2220,7 +2229,7 @@ def _put_cell(cells: Dict[str, Dict[Tuple[int, float, str], Mapping[str, Any]]],
 def _columns(cells: Mapping[str, Mapping[Tuple[int, float, str], Any]],
              control: Optional[str] = None) -> List[Tuple[int, float, str]]:
     """The latest time point, then those where another condition can be read beside the control, then
-    those the most conditions share (a later one first on a tie)."""
+    those the most conditions share; spread tied epochs across the run."""
     beside = set(cells.get(control) or ())
     counts: Dict[Tuple[int, float, str], int] = {}
     for points in cells.values():
@@ -2228,9 +2237,17 @@ def _columns(cells: Mapping[str, Mapping[Tuple[int, float, str], Any]],
             counts[column] = counts.get(column, 0) + 1
     numeric = [c for c in counts if c[0] == 0]
     latest = max(numeric or counts, key=lambda c: (c[0], c[1], counts[c], c[2]))
-    rest = sorted((c for c in counts if c != latest), key=lambda c: (c in beside and counts[c] > 1, counts[c], c),
-                  reverse=True)
-    return sorted([latest, *rest[:TABLE_POINTS - 1]])
+    selected = [latest]
+    remaining = set(counts) - {latest}
+    while remaining and len(selected) < TABLE_POINTS:
+        def rank(c):
+            distance = (min(abs(c[1]), *(abs(c[1] - chosen[1]) for chosen in selected if chosen[0] == 0))
+                        if c[0] == 0 and any(chosen[0] == 0 for chosen in selected) else 0)
+            return (c in beside and counts[c] > 1, counts[c], distance, c)
+        chosen = max(remaining, key=rank)
+        selected.append(chosen)
+        remaining.remove(chosen)
+    return sorted(selected)
 
 
 def _row_rank(points: Mapping[Tuple[int, float, str], Mapping[str, Any]], columns: Sequence[Any],
