@@ -440,23 +440,9 @@ class RunTest(_Base):
                     self.assertEqual(srr.main(["run", "--harness", *argv]), 0)
                     self.assertEqual(order, [((SID, True), {"reopened": True})] * reported + ["routes"])
 
-    def test_an_opening_carries_its_watches_on_once_it_is_proven_open(self):
-        opened = []
-        steward = types.SimpleNamespace(loader=types.SimpleNamespace(
-            exec_module=lambda module: setattr(module, "session_reopened", lambda *who: opened.append(who))),
-            name="_reopened_steward")
-        with mock.patch.object(srr, "run", side_effect=RuntimeError("a refused route keeps no watch")), \
-             mock.patch.object(srr.importlib.util, "spec_from_file_location", return_value=steward), \
-             mock.patch.object(srr.importlib.util, "module_from_spec", return_value=types.SimpleNamespace()), \
-             mock.patch.object(srr, "_wait_sid", side_effect=[SID, None]) as proven:
-            for argv in (["--sid", SID, "--parent-pid", "4242"], ["--parent-pid", "4242"], ["--sid", SID]):
-                self.assertEqual(srr.main(["run", "--harness", "claude", *argv]), 0)
-        self.assertEqual(opened, [("claude", SID)])      # proven, never proven, no window process
-        self.assertEqual(proven.call_count, 2)
-
     def test_a_reopened_codex_window_is_asked_about_its_cut_turn_once_it_is_proven_open(self):
         import session_resume
-        with mock.patch.object(srr, "run"), mock.patch.object(srr, "_watches_go_on"), \
+        with mock.patch.object(srr, "run"), \
              mock.patch.object(srr, "_wait_sid", side_effect=lambda _h, pid: SID if pid == 4242 else None), \
              mock.patch("fleet.collectors.codex._control_socket", return_value="socket"), \
              mock.patch.object(session_resume, "codex_reopened", side_effect=OSError("service away")) as asked:

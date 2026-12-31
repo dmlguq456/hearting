@@ -396,6 +396,32 @@ def reservation_claim_timeout() -> float:
     return min(max(value, 1.0), 600.0)
 
 
+class _StateFileLook:
+    """Read the governor's state file directly to see a token still waiting for its runner.
+
+    The governor replaces the file whole, so one read is one complete state. This look only
+    says when asking the governor would answer "not yet": a claim, a missing token or a file
+    that cannot be read is left to the governor's own answer."""
+
+    def __init__(self, root: Path, token: str):
+        self.path, self.token = Path(root) / "state.json", token
+        self.seen, self.waiting = None, False
+
+    def still_unclaimed(self) -> bool:
+        try:
+            # Opening asks a network file system for the current file; stat alone may be cached.
+            with open(self.path, "rb") as handle:
+                info = os.fstat(handle.fileno())
+                key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                if key != self.seen:
+                    data = json.loads(handle.read())
+                    self.waiting = self.token in data["reservations"] and self.token not in data["claims"]
+                    self.seen = key
+            return self.waiting
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+
+
 def wait_governor_reservation_claim(
     governor: Path,
     root: Path,
@@ -435,6 +461,7 @@ def wait_governor_reservation_claim(
     if timeout is None:
         timeout = reservation_claim_timeout()
     deadline = time.monotonic() + max(0.1, timeout)
+    look = _StateFileLook(root, token)
     while True:
         # Look for exit and the deadline before the read, not after it: a
         # runner that claims (and exits) while the read is in flight, or a read
@@ -444,6 +471,9 @@ def wait_governor_reservation_claim(
         # still there after the runner exits.
         exit_code = _unreaped_exit_code(proc)
         expired = time.monotonic() >= deadline
+        if exit_code is None and not expired and look.still_unclaimed():
+            time.sleep(0.02)
+            continue
         payload = _governor_json(
             [
                 sys.executable,

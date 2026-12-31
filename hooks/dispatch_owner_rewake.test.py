@@ -2617,7 +2617,7 @@ class CarrierOneClaimGateTest(unittest.TestCase):
             claim_owner="someone-else", lease_seconds=30.0,
         )
         rewake.pending_delivery.ack(
-            root, "session-1", record["delivery_id"], acked_by="codex-managed-gateway",
+            root, "session-1", record["delivery_id"], acked_by="codex-native-queue",
         )
         with mock.patch.object(rewake, "runtime_ancestry_binding", return_value=self.ANCESTRY):
             code, stdout, stderr = self._run_main()

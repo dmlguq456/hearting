@@ -16,6 +16,7 @@ import json
 import os
 import re
 import select
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -1285,7 +1286,15 @@ def _render_candidate_block(rows, max_bytes=CANDIDATE_MAX_UTF8_BYTES, body=None)
     shown = 0
     body_at = None
     for rid, tier, rtype, headline in rows:
-        prefix = f"- [{tier}/{rtype}] {rid}: "
+        if rtype == "personal-example":
+            # A command must remain a single shell argument and a single line.
+            if any(ord(c) < 32 or ord(c) == 127 for c in rid):
+                break
+            arg = shlex.quote(rid)
+            fence = "`" * (max((len(m.group()) for m in re.finditer(r"`+", arg)), default=0) + 1)
+            prefix = f"- [{tier}/{rtype}] {fence}mem show {'-- ' if rid.startswith('-') else ''}{arg}{fence}: "
+        else:
+            prefix = f"- [{tier}/{rtype}] {rid}: "
         suffix = _candidate_title(headline) or "(headline unavailable)"
         candidate = output + prefix + suffix + "\n"
         if len(candidate.encode("utf-8")) <= max_bytes:
@@ -1296,8 +1305,10 @@ def _render_candidate_block(rows, max_bytes=CANDIDATE_MAX_UTF8_BYTES, body=None)
             continue
         remaining = max_bytes - len((output + prefix + "\n").encode("utf-8"))
         if remaining > 0:
-            output += prefix + _utf8_prefix(suffix, remaining) + "\n"
-            shown += 1
+            piece = _utf8_prefix(suffix, remaining)
+            if piece or rtype != "personal-example":
+                output += prefix + piece + "\n"
+                shown += 1
         break
     text = _utf8_prefix(output, max_bytes).rstrip()
     if body and body_at is not None and body_at <= len(text) + 1:

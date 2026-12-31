@@ -25,8 +25,8 @@ agent_home_candidate=${AGENT_HOME:-}
 if [ -z "$agent_home_candidate" ] || [ ! -f "$agent_home_candidate/core/CORE.md" ]; then
   agent_home_candidate=$SCRIPT_DIR/../../..
 fi
-# Resolve the source before refreshing $CODEX_HOME/hearting.  Managed sessions
-# commonly export AGENT_HOME through that projection; keeping the lexical path
+# Resolve the source before refreshing $CODEX_HOME/hearting.  A session may
+# export AGENT_HOME through that projection; keeping the lexical path
 # would otherwise turn `hearting -> <source>` into `hearting -> hearting`.
 if ! AGENT_HOME=$(CDPATH= cd -- "$agent_home_candidate" && pwd -P); then
   echo "install-runtime-projection: cannot resolve agent home: $agent_home_candidate" >&2

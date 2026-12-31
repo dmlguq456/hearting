@@ -73,8 +73,6 @@ class StageSessionStateDirTests(unittest.TestCase):
         self.assertIn("Native helper support",fragment)
         self.assertIn(f"final handoff: `artifact: {args.state_ledger}`",fragment)
         self.assertNotIn("- read the predecessor chain handoff", fragment)
-        self.assertIn("runtime writes any successor's chain-scoped handoff from the ledger", fragment)
-        self.assertNotIn("flush the chain-scoped handoff", fragment)
         self.assertEqual(runtime.prompt_fragment(argparse.Namespace(subsession_id=None)),"")
 
     def _route_file(self, write_scope=("source/**", "evidence/**")):
@@ -84,31 +82,6 @@ class StageSessionStateDirTests(unittest.TestCase):
             "nodes": [{"id": "execute", "write_scope": list(write_scope)}],
         }), encoding="utf-8")
         return path
-
-    def test_predecessor_handoff_is_rendered_only_for_serial_successors(self):
-        route_file = self._route_file(write_scope=("source/**",))
-        expected = self.root / ".runtime" / "stage-sessions" / "rt-0123456789abcdef" / "ssc-0001.handoff.md"
-        cases = [
-            ("parallel", 2, 3, "planned", False),
-            ("serial", 1, 1, "planned", False),
-            ("serial", 1, 3, "planned", False),
-            ("serial", 1, 1, "gap-retry", False),
-            ("serial", 2, 3, "planned", True),
-            ("serial", 3, 3, "planned", True),
-        ]
-        for mode, index, count, purpose, has_handoff in cases:
-            with self.subTest(mode=mode, index=index, purpose=purpose):
-                args = _args(
-                    self.worktree, self.brief, self.fixed,
-                    route_file=str(route_file), artifact_root=str(self.root),
-                    subsession_mode=mode, subsession_index=index,
-                    subsession_count=count, subsession_purpose=purpose,
-                )
-                runtime.bind(args, artifact_root=self.root, action="dry-run")
-                fragment = runtime.prompt_fragment(args)
-                self.assertEqual(str(expected) in fragment, has_handoff)
-                self.assertEqual("- read the predecessor chain handoff" in fragment, has_handoff)
-                self.assertNotIn("flush the chain-scoped handoff", fragment)
 
     def test_report_path_is_a_separate_scoped_artifact_output(self):
         route_file = self._route_file()

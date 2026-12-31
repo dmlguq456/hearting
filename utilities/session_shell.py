@@ -668,7 +668,7 @@ def release_behind(binding: dict) -> bool | None:
 
 
 UPGRADE_REASONS = frozenset({
-    "checking", "channel-unavailable", "composer-unconfirmed", "delivery-in-flight",
+    "checking", "channel-unavailable", "composer-unconfirmed", "delivery-in-flight", "draft-standing",
     "handover", "host-busy", "host-transition", "input-unsettled", "native-busy",
     "paste-mode", "popup-open", "previous-refusal", "state-unconfirmed",
 })
@@ -1552,22 +1552,39 @@ def answer_attachment_shape(value):
 
 
 def answer_attachment_current(value):
-    """The same attachment and current root immediately before an answer effect.
+    """The same window and current root immediately before an answer effect.
+
+    The window is its Codex process and the thread it shows, not the shell drawn around it: a new
+    release hands the same Codex to a new shell, and an answer given in the old one stands.
 
     Three values: True (proved current), False (proved changed or different), and
-    None (could not be read this once: a lookup raised, or the published attachment
-    itself could not be read). Permission callers treat None as not current, as
-    before; refusing a delivery is reserved for the proved False."""
+    None (could not be read this once: a lookup raised, the attachment could not be read,
+    or the shell changed during the reading). Between two shells no shell holds this Codex:
+    its own native proof decides, unless another Codex's shell has the thread by then.
+    Permission callers treat None as not current, as before; refusing a delivery is
+    reserved for the proved False."""
     try:
-        if not answer_attachment_shape(value) or not valid_binding(value):
+        if not answer_attachment_shape(value):
             return False
+        native = process(value["native_pid"])
+        if native is None or native["start"] != value["native_start"]:
+            return False
+
+        def holders():
+            rows = bindings(harness="codex")
+            mine = [row for row in rows if (row["native_pid"], row["native_start"]) == (native["pid"], native["start"])]
+            return mine, bool(mine) or not any(row["sid"] == value["sid"] for row in rows)
         try:
-            published = read_binding(binding_path("codex", value["host_pid"]), raise_unread=True)
+            read_binding(binding_path("codex", value["host_pid"]), raise_unread=True)
         except OSError:
             return None
-        if published != value:
+        held = holders()
+        mine, free = held
+        if not free or any(row["sid"] != value["sid"] for row in mine):
             return False
-        return _codex_current_root(value["native_pid"], value["native_start"], value["sid"])
+        current = _codex_current_root(value["native_pid"], value["native_start"], value["sid"])
+        # A shell that let go of this Codex, or took it, during the reading: that reading proves no change.
+        return None if current is False and holders() != held else current
     except Exception:
         return None
 
@@ -2361,7 +2378,7 @@ def _display_reads():
 @_one_draw
 def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=None,
                      columns=100, rows=30, state="unknown", expanded=True, native_context=None,
-                     native_badges=None, retained_questions=(), pane_binding=None, answer_busy=False,
+                     native_badges=None, retained_questions=(), pane_binding=None,
                      upgrade_note="", upgrade_reason="", native_model=None, popup_columns=None, table_columns=None, side=False) -> dict:
     """No collection pass: read the same exact native display and question APIs. ``side``: the panel stands beside the native area
     and open, so it draws RESOURCES (the shared producer takes the host sample only for such a panel)."""
@@ -2499,14 +2516,7 @@ def panel_projection(harness: str, sid: str, *, native_pid=None, native_start=No
     if pane_binding:
         try:
             from fleet import herdr_projection
-            projector = getattr(herdr_projection, "project_panel", None)
-            if projector is not None:
-                # Mirror the local single action slot for optional metadata;
-                # this restrictive display hint never grants input authority.
-                available = [dict(item, answerable=False, reason="action-pending")
-                             if answer_busy and item.get("answerable") else item for item in board]
-                available += elsewhere  # counted with the rest, answered in their own place
-                projector(pane_binding, values, available)
+            herdr_projection.follow_wait(pane_binding, view, held=read_sid)
         except Exception:
             pass  # Optional metadata cannot interrupt this terminal's display.
     native_footer = None
@@ -2850,8 +2860,8 @@ def _panel_steward(binding, request):
     """The steward popup (12-07, panel supervision piece D): its list, or SAVE / TURN OFF through the existing steward
     commands alone, acting for this window's confirmed session: `steward on` (`cmd_steward`) before a first target, `watch`
     for a new check, `release_steward_target` for a check taken off (and, for TURN OFF, for every target before `steward
-    off`, so no open watch brings one back; a target not let go stops it). Each row sent is told from the relation read again
-    afterwards, never from a command's exit code: a watch can arm while its grant is refused (and a refused `steward on` arms none)."""
+    off`; a target not let go stops it). Each row sent is told from the relation read again afterwards, never from a
+    command's exit code."""
     import contextlib
     import io
     from argparse import Namespace
@@ -2884,8 +2894,7 @@ def _panel_steward(binding, request):
         # The caller is the session this window shows (as the Codex turn carrier binds its hook's), never this process's.
         steward._current_session_identity = lambda: (sid, harness)
         # The role comes on for a first target, or for SAVE with nothing changed (a steward of no target yet); a check taken
-        # off alone (a target left in another repository's folder) never turns it on. Refused, no watch is armed for a new
-        # check (the panel could not take one back: its check would read as the list did).
+        # off alone (a target left in another repository's folder) never turns it on. Refused, no new check is taken.
         if step == "save" and not before["steward"] and (not changes or any(change["want"] for change in changes)):
             if steward.cmd_steward(on):
                 reasons["on"] = refused(out.getvalue(), "not-on")
@@ -2901,7 +2910,6 @@ def _panel_steward(binding, request):
                 # The steward's seat is this window's: the pane proof runs as its confirmed native TUI.
                 watch = steward.build_parser().parse_args(["watch", "%s:%s" % key])
                 watch.steward_caller = binding.get("native_pid")
-                watch.again = True   # notices twice: the first is often the target reading the notice below
                 steward.cmd_watch(watch)
                 reasons[key] = refused(out.getvalue()[start:], "not-watched")
             else:
@@ -2910,10 +2918,10 @@ def _panel_steward(binding, request):
                 if answer.get("status") == "failed":
                     failed.add(key)
                 released[key] = str(answer.get("reason") or "")
-        # Scene 4 (12-08): with this SAVE's watches standing, each target it newly checks is this steward's own.
+        # Scene 4 (12-08): with this SAVE's targets listed, each target it newly checks is this steward's own.
         chosen = [(change["harness"], change["sid"]) for change in changes if change["want"] and step == "save"]
         taken_over = _take_over(steward, harness, sid, screens, chosen, screen, seen) if chosen else []
-        # TURN OFF stops when a target was not let go: its open watch would bring the role back.
+        # TURN OFF stops when a target was not let go.
         start = len(out.getvalue())
         if step == "off" and (failed or steward.cmd_steward(Namespace(state="off"))):
             reasons["off"] = "not-off"
@@ -2932,7 +2940,7 @@ def _panel_steward(binding, request):
                         "reason": "" if ok else "newer" if kept else reasons.get((h, s), "")})
         if kept or ok and took:   # from whom it was taken over, or who keeps it
             results[-1].update({"why": "newer" if kept else "took-over", "from": [numbered(*shown) for shown in kept or took]})
-        elif not ok and released.get((h, s), "").split(" ")[0] in ("clear-pending", "handed-over", "rewatched"):
+        elif not ok and released.get((h, s), "").split(" ")[0] in ("clear-pending", "handed-over"):
             results[-1]["why"] = released[(h, s)].split(" ")[0]
         if ok and bool((known.get((h, s)) or {}).get("held")) != want:   # a ✓ that the relation read before did not show
             moved[want].append((h, s, results[-1]["tag"]))
@@ -2962,7 +2970,7 @@ def _take_over(steward, harness, sid, screens, chosen, screen, seen=None):
     there. ``[(steward shown, [targets], me, the screen's rows)]``: one per steward shown, its notice written at the save's end
     (`_takeover_notice`). ``seen`` (12-09, the panel's lines), filled when given:
     ``{target: {"took-over" | "newer": {steward shown: None}}}``, each release that let that steward go or that it kept, chosen
-    again since (``newer``: an entry of its since; ``rewatched``: a watch it armed since). A claim an entry makes under an
+    again since (``newer``: an entry of its since). A claim an entry makes under an
     old ID of a target's row (a person's /clear, before its first prompt or since its lineage left that window) is on that
     row (`join_old_ids`, 12-11)."""
     from fleet.collectors import steward as fleet
@@ -2980,7 +2988,7 @@ def _take_over(steward, harness, sid, screens, chosen, screen, seen=None):
             answer = steward.release_steward_target(*key, *target, screens=screens, before=mine[3], taker=mine[2])
             if answer.get("marker") == "removed":
                 told.setdefault(shown, {})[target] = None
-            if seen is not None and (answer.get("marker") == "removed" or answer.get("reason") in ("newer", "rewatched")):
+            if seen is not None and (answer.get("marker") == "removed" or answer.get("reason") == "newer"):
                 seen.setdefault(target, {}).setdefault("took-over" if answer.get("marker") == "removed" else "newer", {})[shown] = None
     return [(shown, list(targets), me, joined) for shown, targets in told.items()]
 
@@ -4202,7 +4210,6 @@ def _backend_operation(request: dict) -> dict:
             popup_columns=popup, table_columns=table,
             native_context=request.get("native_context"),native_badges=request.get("native_badges"),
             retained_questions=request.get("retained_questions", ()), pane_binding=binding,
-            answer_busy=request.get("answer_busy") is True,
             upgrade_note=request.get("upgrade_note") if request.get("upgrade_note") in ("pending", "scrollback") else "",
             upgrade_reason=request.get("upgrade_reason") if isinstance(request.get("upgrade_reason"), str)
                            and request.get("upgrade_reason") in UPGRADE_REASONS else "",

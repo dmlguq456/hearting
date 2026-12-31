@@ -56,7 +56,7 @@ def _jobs(tmp: Path, **overrides: str) -> Path:
         "capability_mode": "debug", "intensity": "strong", "qa": "standard",
         "harness": "codex", "parent_sid": "session-lifecycle",
         "parent_attempt_id": "parent-lifecycle",
-        "parent_completion_delivery": "codex-managed-gateway", "parent_cwd": str(tmp),
+        "parent_completion_delivery": "codex-native-queue", "parent_cwd": str(tmp),
         "artifact_root": str(tmp), "unit": "dev/backend", "assigned_contract": "code-execute",
         "review_cycle_id": "cycle-lifecycle", "review_producer_id": "producer-lifecycle",
         "log_file": str(tmp / "worker.jsonl"),

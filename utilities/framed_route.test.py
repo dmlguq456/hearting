@@ -1323,7 +1323,7 @@ class FramedStartTest(FramedBase):
         meta = {"attempt_id": value("--attempt-id"), "parent_sid": "parent", "launch_started": "1",
                 "worker_type": "frame", "route_node": value("--route-node", "owner"),
                 "route_id": self.route["route_id"], "route_hash": self.route["route_hash"],
-                "parent_completion_delivery": "codex-managed-gateway"}
+                "parent_completion_delivery": "codex-native-queue"}
         with self.jobs.open("a") as stream:
             stream.write("now\topen\t12\tparent\ttask\t" + ",".join(k + "=" + v for k, v in meta.items()) + "\n")
         return subprocess.CompletedProcess(command, 0, "registered=1 started=1 child_spawned=1\n", "")
@@ -1404,7 +1404,7 @@ class FramedStartTest(FramedBase):
             aid = command[command.index("--attempt-id") + 1]
             meta = {"attempt_id": aid, "parent_sid": "parent", "worker_type": "frame", "route_node": "frame",
                     "route_id": self.route["route_id"], "route_hash": self.route["route_hash"],
-                    "launch_outcome": "never-launched", "parent_completion_delivery": "codex-managed-gateway"}
+                    "launch_outcome": "never-launched", "parent_completion_delivery": "codex-native-queue"}
             with self.jobs.open("a") as stream:
                 stream.write("now\tdone\t12\tparent\ttask\t" + ",".join(k + "=" + v for k, v in meta.items()) + "\n")
             return subprocess.CompletedProcess(

@@ -3056,8 +3056,18 @@ def validate_owned_launch(jobs, lines, metadata):
     for that identity differs; claim, source, reuse, work and permissions remain
     current and use the same validators as initial admission.
     """
-    matches = [(fields, meta) for fields, meta in _rows(lines).values()
-               if meta.get('attempt_id') == metadata.get('attempt_id')]
+    # Like `_rows`, any attempt id two rows hold refuses the launch; only this attempt's row is parsed.
+    seen, matches = set(), []
+    for line in lines:
+        fields = line.split('\t')
+        aid = DC.row_attempt_id(fields[5]) if len(fields) == 6 else None
+        if not aid:
+            continue
+        if aid in seen:
+            raise DC.DispatchContractError('replacement-attempt-ambiguous', aid)
+        seen.add(aid)
+        if aid == metadata.get('attempt_id'):
+            matches.append((fields, DC.parse_registry_metadata(fields[5])))
     if (len(matches) != 1 or matches[0][1] != metadata
             or matches[0][0][1] not in {'open', 'running'}
             or metadata.get('launch_claimed') != '1' or metadata.get('launch_started') == '1'
@@ -3361,7 +3371,7 @@ def _network_down(source, moved=None):
 
 
 # The looks a hold repeats, besides a read that failed: the parent's proof could not be taken at that
-# moment (its arm, process or gateway did not answer), or its seat lineage could not be read. Every
+# moment (its arm or process did not answer), or its seat lineage could not be read. Every
 # other refusal is an answer, whatever its name, and goes to the parent at once.
 _PASSING_REFUSALS = frozenset({'replacement-parent-identity-unproven', 'handover-unreadable'})
 

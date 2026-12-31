@@ -136,6 +136,8 @@ while True:
     if exit_fd in readable:break
     data=os.read(0,65536)
     if not data or data==b'\x03':break
+    # What the native itself read, byte for byte, for a scenario that has to know when a key arrived.
+    with open(os.environ['LOOP_NATIVE_EXIT']+'.read','ab') as got:got.write(data)
     pending+=data.decode()
     while '\r' in pending:
         line,pending=pending.split('\r',1)
@@ -445,13 +447,24 @@ function selected(file){return new Promise((resolve,reject)=>{
    assert.equal((await sendKeys(first.epoch,'retire-test-1')).duplicate,true);
    child.write('\r');
    await waitFor(/DONE_/);
+   const nativeRead=async bytes=>{
+     const read=()=>fs.readFileSync(cfg.exit_fifo+'.read','latin1');
+     await observed(()=>read()===bytes?true:undefined);
+     assert.equal(read(),bytes);
+   };
+   await nativeRead('\x04\r');  // one exit key: the duplicate sent none
+   // The draft has to stand at the native before the window is asked about it: a status answered
+   // before the host took the key carries the old epoch, and the retire sent on it is refused for
+   // that ('epoch'), or, arriving first, is accepted.
    child.write('x');
+   await nativeRead('\x04\rx');
    const drafted=await status();
    const refused=await sendKeys(drafted.epoch,'retire-test-2');
    assert.equal(refused.ok,false);
    child.write('\r');
    await waitFor(/DONE_x/);
    assert.ok(!raw.includes('DONE_x\x04'),'refused key reached the native');
+   await nativeRead('\x04\rx\r');
    // After the exit keys, the window must no longer read idle-and-empty:
    // status stops claiming a deliverable window and a fresh inject is refused.
    const afterExit=await status();
@@ -459,6 +472,7 @@ function selected(file){return new Promise((resolve,reject)=>{
    assert.notEqual(afterExit.hold,'');
    const injected=await rpc(pin.socket,{...pin,op:'inject',ref:'retire-after-exit',epoch:afterExit.epoch,claim:'retire-test'});
    assert.equal(injected.ok,false);
+   await nativeRead('\x04\rx\r');
    console.log(JSON.stringify({sent:true,duplicate:true,refused:refused.refused||refused.reason}));
    return;
  }
@@ -579,9 +593,13 @@ function selected(file){return new Promise((resolve,reject)=>{
    const body="import json,sys;sys.path.insert(0,"+JSON.stringify(cfg.utilities)+");import session_shell as s;s.registry_root();p=s._peer_message();text,ref=p.prepare_peer_message('PEER_NO_CALLBACK '+sys.argv[2],{'harness':'codex','session_id':'synthetic-sender-'+sys.argv[2]},{'harness':'claude','session_id':sys.argv[1]},defer=True);print(json.dumps(s.deliver_pending(ref,'claude',sys.argv[1])))";
    const sent=JSON.parse(cp.execFileSync(cfg.python,['-c',body,cfg.sid,path.basename(cfg.directory)],{env:{...process.env},encoding:'utf8'}));
    if(!sent.ok)throw Error('synthetic admission failed '+JSON.stringify(sent));
-   await rpc(cfg.inlet,{batch:Buffer.from(cfg.scenario==='missing-callback-enter'?'held human\r':'held human').toString('base64')});
-   if(cfg.scenario==='missing-callback-enter')await waitFor(/DONE_held human/);
-   else await waitFor(/PEER_NO_CALLBACK/);
+   if(cfg.scenario==='missing-callback-enter'){
+     // Typed at the terminal itself: while the host releases the delivery it pauses its input, and a
+     // key put in through the inlet ignores that pause and is left in the already emptied hold file.
+     child.write('held human\r');await waitFor(/DONE_held human/);
+   }else{
+     await rpc(cfg.inlet,{batch:Buffer.from('held human').toString('base64')});await waitFor(/PEER_NO_CALLBACK/);
+   }
  }
  if(cfg.scenario==='block-focus'||cfg.scenario==='block-focus-batch'){
    const file=path.join(cfg.registry,'claude','session-shell-'+hostPID+'.json');

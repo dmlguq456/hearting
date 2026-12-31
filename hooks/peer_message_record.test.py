@@ -4,13 +4,11 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import contextlib
-import fcntl
 import hashlib
 import importlib.util
 import io
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,7 +25,6 @@ sys.path.insert(0, str(_UTILITIES))
 import fixture_processes
 import dispatch_pending_delivery as pending_delivery
 import peer_obligations
-import shared_readiness
 _PEER_SPEC = importlib.util.spec_from_file_location("hook_test_peer_message", _UTILITIES / "peer-message.py")
 peer_message = importlib.util.module_from_spec(_PEER_SPEC)
 _PEER_SPEC.loader.exec_module(peer_message)
@@ -928,7 +925,6 @@ class PromptTest(_BaseTest):
         with mock.patch.object(hook, "_is_helper_process", return_value=False), \
              mock.patch.object(hook, "_read_stdin_json", return_value=payload), \
              mock.patch.object(hook, "handle_prompt"), \
-             mock.patch.object(hook, "sweep_undelivered", return_value=[]), \
              mock.patch.object(hook, "_peer_message_module", return_value=mod), \
              mock.patch.object(hook.sys, "argv", [str(_HOOK), "prompt"]):
             hook.main()
@@ -982,233 +978,6 @@ class PromptTest(_BaseTest):
 
 
 
-# ---------------------------------------------------------------------------
-# A56-6 — UserPromptSubmit sweep fallback carrier
-# ---------------------------------------------------------------------------
-
-_PEER_STEWARD = _HERE.parent / "utilities" / "peer-steward.py"
-
-class SweepTest(_BaseTest):
-    def setUp(self):
-        super().setUp()
-        # The normal watch path has always supported a registry that has not
-        # been created yet. Keep this real runner fixture on that path; peer
-        # receipt delivery must not require an empty jobs.log setup file.
-        self.jobs_path.unlink()
-        self.session = "sweep-session-1"
-        self.native = {}
-
-    def _native_target(self, name):
-        """The session a watch observes: a real native process and registry record, no
-        Herdr. One per name, so several watches can be armed side by side."""
-        if name not in self.native:
-            self.native[name] = fixture_processes.NativeSession(
-                self, sid=f"sid-{name}", home=self.tmp_root / "home", name=name,
-                pane=f"w1:p{10 + len(self.native)}")
-        return self.native[name]
-
-    def _wake_runner(self):
-        """The shared runner reads native state when it is woken; nothing polls."""
-        store = peer_obligations.ObligationStore(self.tmp_root / "peer-steward" / "obligations")
-        shared_readiness.wake_runner(store.root)
-
-    def _steward(self, *argv, session_id=None):
-        env = dict(self.env)
-        env["CLAUDE_CODE_SESSION_ID"] = session_id or self.session
-        return subprocess.run(
-            [sys.executable, str(_PEER_STEWARD), *argv],
-            capture_output=True, text=True, env=env, timeout=30,
-        )
-
-    def _watch_root(self):
-        out = self._steward("status", "--json").stdout
-        return Path(json.loads(out)["watch_root"])
-
-    def _arm_and_complete(self, target, session_id=None):
-        # Armed on a working target: only the change to idle completes the watch.
-        native = self._native_target(target)
-        native.set("working")
-        proc = self._steward("watch", target, session_id=session_id)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        watch_id = dict(
-            t.split("=", 1) for t in proc.stdout.split() if "=" in t
-        )["watch_id"]
-        native.set("idle")
-        self._wake_runner()
-        receipt = self._watch_root() / f"{watch_id}.receipt.json"
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline and not receipt.exists():
-            time.sleep(0.02)
-        if not receipt.exists():
-            paths = self.tmp_root / "peer-steward" / "obligations"
-            observation_path = self._watch_root() / f"{watch_id}.observation.json"
-            arm_path = self._watch_root() / f"{watch_id}.json"
-            watcher_log = self._watch_root() / f"{watch_id}.log"
-            evidence = {
-                "arm": json.loads(arm_path.read_text()) if arm_path.exists() else None,
-                "observation": json.loads(observation_path.read_text())
-                    if observation_path.exists() else None,
-                "watcher_log": watcher_log.read_text(errors="replace")[-3000:]
-                    if watcher_log.exists() else "",
-                "obligation_files": sorted(path.name for path in paths.glob("*"))
-                    if paths.is_dir() else [],
-                "readiness_projections": [
-                    {key: value.get(key) for key in
-                     ("identity", "result", "lineage", "generation")}
-                    for projection_path in sorted((paths / "readiness-v1").glob("*.json"))
-                    for value in [json.loads(projection_path.read_text())]
-                ] if (paths / "readiness-v1").is_dir() else [],
-            }
-            self.fail(f"receipt never arrived for {watch_id}; diagnostics={evidence}")
-        self.assertFalse(self.jobs_path.exists(),
-                         "watch readiness must not create a dispatch registry")
-        # The watcher renames its receipt into place *before* it appends its
-        # `notice` row, and it holds `<watch_id>.lock` until process exit. Wait
-        # for that lock, so a caller counting notice rows never races the
-        # watcher's own trailing write.
-        lock_path = self._watch_root() / f"{watch_id}.lock"
-        fd = os.open(lock_path, os.O_RDWR)
-        try:
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    self.assertLess(time.monotonic(), deadline,
-                                    f"watcher never exited for {watch_id}")
-                    time.sleep(0.02)
-        finally:
-            os.close(fd)
-        return watch_id
-
-    def _prompt(self, session_id=None, prompt=""):
-        return self._run("prompt", {"session_id": session_id or self.session,
-                                    "cwd": str(self.tmp_root), "prompt": prompt})
-
-    def _context(self, proc):
-        if not proc.stdout.strip():
-            return None
-        return json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"]
-
-    def test_undelivered_receipt_is_surfaced_and_acked(self):
-        watch_id = self._arm_and_complete("peer-a")
-        proc = self._prompt()
-        self.assertEqual(proc.returncode, 0)
-        context = self._context(proc)
-        self.assertIsNotNone(context, proc.stdout)
-        self.assertIn(f"watch_id={watch_id}", context)
-        self.assertIn("state=idle", context)
-        ack = json.loads((self._watch_root() / f"{watch_id}.ack.json").read_text())
-        self.assertEqual(ack["carrier"], "userprompt-sweep")
-
-    def test_already_acked_receipt_produces_zero_output(self):
-        watch_id = self._arm_and_complete("peer-a")
-        self._steward("ack", watch_id, "--carrier", "claude-async-rewake")
-        proc = self._prompt()
-        self.assertEqual(proc.returncode, 0)
-        self.assertEqual(proc.stdout, b"")
-
-    def test_another_sessions_receipt_is_never_surfaced(self):
-        self._arm_and_complete("peer-b", session_id="someone-else")
-        proc = self._prompt()
-        self.assertEqual(proc.returncode, 0)
-        self.assertEqual(proc.stdout, b"")
-
-    def test_sweep_is_capped_at_five_lines(self):
-        watch_ids = set()
-        for index in range(6):
-            watch_ids.add(self._arm_and_complete(f"peer-{index}"))
-        context = self._context(self._prompt())
-        receipt_lines = [l for l in context.splitlines() if l.startswith("state=")]
-        self.assertEqual(len(receipt_lines), 5)
-        displayed = {dict(item.split("=", 1) for item in line.split())["watch_id"]
-                     for line in receipt_lines}
-        root = self._watch_root()
-        acked = {watch_id for watch_id in watch_ids if (root / f"{watch_id}.ack.json").exists()}
-        self.assertEqual(acked, displayed)
-        remaining = watch_ids - displayed
-        self.assertEqual(len(remaining), 1)
-        second = self._context(self._prompt())
-        self.assertEqual(sum(line.startswith("state=") for line in second.splitlines()), 1)
-        self.assertIn(f"watch_id={remaining.pop()}", second)
-        self.assertEqual(self._prompt().stdout, b"")
-
-    def test_ack_batch_keeps_later_receipts_after_handler_failures(self):
-        spec = importlib.util.spec_from_file_location("sweep_ack_hook", _HOOK)
-        hook = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(hook)
-        attempts = self.tmp_root / "ack-attempts.jsonl"
-        stub = self.tmp_root / "failing-ack.py"
-        stub.write_text("\n".join([
-            "import json, os",
-            "def main(argv):",
-            f"    with open({str(attempts)!r}, 'a') as handle:",
-            "        handle.write(json.dumps([argv, os.environ.get('CLAUDE_CODE_SESSION_ID')]) + '\\n')",
-            "    if argv[1] == 'exit': raise SystemExit(7)",
-            "    if argv[1] == 'error': raise RuntimeError('fixture ACK failure')",
-            "    return 0",
-        ]) + "\n", encoding="utf-8")
-        # The ACK phase is bounded from hook spawn; this call stands for a fresh hook.
-        with mock.patch.object(hook, "_PEER_STEWARD_PY", stub), \
-                mock.patch.object(hook, "_STARTED", time.monotonic()), \
-                mock.patch.dict(os.environ, self.env, clear=True):
-            hook.ack_rows({"session_id": self.session},
-                          [{"watch_id": watch_id} for watch_id in ("exit", "error", "later")])
-        recorded = [json.loads(line) for line in attempts.read_text().splitlines()]
-        self.assertEqual(recorded, [
-            [["ack", watch_id, "--carrier", "userprompt-sweep"], self.session]
-            for watch_id in ("exit", "error", "later")])
-
-    def _hook_copy_with_broken_steward(self):
-        # E-m5: the hook calls `_PEER_STEWARD_PY`, built from `__file__` at
-        # module load, so `PATH` never touches it -- the previous version of
-        # this test set PATH="/nonexistent" and asserted a pass, but that
-        # never actually routed through the fail-soft branch in
-        # `sweep_undelivered` (dispatch_contract.py: `except Exception:
-        # return []`). Copy the hook and a full sibling `utilities/` tree
-        # into a fresh root and swap in a steward stub that exits non-zero
-        # immediately, so the copied hook's own resolved `_PEER_STEWARD_PY`
-        # actually points at a broken process.
-        root = self.tmp_root / "broken-steward-tree"
-        (root / "hooks").mkdir(parents=True)
-        shutil.copyfile(_HOOK, root / "hooks" / "peer-message-record.py")
-        shutil.copytree(_HERE.parent / "utilities", root / "utilities")
-        stub = root / "utilities" / "peer-steward.py"
-        stub.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n")
-        stub.chmod(0o755)
-        return root / "hooks" / "peer-message-record.py"
-
-    def test_broken_peer_steward_stays_fail_soft_and_keeps_the_notice_record(self):
-        # A `peer-steward.py` that cannot run must cost neither the prompt nor
-        # the pre-existing cross-session `notice` record, and the un-acked
-        # receipt it could not read must stay un-acked (never silently
-        # consumed by a sweep that could not actually see it).
-        watch_id = self._arm_and_complete("peer-a")
-        notices_before = [r for r in self._all_records() if r["kind"] == "notice"]
-        hook_path = self._hook_copy_with_broken_steward()
-        proc = subprocess.run(
-            [sys.executable, str(hook_path), "prompt"],
-            input=json.dumps({
-                "session_id": self.session, "cwd": str(self.tmp_root),
-                "prompt": '<cross-session-message from="peer-x">hi</cross-session-message>',
-            }).encode("utf-8"),
-            capture_output=True, env=self.env, timeout=10,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        context = json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"]
-        self.assertNotIn("undelivered watch receipts", context)
-        notices_after = [r for r in self._all_records() if r["kind"] == "notice"]
-        # exactly one new notice: the cross-session-message record. The broken
-        # steward must neither block it nor add or remove anything else.
-        self.assertEqual(len(notices_after), len(notices_before) + 1)
-        new_notice = [r for r in notices_after if r not in notices_before][0]
-        self.assertEqual(new_notice["to"]["session_id"], self.session)
-        self.assertFalse((self._watch_root() / f"{watch_id}.ack.json").exists())
-
-    def test_prompt_without_session_id_writes_nothing(self):
-        proc = self._run("prompt", {"cwd": str(self.tmp_root), "prompt": ""})
-        self.assertEqual(proc.returncode, 0)
-        self.assertEqual(proc.stdout, b"")
 class F100cTrailerAndNameTest(_BaseTest):
     """F-100c — the prompt path records a herdr-trailer steer as a `notice`, and both
     paths carry the sender's registry name."""
@@ -1219,6 +988,10 @@ class F100cTrailerAndNameTest(_BaseTest):
         (cfg / "sessions" / "77.json").write_text(json.dumps(
             {"sessionId": sid, "name": name, "nameSource": "derived"}))
         self.env["CLAUDE_CONFIG_DIR"] = str(cfg)
+
+    def test_prompt_without_session_id_writes_nothing(self):
+        proc = self._run("prompt", {"cwd": str(self.tmp_root), "prompt": ""})
+        self.assertEqual((proc.returncode, proc.stdout), (0, b""))
 
     def test_herdr_trailer_prompt_writes_a_herdr_notice_with_exact_sender(self):
         result = self._run("prompt", {"session_id": "sid-recv", "cwd": "/tmp/proj",
@@ -1432,38 +1205,6 @@ class BoundedPromptPathTest(_BaseTest):
         # The other two keep their state and the next ordinary boundary takes them.
         self.assertEqual(self._context(self._later_prompt(sid)).count("late body"), 2)
         self.assertEqual({ref for ref in seeded if self._state(ref)[0] == "received"}, seeded)
-
-    def test_a_blocked_ack_never_keeps_the_hook_after_its_flush(self):
-        """The 10 s loss: rows are marked received right after the flush, so a hook
-        still settling at the harness timeout loses what it showed. An ACK waiting
-        on a seat lock must therefore be cut off, never awaited."""
-        sid = "sid-blocked-ack"
-        text, ref = self._seed_message(recipient_sid=sid)
-        entered = self.tmp_root / "ack-entered"
-        stub = self.tmp_root / "blocking-steward.py"
-        stub.write_text("\n".join([
-            "import time",
-            "def undelivered_watch_rows(deadline=None):",
-            "    return [{'watch_id': 'w-blocked', 'receipt_state': 'idle',",
-            "             'agent': {'harness': 'claude', 'session_id': 'peer'}}]",
-            "def main(argv):",
-            f"    open({str(entered)!r}, 'w').close()",
-            "    time.sleep(120)  # a seat lock some other process holds",
-        ]) + "\n", encoding="utf-8")
-        hook = self._hook()
-        # The child's end is measured from the hook's start, and no ACK is spawned with under 0.5 s left: at
-        # 1.0 s a busy machine (the CI shard runs four suites on four cores) spent it before the child
-        # imported, and "the ACK never started". 6 s leaves it room and still ends far inside the stub's 120 s.
-        with mock.patch.object(hook, "_PEER_STEWARD_PY", stub), \
-                mock.patch.object(hook, "_ACK_END_S", 6.0):
-            output, elapsed = self._prompt_in_process(hook, sid, budget=self._ROOMY_BUDGET_S)
-        context = self._context(output)
-        self.assertIn(text, context)
-        self.assertIn("watch_id=w-blocked", context)
-        self.assertEqual(self._state(ref)[0], "received")
-        self.assertTrue(entered.exists(), "the ACK never started")
-        # Unbounded, this waits the full 120 s; bounded, about six seconds.
-        self.assertLess(elapsed, 30.0)
 
     def test_a_flushed_script_run_exits_before_the_harness_would_cancel_it(self):
         """Past `_EXIT_AFTER_FLUSH_S` a run whose output is out ends even inside a

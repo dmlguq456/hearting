@@ -1563,35 +1563,6 @@ class MovedSessionBoundaryTest(RealLineage):
                         {"harness": "claude", "session_id": window[1]}, defer=True)
                 self.assertIn(ref, self.boundary(window, kind))
 
-    def test_a_watch_result_follows_the_stewards_seat_to_its_new_session(self):
-        import dispatch_seat_handover as handover
-        import session_tidy as tidy
-
-        for harness, kinds in self.BOUNDARIES.items():
-            for kind in kinds:
-                with self.subTest(harness=harness, first_boundary=kind):
-                    old, new = "sid-%s-%s-steward" % (harness, kind), "sid-%s-%s-next" % (harness, kind)
-                    watch, seat = "watch-%s-%s" % (harness, kind), tidy.Seat("pane", "steward-" + new)
-                    arm = {"watch_id": watch, "steward": {"harness": harness, "session_id": old},
-                           "steward_seat": {"key": seat.key}, "server": "default", "target": "w1:p1",
-                           "agent": {}, "until": ["idle"], "armed_ts": 1, "deadline": 2}
-                    directory = peer_message.peer_state_root() / "peer-watches"
-                    directory.mkdir(parents=True, exist_ok=True)
-                    (directory / (watch + ".json")).write_text(json.dumps(arm))
-                    self.hold = True
-                    _text, ref = peer_message.prepare_peer_message(
-                        "[watch] the target is idle " + watch, {"harness": "codex", "session_id": "watched"},
-                        {"harness": harness, "session_id": old}, defer=True, refs=["peer-watch:" + watch])
-                    relation = handover._watch_reference_from_arm(watch, peer_message.peer_state_root(), arm)
-                    relation.update(holder={"harness": harness, "sid": new}, lineage=[{"from": old, "to": new}])
-                    with tidy.seat_lock(seat.key):
-                        handover._append_transition_row(seat, {
-                            "ts": 3, "harness": harness, "sid": new, "event": "handover", "from": old,
-                            "source": "reservation", "bindings": [],
-                            "steward": {"schema": 1, "roles": [], "watches": [relation]}})
-                    self.assertIn(ref, self.boundary((harness, new), kind))
-
-
 class NoHerdrOnTheRequestPathTest(Fixture):
     """A request, a report or a redelivery that names an exact native session asks Herdr nothing.
 

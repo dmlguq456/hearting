@@ -12,14 +12,12 @@ import os
 from pathlib import Path
 import re
 import shlex
-import socket
 import stat
 from typing import Any
 
 from dispatch_completion_join import (
     CODEX_QUEUE_PARENT_DELIVERY,
     JoinContractError,
-    MANAGED_SESSION_PARENT_DELIVERY,
     OPEN_STATES,
     current_session_children,
 )
@@ -28,7 +26,6 @@ from route_identity import route_hash as computed_route_hash
 import workflow_state
 
 MAX_RECEIPT_BYTES = 2048
-MAX_CONTROL_BYTES = 16 * 1024
 MAX_CONTEXT_BYTES = 8 * 1024
 MAX_PATH_BYTES = 1024
 MAX_ROUTE_BYTES = 4 * 1024 * 1024
@@ -41,11 +38,6 @@ NATIVE_HEAD = "AGENT_HARNESS_HUMAN_GATE_V1"
 STATE = "blocked"
 REQUIRED_ACTION = "inspect-release"
 RECIPIENT_KIND = CODEX_QUEUE_PARENT_DELIVERY
-LEGACY_RECIPIENT_KIND = MANAGED_SESSION_PARENT_DELIVERY
-CAPABILITY = {
-    "schema_version": SCHEMA_VERSION,
-    "recipient_kind": RECIPIENT_KIND,
-}
 IDENTIFIER = re.compile(r"^[A-Za-z0-9._:@/+\-=]{1,256}$")
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 PENDING_DELIVERY_ID = re.compile(r"^delivery-[A-Za-z0-9._-]{1,240}$")
@@ -225,12 +217,8 @@ def make_receipt(
     interview: bool,
     questions: int,
     pending_delivery_id: str,
-    recipient_kind: str = RECIPIENT_KIND,
 ) -> dict[str, Any]:
     """Build bytes for one raise; live journal validation happens after commit."""
-
-    if recipient_kind not in {RECIPIENT_KIND, LEGACY_RECIPIENT_KIND}:
-        raise HumanGateReceiptError("recipient-kind-invalid")
 
     receipt = {
         "schema_version": SCHEMA_VERSION,
@@ -343,17 +331,14 @@ def _validate_live_row(
     owner_attempt = receipt["owner_attempt_id"]
     if owner_attempt not in expected_attempts:
         raise HumanGateReceiptError("batch-attempt-mismatch")
-    rows = []
-    errors = []
-    for kind in (RECIPIENT_KIND, LEGACY_RECIPIENT_KIND):
-        try:
-            rows.extend(current_session_children(
-                jobs, receipt["recipient_thread_id"], {owner_attempt}, kind,
-            ))
-        except JoinContractError as exc:
-            errors.append(exc)
+    try:
+        rows = current_session_children(
+            jobs, receipt["recipient_thread_id"], {owner_attempt}, RECIPIENT_KIND,
+        )
+    except JoinContractError as exc:
+        raise HumanGateReceiptError("registry-owner-invalid") from exc
     if not rows:
-        raise HumanGateReceiptError("registry-owner-invalid") from (errors[-1] if errors else None)
+        raise HumanGateReceiptError("registry-owner-invalid")
     if len(rows) != 1 or rows[0].status not in OPEN_STATES:
         raise HumanGateReceiptError("registry-owner-not-live")
     metadata = rows[0].metadata
@@ -434,8 +419,7 @@ def validate_pending_record(
         "sent-ambiguous",
     }:
         raise HumanGateReceiptError("pending-record-invalid")
-    recipient_kind = record.get("recipient_kind")
-    if recipient_kind not in {RECIPIENT_KIND, LEGACY_RECIPIENT_KIND}:
+    if record.get("recipient_kind") != RECIPIENT_KIND:
         raise HumanGateReceiptError("pending-record-recipient-invalid")
     receipt = validate_receipt(
         record.get("receipt"),
@@ -491,7 +475,7 @@ def validate_pending(
     return receipt
 
 
-def gateway_delivery_id(receipt: dict[str, Any]) -> str:
+def notice_delivery_id(receipt: dict[str, Any]) -> str:
     normalized = _validate_shape(receipt)
     identity = {
         "kind": KIND,
@@ -515,8 +499,8 @@ def render_context(
 ) -> dict[str, Any]:
     from frame_interview import PENDING_ANSWER_RULE
     normalized = _validate_shape(receipt)
-    if delivery_id != gateway_delivery_id(normalized):
-        raise HumanGateReceiptError("gateway-delivery-id-mismatch")
+    if delivery_id != notice_delivery_id(normalized):
+        raise HumanGateReceiptError("notice-delivery-id-mismatch")
     from parent_next_directive import entrypoint
     supervisor = shlex.quote(entrypoint(agent_home, "utilities/workflow-supervisor.py"))
     route = shlex.quote(normalized["route_file"])
@@ -566,65 +550,3 @@ def context(receipt: dict[str, Any], delivery_id: str) -> dict[str, Any]:
         delivery_id,
         agent_home=Path(__file__).resolve().parents[1],
     )
-
-
-def probe_consumer(control_path: Path, *, expected_thread_id: str) -> dict[str, Any]:
-    if (
-        not control_path.is_absolute()
-        or control_path.is_symlink()
-        or not expected_thread_id
-    ):
-        raise HumanGateReceiptError("consumer-control-path-invalid")
-    try:
-        info = control_path.stat()
-    except OSError as exc:
-        raise HumanGateReceiptError("consumer-unavailable") from exc
-    if not stat.S_ISSOCK(info.st_mode):
-        raise HumanGateReceiptError("consumer-control-path-invalid")
-    request = canonical({"schema_version": 1, "op": "status"}) + b"\n"
-    connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    connection.settimeout(5.0)
-    try:
-        connection.connect(str(control_path))
-        connection.sendall(request)
-        response = bytearray()
-        while b"\n" not in response:
-            chunk = connection.recv(4096)
-            if not chunk:
-                break
-            response.extend(chunk)
-            if len(response) > MAX_CONTROL_BYTES:
-                raise HumanGateReceiptError("consumer-response-oversized")
-    except OSError as exc:
-        raise HumanGateReceiptError("consumer-unavailable") from exc
-    finally:
-        connection.close()
-    line, separator, remainder = bytes(response).partition(b"\n")
-    if not separator or remainder.strip():
-        raise HumanGateReceiptError("consumer-response-framing-invalid")
-    try:
-        value = json.loads(line.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise HumanGateReceiptError("consumer-response-invalid") from exc
-    if (
-        not isinstance(value, dict)
-        or value.get("schema_version") != 1
-        or value.get("status") != "ready"
-        or value.get("thread_id") != expected_thread_id
-    ):
-        raise HumanGateReceiptError("consumer-capability-unproven")
-    capability = (value.get("capabilities") or {}).get("human_gate_delivery")
-    if (
-        not isinstance(capability, dict)
-        or capability.get("version") != 1
-        or capability.get("thread_id") != expected_thread_id
-        or not isinstance(capability.get("epoch"), int)
-        or capability["epoch"] < 1
-    ):
-        raise HumanGateReceiptError("consumer-capability-unproven")
-    return {
-        "schema_version": 1,
-        "thread_id": expected_thread_id,
-        "epoch": capability["epoch"],
-        "recipient_kind": RECIPIENT_KIND,
-    }

@@ -189,9 +189,7 @@ from dispatch_completion_join import (  # noqa: E402
     materialize_after_terminal_close,
 )
 from codex_managed_dispatch import (  # noqa: E402
-    MANAGED_PARENT_DELIVERY,
     ManagedDispatchError,
-    probe_managed_codex_parent,
     registered_parent_delivery,
 )
 from codex_queue_dispatch import launch_codex_queue_completion_sidecar
@@ -303,15 +301,11 @@ def _bind_runtime_parent(args: argparse.Namespace) -> None:
 
 
 def resolve_parent_completion_delivery(args: argparse.Namespace) -> str:
-    return WRAPPER_COMMON.resolve_parent_completion_delivery(
-        args, probe=probe_managed_codex_parent,
-    )
+    return WRAPPER_COMMON.resolve_parent_completion_delivery(args)
 
 
 def bind_parent_completion_delivery(args: argparse.Namespace) -> None:
-    return WRAPPER_COMMON.bind_parent_completion_delivery(
-        args, probe=probe_managed_codex_parent,
-    )
+    return WRAPPER_COMMON.bind_parent_completion_delivery(args)
 
 
 def validate_interactive_parent_launch(args: argparse.Namespace) -> None:
@@ -1922,8 +1916,8 @@ def check_runtime_projection(worktree: str, require_hook_trust: bool) -> int:
     return result.returncode
 
 
-def validate_preflight(kind: str, command: str, value: str, reason: str) -> int:
-    result = subprocess.run(
+def run_preflight(command: str, value: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
         [str(ROOT / "adapters" / "codex" / "bin" / "preflight.sh"), command, value],
         cwd=ROOT,
         text=True,
@@ -1931,6 +1925,11 @@ def validate_preflight(kind: str, command: str, value: str, reason: str) -> int:
         stderr=subprocess.PIPE,
         check=False,
     )
+
+
+def validate_preflight(kind: str, command: str, value: str, reason: str,
+                       result: subprocess.CompletedProcess | None = None) -> int:
+    result = run_preflight(command, value) if result is None else result
     if result.returncode == 0:
         return 0
     rc = fail(reason, result.returncode or 64, **{kind: value})
@@ -1942,17 +1941,11 @@ def validate_preflight(kind: str, command: str, value: str, reason: str) -> int:
 
 
 def validate_dispatch_inputs(args: argparse.Namespace) -> int:
-    rc = validate_preflight("capability", "capability-info", args.capability, "invalid-dispatch-capability")
+    capability_info = run_preflight("capability-info", args.capability)
+    rc = validate_preflight("capability", "capability-info", args.capability, "invalid-dispatch-capability",
+                            capability_info)
     if rc != 0:
         return rc
-    capability_info = subprocess.run(
-        [str(ROOT / "adapters" / "codex" / "bin" / "preflight.sh"), "capability-info", args.capability],
-        cwd=ROOT,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
     try:
         validate_capability_mode(args.capability, args.capability_mode, capability_info.stdout)
     except DispatchModeContractError as exc:

@@ -3,9 +3,12 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import collections
+import contextlib
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import statistics
 import subprocess
@@ -34,6 +37,31 @@ import dispatch_registry_cache as registry_cache
 from route_identity import route_hash, route_id_from_hash
 from fleet import herdr_projection
 import session_tidy
+
+# What the one surface call being counted opens and starts (None between calls).
+_surface_work = None
+
+
+def _record_surface_work(event, args):
+    if _surface_work is not None and event in (
+            "open", "subprocess.Popen", "os.posix_spawn", "os.system", "os.fork"):
+        _surface_work.append((event, str(args[0]) if args else ""))
+
+
+sys.addaudithook(_record_surface_work)
+
+
+@contextlib.contextmanager
+def surface_work(state_home):
+    """The files one surface call opens and the processes it starts, its state root written as $STATE."""
+    global _surface_work
+    events = _surface_work = []
+    try:
+        yield events
+    finally:
+        _surface_work = None
+        events[:] = [(event, re.sub(r"\.[0-9]+\.[0-9a-f]+\.tmp$", ".tmp", path.replace(str(state_home), "$STATE")))
+                     for event, path in events]
 
 
 class HumanWaitPerformanceTests(unittest.TestCase):
@@ -248,6 +276,7 @@ class HumanWaitPerformanceTests(unittest.TestCase):
             for key in tuple(env):
                 if key.startswith("OPENCODE_DISPATCH"):
                     env.pop(key, None)
+            calls = []
             for case, observed in (("present", now), ("stale-90", now - 90),
                                    ("missing", None), ("stale-240", now - 240)):
                 raw, baseline = {"pane": [], "start": [], "prompt": []}, {
@@ -258,19 +287,22 @@ class HumanWaitPerformanceTests(unittest.TestCase):
                         raw_state.mkdir(exist_ok=True)
                         if observed is not None:
                             with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(raw_state)}):
-                                wait_state.publish_cache(dict(result, observed_at=observed))
+                                self.assertTrue(wait_state.publish_cache(dict(cold_cache, observed_at=observed)))
                         # As with start/prompt below, measure the common pipeline
                         # first with waits disabled. Its one-time title/tag load
                         # belongs to the baseline, not to answer-wait overhead;
                         # the first real wait-cache lookup remains timed.
-                        started = time.perf_counter()
-                        with mock.patch.object(wait_state, "cached_view", return_value=None):
-                            herdr_projection._metadata_command("herdr", "codex", "sid-parent", "pane")
-                        baseline["pane"].append(time.perf_counter() - started)
-                        started = time.perf_counter()
-                        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(raw_state)}):
-                            herdr_projection._metadata_command("herdr", "codex", "sid-parent", "pane")
-                        raw["pane"].append(time.perf_counter() - started)
+                        with surface_work(os.environ["XDG_STATE_HOME"]) as without_waits:
+                            started = time.perf_counter()
+                            with mock.patch.object(wait_state, "cached_view", return_value=None):
+                                herdr_projection._metadata_command("herdr", "codex", "sid-parent", "pane")
+                            baseline["pane"].append(time.perf_counter() - started)
+                        with surface_work(raw_state) as with_waits:
+                            started = time.perf_counter()
+                            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(raw_state)}):
+                                herdr_projection._metadata_command("herdr", "codex", "sid-parent", "pane")
+                            raw["pane"].append(time.perf_counter() - started)
+                        calls.append((case, "pane", without_waits, with_waits))
                         for event in ("start", "prompt"):
                             raw_hook_state = root / (case + "-raw-hook-%d-%s" % (_, event))
                             baseline_hook_state = root / (case + "-baseline-hook-%d-%s" % (_, event))
@@ -278,20 +310,23 @@ class HumanWaitPerformanceTests(unittest.TestCase):
                             baseline_hook_state.mkdir(exist_ok=True)
                             if observed is not None:
                                 with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(raw_hook_state)}):
-                                    wait_state.publish_cache(dict(result, observed_at=observed))
+                                    self.assertTrue(wait_state.publish_cache(dict(cold_cache, observed_at=observed)))
                             raw_env = dict(env, XDG_STATE_HOME=str(raw_hook_state))
                             baseline_env = dict(env, XDG_STATE_HOME=str(baseline_hook_state))
-                            started = time.perf_counter()
-                            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(baseline_hook_state)}), \
-                                 mock.patch.object(wait_state, "cached_view", return_value=None):
-                                session_tidy.run_hook("codex", event, "sid-perf", cwd=str(root),
-                                                      env=baseline_env, now=now, emit=lambda _text: None)
-                            baseline[event].append(time.perf_counter() - started)
-                            started = time.perf_counter()
-                            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(raw_hook_state)}):
-                                session_tidy.run_hook("codex", event, "sid-perf", cwd=str(root),
-                                                      env=raw_env, now=now, emit=lambda _text: None)
-                            raw[event].append(time.perf_counter() - started)
+                            with surface_work(baseline_hook_state) as without_waits:
+                                started = time.perf_counter()
+                                with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(baseline_hook_state)}), \
+                                     mock.patch.object(wait_state, "cached_view", return_value=None):
+                                    session_tidy.run_hook("codex", event, "sid-perf", cwd=str(root),
+                                                          env=baseline_env, now=now, emit=lambda _text: None)
+                                baseline[event].append(time.perf_counter() - started)
+                            with surface_work(raw_hook_state) as with_waits:
+                                started = time.perf_counter()
+                                with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(raw_hook_state)}):
+                                    session_tidy.run_hook("codex", event, "sid-perf", cwd=str(root),
+                                                          env=raw_env, now=now, emit=lambda _text: None)
+                                raw[event].append(time.perf_counter() - started)
+                            calls.append((case, event, without_waits, with_waits))
                 latency[case] = {surface: (raw[surface], baseline[surface]) for surface in raw}
 
             child_code = ("import sys; sys.path.insert(0," + repr(str(ROOT / "utilities")) + "); "
@@ -323,11 +358,9 @@ class HumanWaitPerformanceTests(unittest.TestCase):
                   f"append_scope_bytes={after_append['bytes_read'] - after_warm['bytes_read']}\t"
                   f"append_parsed_rows={after_append['metadata_rows_parsed'] - after_warm['metadata_rows_parsed']}")
             print("surface\tcase\tbaseline_p50_s\tbaseline_p95_s\tbaseline_max_s\traw_p50_s\traw_p95_s\traw_max_s\tdelta_p50_s\tdelta_p95_s\tdelta_max_s")
-            deltas_all = []
             for case, surfaces in latency.items():
                 for surface, (raw, baseline) in surfaces.items():
                     deltas = [a - b for a, b in zip(raw, baseline)]
-                    deltas_all.extend(deltas)
                     def stats(values):
                         ordered = sorted(values)
                         return (statistics.median(ordered), ordered[int(0.95 * (len(ordered) - 1))],
@@ -426,7 +459,25 @@ class HumanWaitPerformanceTests(unittest.TestCase):
                                 for pid in producer_pids))
             self.assertLessEqual(max(unchanged), 1.0)
             self.assertLessEqual(append, 1.0)
-            self.assertLessEqual(max(deltas_all), 0.2)
+            # What the answer-wait lookup adds to a surface, as work rather than seconds (one scheduler
+            # stall in 120 samples crossed a 0.2 s bound on CI): reads of the published cache, the
+            # request marker at most once, no other file, no registry read and no process.
+            waits = "$STATE/hearting/human-waits/"
+            for case, surface, without_waits, with_waits in calls:
+                opened = lambda work: collections.Counter(path for event, path in work if event == "open")
+                started = lambda work: collections.Counter(path for event, path in work if event != "open")
+                self.assertEqual([path for _, path in without_waits + with_waits
+                                  if path == str(jobs) or path.startswith(str(routes) + os.sep)], [],
+                                 (case, surface))
+                self.assertEqual(started(with_waits) - started(without_waits), collections.Counter(),
+                                 (case, surface))
+                added = opened(with_waits) - opened(without_waits)
+                self.assertEqual({path for path in added if not path.startswith(waits)}, set(), (case, surface))
+                # An old view is read once more while the next producer is asked for; none when there is no view.
+                reads = added.pop(waits + "projection.json", 0)
+                self.assertEqual(reads, {"present": 1, "stale-90": 2, "stale-240": 2, "missing": 0}[case],
+                                 (case, surface, added))
+                self.assertLessEqual(max(added.values(), default=0), 1, (case, surface, added))
             self.assertLessEqual(rss_kb / 1024, PRODUCER_RSS_BUDGET_MIB,
                                  f"producer VmRSS {rss_kb / 1024:.2f} MiB")
 

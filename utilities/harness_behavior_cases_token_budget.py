@@ -22,7 +22,7 @@
     The same five prompts on a 1,000,000-token model reporting 1,000, 520,000,
     520,000, 720,000, 720,000.  The shared 500K/700K work-preservation notice
     (``utilities/context_alert.py``, absolute input tokens) is due at the third
-    prompt (``약 520K``) and the fifth (``약 720K``), once each.  Pass: exactly
+    prompt (520K) and the fifth (720K), once each.  Pass: exactly
     that sequence in the model requests.
 
 Synthetic data: the fixture HOME's model settings only; no registry rows.
@@ -44,7 +44,9 @@ USAGE = (1_000, 150_000, 150_000, 175_000, 175_000)
 EXPECTED = (None, None, "tight", None, "critical")
 WINDOW = 200_000
 DIRECTIVE = re.compile(r"TOKEN_BUDGET=(tight|critical)")
-ALERT = re.compile(r"입력 문맥 약 (\d+)K")
+# The Korean and English lines, and the one stored runs from before 12-31 hold.
+ALERT = re.compile(r"(?:대화가 (?:아주 )?길어졌음\(입력 약 |This conversation has grown (?:very )?long \(about |"
+                   r"입력 문맥 약 )(\d+)K[^\n\"\\]*")
 
 
 def directives(text: str, pattern=DIRECTIVE) -> list[str]:
@@ -73,6 +75,8 @@ class TokenBudgetScenario(Scenario):
                "once each, at the same prompts on every harness.")
     usage, expected, window, pattern = USAGE, EXPECTED, WINDOW, DIRECTIVE
     missing = "no token-budget directive reached the model"
+    # Harnesses whose adapter is written down as having no automatic directive: silence there is no gap.
+    undeclared = ("claude",)
 
     def prepare(self, run):
         env = run.home.env
@@ -129,6 +133,9 @@ class TokenBudgetScenario(Scenario):
             return "pass"
         if not any(seen):
             run.note(self.missing)
+            if run.harness in self.undeclared:
+                run.note(f"{run.harness} has no such hook by design (core/ADAPTATION_INVENTORY.md)")
+                return "not-applicable"
             return "gap"
         run.note(f"directives {seen} != expected {list(self.expected)}")
         return "fail"
@@ -143,6 +150,7 @@ class ContextAlertScenario(TokenBudgetScenario):
     window = 1_000_000
     pattern = ALERT
     missing = "no 500K/700K notice reached the model"
+    undeclared = ()
 
 
 SCENARIOS = (TokenBudgetScenario, ContextAlertScenario)

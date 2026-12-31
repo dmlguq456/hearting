@@ -12,6 +12,7 @@ import shlex
 import stat
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -582,10 +583,18 @@ def raw_data_root_setting(environ=None) -> str:
     return ""
 
 
-def raw_data_project_dir(artifact_root, setting: str) -> Path:
-    """`<raw_data_root>/<project>`, links resolved; whether it is there or usable is not asked."""
-    project = Path(os.path.realpath(Path(artifact_root).expanduser())).parent
-    return Path(os.path.realpath(setting)) / project.name
+def raw_data_project_dirs(artifact_root, setting: str) -> list[Path]:
+    """Where this repository's raw data may lie, links resolved: the first is its place, whether it is there or not.
+
+    That is `<project>/assets/raw/<repository>` for a repository at `<project>/code/<repository>` beside a folder
+    `<project>/assets`; what was written before may still be in `<raw_data_root>/<repository>`, the one place of
+    every other repository. The part below the root is the same, so a record stays true when the folder moves."""
+    repository = Path(os.path.realpath(Path(artifact_root).expanduser())).parent
+    places = [Path(os.path.realpath(setting)) / repository.name]
+    assets = repository.parent.parent / "assets"
+    if repository.parent.name == "code" and os.path.isdir(assets):
+        places.insert(0, Path(os.path.realpath(assets / "raw")) / repository.name)
+    return places
 
 
 def cycle_raw_data_dir(raw_data_dir, artifact_root, cycle_dir) -> str:
@@ -601,7 +610,7 @@ def cycle_raw_data_dir(raw_data_dir, artifact_root, cycle_dir) -> str:
 
 
 def raw_data_dir_resolution(artifact_root, runtime_dir, environ=None, *, source_root=None) -> tuple[str, str]:
-    """`(path, reason)`: `<raw_data_root>/<project>` when usable, else `runtime_dir` unchanged.
+    """`(path, reason)`: the first of `raw_data_project_dirs` when usable, else `runtime_dir` unchanged.
 
     The project is the directory that holds the resolved artifact root, the
     same directory that names the runtime home, so linked names of one project
@@ -618,13 +627,15 @@ def raw_data_dir_resolution(artifact_root, runtime_dir, environ=None, *, source_
     try:
         if not Path(setting).is_absolute():
             return fallback, "setting-invalid"
-        root = Path(os.path.realpath(setting))
-        if not root.is_dir() or not os.access(root, os.W_OK | os.X_OK):
+        candidate, *others = raw_data_project_dirs(artifact_root, setting)
+        root = candidate.parent
+        # A launch makes `assets/raw`; the user's own root has to be there.
+        there = root.parent if others and not os.path.lexists(root) else root
+        if not there.is_dir() or not os.access(there, os.W_OK | os.X_OK):
             return fallback, "root-unusable"
         project = Path(os.path.realpath(Path(artifact_root).expanduser())).parent
         if project.name in ("", ".", ".."):
             return fallback, "project-folder-unusable"
-        candidate = raw_data_project_dir(artifact_root, setting)
         if candidate.is_symlink() or (candidate.exists() and (
                 not candidate.is_dir() or not os.access(candidate, os.W_OK | os.X_OK))):
             return fallback, "project-folder-unusable"
@@ -3689,6 +3700,30 @@ def _query_tokens(task: str, worktree: str | None) -> str:
     return " ".join(dict.fromkeys(picked + task_words[:24]))
 
 
+_MEMORY_AHEAD: dict = {}   # request -> (its reading thread, its one-item answer list)
+
+
+def read_memory_ahead(args, environ) -> None:
+    """Start the memory read of this worker's prompt beside the checks that come before the prompt.
+
+    The prompt still asks for the same request and takes this answer only when the request is the
+    same, so an argument a later step changes costs one more read, never another answer."""
+    try:
+        task = (Path(args.prompt_file).read_text(encoding="utf-8") if getattr(args, "prompt_file", None)
+                else getattr(args, "prompt_text", None))
+        request = _memory_request(args, task, environ) if task else None
+        if request is None:
+            return
+        cmd, context, worktree, child_env = _memory_command(*request[0], **request[1])
+        answer: list = []
+        reader = threading.Thread(
+            target=lambda: answer.append(_read_memory(cmd, context, worktree, child_env, 3.0)), daemon=True)
+        _MEMORY_AHEAD[(tuple(cmd), context)] = (reader, answer)
+        reader.start()
+    except Exception:  # noqa: BLE001 - the prompt reads it itself
+        pass
+
+
 def _bootstrap_memory_block(topics, task, worktree, *, root=None, timeout_s: float = 3.0,
                             environ=None, labels=(), turn="") -> str:
     """Bounded read-only preference bodies through ``mem bootstrap-context``; failure is ``""``.
@@ -3697,9 +3732,21 @@ def _bootstrap_memory_block(topics, task, worktree, *, root=None, timeout_s: flo
     work. The user's records for everyone and the latest shared rules come without either; records tagged
     with a label follow the first, declared query groups fill the rest, one record once.
     """
-    q1 = " ".join(BOOTSTRAP_MEMORY_TOPICS[t] for t in topics if t in BOOTSTRAP_MEMORY_TOPICS)
     if not worktree:
         return ""
+    cmd, context, worktree, child_env = _memory_command(
+        topics, task, worktree, root=root, environ=environ, labels=labels, turn=turn)
+    reader, answer = _MEMORY_AHEAD.pop((tuple(cmd), context), (None, None))
+    if reader is not None:
+        reader.join()
+        if answer:
+            return answer[0]
+    return _read_memory(cmd, context, worktree, child_env, timeout_s)
+
+
+def _memory_command(topics, task, worktree, *, root=None, environ=None, labels=(), turn=""):
+    """``(command, standard input, folder, environment)`` of one memory read."""
+    q1 = " ".join(BOOTSTRAP_MEMORY_TOPICS[t] for t in topics if t in BOOTSTRAP_MEMORY_TOPICS)
     mem = Path(root or _REPO_ROOT) / "tools" / "memory" / "mem.py"
     cmd = [sys.executable, str(mem), "bootstrap-context", "--cwd", str(worktree)]
     for label in labels:
@@ -3711,13 +3758,17 @@ def _bootstrap_memory_block(topics, task, worktree, *, root=None, timeout_s: flo
         q2 = _query_tokens(task, worktree)
         if q2:
             cmd += ["--query", q2]
-    cmd += ["--limit", "4", "--max-bytes", str(_MEMORY_BLOCK_MAX_BYTES)]
+    cmd += ["--max-bytes", str(_MEMORY_BLOCK_MAX_BYTES)]
     context = task[:1200] if task and labels else None
     if context:
         cmd.append("--examples-stdin")
     # The complete result and TimeoutExpired's partial bytes use the same wire encoding.
     child_env = dict(os.environ if environ is None else environ)
     child_env["PYTHONIOENCODING"] = "utf-8"
+    return cmd, context, worktree, child_env
+
+
+def _read_memory(cmd, context, worktree, child_env, timeout_s: float) -> str:
     try:
         done = subprocess.run(cmd, input=context, capture_output=True, encoding="utf-8",
                               timeout=timeout_s, cwd=str(worktree), env=child_env)
@@ -4397,6 +4448,31 @@ def _work_turn(args) -> str:
     return Path(route).stem if route else str(getattr(args, "attempt_id", None) or "")
 
 
+def _worker_declaration(args, root: Path) -> dict | None:
+    """What this worker's unit declared to be attached; None for a worker that gets no material."""
+    worker_type = getattr(args, "worker_type", None)
+    decl = {}
+    if worker_type in BOOTSTRAP_STAGE_TYPES:
+        decl = unit_bootstrap_declaration(root, getattr(args, "unit", None))
+        gate = getattr(args, "completion_gate", None)
+        if decl.get("gates") and gate not in decl["gates"]:
+            decl = {}
+    if worker_type not in WORKER_TYPES or getattr(args, "unit", None) == _MEMORY_WRITING_UNIT:
+        return None
+    return decl
+
+
+def _memory_request(args, task: str, environ, *, root: Path | None = None, decl: dict | None = None):
+    """The arguments of this worker's one memory read, or None when it gets no material."""
+    root = Path(root or _REPO_ROOT)
+    decl = _worker_declaration(args, root) if decl is None else decl
+    worktree = getattr(args, "worktree", None)
+    if decl is None or not worktree:
+        return None
+    return ((decl.get("memory", ()), task, worktree),
+            {"root": root, "environ": environ, "labels": _work_style_labels(args), "turn": _work_turn(args)})
+
+
 def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None) -> str:
     """Read-only material attached while a worker's prompt is assembled, or ``""``.
 
@@ -4408,16 +4484,9 @@ def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None)
     """
     try:
         root = Path(root or _REPO_ROOT)
-        worker_type = getattr(args, "worker_type", None)
-        decl = {}
-        if worker_type in BOOTSTRAP_STAGE_TYPES:
-            decl = unit_bootstrap_declaration(root, getattr(args, "unit", None))
-            gate = getattr(args, "completion_gate", None)
-            if decl.get("gates") and gate not in decl["gates"]:
-                decl = {}
-        if worker_type not in WORKER_TYPES or getattr(args, "unit", None) == _MEMORY_WRITING_UNIT:
+        decl = _worker_declaration(args, root)
+        if decl is None:
             return ""
-        labels = _work_style_labels(args)
         gate = getattr(args, "completion_gate", None)
         lines = []
         if decl.get("exemplar") in BOOTSTRAP_EXEMPLAR_KINDS:
@@ -4429,8 +4498,8 @@ def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None)
                     "  Follow its section order, layout, tone, and visualization style. "
                     "Take every fact only from your assigned inputs.\n"
                     "  For HTML, skim the structure; do not load embedded media.\n")
-        memory = _bootstrap_memory_block(decl.get("memory", ()), task, getattr(args, "worktree", None),
-                                         root=root, environ=environ, labels=labels, turn=_work_turn(args))
+        request = _memory_request(args, task, environ, root=root, decl=decl)
+        memory = _bootstrap_memory_block(*request[0], **request[1]) if request else ""
         # The optional NUL separator keeps examples outside the saved-rule block.
         memory, _, examples = memory.partition("\0")
         if memory:

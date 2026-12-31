@@ -106,7 +106,7 @@ class WriterSupportTest(unittest.TestCase):
         # Explicit, positively-checked values per harness -- an unimplemented
         # writer is asserted, never skipped (plan.md D-1).
         self.assertEqual(session_registry.WRITER_SUPPORT["claude"], "runtime-native")
-        self.assertEqual(session_registry.WRITER_SUPPORT["codex"], "hearting-managed")
+        self.assertEqual(session_registry.WRITER_SUPPORT["codex"], "not-implemented")
         self.assertEqual(session_registry.WRITER_SUPPORT["opencode"], "not-implemented")
 
 
@@ -147,22 +147,6 @@ class ProcStartMismatchTest(unittest.TestCase):
                 session_registry.apply_to_session(sess, record, h)
                 state = liveness.classify(sess, time.time())
                 self.assertEqual(state, "dead")
-
-
-class WriterGateTest(_SessionRegistryDirMixin, unittest.TestCase):
-    def test_hearting_managed_round_trips_others_refuse(self):
-        for i, h in enumerate(HARNESSES):
-            with self.subTest(harness=h):
-                pid = 40000 + i
-                if session_registry.WRITER_SUPPORT[h] == "hearting-managed":
-                    session_registry.write(h, pid, {"cwd": "/repo"})
-                    self.assertEqual(session_registry.read(h, pid)["cwd"], "/repo")
-                    self.assertTrue(session_registry.remove(h, pid))
-                else:
-                    with self.assertRaises(session_registry.RegistryWriteUnsupported):
-                        session_registry.write(h, pid, {"cwd": "/repo"})
-                    with self.assertRaises(session_registry.RegistryWriteUnsupported):
-                        session_registry.remove(h, pid)
 
 
 # --------------------------------------------------------------------------
@@ -259,8 +243,8 @@ class RefTrailerCleanupTest(unittest.TestCase):
         self.assertIsNone(peer_messages._clean_from_name(None))
 
 
-class FourPathsShareOneRootTest(_PeerLedgerDirMixin, unittest.TestCase):
-    def test_ledger_transfer_steward_and_watch_paths_share_the_canonical_root(self):
+class ThreePathsShareOneRootTest(_PeerLedgerDirMixin, unittest.TestCase):
+    def test_ledger_transfer_and_steward_paths_share_the_canonical_root(self):
         canonical = str(self.peer_message.peer_state_root())
         self.assertTrue(str(self.peer_message._ledger_path("sid-x")).startswith(canonical))
         self.assertTrue(
@@ -269,7 +253,6 @@ class FourPathsShareOneRootTest(_PeerLedgerDirMixin, unittest.TestCase):
             with self.subTest(harness=h):
                 self.assertTrue(
                     str(self.peer_message.steward_marker_path(h, "sid-x")).startswith(canonical))
-        self.assertTrue(str(self.peer_steward._watch_root()).startswith(canonical))
 
     def test_state_roots_index_zero_is_the_canonical_root(self):
         canonical = str(self.peer_message.peer_state_root())

@@ -1362,6 +1362,18 @@ def _activation_source(runtime: str) -> Optional[Path]:
     return Path(value).resolve(strict=False) if value else None
 
 
+def _claude_words_outdated() -> bool:
+    """The hook lines this install recorded are not in the declared language."""
+    try:
+        import claude_settings_config
+    except ImportError:  # the standalone copy in install.sh; the next `hearting update` follows it
+        return False
+    managed = (_activation_state("claude") or {}).get("managed_config")
+    hooks = managed.get("claude_hooks") if isinstance(managed, dict) else None
+    return isinstance(hooks, dict) and hooks != claude_settings_config.hooks_in_user_language(
+        hooks, claude_settings_config.rewake_lines())
+
+
 def _version_key(value) -> Optional[tuple]:
     if not isinstance(value, str):
         return None
@@ -3461,8 +3473,7 @@ def _open_route_artifact_roots(
     return roots, route_files, ""
 
 
-# Mirror of `dispatch_subsession_advance.TERMINAL_STATUSES` /
-# `dispatch_contract.PARENT_EXTINCTION_TERMINAL_STATUSES`. An **allowlist**, not
+# Mirror of `dispatch_contract.PARENT_EXTINCTION_TERMINAL_STATUSES`. An **allowlist**, not
 # the complement of the live states: a status word this reader does not
 # recognise -- a partially written field, a hand-repaired row, a word a future
 # cycle adds the way `killed`/`cancelled` were added before anything wrote them
@@ -6235,7 +6246,12 @@ def _install_or_update(
                 behind = []
                 for runtime in adopted:
                     source = _activation_source(runtime)
-                    if source is None or source == current_root.resolve(strict=False):
+                    if source is not None and source == current_root.resolve(strict=False):
+                        # Current, but the words it wrote are in a language no longer declared.
+                        if runtime == "claude" and _claude_words_outdated():
+                            behind.append(runtime)
+                        continue
+                    if source is None:
                         continue
                     source_version = _managed_release_version(source, releases)
                     if (source_version is not None and current_version is not None
@@ -6985,11 +7001,13 @@ def _launch_agent_path() -> Path:
 # launchd throttles a `Background` job's CPU and I/O so hard that on a real Mac
 # the runtime activation ran past its 300 s bound (over 480 s; 23 s as
 # `Standard`) and every scheduled update rolled back. `Standard` is launchd's
-# default class, the one a job without ProcessType gets.
+# default class, the one a job without ProcessType gets. The check is set by the
+# clock: launchd runs one missed in sleep at the next wake, while `StartInterval`
+# counts awake time alone (24 h of it took a real Mac 29.6 h).
 _LAUNCH_AGENT_TEMPLATE = {
     "Label": "com.hearting.update",
     "RunAtLoad": False,
-    "StartInterval": 86400,
+    "StartCalendarInterval": {"Hour": 10, "Minute": 0},
     "ProcessType": "Standard",
 }
 
@@ -7033,6 +7051,7 @@ def _refresh_launch_agent() -> dict:
     try:
         current = plistlib.loads(path.read_bytes())
         wanted = {**current, **_LAUNCH_AGENT_TEMPLATE}
+        wanted.pop("StartInterval", None)       # an earlier release's trigger
         if wanted == current and _probe_command(
             ["launchctl", "print", f"{domain}/com.hearting.update"]
         )[0]:

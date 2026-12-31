@@ -34,7 +34,6 @@ from dispatch_completion_join import (
 from dispatch_registry_cache import demand_replacement_rows, registry_scope_active, registry_snapshot
 from route_authority import caller_identity as interactive_parent_identity, default_parent_session_id
 import route_authority
-from codex_managed_dispatch import ManagedDispatchError, probe_managed_codex_parent
 from parent_next_directive import correction_command, entrypoint, parent_next, resume_command, worker_utility
 from execution_access import ExecutionAccessError, prepare_task_request
 import owner_write_advisory as OWNER_WRITE_ADVISORY
@@ -3830,7 +3829,9 @@ def work_folder_gone(cwd, jobs) -> str:
     if not removed:
         return WORK_FOLDER_GONE
     results = f" Its results are in {removed['results']}." if removed["results"] else ""
-    return f"{WORK_FOLDER_GONE} To work on that branch again, make the folder with `{removed['recreate']}`.{results}"
+    restore = f" Restore its uncommitted changes with `{removed['restore']}`." if removed.get("restore") else ""
+    return (f"{WORK_FOLDER_GONE} To work on that branch again, make the folder with `{removed['recreate']}`."
+            f"{results}{restore}")
 
 
 def correct_owner_route(route, path, jobs, text, request_id=None, **start_kwargs):

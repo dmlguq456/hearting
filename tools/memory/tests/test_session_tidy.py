@@ -8296,42 +8296,6 @@ class SeatHandoverTest(TidyCase):
         with self.iso.patched_environ({"HERDR_PANE_ID": PANE}):
             self.assertEqual(self.handover.resolved_steward_relations("claude", "sid-B", seat_key=seat.key), [])
 
-    def test_watch_snapshot_keeps_exact_unresolved_watch_identity_across_handover(self):
-        pm = self.handover._peer_message()
-        watch_id = "watch-fixture-001"
-        with self.iso.patched_environ({"HERDR_PANE_ID": PANE}):
-            self.assertTrue(pm.mark_steward("claude", "sid-A",
-                {"harness": "codex", "session_id": "target", "name": "target"},
-                "watch", "1", source="watch"))
-            seat = self.seat()
-            watch_root = pm.peer_state_root() / "peer-watches"
-            watch_root.mkdir(parents=True, exist_ok=True)
-            arm = {"schema_version": 1, "watch_id": watch_id, "server": "server-fixture",
-                   "target": "target-name", "until": ["done"], "deadline": {"wall": 9999999999},
-                   "armed_ts": "fixture-time", "steward": {"harness": "claude", "session_id": "sid-A"},
-                   "steward_seat": seat.as_dict(),
-                   "agent": {"harness": "codex", "session_id": "target", "name": "target",
-                             "pane": "w1:p-target"}}
-            (watch_root / f"{watch_id}.json").write_text(json.dumps(arm), encoding="utf-8")
-            watches = self.handover.resolved_watch_references(
-                "claude", "sid-A", seat_key=seat.key)
-            self.assertEqual([row["watch_id"] for row in watches], [watch_id])
-            self.assertEqual(self.snapshot(), 0)
-        _out, rows = self.start("sid-B")
-        self.assertEqual(rows[0].get("steward", {}).get("watches", [{}])[0].get("watch_id"),
-                         watch_id, repr(rows))
-        with self.iso.patched_environ({"HERDR_PANE_ID": PANE}):
-            ref = self.handover.resolve_watch(watch_id, seat_key=seat.key)
-        self.assertIsNotNone(ref, repr(self.handover._transition_rows(seat.key)))
-        self.assertEqual(ref["holder"], {"harness": "claude", "sid": "sid-B"})
-        self.assertEqual((ref["watch_id"], ref["server"], ref["target"], ref["until"]),
-                         (watch_id, "server-fixture", "target-name", ["done"]))
-        self.assertEqual(ref["deadline"], {"wall": 9999999999})
-        (watch_root / f"{watch_id}.ack.json").write_text(
-            json.dumps({"session_id": "sid-B", "harness": "claude"}), encoding="utf-8")
-        with self.iso.patched_environ({"HERDR_PANE_ID": PANE}):
-            self.assertIsNone(self.handover.resolve_watch(watch_id, seat_key=seat.key))
-
     def test_stale_predecessor_release_leaves_every_role_of_its_successor(self):
         pm = self.handover._peer_message()
         pane = "test:stale-release"
@@ -8511,109 +8475,6 @@ class SeatHandoverTest(TidyCase):
         self.assertEqual([(row["from"], row["sid"]) for row in rows], [("sid-A", "sid-B")])
         _output, rows = self.start("sid-B", pane=pane)
         self.assertEqual(len(rows), 1)
-
-    def _ack_fixture(self, watch_id, holder="sid-B"):
-        root = self.state / f"watch-state-{watch_id}"
-        watch_root = root / "peer-watches"
-        watch_root.mkdir(parents=True, exist_ok=True)
-        seat = st.Seat("pane", "ack-seat-" + watch_id)
-        row = {"watch_id": watch_id,
-               "holder": {"harness": "claude", "sid": holder},
-               "origin": {"harness": "claude", "sid": "sid-A"},
-               "seat_key": seat.key, "storage_root": str(root),
-               "server": "fixture-server", "target": "fixture-target",
-               "agent": {"harness": "codex", "session_id": "target"},
-               "until": ["done"], "armed_ts": "fixture-armed",
-               "deadline": {"wall": 9999999999}}
-        return root, seat, row, watch_root / f"{watch_id}.ack.json"
-
-    def test_ack_partial_and_fsync_failures_leave_no_canonical_record_and_retry(self):
-        for failure in ("partial-write", "fsync"):
-            with self.subTest(failure=failure):
-                watch_id = "ack-fault-" + failure
-                _root, _seat, row, ack = self._ack_fixture(watch_id)
-                with self.iso.patched_environ(), \
-                     mock.patch.object(self.handover, "resolve_watch",
-                                       side_effect=lambda candidate, **_kwargs:
-                                       dict(row) if candidate == watch_id else None):
-                    if failure == "partial-write":
-                        real_write = os.write
-                        calls = []
-
-                        def partial_then_fail(fd, data):
-                            calls.append(len(data))
-                            if len(calls) == 1:
-                                return real_write(fd, bytes(data[:max(1, len(data) // 2)]))
-                            raise OSError("fixture partial ACK write")
-
-                        with mock.patch.object(self.handover.os, "write", side_effect=partial_then_fail):
-                            self.assertEqual(self.handover.acknowledge_watch(
-                                watch_id, "claude", "sid-B", "fixture-carrier"), "unknown")
-                        self.assertGreaterEqual(len(calls), 2)
-                    else:
-                        real_write = os.write
-                        bytes_written = []
-
-                        def count_full_write(fd, data):
-                            count = real_write(fd, data)
-                            bytes_written.append(count)
-                            return count
-
-                        with mock.patch.object(self.handover.os, "write", side_effect=count_full_write), \
-                             mock.patch.object(self.handover.os, "fsync",
-                                               side_effect=OSError("fixture ACK fsync failure")):
-                            self.assertEqual(self.handover.acknowledge_watch(
-                                watch_id, "claude", "sid-B", "fixture-carrier"), "unknown")
-                        self.assertGreater(sum(bytes_written), 0)
-                    self.assertFalse(ack.exists())
-                    self.assertFalse(list(ack.parent.glob(f".{ack.name}.*.tmp")))
-                    self.assertEqual(self.handover.acknowledge_watch(
-                        watch_id, "claude", "sid-B", "retry-carrier"), "created")
-                    self.assertTrue(self.handover.watch_ack_valid(
-                        ack, watch_id, "claude", "sid-B"))
-                    saved = json.loads(ack.read_text(encoding="utf-8"))
-                    self.assertEqual((saved["watch_id"], saved["session_id"], saved["harness"]),
-                                     (watch_id, "sid-B", "claude"))
-
-    def test_ack_repairs_torn_inode_once_and_rejects_concurrent_stale_recipient(self):
-        import concurrent.futures
-
-        watch_id = "ack-concurrent-current-stale"
-        _root, _seat, row, ack = self._ack_fixture(watch_id)
-        ack.write_bytes(b'{"watch_id":')
-        with self.iso.patched_environ(), \
-             mock.patch.object(self.handover, "resolve_watch",
-                               side_effect=lambda candidate, **_kwargs:
-                               dict(row) if candidate == watch_id else None):
-            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-                futures = [pool.submit(self.handover.acknowledge_watch,
-                                       watch_id, "claude", sid, "fixture-carrier")
-                           for sid in ("sid-B", "sid-B", "sid-A")]
-                results = [future.result(timeout=10) for future in futures]
-            self.assertCountEqual(results, ["created", "already", "not-recipient"])
-            inode = ack.stat().st_ino
-            self.assertEqual(self.handover.acknowledge_watch(
-                watch_id, "claude", "sid-A", "stale-carrier"), "not-recipient")
-            self.assertEqual(ack.stat().st_ino, inode)
-            self.assertTrue(self.handover.watch_ack_valid(ack, watch_id, "claude", "sid-B"))
-            self.assertFalse(self.handover.watch_ack_valid(ack, watch_id, "claude", "sid-A"))
-            self.assertEqual(json.loads(ack.read_text(encoding="utf-8"))["session_id"], "sid-B")
-
-        stale_watch = "ack-existing-stale-predecessor"
-        _root, _seat, stale_row, stale_ack = self._ack_fixture(stale_watch)
-        stale_ack.write_text(json.dumps({"watch_id": stale_watch,
-                                         "harness": "claude", "session_id": "sid-A"}),
-                             encoding="utf-8")
-        before = stale_ack.read_bytes()
-        with self.iso.patched_environ(), \
-             mock.patch.object(self.handover, "resolve_watch",
-                               side_effect=lambda candidate, **_kwargs:
-                               dict(stale_row) if candidate == stale_watch else None):
-            self.assertEqual(self.handover.acknowledge_watch(
-                stale_watch, "claude", "sid-B", "current-carrier"), "unknown")
-            self.assertEqual(self.handover.acknowledge_watch(
-                stale_watch, "claude", "sid-A", "stale-carrier"), "not-recipient")
-        self.assertEqual(stale_ack.read_bytes(), before)
 
     def test_release_tombstone_survives_ledger_fold_without_advancing_session_activity(self):
         with self.iso.patched_environ({"HERDR_PANE_ID": PANE}):
@@ -8869,50 +8730,6 @@ class StewardMirrorTest(TidyCase):
                 if not released:
                     self.assertEqual(out.getvalue().split("\n")[:2],
                                      [f"handed-over holder=claude:{self.holder}"] * 2)
-
-    def test_role_off_preserves_accepted_watch_receipt_duty_and_holder_continuation(self):
-        import peer_obligations
-        for harness in ("claude", "codex", "opencode"):
-            with self.subTest(harness=harness), self.iso.patched_environ():
-                seat = st.Seat("pane", self.physical)
-                root = self.pm.peer_state_root()
-                watch_id = "watch-mirror-" + harness
-                arm = {"schema_version": 1, "watch_id": watch_id, "server": "private",
-                       "target": "target", "until": ["done"], "armed_ts": "fixture",
-                       "deadline": {"wall": 9999999999}, "agent": {"harness": "codex", "session_id": "target"},
-                       "steward": {"harness": harness, "session_id": self.origin},
-                       "steward_seat": seat.as_dict()}
-                paths = root / "peer-watches"
-                paths.mkdir(parents=True, exist_ok=True)
-                arm_path = paths / (watch_id + ".json")
-                arm_path.write_text(json.dumps(arm))
-                receipt_path = paths / (watch_id + ".receipt.json")
-                receipt_path.write_text(json.dumps({"watch_id": watch_id, "status": "done", "matched": True}))
-                watch = self.handover._watch_reference_from_arm(watch_id, root, arm)
-                watch["holder"] = {"harness": harness, "sid": self.holder}
-                watch["lineage"] = copy.deepcopy(self.role["lineage"])
-                row = copy.deepcopy(self.row)
-                row["harness"] = harness
-                for field in ("origin", "holder"):
-                    row["steward"]["roles"][0][field]["harness"] = harness
-                row["steward"]["watches"] = [watch]
-                self.write_rows(self.physical, [row])
-                self.write_rows(self.logical, [row])
-                store = peer_obligations.ObligationStore(root)
-                duty = store.create(watch_id, "watch", {"watch_id": watch_id}, {"arm": arm})
-                before = (arm_path.read_bytes(), receipt_path.read_bytes(), copy.deepcopy(duty))
-                with self.discovery((self.physical, self.logical)), \
-                     mock.patch.object(self.handover, "pane_seat", return_value=seat), \
-                     contextlib.redirect_stdout(io.StringIO()):
-                    self.assertEqual(self.pm.cmd_release(SimpleNamespace(harness=harness, session_id=self.holder)), 0)
-                    self.assertEqual(self.handover.resolved_steward_relations(), [])
-                    current = self.handover.resolve_watch(watch_id, seat_key=seat.key)
-                    self.assertEqual(current["holder"], {"harness": harness, "sid": self.holder})
-                    self.assertEqual(current["origin"], {"harness": harness, "sid": self.origin})
-                    self.assertEqual(current["deadline"], arm["deadline"])
-                    self.assertFalse((paths / (watch_id + ".ack.json")).exists())
-                    self.assertEqual((arm_path.read_bytes(), receipt_path.read_bytes(), store.get(watch_id)), before)
-
 
 class CardExactIdentityTest(TidyCase):
     def test_stored_author_full_sid_and_pane_survive_a_different_current_seat(self):

@@ -17,7 +17,6 @@ import json
 import re
 import os
 from pathlib import Path
-import stat
 import subprocess
 import sys
 import time
@@ -46,9 +45,8 @@ from dispatch_contract_policy import (
 )
 
 from dispatch_contract_process import (
-    _canonical_sha256, _cleanup_receipt_reason, _declared_supervisor_lease_metadata,
-    _detached_group_drain_receipt, _supervisor_lease_payload_matches, _tagged_residue_receipt,
-    _terminal_cleanup_values, _validated_supervisor_lease_path, attempt_process_quiescence,
+    _canonical_sha256, _cleanup_receipt_reason, _detached_group_drain_receipt,
+    _tagged_residue_receipt, _terminal_cleanup_values, attempt_process_quiescence,
     attempt_scan_namespace_authority, attempt_tagged_descendants, CLEANUP_RECEIPT_TYPE,
     process_group_observation, process_namespace_identity, process_start_ticks, process_observation,
     prove_attempt_quiescence,
@@ -543,6 +541,8 @@ def _close_attempt_row(
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         lines = registry_file_lines(jobs)
         for index, line in enumerate(lines):
+            if not line_may_hold(line, attempt_id):
+                continue
             fields = line.split("\t")
             if len(fields) != 6 or fields[1] not in {"open", "running"}:
                 continue
@@ -611,6 +611,8 @@ def existing_attempt_launch_state(jobs: Path, attempt_id: str) -> tuple[str, str
     open_metadata: dict[str, str] | None = None
     open_fields: list[str] | None = None
     for line in lines:
+        if not line_may_hold(line, attempt_id):
+            continue
         fields = line.split("\t")
         if len(fields) != 6:
             continue
@@ -854,9 +856,11 @@ def _commit_attempt_terminal(
     ensure_global_registry_writable(jobs)
     with Path(f"{jobs}.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = registry_file_lines(jobs)
         matches: list[tuple[int, list[str], dict[str, str]]] = []
         for index, line in enumerate(lines):
+            if not line_may_hold(line, attempt_id):
+                continue
             fields = line.split("\t")
             if len(fields) != 6:
                 continue
@@ -1012,7 +1016,7 @@ def launch_reap_watch(
                 "reap-watch-foreground-seal-invalid", "type"
             )
         try:
-            lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = registry_file_lines(jobs)
         except OSError as exc:
             raise DispatchContractError(
                 "reap-watch-foreground-seal-invalid", "registry"
@@ -1139,9 +1143,11 @@ def _close_attempt_row_if(
     ensure_global_registry_writable(jobs)
     with Path(f"{jobs}.lock").open("a", encoding="utf-8") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = registry_file_lines(jobs)
         matches = []
         for index, line in enumerate(lines):
+            if not line_may_hold(line, attempt_id):
+                continue
             fields = line.split("\t")
             if len(fields) != 6:
                 continue
@@ -1204,6 +1210,14 @@ class RefusedChainClose:
     already_closed: tuple[str, ...]
     unclosed: tuple[str, ...]
     unclosed_delivery: tuple[str, ...]
+
+
+def row_is_registered_only(status: str, metadata: dict[str, str]) -> bool:
+    return (
+        status == "open" and metadata.get("launch_claimed") == "0"
+        and metadata.get("launch_started") != "1"
+        and not metadata.get("pid") and not metadata.get("launch_outcome")
+    )
 
 
 def attempt_row_terminal_never_started(fields: list[str]) -> bool:
@@ -1273,11 +1287,13 @@ def close_refused_chain_rows(
         ensure_global_registry_writable(jobs)
         with Path(f"{jobs}.lock").open("a", encoding="utf-8") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-            lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = registry_file_lines(jobs)
             for attempt_id in attempt_ids:
                 try:
                     found = None
                     for index, line in enumerate(lines):
+                        if not line_may_hold(line, attempt_id):
+                            continue
                         fields = line.split("\t")
                         if len(fields) == 6 and parse_registry_metadata(fields[5]).get("attempt_id") == attempt_id:
                             found = (index, fields)
@@ -1318,44 +1334,6 @@ def close_refused_chain_rows(
                 unclosed.append(attempt_id)
                 deliveries.append("")
     return RefusedChainClose(tuple(cancelled), tuple(already_closed), tuple(unclosed), tuple(deliveries))
-
-
-@dataclass(frozen=True)
-class SupervisionProbe:
-    state: str
-    reason: str = ""
-
-
-def probe_owner_supervision(jobs: Path, attempt_id: str) -> SupervisionProbe:
-    """Read-only proof that the exact Claude/Codex owner lease is held."""
-
-    try:
-        metadata = _declared_supervisor_lease_metadata(Path(jobs), attempt_id)
-        path = _validated_supervisor_lease_path(jobs, attempt_id, metadata["supervisor_lease_file"])
-        fd = os.open(
-            path,
-            os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
-        )
-        try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                return SupervisionProbe("unproven", "lease-not-regular")
-            if not _supervisor_lease_payload_matches(fd, metadata):
-                return SupervisionProbe("unproven", "lease-payload-mismatch")
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                return SupervisionProbe("held", "")
-            except OSError as exc:
-                return SupervisionProbe("unproven", f"lease-lock-error:{type(exc).__name__}")
-            else:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-                return SupervisionProbe("unsupervised", "lease-unlocked")
-        finally:
-            os.close(fd)
-    except DispatchContractError as exc:
-        return SupervisionProbe("unsupervised", exc.reason)
-    except OSError as exc:
-        return SupervisionProbe("unproven", f"lease-open-error:{type(exc).__name__}")
 
 
 def annotate_attempt_row(jobs: Path, attempt_id: str, values: dict[str, str]) -> bool:
@@ -1417,8 +1395,10 @@ def annotate_attempt_row_if(
                 time.sleep(0.1)
         else:  # no tries asked: wait like every other writer
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        lines = jobs.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = registry_file_lines(jobs)
         for index, line in enumerate(lines):
+            if not line_may_hold(line, attempt_id):
+                continue
             fields = line.split("\t")
             if len(fields) != 6 or fields[1] not in statuses:
                 continue

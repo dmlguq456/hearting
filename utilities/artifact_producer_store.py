@@ -69,8 +69,7 @@ ALGORITHM_VERSION = "w7c-producer/v1"
 OK, BLOCKED, USAGE = 0, 65, 64
 
 # D-86: the one-line hint attached to a legacy-top-level-write-denied result.
-# The `reason` token itself (compared verbatim by fleet_cutover_gate's
-# negative probe) never changes; this hint rides in a separate field/detail.
+# The `reason` token itself (callers compare it verbatim) never changes; this hint rides in a separate field/detail.
 LEGACY_WRITE_HINT = ("run `artifact_producer.py begin --route <route file>` first; if begin already ran, "
                      "export its --env-file output (AGENT_ARTIFACT_*) into this shell, then retry")
 
@@ -1132,11 +1131,10 @@ def list_cycle_records(root: Path, *, route_ids=None, prior=None) -> List[Dict[s
             projected, matching = set(), set()
         known = {row.get("cycle_id") for row in rows}
         candidates = (matching | (set(index.cycle_ids) - projected)) - known - {None}
-    for cycle_id in sorted(candidates):
-        record = (read_cycle_record(root, cycle_id) if route_ids is None
-                  else _read_cycle_record_of_route(root, str(directory), cycle_id, route_ids))
-        if record is not None:
-            rows.append(record)
+    rows += [record for record in _read_many(
+        lambda cycle_id: (read_cycle_record(root, cycle_id) if route_ids is None
+                          else _read_cycle_record_of_route(root, str(directory), cycle_id, route_ids)),
+        sorted(candidates)) if record is not None]
     return rows
 
 

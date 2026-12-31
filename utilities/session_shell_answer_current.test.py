@@ -130,44 +130,43 @@ class CurrentAnswerTests(unittest.TestCase):
         self.deliver(ref)
         self.assertEqual(self.rpcs.count('thread/queue/add'), 1)
 
-    def test_native_permission_reply_rechecks_after_its_native_observation(self):
-        gateway={'pid':self.native.pid,'proc_start':self.binding['native_start'],'path':str(self.fx.root/'native.sock'),'epoch':'owned'}
-        ref=dict(transport='codex-managed-control',request={'id':'owned-request'},pid=gateway['pid'],proc_start=gateway['proc_start'],control_path=gateway['path'],epoch='owned')
-        envelope=dict(harness='codex',session_id=self.sid,request_id='owned-request',turn_id='owned-turn',native_ref=ref)
-        def observed(*args,**kwargs):
-            self.selected=None
-            return dict(envelope,state='open',support=True,gateway=gateway)
-        with mock.patch.object(waits,'_selected_base',return_value=({'session_id':self.sid},None)),mock.patch.object(waits,'_codex_current_selected',side_effect=observed),mock.patch.object(waits,'_codex_control_request') as send:
-            state,result=waits._codex_submit(envelope,{'decision':'approve'},'owned-action',answer_attachment=self.binding)
-        self.assertEqual((state,result['status']),('open','not-sent'))
-        send.assert_not_called()
-
-    def test_a_provably_unsent_native_reply_leaves_its_question_editable(self):
-        self.ask()
-        gateway={'pid':self.native.pid,'proc_start':self.binding['native_start'],'path':str(self.fx.root/'native.sock'),'epoch':'owned'}
-        native=dict(transport='codex-managed-control',request={'id':'owned-request'},pid=gateway['pid'],proc_start=gateway['proc_start'],control_path=gateway['path'],epoch='owned')
-        envelope=dict(self.envelope,kind='approval',request_id='owned-request',turn_id='owned-turn',question_id='approval',native_ref=native)
-        flip=[True]
-        def observed(*args,**kwargs):
-            if flip[0]:self.selected=None
-            return dict(envelope,support=True,gateway=gateway)
-        def replied(_path,payload):
-            return {'action_id':payload['action_id'],'request':payload['ref'],'status':'received'}
-        with mock.patch.object(waits,'_selected_base',return_value=(envelope,None)),mock.patch.object(waits,'read_selected_request',return_value=envelope),mock.patch.object(waits,'_codex_current_selected',side_effect=observed),mock.patch.object(waits,'_native_response_error',return_value=None),mock.patch.object(waits,'_codex_control_request',side_effect=replied) as send:
-            result=waits.submit_selected_response(envelope,{'decision':'approve'},action_id='first',answer_attachment=self.binding)
-            self.assertEqual(result['state'],'open');send.assert_not_called()
-            self.assertFalse(waits._selected_entry(envelope).get('action_id'))
-            self.selected=self.sid;flip[0]=False
-            result=waits.submit_selected_response(envelope,{'decision':'approve'},action_id='second',answer_attachment=self.binding)
-            self.assertEqual(result['state'],'received');send.assert_called_once()
-
     def test_unknown_or_changed_attachment_never_grants_current_root(self):
         self.assertTrue(shell.answer_attachment_current(self.binding))
         with mock.patch.object(codex,'session_id_of_process',side_effect=OSError('unavailable')):
             # Could not read: unknown (None), never current -- and not a proved change.
             self.assertIsNone(shell.answer_attachment_current(self.binding))
-        self.assertTrue(shell.publish_binding(dict(self.binding,incarnation='b'*48)))
-        self.assertFalse(shell.answer_attachment_current(self.binding))
+
+    def test_an_answer_stands_when_a_new_shell_takes_the_same_codex_and_only_then(self):
+        # A new release hands the running Codex to a new shell right after the popup closes.
+        def child():
+            made = subprocess.Popen([sys.executable, '-c', 'import sys;sys.stdin.buffer.read()'], stdin=subprocess.PIPE)
+            self.addCleanup(lambda: (made.stdin.close(), made.wait(timeout=3)))
+            return shell.process(made.pid)
+        def seat(host, mark, native=None, sid=None):
+            native = native or shell.process(self.native.pid)
+            return dict(self.binding, sid=sid or self.sid, incarnation=mark*48, host_pid=host['pid'], host_start=host['start'],
+                        native_pid=native['pid'], native_start=native['start'], broker_pid=os.getpid(),
+                        broker_start=shell.process(os.getpid())['start'])
+        def held_by(binding):
+            for row in shell.bindings(harness='codex'):
+                shell.binding_path('codex', row['host_pid']).unlink()
+            self.assertTrue(shell.publish_binding(binding))
+        old, new = child(), child()
+        self.binding = seat(old, 'a'); held_by(self.binding)
+        self.ask(); self.assertTrue(self.answer()['ok'])
+        record = self.fx.record(self.signal)
+        for what, binding in (('another conversation', seat(new, 'c', sid='00000000-0000-4000-8000-000000000099')),
+                              ('another conversation, not named yet', seat(new, 'c', sid='-')),
+                              # (The Codex it was given to still runs and still proves its thread.)
+                              ('another Codex on the same conversation', seat(new, 'c', native=child()))):
+            held_by(binding)
+            with self.subTest(what):
+                self.assertFalse(session_notice.notice_is_current(record))
+        held_by(seat(new, 'b'))
+        self.assertTrue(session_notice.notice_is_current(record))
+        _text, ref, _recipient = self.fx.prepare(self.signal)
+        self.deliver(ref)
+        self.assertEqual(self.rpcs.count('thread/queue/add'), 1)
 
     def test_answer_attachment_is_retained_and_cannot_be_retargeted(self):
         self.ask(); self.answer()

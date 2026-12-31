@@ -3,7 +3,6 @@
 Split out of `render.py`, which re-exports every name defined here.
 """
 import math
-import os
 import re
 import time
 from .model import fmt_min
@@ -814,16 +813,9 @@ def _delivery_pending_rows(counts):
     return []
 
 
-def _unique_managed_parents(sessions):
-    from .model import unique_managed_parents
-    return unique_managed_parents(sessions)
-
-
-def _group_key_job(j, session_groups=None, job_groups=None, managed_session_groups=None,
-                   display_snapshot=None):
+def _group_key_job(j, session_groups=None, job_groups=None, display_snapshot=None):
     session_groups = session_groups or {}
     job_groups = job_groups or {}
-    managed_session_groups = managed_session_groups or {}
     if getattr(j, "parent_slug", None) and j.parent_slug in job_groups:
         return job_groups[j.parent_slug]
     edge_sid = getattr(j, "_parent_edge_sid", None)
@@ -831,14 +823,6 @@ def _group_key_job(j, session_groups=None, job_groups=None, managed_session_grou
         return session_groups[edge_sid]
     if not hasattr(j, "_parent_edge_sid") and getattr(j, "parent_sid", None) and j.parent_sid in session_groups:
         return session_groups[j.parent_sid]
-    parent_managed_dir = getattr(j, "parent_managed_dir", None)
-    if (
-        not hasattr(j, "_parent_edge_sid")
-        and getattr(j, "source", None) != "plugin-queue"
-        and parent_managed_dir
-        and os.path.normpath(parent_managed_dir) in managed_session_groups
-    ):
-        return managed_session_groups[os.path.normpath(parent_managed_dir)]
     if getattr(j, "parent_cwd", None):
         return _project_for_display(j.parent_cwd, display_snapshot)
     # Drill is fixture-rooted: keep its runner + dispatch-depth-1 owner + dispatch-depth-2 workers

@@ -311,51 +311,6 @@ class WorkerCapacityContractTest(unittest.TestCase):
             self.assertEqual(receipt["continuation_reduction"], 2)
             self.assertNotIn("runtime_joins", receipt)
 
-    def test_d_start_spawns_only_index_one_and_returns_without_foreground_wait(self):
-        with tempfile.TemporaryDirectory() as td:
-            _, _, _, node, manifest_path = self._fixture(td, session_count=3)
-            manifest = load_manifest(manifest_path, node=node)
-            jobs = Path(td) / "jobs.log"
-            started: list[str] = []
-
-            def launch(command):
-                started.append((
-                    command[command.index("--action") + 1],
-                    command[command.index("--attempt-id") + 1],
-                ))
-                output = "check=ok\nattempt_id=" + command[command.index("--attempt-id") + 1] + "\nregistered=1\nstarted=1\nduplicate_attempt=0\nchild_spawned=1\n"
-                return subprocess.CompletedProcess(command, 0, output, "")
-
-            self.assertFalse(hasattr(CHAIN, "supervise"))
-            self.assertFalse(hasattr(CHAIN, "readiness"))
-            with mock.patch.object(sys, "argv", [
-                        "stage-session-chain.py", "start",
-                        "--manifest", str(manifest_path), "--parent", "fixture-owner",
-                        "--jobs", str(jobs),
-                    ]), \
-                    mock.patch.object(CHAIN, "load_manifest", return_value=manifest), \
-                    mock.patch.object(
-                        CHAIN.subprocess, "run", return_value=mock.Mock(returncode=0)
-                    ), \
-                    mock.patch.object(
-                        CHAIN, "resolve_global_registry",
-                        return_value=SimpleNamespace(path=jobs),
-                    ), \
-                    mock.patch.object(CHAIN, "run_checked", side_effect=launch), \
-                    mock.patch.object(CHAIN, "probe_owner_supervision", return_value=SimpleNamespace(state="held", reason="")), \
-                    mock.patch.dict(os.environ, {"AGENT_DISPATCH_ATTEMPT_ID": "att-owner"}):
-                result = CHAIN.main()
-            self.assertEqual(result, 0)
-            self.assertEqual(
-                started,
-                [
-                    ("register", "att-stage-session-1"),
-                    ("register", "att-stage-session-2"),
-                    ("register", "att-stage-session-3"),
-                    ("start", "att-stage-session-1"),
-                ],
-            )
-
     def test_registry_keeps_subsessions_first_class(self):
         rows = [
             {"order": 1, "meta": {"route_id": "rt", "route_node": "execute", "subsession_id": "ss-a", "attempt_id": "att-a"}},

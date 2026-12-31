@@ -116,8 +116,8 @@ from you.
 </p>
 <p align="center"><sub>PEERS: which session asked, answered, or wrote to which, and when.</sub></p>
 
-A session can also watch another and be woken once when it finishes, stops, or
-needs you. None of this needs herdr or tmux; it runs on Hearting's own records.
+A session can also put others on its list of sessions it looks after: it is told once
+when one of them closes, and every two hours what each of them is doing. None of this needs herdr or tmux; it runs on Hearting's own records.
 How fast an idle session is reached differs by runtime (see
 [Runtimes and models](#runtimes-and-models)). Fleet lists a session's requests on its session page and shows the newest as a PEERS
 link; it has no list of every request across sessions, and you cannot send one from Fleet
@@ -294,7 +294,10 @@ release or skip scheduled checks, use that release's installer with
 an earlier installer, which pinned its own release, needs it once. On macOS, an
 install from v4.105.2 or earlier needs `hearting update` run by hand twice: its
 daily check ran as a throttled background job that could not finish an update,
-and the second run registers it again as a standard job. The checksum
+and the second run registers it again as a standard job. The same two runs move
+a later install whose check counts only the hours the Mac is awake
+(`StartInterval` in `~/Library/LaunchAgents/com.hearting.update.plist`) to a
+daily time. The checksum
 detects transfer or asset corruption; publisher authenticity rests on this
 repository's GitHub Releases over HTTPS, and there is no separate signature.
 
@@ -354,7 +357,6 @@ reached is not:
 |---|---|---|---|
 | Panel | yes | yes | yes |
 | A message, request, or report reaches an idle session | at once in the panel's terminal when its input is empty (typed text or an open menu makes it wait, and the sender sees why); outside it, at the session's next turn | at once, through its own thread queue | at once in the panel's terminal when its input is empty (typed text or an open menu makes it wait, and the sender sees why); outside it, at its next idle or tool callback |
-| Woken when a watched session finishes or needs you | yes | where Hearting has proven its terminal; otherwise it gets a command to wait on | it gets a command to wait on |
 
 Shared contracts name budgets, not vendor models. Each runtime maps the budgets
 to real models in a user-owned file, `<runtime-home>/agent-config/models.conf`,

@@ -465,7 +465,7 @@ class ProcessRolesTest(unittest.TestCase):
                  "11 codex 01:00 codex app-server proxy", "12 opencode 01:00 opencode serve",
                  "20 claude 01:00 claude --model opus", "21 codex 01:00 codex",
                  "22 opencode 01:00 opencode",
-                 "30 codex 01:00 codex app-server --listen unix:///tmp/managed-sessions/x/app-server.sock",
+                 "30 codex 01:00 codex app-server --listen unix:///tmp/x/app-server.sock",
                  "40 claude 01:00 claude -p work"]
         # The fixture's PIDs are synthetic: Claude's process observation reads an empty
         # proc root, never this host's /proc, where the same numbers may be real processes.
@@ -495,11 +495,8 @@ class ProcessRolesTest(unittest.TestCase):
             jobs = [DispatchJob(key="code", slug="worker", pid=40, proc_start="777",
                                 harness="claude", attempt_id="att-40")]
             process_identity.finalize_process_roles(rows, jobs)
-        self.assertEqual({s.pid for s in rows}, {20, 21, 22, 30, 40})
-        self.assertEqual({s.process_role for s in rows}, {"conversation", "session-backend", "registered-worker"})
-        generic_app_server = next(session for session in rows if session.pid == 30)
-        self.assertTrue(generic_app_server.app_server)
-        self.assertEqual(generic_app_server._invocation_mode, "command")
+        self.assertEqual({s.pid for s in rows}, {20, 21, 22, 40})
+        self.assertEqual({s.process_role for s in rows}, {"conversation", "registered-worker"})
 
     def test_unbound_session_cannot_infer_stage_from_cwd_basename(self):
         with tempfile.TemporaryDirectory() as tmp:

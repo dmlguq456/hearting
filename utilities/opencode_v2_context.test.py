@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -169,6 +170,71 @@ class OpenCodeV2ContextTest(unittest.TestCase):
         self.assertEqual(launch["applied_limits"], {
             "context": 800000, "input": None, "output": 8192,
         })
+
+    def test_the_cap_the_last_launch_foretold_is_checked_beside_the_first_question(self):
+        before = model_info(context_limit=900000, input_limit=..., output_limit=8192)
+        after = model_info(context_limit=800000, input_limit=..., output_limit=8192)
+        for limits, asked in (({"context": 800000, "input": None, "output": 8192}, 2),    # foretold
+                              ({"context": 500000, "input": None, "output": 8192}, 3),    # another cap: asked again
+                              (None, 2)):                                                 # nothing to go by
+            together, calls = threading.Barrier(2), []
+
+            def answer(_path, *, env, **_options):
+                capped = json.loads(env["OPENCODE_CONFIG_CONTENT"]).get("providers")
+                calls.append(capped)
+                if limits is not None and len(calls) <= 2:
+                    together.wait(timeout=20)   # passes only when both are asked at once
+                return self.model_response(after if capped else before)
+
+            with self.subTest(limits=limits), \
+                    mock.patch.object(context, "_installed_version", return_value="2.0.32"), \
+                    mock.patch.object(context, "_api_json", side_effect=answer):
+                launch = context.prepare_launch_context(
+                    model="fixture/catalog-name", context_window="800000", config_content="{}",
+                    cwd=str(self.cwd), environ={}, command="opencode-fixture", likely_limits=limits)
+                self.assertEqual(len(calls), asked)
+                self.assertEqual(launch["applied_limits"], {"context": 800000, "input": None, "output": 8192})
+                self.assertEqual(launch["final_limits"]["context"], 800000)
+
+    def test_a_wrong_guess_whose_server_may_still_run_starts_no_other(self):
+        before = model_info(context_limit=900000, input_limit=..., output_limit=8192)
+        for cleared, starts in ((False, 2), (True, 4)):   # gone: its own retry, then the real question
+            calls, lock = [], threading.Lock()
+
+            def answer(_path, *, env, **_options):
+                capped = json.loads(env["OPENCODE_CONFIG_CONTENT"]).get("providers")
+                with lock:
+                    calls.append(capped)
+                if capped and capped["fixture"]["models"]["catalog-name"]["limit"]["context"] == 500000:
+                    raise context.OpenCodeInspectionUnavailable("stalled", timeout_like=True, probe_cleared=cleared)
+                return self.model_response(model_info(context_limit=800000, input_limit=..., output_limit=8192)
+                                           if capped else before)
+
+            with self.subTest(cleared=cleared), \
+                    mock.patch.object(context, "_installed_version", return_value="2.0.32"), \
+                    mock.patch.object(context, "_api_json", side_effect=answer):
+                launch = lambda: context.prepare_launch_context(  # noqa: E731
+                    model="fixture/catalog-name", context_window="800000", config_content="{}", cwd=str(self.cwd),
+                    environ={}, command="opencode-fixture",
+                    likely_limits={"context": 500000, "input": None, "output": 8192})
+                if cleared:
+                    self.assertEqual(launch()["applied_limits"]["context"], 800000)
+                else:
+                    with self.assertRaises(context.OpenCodeInspectionUnavailable):
+                        launch()
+                self.assertEqual(len(calls), starts)
+
+    def test_the_last_launch_s_limits_are_read_for_the_same_model_and_window_only(self):
+        def row(model, window, limit, extra=""):
+            return ("t\tdone\tr\tw\ts\t" + f"opencode_context_window_native_model={model},opencode_context_window_request={window},"
+                    f"opencode_context_window_applied_limit_context={limit},opencode_context_window_applied_limit_input=absent,"
+                    f"opencode_context_window_applied_limit_output=9{extra}")
+        rows = [row("p/m", "100", "70"), row("p/m", "100", "80"), row("p/m", "200", "90"), row("p/m2", "100", "60"),
+                "t\tdone\tr\tw\ts\tnote=opencode_context_window_native_model=p/m"]
+        self.assertEqual(context.last_applied_limits(rows, "p/m", "100"), {"context": 80, "input": None, "output": 9})
+        self.assertEqual(context.last_applied_limits(rows + [row("p/m", "100", "broken")], "p/m", 100)["context"], 80)
+        self.assertIsNone(context.last_applied_limits(rows, "p/other", "100"))
+        self.assertIsNone(context.last_applied_limits([], "p/m", "100"))
 
     def test_v2_fits_an_observed_unsupported_variant_instead_of_refusing(self):
         variants = [{"id": "low", "settings": {}}, {"id": "medium"}, {"id": "high"}]

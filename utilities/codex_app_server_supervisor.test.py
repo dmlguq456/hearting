@@ -1753,7 +1753,7 @@ class CodexAppServerSupervisorTest(unittest.TestCase):
                 fallback_hop="same-harness-headless", model_role="owner", model_profile="balanced",
                 model="gpt-fixture", reasoning="high", resolved_model_settings=model_settings,
                 runtime_dir=str(runtime_dir), resolved_completion_delivery="app-server-supervised",
-                parent_completion_delivery="codex-managed-gateway", approval="never",
+                parent_completion_delivery="codex-native-queue", approval="never",
                 launch_lifecycle="detached", nested_headless_network=False, profile=None,
                 owner_route_binding=binding, route_id=route["route_id"], route_node="",
                 route_file=str(route_path), route_hash=route["route_hash"], artifact_root=str(artifact_root),
@@ -3084,7 +3084,7 @@ class CodexAppServerSupervisorTest(unittest.TestCase):
         self._assert_unverifiable_child_is_retained("done")
 
     def _assert_unverifiable_child_is_retained(self, child_status):
-        parent = owner_row(self.lease).rstrip("\n") + ",parent_sid=parent-test,parent_completion_delivery=codex-managed-gateway\n"
+        parent = owner_row(self.lease).rstrip("\n") + ",parent_sid=parent-test,parent_completion_delivery=codex-native-queue\n"
         self.jobs.write_text(parent + child_row(status=child_status), encoding="utf-8")
         output = self.base / "controller.jsonl"
         env = {**os.environ, "FAKE_TRACE": str(self.trace), "AGENT_ARTIFACT_ROOT": str(self.artifact_root)}
@@ -4073,20 +4073,6 @@ class TypedReceiptStageAdvanceNegotiationTest(unittest.TestCase):
         self.assertEqual(receipt["schema_version"], 2)
         self.assertNotIn("stage_advance", receipt)
         self.assertEqual(json.dumps(negotiated_but_recordless, sort_keys=True), golden)
-        # SD-119: Codex's own supervisor loop is bound to the chain-advance
-        # path (R2b), but a join with no chain metadata is a no-op -- this
-        # receipt never carries a chain key, byte-identical to pre-SD-119.
-        # Claude-only realized behavior confirmed by measurement (SD-OPEN-15):
-        # this call proves the shared no-op contract, not cross-harness parity.
-        sys.path.insert(0, str(ROOT / "utilities"))
-        import dispatch_subsession_advance as subsession_advance
-
-        no_chain = subsession_advance.coordinate_chain_advance_from_joined_rows(
-            Path("/nonexistent/jobs.registry"), PARENT, {"att-child": SimpleNamespace(
-                attempt_id="att-child", status="done", metadata={},
-            )},
-        )
-        self.assertIsNone(no_chain)
         self.assertNotIn("chain_id", json.dumps(receipt, sort_keys=True))
 
     def test_negotiated_advanced_record_attaches_v3_block(self):

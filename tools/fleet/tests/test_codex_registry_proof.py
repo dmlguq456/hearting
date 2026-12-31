@@ -3,6 +3,7 @@
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import json
 import os
 import subprocess
 import sys
@@ -42,7 +43,9 @@ class RegistryNotIdentityTest(unittest.TestCase):
         record = {"sessionId": THREAD, "procStart": procscan.read_proc_start(self.proc.pid),
                   "harness": "codex", "kind": "codex-tui"}
         record.update(fields)
-        session_registry.write("codex", self.proc.pid, record)
+        path = Path(session_registry.registry_path("codex", self.proc.pid))
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        path.write_text(json.dumps(record), encoding="utf-8")
 
     def _resolve_as_fdless_tui(self):
         with mock.patch.object(codex.os, "readlink", return_value=self._tmp.name), \

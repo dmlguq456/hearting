@@ -576,20 +576,33 @@ def _write_message(signal, fresh=None):
             return
         rows.update((value["id"], value) for value in added)
 
-        def ended_at(row):
-            end = row.get("completion") or row.get("closed")
-            at = end.get("at") if isinstance(end, dict) else None
-            return at if isinstance(at, (int, float)) else row["since"]
         # The newest ended rows by when they ended; one whose decision record is still owed
-        # (``_queue_message_decision``) stays until it is queued.
+        # (``_queue_message_decision``) stays until it is queued, one Cairn has yet to hear of until it has.
         ended = sorted((row for row in rows.values() if row.get("lifecycle") != "open"),
-                       key=lambda row: (ended_at(row), row["id"]))
+                       key=lambda row: (stands_since(row), row["id"]))
         for row in ended[:-_TERMINAL_QUESTIONS_KEPT]:
             completion = row.get("completion") or {}
-            if not completion.get("answer") or completion.get("decision_queued"):
+            if (not completion.get("answer") or completion.get("decision_queued")) and not _owed_to_cairn(row):
                 del rows[row["id"]]
         _write(path, {"schema_version": 1, "source": "S4-questions", "harness": signal["harness"],
                       "session_id": signal["session_id"], "questions": rows})
+
+
+def stands_since(row):
+    """When this question came to stand as it does: when it ended, else when it was asked."""
+    end = row.get("completion") or row.get("closed")
+    at = end.get("at") if isinstance(end, dict) else None
+    return at if isinstance(at, (int, float)) else row["since"]
+
+
+def _amend_message(signal, change):
+    """``change(row)`` on this question's row as it stands now, under its seat lock."""
+    import session_tidy as tidy
+    with tidy.seat_lock(signal["seat_key"]):
+        current = _read(_signal_path(signal))
+        if current and current.get("id") == signal["id"]:
+            change(current)
+            _write_message(current)
 
 
 def _question_key(record):
@@ -1047,7 +1060,7 @@ def _message_detail(item):
 
 def register_message(harness, session_id, seat, text, *, sequence, choices=(),
                      recommended=None, secret=False, cwd=None, incarnation=None, replace=None,
-                     descriptions=None, multi=False):
+                     descriptions=None, multi=False, about=None):
     """Register one explicit question on the caller's current prompt, without waiting.
 
     A different question is added beside this session's other open ones under its own id; it
@@ -1057,10 +1070,12 @@ def register_message(harness, session_id, seat, text, *, sequence, choices=(),
     draft comes. ``replace`` is accepted and has no effect (an earlier release replaced).
     `descriptions` (`{choice value: words}`, optional) are the words the board draws under those
     choices (`choice_descriptions`); they count toward the record's size and are never part of an answer.
-    `multi`: several of the choices may be chosen (``_message_detail``)."""
+    `multi`: several of the choices may be chosen (``_message_detail``).
+    `about`: the handed pages it is about (``page_delivery.registrations_of``), kept on its row and no part of its
+    id; the same question still open takes those it did not have."""
     return register_messages(harness, session_id, seat, [
         {"text": text, "choices": choices, "recommended": recommended, "secret": secret,
-         "descriptions": descriptions, "multi": bool(multi)}], sequence=sequence, cwd=cwd,
+         "descriptions": descriptions, "multi": bool(multi), "about": about}], sequence=sequence, cwd=cwd,
         incarnation=incarnation)[0]
 
 
@@ -1120,6 +1135,8 @@ def register_messages(harness, session_id, seat, items, *, sequence, cwd=None, i
                  "lifecycle": "open", "cwd": str(cwd or os.getcwd()), "incarnation": incarnation}
         if origin:
             value["origin"] = origin
+        if item.get("about"):
+            value["about"] = list(item["about"])
         values.append(value)
     if number := _window_number(harness, session_id):
         for value in values:
@@ -1150,6 +1167,12 @@ def register_messages(harness, session_id, seat, items, *, sequence, cwd=None, i
             if not same:
                 rows[value["id"]] = same = value
                 added.append(value)
+            elif same.get("lifecycle") == "open":
+                had = {page["registration_id"] for page in same.get("about", ())}
+                more = [page for page in value.get("about", ()) if page["registration_id"] not in had]
+                if more:
+                    same["about"] = [*same.get("about", ()), *more]
+                    added.append(same)
             found.append(same)
         return added
 
@@ -1960,33 +1983,100 @@ def _queue_message_decision(signal):
             origin={"kind": "message-question", "harness": signal["harness"],
                                          "session_id": signal["session_id"], "request_id": signal["id"]}))
         if saved:
-            import session_tidy as tidy
-            with tidy.seat_lock(signal["seat_key"]):
-                current = _read(_signal_path(signal))
-                if current and current.get("id") == signal["id"] and current.get("completion"):
-                    current["completion"]["decision_queued"] = True
-                    _write_message(current)
+            _amend_message(signal, lambda row: row["completion"].update(decision_queued=True))
     except Exception:
         pass  # Memory never reverses the accepted answer; normal reads can retry.
 
 
+# What a question about handed pages (`questions ask --about`) has yet to tell Cairn (`cairn_register.told`): how it
+# stands, for a week from then, and what did not go no sooner than five minutes after it was last tried.
+_CAIRN_STATES = {"open": "asked", "answered": "answered", "cancelled": "withdrawn"}
+CAIRN_AGAIN_SECONDS = 300.0
+CAIRN_GIVES_UP_SECONDS = 7 * 86400.0
+
+
+def _owed_to_cairn(row):
+    """``[(row, its state, page)]`` for each page it is about that Cairn has not heard this state of."""
+    state = _CAIRN_STATES.get(row.get("lifecycle"))
+    if not row.get("about") or not state or time.time() - stands_since(row) > CAIRN_GIVES_UP_SECONDS:
+        return []
+    return [(row, state, page) for page in row["about"] if page.get("told") not in (state, "unknown")]
+
+
+def owed_to_cairn():
+    """The same of every session's questions, whoever holds them now."""
+    return [owed for path in _question_files() for row in (_read_questions_file(path) or {}).values()
+            for owed in _owed_to_cairn(row)]
+
+
+def note_told(row, page, state):
+    """Cairn heard ``state`` of this question for this page (``unknown``: it has no such page, and is told no more)."""
+    def change(current):
+        for kept in current.get("about") or ():
+            if kept["registration_id"] == page["registration_id"]:
+                kept["told"] = state
+    _amend_message(row, change)
+
+
+def owed_key(owed):
+    row, state, page = owed
+    return " ".join((row["id"], page["registration_id"], state))
+
+
+def _tell_cairn(owed):
+    """Start the one process that tells Cairn, and wait for nothing of it.
+
+    It holds ``cairn-told.lock`` as long as it runs, so there is one at a time. The file says when each thing owed
+    was last tried: something new goes at once, the rest together once their time has come, whatever ended the last try."""
+    try:
+        fd = os.open(state_root() / "cairn-told.lock", os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                tried = dict(json.loads(os.pread(fd, _CACHE_MAX_BYTES, 0)))
+            except (ValueError, TypeError):
+                tried = {}
+            now = time.time()
+
+            def due(listed):
+                return any(not 0 <= now - tried.get(owed_key(one), 0) < CAIRN_AGAIN_SECONDS for one in listed)
+            # (read again under the lock: the process that just let go of it may have told this very thing)
+            if not due(owed) or not due(owed := owed_to_cairn()):
+                return
+            os.ftruncate(fd, 0)
+            os.pwrite(fd, json.dumps({owed_key(one): now for one in owed}).encode(), 0)
+            end_with_test(subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve().with_name("cairn_register.py")), "__told", str(fd)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=state_root(),
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, start_new_session=True, pass_fds=(fd,)))
+        finally:
+            os.close(fd)
+    except (OSError, subprocess.SubprocessError):       # one is telling now, or it cannot start: a later pass looks again
+        pass
+
+
 def flush_message_decisions():
-    """Normal receiver/hook boundary, after their seat and peer locks are released."""
+    """Normal receiver/hook boundary, after their seat and peer locks are released: answers go to memory, and how a
+    question about a handed page stands goes to Cairn."""
     try:
         paths = tuple(state_root().glob("*.json"))
     except OSError:
         return
+    owed = []
     for path in paths:
         if path.name.endswith(_QUESTIONS_SUFFIX):
             for signal in (_read_questions_file(path) or {}).values():
                 if signal.get("completion"):
                     _queue_message_decision(signal)
+                owed += _owed_to_cairn(signal)
             continue
         if not re.fullmatch(r"[0-9a-f]{64}", path.stem):
             continue
         signal = _read(path)
         if signal and signal.get("completion"):
             _queue_message_decision(signal)
+    if owed:
+        _tell_cairn(owed)
 
 
 def _submit_message(envelope, portable, action_id, *, answer_attachment=None, recorded_by=None, taken_by=None):
@@ -3461,39 +3551,6 @@ def _release_unsubmitted_selected_action(envelope, action_id, result):
         return _write_cache_value(_republish_answer_marks(projection))
 
 
-def _codex_action_unreceived(envelope, entry):
-    """Whether the Codex gateway provably never applied this entry's action:
-    its saved request is still `open` at the saved gateway epoch. Anything
-    else (applied/submitted/retired, a replaced epoch, an unreachable gateway)
-    may have arrived and keeps the claim."""
-    native = envelope.get("native_ref") if isinstance(envelope.get("native_ref"), dict) else {}
-    saved_ref = native.get("request") if isinstance(native.get("request"), dict) else None
-    path = native.get("control_path") or native.get("path")
-    epoch = native.get("epoch")
-    if not saved_ref or not path or epoch is None:
-        return False
-    result = _codex_control_request(path, {
-        "schema_version": 1, "op": "interaction-detail", "ref": saved_ref})
-    request = result.get("request") if isinstance(result, dict) else None
-    if (not isinstance(request, dict)
-            or request.get("session_id") != saved_ref.get("session_id")
-            or not _same_request_id(request.get("request_id"), saved_ref.get("request_id"))
-            or request.get("turn_id") != saved_ref.get("turn_id")):
-        return False
-    # The gateway's open envelope carries no epoch keys at all: it answers
-    # `open` only for the exact pending ref at its own current epoch (a stale
-    # ref epoch gets the expired envelope), so the epoch to compare is the
-    # one saved in the ref/native_ref at claim time. An epoch the response
-    # does carry must still match — the older contract at the read path
-    # above treats a present-but-different epoch as not current.
-    if saved_ref.get("epoch") != epoch:
-        return False
-    request_epoch = request.get("connection_epoch", request.get("gateway_epoch", request.get("epoch")))
-    if request_epoch is not None and request_epoch != epoch:
-        return False
-    return request.get("state") == "open"
-
-
 def _pending_action_rejected(envelope, entry):
     """Whether this exact message answer's pending delivery ended undelivered
     (`rejected`: the courier refused it at its gate before any handover)."""
@@ -3526,11 +3583,7 @@ def _release_proved_changed_claim(envelope):
     applied answer, and any delivery that may still arrive keep the claim.
 
     The proof is read outside the cache lock; the release re-checks the exact
-    action under it. On the Codex path an old in-flight reply can still land
-    between proof and claim and win the gateway's single-consume race: the
-    new reply is then refused (never applied twice) and the entry surfaces
-    with that transport result instead of the old claim — the request itself
-    is settled by the old reply, so nothing is left stuck answerable."""
+    action under it."""
     entry = _selected_entry(envelope)
     if not entry or entry.get("state") != "submitted":
         return False
@@ -3539,14 +3592,7 @@ def _release_proved_changed_claim(envelope):
     action_id = entry.get("action_id")
     if not action_id:
         return False
-    native = envelope.get("native_ref") if isinstance(envelope.get("native_ref"), dict) else {}
-    if native.get("transport") == "codex-managed-control":
-        if not _codex_action_unreceived(envelope, entry):
-            return False
-    elif entry.get("message_binding"):
-        if not _pending_action_rejected(envelope, entry):
-            return False
-    else:
+    if not entry.get("message_binding") or not _pending_action_rejected(envelope, entry):
         return False
     return _release_unsubmitted_selected_action(
         envelope, action_id,
@@ -4485,317 +4531,6 @@ def _opencode_current_selected(base, *, requested_id=None):
                            "progress": "unknown"}} if supported and terminal else {})}
 
 
-def _codex_control_path(argv):
-    result = None
-    index = 0
-    while index < len(argv):
-        arg = argv[index]
-        if arg == "--control":
-            if result is not None or index + 1 >= len(argv):
-                return None
-            result = argv[index + 1]
-            index += 2
-            continue
-        if arg.startswith("--control="):
-            if result is not None:
-                return None
-            result = arg.split("=", 1)[1]
-        index += 1
-    return result
-
-
-def _codex_control_request(path, payload):
-    try:
-        path = Path(path)
-        meta = os.lstat(path)
-        if (not stat.S_ISSOCK(meta.st_mode) or meta.st_uid != os.getuid()
-                or stat.S_IMODE(meta.st_mode) & 0o077):
-            return None
-        encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
-        if len(encoded) > 256 * 1024:
-            return None
-        connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        connection.settimeout(2.5)
-        try:
-            connection.connect(str(path))
-            connection.sendall(encoded)
-            response = bytearray()
-            while b"\n" not in response:
-                chunk = connection.recv(8192)
-                if not chunk:
-                    break
-                response.extend(chunk)
-                if len(response) > _CACHE_MAX_BYTES:
-                    return None
-        finally:
-            connection.close()
-        line, separator, remainder = bytes(response).partition(b"\n")
-        if not separator or remainder.strip():
-            return None
-        value = json.loads(line.decode("utf-8"))
-        return value if isinstance(value, dict) and value.get("schema_version") == 1 else None
-    except (OSError, ValueError, TypeError, UnicodeDecodeError):
-        return None
-
-
-def _codex_control(session_id):
-    """Discover the one same-user managed gateway bound to this exact thread."""
-    if not sys.platform.startswith(("linux", "darwin")) or not _safe_native_ref(session_id):
-        return None
-    matches = []
-    try:
-        if sys.platform == "darwin":
-            import process_row
-            pids = sorted(process_row.own_pids() or ())
-        else:
-            pids = sorted(int(path.name) for path in Path("/proc").iterdir()
-                          if path.name.isdigit())
-    except (OSError, ValueError):
-        return None
-    for pid in pids:
-        if _proc_uid(pid) != os.getuid():
-            continue
-        start = _proc_start_ticks(pid)
-        argv = _proc_argv(pid)
-        if not start or not any(os.path.basename(arg) == "codex-managed-gateway.py" for arg in argv):
-            continue
-        control_path = _codex_control_path(argv)
-        if not control_path or _proc_start_ticks(pid) != start:
-            continue
-        status = _codex_control_request(control_path, {"schema_version": 1, "op": "status"})
-        if (not status or status.get("status") != "ready"
-                or status.get("binding_blocked") is not False
-                or status.get("thread_id") != session_id
-                or status.get("upstream_clients") != 1
-                or not isinstance(status.get("epoch"), int)
-                or isinstance(status.get("epoch"), bool)):
-            continue
-        if _proc_start_ticks(pid) != start:
-            continue
-        matches.append({"path": control_path, "pid": pid, "proc_start": str(start),
-                        "epoch": status["epoch"], "status": status})
-    return matches[0] if len(matches) == 1 else None
-
-
-def _codex_safe_ref(ref):
-    if not isinstance(ref, dict):
-        return False
-    forbidden = {"detail", "question", "choices", "prompt", "draft", "response",
-                 "command", "arguments", "output", "text", "payload"}
-    if forbidden.intersection(ref):
-        return False
-    no_turn_elicitation = (ref.get("kind") == "elicitation"
-                           and ref.get("method") == "mcpServer/elicitation/request"
-                           and ref.get("turn_id") is None)
-    return (ref.get("harness") == "codex"
-            and isinstance(ref.get("session_id"), str)
-            and _safe_request_id(ref.get("request_id")) is not None
-            and (_safe_native_ref(ref.get("turn_id")) is not None or no_turn_elicitation))
-
-
-def _codex_exact_binding(value):
-    no_turn_elicitation = (isinstance(value, dict) and value.get("kind") == "elicitation"
-                           and value.get("turn_id") is None)
-    return (isinstance(value, dict) and value.get("harness") == "codex"
-            and isinstance(value.get("session_id"), str)
-            and _safe_request_id(value.get("request_id")) is not None
-            and (_safe_native_ref(value.get("turn_id")) is not None or no_turn_elicitation))
-
-
-def _codex_operation_available(value):
-    status = value.get("status") if isinstance(value, dict) else None
-    return (isinstance(status, str) and bool(status)
-            and status.lower() not in {"unsupported", "unknown", "error", "rejected",
-                                       "disconnected", "stale", "unavailable"})
-
-
-def _codex_questions(detail):
-    questions = detail.get("questions") if isinstance(detail, dict) else None
-    if not isinstance(questions, list) or not questions:
-        return None, "codex-question-list-unavailable"
-    normalized = []
-    seen = set()
-    for question in questions:
-        if not isinstance(question, dict):
-            return None, "codex-question-schema-invalid"
-        question_id = _safe_native_ref(question.get("id"))
-        prompt = question.get("question")
-        options = question.get("options")
-        if (not question_id or question_id in seen or not isinstance(prompt, str) or not prompt
-                or (options is not None and not isinstance(options, list))):
-            return None, "codex-question-schema-invalid"
-        seen.add(question_id)
-        choices = None
-        if isinstance(options, list):
-            choices = []
-            for option in options:
-                if not isinstance(option, dict) or not isinstance(option.get("label"), str) \
-                        or not option["label"]:
-                    return None, "codex-question-options-invalid"
-                choices.append({"value": option["label"], "label": option["label"],
-                                "description": option.get("description")
-                                if isinstance(option.get("description"), str) else ""})
-        normalized.append({"id": question_id,
-                           "header": question.get("header")
-                           if isinstance(question.get("header"), str) else "",
-                           "question": prompt, "choices": choices,
-                           "is_other": bool(question.get("isOther")),
-                           "is_secret": bool(question.get("isSecret"))})
-    result = {"questions": normalized}
-    if len(normalized) == 1:
-        result["question"] = normalized[0]["question"]
-        result["header"] = normalized[0]["header"]
-    return {"detail": result,
-            "question_id": normalized[0]["id"] if len(normalized) == 1 else None,
-            "choices": normalized[0]["choices"] if len(normalized) == 1 else None}, None
-
-
-def _codex_request_ref_matches(base, ref):
-    if (not _codex_safe_ref(ref) or ref.get("session_id") != base.get("session_id")):
-        return False
-    wanted_id = base.get("request_id")
-    if wanted_id is not None and not _same_request_id(wanted_id, ref.get("request_id")):
-        return False
-    for key in ("turn_id", "item_id"):
-        wanted = base.get(key)
-        if wanted is not None and ref.get(key) != wanted:
-            return False
-    return True
-
-
-def _codex_retired_selected(base, control, saved_ref):
-    saved_gateway = base.get("native_ref")
-    if (not isinstance(saved_gateway, dict)
-            or saved_gateway.get("transport") != "codex-managed-control"
-            or saved_gateway.get("pid") != control.get("pid")
-            or saved_gateway.get("proc_start") != control.get("proc_start")
-            or saved_gateway.get("control_path") != control.get("path")
-            or not _codex_request_ref_matches(base, saved_ref)):
-        return None
-    result = _codex_control_request(control["path"], {
-        "schema_version": 1, "op": "interaction-detail", "ref": saved_ref})
-    request = result.get("request") if isinstance(result, dict) else None
-    if (not isinstance(request, dict) or not _codex_exact_binding(request)
-            or request.get("session_id") != base.get("session_id")
-            or not _same_request_id(request.get("request_id"), saved_ref.get("request_id"))
-            or request.get("turn_id") != saved_ref.get("turn_id")):
-        return None
-    state = request.get("state")
-    status = result.get("status")
-    if state not in _SELECTED_STATES or status != state:
-        return None
-    return {"state": state, "kind": request.get("kind"),
-            "request_id": request["request_id"], "turn_id": request.get("turn_id"),
-            "detail": request.get("detail"), "support": False,
-            "reason": "codex-native-request-" + state,
-            "native_ref": saved_gateway, "gateway": control}
-
-
-def _codex_current_selected(base, *, requested_id=None):
-    session_id = base["session_id"]
-    control = _codex_control(session_id)
-    if control is None:
-        return {"state": "unknown", "reason": "codex-managed-control-unavailable"}
-    listing = _codex_control_request(control["path"], {
-        "schema_version": 1, "op": "interaction-list", "session_id": session_id})
-    requests = listing.get("requests") if isinstance(listing, dict) else None
-    if not _codex_operation_available(listing) or not isinstance(requests, list):
-        return {"state": "unknown", "reason": "codex-native-request-list-unavailable"}
-    candidates = [ref for ref in requests if _codex_safe_ref(ref)
-                  and ref.get("session_id") == session_id]
-    wanted_id = requested_id if requested_id is not None else base.get("request_id")
-    wanted_item = base.get("item_id")
-    if wanted_id is not None:
-        candidates = [ref for ref in candidates
-                      if _same_request_id(ref.get("request_id"), wanted_id)]
-    if wanted_item is not None:
-        candidates = [ref for ref in candidates if ref.get("item_id") == wanted_item]
-    saved = base.get("native_ref")
-    saved_ref = saved.get("request") if isinstance(saved, dict) else None
-    if isinstance(saved_ref, dict):
-        exact = [ref for ref in candidates if ref == saved_ref]
-        if exact:
-            candidates = exact
-        else:
-            retired = _codex_retired_selected(base, control, saved_ref)
-            if retired is not None:
-                return retired
-            if candidates:
-                return {"state": "unknown", "reason": "codex-native-request-binding-changed"}
-    if not candidates:
-        return {"state": "unknown", "reason": "codex-native-request-missing-or-ambiguous"}
-    if len(candidates) != 1:
-        return {"state": "unknown", "reason": "codex-native-request-missing-or-ambiguous"}
-    safe_ref = candidates[0]
-    ref_epoch = safe_ref.get("connection_epoch", safe_ref.get("gateway_epoch", safe_ref.get("epoch")))
-    if ref_epoch != control["epoch"]:
-        retired = _codex_retired_selected(base, control, safe_ref)
-        if retired is not None:
-            return retired
-        return {"state": "unknown", "reason": "codex-native-connection-replaced"}
-    detail_result = _codex_control_request(control["path"], {
-        "schema_version": 1, "op": "interaction-detail", "ref": safe_ref})
-    request = detail_result.get("request") if isinstance(detail_result, dict) else None
-    if (not _codex_operation_available(detail_result)
-            or not _codex_exact_binding(request)
-            or request.get("session_id") != session_id
-            or not _same_request_id(request.get("request_id"), safe_ref.get("request_id"))
-            or request.get("turn_id") != safe_ref.get("turn_id")):
-        return {"state": "unknown", "reason": "codex-native-request-detail-unavailable"}
-    request_epoch = request.get("connection_epoch", request.get("gateway_epoch", request.get("epoch")))
-    if request_epoch is not None and request_epoch != control["epoch"]:
-        return {"state": "unknown", "reason": "codex-native-request-not-current"}
-    kind = request.get("kind")
-    if request.get("state") != "open":
-        return _codex_retired_selected(base, control, safe_ref) or {
-            "state": "unknown", "reason": "codex-native-request-not-current"}
-    if kind not in {"question", "approval", "elicitation"}:
-        return {"state": "unknown", "kind": kind,
-                "request_id": request.get("request_id"), "turn_id": request.get("turn_id"),
-                "detail": request.get("detail"), "support": False,
-                "reason": "codex-native-request-kind-unsupported",
-                "native_ref": {"transport": "codex-managed-control",
-                               "pid": control["pid"], "proc_start": control["proc_start"],
-                               "control_path": control["path"], "epoch": control["epoch"],
-                               "request": safe_ref}, "gateway": control}
-    if not isinstance(request.get("detail"), (str, dict)):
-        return {"state": "unknown", "reason": "codex-native-request-detail-invalid"}
-    detail = request["detail"]
-    question_id = request.get("question_id")
-    choices = request.get("choices")
-    reason = None
-    if kind == "question":
-        normalized, reason = _codex_questions(detail)
-        if normalized is None:
-            return {"state": "open", "kind": kind, "request_id": request["request_id"],
-                    "turn_id": request["turn_id"], "detail": detail, "support": False,
-                    "reason": reason, "native_ref": {"transport": "codex-managed-control",
-                    "pid": control["pid"], "proc_start": control["proc_start"],
-                    "control_path": control["path"], "epoch": control["epoch"],
-                    "request": safe_ref}, "gateway": control}
-        detail, question_id, choices = (normalized["detail"], normalized["question_id"],
-                                        normalized["choices"])
-    native_ref = {"transport": "codex-managed-control",
-                  "pid": control["pid"], "proc_start": control["proc_start"],
-                  "control_path": control["path"], "epoch": control["epoch"],
-                  "request": safe_ref}
-    support = kind in {"question", "approval"}
-    reason = None
-    native_support = request.get("support")
-    if isinstance(native_support, dict) and native_support.get("approve_supported") is False:
-        reason = native_support.get("reason")
-    if kind == "elicitation":
-        support = False
-        reason = ("codex-native-turn-binding-unavailable" if request.get("turn_id") is None
-                  else "codex-native-elicitation-requires-native-ui")
-    return {"state": "open", "kind": kind, "request_id": request["request_id"],
-            "turn_id": request["turn_id"], "route_id": request.get("route_id"),
-            "question_id": question_id, "item_id": request.get("item_id"),
-            "detail": detail, "choices": choices, "support": support, "reason": reason,
-            "native_ref": native_ref,
-            "gateway": control}
-
-
 _OWNER_INPUT_BINDING_KEYS = ("attempt_id", "harness", "owner_route_id", "owner_route_hash",
                              "route_id", "route_hash", "parent_sid", "supervisor_lease_nonce",
                              "parent_harness", "owner_route_file", "route_file")
@@ -5580,32 +5315,9 @@ def _selected_fallback(base, reason, *, state="unknown", display_reads=None):
     return value
 
 
-def _selected_actions(kind, detail, native_ref):
+def _selected_actions(kind):
     if kind != "approval":
         return ["reply"]
-    request = native_ref.get("request") if isinstance(native_ref, dict) else None
-    if (isinstance(request, dict)
-            and request.get("method") == "item/fileChange/requestApproval"):
-        changes = detail.get("changes") if isinstance(detail, dict) else None
-        if (not isinstance(detail, dict) or detail.get("grantRoot") is not None
-                or not isinstance(changes, list) or not changes
-                or any(not isinstance(change, dict) or not isinstance(change.get("path"), str)
-                       or not change["path"] for change in changes)):
-            return ["reject", "defer"]
-    if (isinstance(request, dict)
-            and request.get("method") == "item/commandExecution/requestApproval"):
-        available = detail.get("availableDecisions") if isinstance(detail, dict) else None
-        if available is None:
-            return ["approve", "reject", "defer"]  # legacy native one-request decisions
-        if not isinstance(available, list):
-            return ["defer"]
-        actions = []
-        if "accept" in available:
-            actions.append("approve")
-        if "decline" in available:
-            actions.append("reject")
-        actions.append("defer")
-        return actions
     return ["approve", "reject", "defer"]
 
 
@@ -5670,7 +5382,7 @@ def _selected_envelope(base, resolved, *, display_reads=None):
         if envelope["state"] in _ANSWER_IN_TRANSIT and isinstance(entry.get("response"), dict):
             envelope["sent"] = entry["response"]
     if envelope["state"] == "open" and support:
-        envelope["actions"] = _selected_actions(kind, envelope.get("detail"), native_ref)
+        envelope["actions"] = _selected_actions(kind)
     else:
         envelope["actions"] = []
     return envelope
@@ -5680,11 +5392,9 @@ def _selected_transport(base, requested_id=None, *, display_reads=None):
     try:
         if base.get("source") in {"S2", "S3", "S4"}:
             return _workflow_selected_transport(base, display_reads=display_reads)
-        if base["harness"] == "codex":
-            return _codex_current_selected(base, requested_id=requested_id)
         if base["harness"] == "opencode":
             return _opencode_current_selected(base, requested_id=requested_id)
-        return {"state": "unknown", "reason": "claude-native-response-surface-unavailable"}
+        return {"state": "unknown", "reason": base["harness"] + "-native-response-surface-unavailable"}
     except Exception:
         return {"state": "unknown", "reason": "native-request-observation-failed"}
 
@@ -5841,7 +5551,7 @@ def read_selected_request(ref, *, display_reads=None):
                 source = ({"S3": "hearting-owner-input", "S2": "hearting-human-gate"}
                           .get(base.get("source")) or
                           ("opencode-http-v2" if base.get("harness") == "opencode"
-                           else "codex-managed-gateway"))
+                           else "hearting-message-answer"))
                 previous["result"] = {"source": source, **receipt} if isinstance(receipt, dict) else {
                     "source": source, "status": envelope["state"]}
                 if _store_selected_entry(envelope, previous):
@@ -6169,19 +5879,6 @@ def _native_response_error(envelope, portable):
     if isinstance(native_ref, dict) and native_ref.get("transport") == "hearting-answer-marker":
         return "workflow-response-surface-unavailable"
     if envelope.get("kind") == "approval":
-        decision = portable.get("decision")
-        if decision == "defer":
-            return None
-        request_ref = native_ref.get("request") if isinstance(native_ref, dict) else None
-        if (isinstance(request_ref, dict)
-                and request_ref.get("method") == "item/commandExecution/requestApproval"):
-            available = detail.get("availableDecisions") if isinstance(detail, dict) else None
-            native_decision = "accept" if decision == "approve" else "decline"
-            if available is not None and (
-                    not isinstance(available, list) or native_decision not in available):
-                return "codex-command-decision-not-available"
-        if decision not in _selected_actions("approval", detail, native_ref):
-            return "native-approval-decision-not-available"
         return None
 
     answers = portable["answers"]
@@ -6526,43 +6223,6 @@ def _opencode_submit(envelope, portable):
     return "received", {"transport": "received", "http_status": 204}
 
 
-def _codex_submit(envelope, portable, action_id, *, answer_attachment=None):
-    base, error = _selected_base(envelope)
-    if base is None:
-        return "unknown", {"reason": error}
-    native_ref = envelope.get("native_ref")
-    if (not isinstance(native_ref, dict) or native_ref.get("transport") != "codex-managed-control"
-            or not isinstance(native_ref.get("request"), dict)):
-        return "unknown", {"reason": "codex-native-reference-required"}
-    current = _codex_current_selected(base, requested_id=envelope.get("request_id"))
-    if (current.get("state") != "open" or not current.get("support")
-            or current.get("native_ref") != native_ref
-            or current.get("request_id") != envelope.get("request_id")
-            or current.get("turn_id") != envelope.get("turn_id")):
-        return "unknown", {"reason": current.get("reason") or "codex-request-binding-changed"}
-    gateway = current.get("gateway")
-    if (not isinstance(gateway, dict) or gateway.get("pid") != native_ref.get("pid")
-            or gateway.get("proc_start") != native_ref.get("proc_start")
-            or gateway.get("path") != native_ref.get("control_path")
-            or gateway.get("epoch") != native_ref.get("epoch")):
-        return "unknown", {"reason": "codex-gateway-incarnation-changed"}
-    if not _answer_attachment_current(answer_attachment, envelope):
-        return "open", {"status": "not-sent", "reason": "current-session-unverified"}
-    result = _codex_control_request(gateway["path"], {
-        "schema_version": 1, "op": "interaction-reply",
-        "ref": native_ref["request"], "response": portable, "action_id": action_id})
-    if (not result or result.get("action_id") != action_id
-            or result.get("request") != native_ref["request"]):
-        return "unknown", {"reason": "codex-response-result-ambiguous"}
-    state = result.get("status")
-    if state not in _SELECTED_STATES:
-        return "unknown", {"reason": "codex-response-status-unknown"}
-    response_result = {"action_id": action_id, "transport": state}
-    if isinstance(result.get("reason"), str):
-        response_result["reason"] = result["reason"]
-    return state, response_result
-
-
 def submit_selected_response(ref, response, *, action_id=None, answer_attachment=None, recorded_by=None,
                              taken_by=None):
     """Submit one explicit response to the exact live request; ambiguous delivery never retries.
@@ -6658,10 +6318,8 @@ def submit_selected_response(ref, response, *, action_id=None, answer_attachment
         state, result = _workflow_gate_submit(current, portable, action_id)
     elif current["harness"] == "opencode":
         state, result = _opencode_submit(current, portable)
-    elif current["harness"] == "codex":
-        state, result = _codex_submit(current, portable, action_id, **options)
     else:
-        state, result = "unknown", {"reason": "claude-native-response-surface-unavailable"}
+        state, result = "unknown", {"reason": current["harness"] + "-native-response-surface-unavailable"}
     if answer_attachment is not None and state == "open" and result.get("status") == "not-sent":
         if _release_unsubmitted_selected_action(current, action_id, result):
             return _selected_invalid_response(current, result["reason"])

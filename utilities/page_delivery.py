@@ -2813,6 +2813,32 @@ def _handed(state: Path, ref: str | None) -> list[dict]:
     return sorted(bundles, key=lambda b: b.get('updated', 0))
 
 
+def registrations_of(refs: list[str]) -> list[dict]:
+    """The Cairn registration of each handed page named by id, name or path (`questions ask --about`).
+
+    None on a host with nowhere to tell of a question: no setting that can be used, or an inbox. Nothing is guessed: a
+    page not handed over, a name several have and a page without a registration are a `ShowError`.
+    """
+    state = state_dir()
+    cairn = cairn_register.Turn(state, dry=True)
+    if cairn.store is None or cairn.inbox is not None:
+        return []
+    out = {}
+    for ref in (given.strip().strip('[]') for given in refs):
+        pages = _handed(state, ref or '?')
+        if len(pages) > 1:
+            raise ShowError(f"{ref}: {len(pages)} pages handed over have that name; give the id of one: "
+                            + ', '.join(page['id'] for page in pages))
+        try:
+            record = cairn.standing(pages[0])
+        except cairn_register.Deferred:
+            record = None
+        if record is None:
+            raise ShowError(f'{ref}: that page has no registration on Cairn that can be read')
+        out[record['registration_id']] = {key: record[key] for key in ('registration_id', 'artifact_id')}
+    return list(out.values())
+
+
 def cmd_status(ref: str | None, as_json: bool) -> int:
     t = _translator()
     route = bool(read_config().get('laptop'))
@@ -3115,8 +3141,9 @@ def main(argv=None) -> int:
                         help='with --earlier: preview each outcome without sending or writing')
     parser.add_argument('--json', action='store_true', help='machine-readable output')
     parser.add_argument('--ask', choices=cairn_register.ASKS,
-                        help='what the person is asked about it (Cairn); a new result to look at when left out')
-    parser.add_argument('--reason', help='one line on why the person should look (Cairn)')
+                        help='what the person is asked to do about it (Cairn); left out, it asks nothing of them')
+    parser.add_argument('--reason', help='one line on why the person should look. Without it or --ask, Cairn '
+                                         'folds the page away')
     parser.add_argument('--kind', choices=cairn_register.KINDS,
                         help='what it is, shown beside its title in Cairn: design (a mockup, a look to choose), '
                              'report (results, status), research (findings, a comparison), drawing (a diagram), '

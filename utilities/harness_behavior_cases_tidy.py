@@ -650,6 +650,12 @@ class TidyContinueNoticeHerdr(TidyContinueHerdr):
         super().prepare(run)
         run.home.env["HEARTING_TIDY_TEST_ROOT"] = str(cc.state_home(run))
         run.home.env["HEARTING_TIDY_CONTINUE_WINDOW"] = self.WINDOW
+        # The memory worker is still at work, as a real one is right after the compaction: the fixture's would end at
+        # once and leave its own newer line, the only one the window shows.
+        worker = cc.state_home(run) / "hb-memory-worker.sh"
+        worker.write_text("#!/bin/sh\nexec sleep 170\n", encoding="utf-8")
+        worker.chmod(0o755)
+        run.home.env["HEARTING_TIDY_WORKER_CMD"] = str(worker)
 
     def script(self, run):
         first = super().script(run)

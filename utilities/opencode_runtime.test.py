@@ -165,36 +165,6 @@ class OpenCodeRunCodecTest(unittest.TestCase):
             self.assertFalse(any(thread.name == "opencode-version-probe-output" and thread.is_alive()
                                  for thread in threading.enumerate()))
 
-    def test_v1_flags_and_v2_provider_variant_are_separate(self):
-        v1 = runtime.run_argv(binary="opencode", cwd="/work", agent="build",
-                              model="opencode-go/model", variant="high", pure=True,
-                              version=(1, 19, 0))
-        self.assertIn("--pure", v1)
-        self.assertIn("--dir", v1)
-        self.assertIn("--variant", v1)
-        v2 = runtime.run_argv(binary="opencode", cwd="/work", agent="build",
-                              model="opencode-go/model", variant="high", session="ses_exact",
-                              title="hearting-worker-att-x", pure=True, version=(2, 0, 32))
-        self.assertNotIn("--pure", v2)
-        self.assertIn("--standalone", v2)
-        self.assertNotIn("--dir", v2)
-        self.assertNotIn("--variant", v2)
-        self.assertEqual(v2[v2.index("--model") + 1], "opencode-go/model#high")
-        self.assertEqual(v2[v2.index("--session") + 1], "ses_exact")
-        self.assertEqual(v2[v2.index("--title") + 1], "hearting-worker-att-x")
-        self.assertNotIn("--standalone", v1)
-
-    def test_database_generation_never_selects_cli_generation(self):
-        with unittest.mock.patch.dict(os.environ, {"OPENCODE_RUNTIME_VERSION": "1.19.0"}), \
-             unittest.mock.patch.object(runtime, "credential_store_present", return_value=True):
-            self.assertFalse(runtime.is_v2())
-        with unittest.mock.patch.dict(os.environ, {}, clear=True), \
-             unittest.mock.patch.object(runtime, "runtime_version", return_value=None), \
-             unittest.mock.patch.object(runtime, "credential_store_present", return_value=True):
-            self.assertFalse(runtime.is_v2())
-        with unittest.mock.patch.dict(os.environ, {"OPENCODE_RUNTIME_VERSION": "2.0.32"}):
-            self.assertTrue(runtime.is_v2())
-
     def test_v2_default_variant_has_no_suffix(self):
         self.assertEqual(runtime.model_reference("openai/model-x", "runtime-default"),
                          "openai/model-x")

@@ -669,13 +669,18 @@ class OtherDecisionTest(Homes):
                 ("claude", "Agent", ["claude", "--add-dir", "/x"]),
                 ("claude", "Agent", ["claude", "--plugin-dir", "/x"]),
                 ("claude", "Agent", ["claude", "--disallowedTools", "Agent"]),
+                # Not a layer: a run that ends with its one answer, before a route's could come back.
+                ("claude", "Agent", ["claude", "--model", "x", "-p", "hello"]),
+                ("claude", "Agent", ["claude", "hello", "--print"]),
+                ("claude", "Agent", ["claude", "-cp", "hello"]),
                 ("codex", "spawn_agent", ["codex", "-c", "hooks.x=1"]),
                 ("codex", "spawn_agent", ["codex", "-chooks.x=1"]),
                 ("codex", "spawn_agent", ["codex", "--config=hooks.x=1"]),
                 ("codex", "spawn_agent", ["codex", "--profile", "work"])):
             with self.subTest(argv=argv), mock.patch.object(redirect, "_harness_argv", return_value=argv):
                 self.assertFalse(self.sole(harness, tool))
-        for harness, tool, argv in (("claude", "Agent", ["claude", "--model", "x", "-p", "hello --settings"]),
+        for harness, tool, argv in (("claude", "Agent", ["claude", "--model", "x", "-c", "hello -p --settings"]),
+                                    ("claude", "Agent", ["claude", "--", "-p"]),
                                     ("codex", "spawn_agent", ["codex", "--no-alt-screen"])):
             with self.subTest(argv=argv), mock.patch.object(redirect, "_harness_argv", return_value=argv):
                 self.assertTrue(self.sole(harness, tool))

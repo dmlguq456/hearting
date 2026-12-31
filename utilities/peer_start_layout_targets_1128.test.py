@@ -95,7 +95,7 @@ class _StartHarness(_Isolated):
                 ("_start_shell_identity", (101, "700")),
                 ("_wait_for_created_shell", (None, (101, "700"))),
                 ("_start_shell_snapshot", "ready"), ("_ensure_pane_ingress", None),
-                ("_read_screen", None), ("_pane_is_managed", False), ("_process_session", None),
+                ("_read_screen", None), ("_process_session", None),
                 ("_mark_seat_successor", None), ("_retain_start_failure", None),
                 ("_failed_start_cleanup", "closed")):
             mock.patch.object(peer, target, return_value=value).start()
@@ -414,7 +414,7 @@ class WatchKeepsTheStartServerTest(_Isolated):
 
     def test_watch_and_wait_pass_the_server_they_read(self):
         source = Path(peer.__file__).read_text()
-        for name in ("def cmd_wait", "def cmd_watch", "def _restore_watch_role"):
+        for name in ("def cmd_wait", "def cmd_watch"):
             body = source.split(name, 1)[1].split("\ndef ", 1)[0]
             with self.subTest(caller=name):
                 for call in body.split("_mark_observed(")[1:]:
@@ -434,8 +434,8 @@ class WaitAndWatchKeepTheStartServerTest(_StartHarness):
         message = peer.peer_message
         for owner, name, value in ((message, "_fleet_steward", None), (message, "_has_explicit_self_entry", True),
                                    (peer, "_print_steward_limited", None), (peer, "_steward_seat", None),
-                                   (peer, "_process_session", self.SID), (peer, "_spawn_watch_observer", True),
-                                   (peer, "_watcher_present", True), (message, "_steward_check", None),
+                                   (peer, "_process_session", self.SID), (peer, "_ensure_steward_runner", None),
+                                   (message, "_steward_check", None),
                                    (message, "observe_steward_resume", None)):
             mock.patch.object(owner, name, return_value=value).start()
         mock.patch("dispatch_seat_handover.pane_seat", return_value=None).start()  # no Herdr seat lookup

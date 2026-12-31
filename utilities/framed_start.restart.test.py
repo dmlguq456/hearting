@@ -391,7 +391,7 @@ def driver(context_path, crash_at):
         meta = {"attempt_id": value("--attempt-id"), "parent_sid": "parent", "launch_started": "1",
                 "worker_type": "owner", "dispatch_depth": "1", "route_id": leg["route_id"],
                 "route_hash": leg["route_hash"], "owner_route_id": leg["route_id"],
-                "owner_route_hash": leg["route_hash"], "parent_completion_delivery": "codex-managed-gateway"}
+                "owner_route_hash": leg["route_hash"], "parent_completion_delivery": "codex-native-queue"}
         with jobs.open("a") as stream:
             stream.write("now\topen\t12\tparent\ttask\t" + ",".join(k + "=" + v for k, v in meta.items()) + "\n")
         if crash_at == "run-after-row":

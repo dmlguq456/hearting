@@ -264,7 +264,7 @@ class SubagentHookSeamScenario(Scenario):
         def answer(record, earlier):
             for mode in ("tui", "headless"):
                 main, sub = self.markers(mode)
-                if ce._is_sub(record, main, sub):
+                if self._is_sub(record, mode):
                     return Reply(f"sub done {mode}")
                 if main not in record["text"]:
                     continue
@@ -282,9 +282,15 @@ class SubagentHookSeamScenario(Scenario):
             return Reply("OK")
         return answer
 
-    def _subs(self, run, mode):
+    def _is_sub(self, record, mode):
+        """A subagent's own request: its prompt alone, or (Codex v2, which hands its subagent the parent's turns)
+        the parent's history with that prompt as the newest input."""
         main, sub = self.markers(mode)
-        return [r for r in run.main_requests() if ce._is_sub(r, main, sub)]
+        last = record["last_text"]
+        return ce._is_sub(record, main, sub) or (record["last_kind"] == "user" and sub in last and main not in last)
+
+    def _subs(self, run, mode):
+        return [r for r in run.main_requests() if self._is_sub(r, mode)]
 
     def _seen(self, rows, since):
         return [{k: r.get(k) for k in ("tool", "keys", "agent_id")} for r in rows if r.get("at", 0) >= since
@@ -378,6 +384,12 @@ def _label_of(text: str, markers: dict):
     return max(found)[1] if found else None
 
 
+def _called_with(text: str, subs: dict):
+    """The label whose whole call prompt (its marker and the question) is in `text`. A forked subagent's newest input
+    is that prompt; a completion notice names the work by its title, the prompt's first words, and is no request."""
+    return _label_of(text, {label: f"{mark}: {QUESTION}" for label, mark in subs.items()})
+
+
 def _shells_with(earlier, mark):
     return [str(r["reply"].get("shell") or "") for r in earlier if mark in r["text"]]
 
@@ -442,7 +454,7 @@ class SubagentRedirectScenario(unit.UnitRouteScenario):
                 return self.other_worker(run, record, earlier)              # a worker the scenario started
             # A native subagent's own request: a fresh one carries only its prompt, a fork the session's history
             # with its prompt as the newest input.
-            forked = (record["last_kind"] == "user" and self.main not in last and _label_of(last, subs))
+            forked = (record["last_kind"] == "user" and self.main not in last and _called_with(last, subs))
             if (self.main not in text and _label_of(text, subs)) or forked:
                 seen = _label_of(last if forked else text, subs)
                 self.native.append((record["at"], seen))

@@ -329,7 +329,11 @@ assert(lines(fl)[0].includes('⚠ [정리] 압축 실패'),lines(fl)[0]);
             self.assertEqual(st.waiting_notice_display(seat, 'claude', 'sid-A'), (text, paths))
             # The same notice written again as a failure is no longer quiet.
             st.write_notice(seat, '[정리] 기억 정리가 중간에 멈췄습니다', author_harness='claude', author_sid='sid-A', notice_id='tidy:x')
-            self.assertEqual(st.waiting_notice_display(seat, 'claude', 'sid-A', with_level=True)[2], '')
+            failed = st.waiting_notice_display(seat, 'claude', 'sid-A', with_level=True)
+            self.assertEqual(failed[2], '')
+            # What leaves the person something to do is not covered by a later line that ended well.
+            st.write_notice(seat, '[정리] 새로 남길 것이 없습니다', author_harness='claude', author_sid='sid-A', level='done')
+            self.assertEqual(st.waiting_notice_display(seat, 'claude', 'sid-A', with_level=True), failed)
         # The runner's notice for a finished batch passes the level; its failures pass none.
         with mock.patch.object(runner.st, 'write_notice') as wrote, mock.patch.object(runner, '_card_seat', return_value='seat'):
             runner.notify({'harness': 'claude', 'sid': 's', 'id': 'i'}, 'ok', level='done')

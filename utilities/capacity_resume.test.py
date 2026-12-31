@@ -59,7 +59,6 @@ class CapacityResumeTest(unittest.TestCase):
                 mock.patch.object(W, "default_parent_session_id", return_value="parent"),
                 # These fixtures drive start synchronously; a pause must not leave a detached timer.
                 mock.patch("capacity_auto_resume.arm", return_value=None),
-                mock.patch.dict(os.environ, {"AGENT_CODEX_MANAGED_GATEWAY": "0"}),
                 mock.patch.object(W, "join_selected_attempts", side_effect=self.observe),
                 mock.patch.object(W, "current_delivery_state", side_effect=self.delivery),
                 mock.patch.object(R, "_route", return_value=(self.path, self.route)),
@@ -139,7 +138,7 @@ class CapacityResumeTest(unittest.TestCase):
                 "route_hash": self.route["route_hash"], "route_node": "owner", "worker_type": "owner",
                 "parent_sid": "parent", "harness": harness, "model_profile": "deep", "note": note, "failure_class": failure_class,
                 "launch_outcome": "never-launched", "log_file": str(log), "artifact_root": str(self.root / "artifacts"),
-                "launch_started": "1", "parent_completion_delivery": "codex-managed-gateway", **extra}
+                "launch_started": "1", "parent_completion_delivery": "codex-native-queue", **extra}
         args = SimpleNamespace(attempt_id=aid, jobs_path=self.jobs, worktree=str(self.root),
                                route_id=meta["route_id"], route_node=meta["route_node"], model_profile="deep",
                                replacement_input_argv=["--start", "--attempt-id", aid, "--prompt-text", "the raw task"])

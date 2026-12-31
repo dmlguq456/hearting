@@ -1563,37 +1563,6 @@ def _projected_relations(states, releases, harness=None, sid=None, *, seat_key=N
     return out
 
 
-def _watch_states(seat_key: Optional[str] = None) -> dict[str, tuple[str, dict]]:
-    states = {}
-    for key, row in _transition_rows(seat_key):
-        steward = row.get("steward") if isinstance(row.get("steward"), dict) else {}
-        for watch in steward.get("watches") or ():
-            if isinstance(watch, dict) and watch.get("watch_id"):
-                value = dict(watch)
-                value.setdefault("seat_key", key)
-                states[str(watch["watch_id"])] = (key, value)
-    return states
-
-
-def _watch_roots(pm) -> list[Path]:
-    try:
-        roots, _source = pm.steward_marker_roots()
-    except Exception:
-        roots = []
-    own = pm.peer_state_root()
-    return list(dict.fromkeys([Path(own), *(Path(root) for root in roots)]))
-
-
-def watch_ack_valid(path: Path, watch_id: str, harness: str, sid: str) -> bool:
-    """An ACK settles only when its readable record names this exact recipient."""
-    data = _st().read_json(path)
-    if not isinstance(data, dict):
-        return False
-    return (data.get("watch_id") in {None, watch_id}
-            and data.get("session_id") == sid
-            and data.get("harness") in {None, harness})
-
-
 def _write_fsynced_temp(path: Path, payload: bytes) -> Path:
     """Write a complete sibling file and fsync it before any canonical publication."""
     tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
@@ -1619,373 +1588,13 @@ def _write_fsynced_temp(path: Path, payload: bytes) -> Path:
     return tmp
 
 
-def _ack_inode(path: Path, watch_id: str, harness: str, sid: str):
-    """Read one regular ACK inode without following links; classify torn vs stale data."""
-    try:
-        before = path.lstat()
-    except FileNotFoundError:
-        return "missing", None
-    except OSError:
-        return "unsafe", None
-    identity = (before.st_dev, before.st_ino)
-    if not stat.S_ISREG(before.st_mode):
-        return "unsafe", identity
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    except FileNotFoundError:
-        return "missing", None
-    except OSError:
-        return "unsafe", identity
-    try:
-        opened = os.fstat(fd)
-        if (opened.st_dev, opened.st_ino) != identity or not stat.S_ISREG(opened.st_mode):
-            return "unsafe", identity
-        chunks = []
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            chunks.append(chunk)
-        raw = b"".join(chunks)
-    finally:
-        os.close(fd)
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return "torn", identity
-    if not isinstance(data, dict):
-        return "torn", identity
-    if (data.get("watch_id") in {None, watch_id}
-            and data.get("session_id") == sid
-            and data.get("harness") in {None, harness}):
-        return "current", identity
-    return "other", identity
-
-
-def _unlink_torn_ack(path: Path, identity) -> bool:
-    """Remove only the same unreadable regular inode observed under the seat lock."""
-    if identity is None:
-        return False
-    try:
-        current = path.lstat()
-        if (not stat.S_ISREG(current.st_mode)
-                or (current.st_dev, current.st_ino) != identity):
-            return False
-        os.unlink(path)
-        return True
-    except OSError:
-        return False
-
-
-def resolved_watch_references(harness: Optional[str] = None, sid: Optional[str] = None, *,
-                              seat_key: Optional[str] = None, strict: bool = False) -> list[dict]:
-    """Return exact, unresolved watch duties and their current confirmed recipient
-    (``strict``: a failed read raises instead of reading as none)."""
-    try:
-        pm = _peer_message()
-        states = _watch_states(seat_key)
-        roots = _watch_roots(pm)
-    except Exception:  # noqa: BLE001
-        if strict:
-            raise
-        return []
-    arms: dict[str, dict] = {}
-    for root in roots:
-        watch_root = root / "peer-watches"
-        try:
-            paths = sorted(watch_root.glob("*.json"))
-        except OSError:
-            continue
-        for path in paths:
-            # A dotfile here is an atomic-write temp (`.tmp-*.json`, an observation or receipt in
-            # flight): its partial identity must never seed this watch's reference ahead of its arm
-            # (`_watch_entries` skips dotfiles the same way, or the two listings disagree).
-            if path.name.startswith(".") or path.name.endswith((".receipt.json", ".ack.json", ".observation.json")) or path.is_symlink():
-                continue
-            arm = _st().read_json(path)
-            if not isinstance(arm, dict) or not arm.get("watch_id"):
-                continue
-            watch_id = str(arm["watch_id"])
-            ack = watch_root / f"{watch_id}.ack.json"
-            original = arm.get("steward") or {}
-            seat = arm.get("steward_seat") or {}
-            value = {
-                "watch_id": watch_id,
-                "origin": {"harness": original.get("harness"), "sid": original.get("session_id")},
-                "holder": {"harness": original.get("harness"), "sid": original.get("session_id")},
-                "seat_key": seat.get("key"),
-                "storage_root": str(root),
-                "server": arm.get("server") or "default",
-                "target": arm.get("target"),
-                "agent": dict(arm.get("agent") or {}),
-                "until": list(arm.get("until") or []),
-                "armed_ts": arm.get("armed_ts"),
-                "deadline": arm.get("deadline"),
-            }
-            previous = states.get(watch_id)
-            ack_holder = ((previous[1].get("holder") or {}) if previous else value["holder"])
-            if watch_ack_valid(ack, watch_id, ack_holder.get("harness"), ack_holder.get("sid")):
-                continue
-            states.setdefault(watch_id, (str(value.get("seat_key") or ""), value))
-            arms[watch_id] = value
-    out = []
-    for watch_id, (key, saved) in states.items():
-        value = dict(saved)
-        if not value.get("seat_key") and key:
-            value["seat_key"] = key
-        root = Path(str(value.get("storage_root") or pm.peer_state_root()))
-        arm = arms.get(watch_id)
-        if arm is not None:
-            identity = {
-                field: arm.get(field) for field in
-                ("storage_root", "server", "target", "agent", "until", "armed_ts",
-                 "deadline", "origin", "seat_key")
-            }
-            if any(value.get(field) != expected for field, expected in identity.items()):
-                continue
-        holder = value.get("holder") or {}
-        if watch_ack_valid(root / "peer-watches" / f"{watch_id}.ack.json", watch_id,
-                           holder.get("harness"), holder.get("sid")):
-            continue
-        if ((harness is not None and holder.get("harness") != harness)
-                or (sid is not None and holder.get("sid") != sid)
-                or (seat_key is not None and value.get("seat_key") != seat_key)):
-            continue
-        out.append(value)
-    return out
-
-
-def _watch_reference_from_arm(watch_id: str, root: Path, arm: dict) -> dict:
-    steward = arm.get("steward") or {}
-    seat = arm.get("steward_seat") or {}
-    return {
-        "watch_id": watch_id,
-        "origin": {"harness": steward.get("harness"), "sid": steward.get("session_id")},
-        "holder": {"harness": steward.get("harness"), "sid": steward.get("session_id")},
-        "seat_key": seat.get("key"), "storage_root": str(root),
-        "server": arm.get("server") or "default", "target": arm.get("target"),
-        "agent": dict(arm.get("agent") or {}), "until": list(arm.get("until") or []),
-        "armed_ts": arm.get("armed_ts"), "deadline": arm.get("deadline"),
-    }
-
-
-def resolve_watch(watch_id: str, *, seat_key: Optional[str] = None,
-                  include_acked: bool = False) -> Optional[dict]:
-    """Resolve one duty by its exact arm and seat ledger without scanning all watches."""
-    try:
-        pm = _peer_message()
-        primary = Path(pm.peer_state_root())
-        roots = [primary]
-        primary_path = primary / "peer-watches" / f"{watch_id}.json"
-        if not primary_path.is_file():
-            roots.extend(Path(root) for root in _watch_roots(pm) if Path(root) != primary)
-        for root in roots:
-            watch_root = root / "peer-watches"
-            arm_path = watch_root / f"{watch_id}.json"
-            arm = _st().read_json(arm_path)
-            if isinstance(arm, dict) and arm.get("watch_id") == watch_id:
-                value = _watch_reference_from_arm(watch_id, root, arm)
-                key = value.get("seat_key")
-                if seat_key is not None and key != seat_key:
-                    continue
-                if key:
-                    saved = _watch_states(key).get(watch_id)
-                    if saved:
-                        row_key, relation = saved
-                        if row_key != key or any(relation.get(field) != value.get(field) for field in
-                                ("origin", "seat_key", "storage_root", "server", "target", "agent",
-                                 "until", "armed_ts", "deadline")):
-                            return None
-                        value = dict(relation)
-                holder = value.get("holder") or {}
-                acked = watch_ack_valid(watch_root / f"{watch_id}.ack.json", watch_id,
-                                        holder.get("harness"), holder.get("sid"))
-                if acked and not include_acked:
-                    return None
-                return value
-        return None
-    except Exception:  # noqa: BLE001 - unreadable lineage remains pending, not retargeted
-        return None
-
-
-def watch_delivery_binding(watch_ids: Iterable[str], *, include_acked: bool = False) -> Optional[dict]:
-    """Snapshot the current holders and confirmed handover lineages for exact watches."""
-    ids = list(watch_ids)
-    if not ids or any(not isinstance(watch_id, str) or not watch_id for watch_id in ids):
-        return None
-    watches = []
-    recipient = None
-    for watch_id in ids:
-        relation = resolve_watch(watch_id, include_acked=include_acked)
-        if not isinstance(relation, dict) or relation.get("watch_id") != watch_id:
-            return None
-        holder = relation.get("holder") or {}
-        current = {"harness": holder.get("harness"), "session_id": holder.get("sid")}
-        seat_key = relation.get("seat_key")
-        lineage = relation.get("lineage") or []
-        if (current["harness"] not in {"claude", "codex", "opencode"}
-                or not isinstance(current["session_id"], str) or not current["session_id"]
-                or not isinstance(seat_key, str) or not seat_key
-                or not isinstance(lineage, list)
-                or any(not isinstance(item, dict) for item in lineage)):
-            return None
-        if recipient is not None and recipient != current:
-            return None
-        recipient = current
-        watches.append({
-            "watch_id": watch_id,
-            "seat_key": seat_key,
-            "holder": current,
-            # The writer appends each confirmed A -> B transition here. Keep
-            # that lineage as the generation; do not infer a second owner.
-            "handover_generation": list(lineage),
-        })
-    return {"recipient": recipient, "watches": watches}
-
-
-@contextlib.contextmanager
-def watch_delivery_binding_lock(binding: dict):
-    """Hold the existing seat writer locks while rechecking a watch binding."""
-    watches = binding.get("watches") if isinstance(binding, dict) else None
-    if not isinstance(watches, list) or not watches:
-        yield False
-        return
-    ids, keys = [], set()
-    for watch in watches:
-        if not isinstance(watch, dict):
-            yield False
-            return
-        watch_id, key = watch.get("watch_id"), watch.get("seat_key")
-        if (not isinstance(watch_id, str) or not watch_id
-                or not isinstance(key, str) or not key):
-            yield False
-            return
-        ids.append(watch_id)
-        keys.add(key)
-    stack = contextlib.ExitStack()
-    try:
-        import session_tidy
-        for key in sorted(keys):
-            stack.enter_context(session_tidy.seat_lock(key))
-        current = watch_delivery_binding(ids, include_acked=True)
-    except (OSError, ValueError, RuntimeError):
-        stack.close()
-        yield False
-        return
-    try:
-        yield current == binding
-    finally:
-        stack.close()
-
-
-def watch_acknowledgements_valid(binding: dict) -> bool:
-    """Confirm every exact watch in a locked current binding has a durable ACK."""
-    watches = binding.get("watches") if isinstance(binding, dict) else None
-    recipient = binding.get("recipient") if isinstance(binding, dict) else None
-    if not isinstance(watches, list) or not watches or not isinstance(recipient, dict):
-        return False
-    for watch in watches:
-        if not isinstance(watch, dict):
-            return False
-        watch_id, seat_key = watch.get("watch_id"), watch.get("seat_key")
-        if (not isinstance(watch_id, str) or not watch_id
-                or not isinstance(seat_key, str) or not seat_key):
-            return False
-        relation = resolve_watch(watch_id, seat_key=seat_key, include_acked=True)
-        if not isinstance(relation, dict) or relation.get("watch_id") != watch_id:
-            return False
-        holder = relation.get("holder") or {}
-        if (holder.get("harness") != recipient.get("harness")
-                or holder.get("sid") != recipient.get("session_id")):
-            return False
-        root = Path(str(relation.get("storage_root") or ""))
-        if (not root.is_absolute()
-                or not watch_ack_valid(root / "peer-watches" / f"{watch_id}.ack.json",
-                                       watch_id, recipient.get("harness"),
-                                       recipient.get("session_id"))):
-            return False
-    return True
-
-
-def acknowledge_watch(watch_id: str, harness: str, sid: str, carrier: str, *,
-                      wait: Optional[float] = None) -> str:
-    """Create the original watch ACK only for its revalidated current recipient
-    (``wait``: bound on the seat lock; still held after it reads as ``unknown``)."""
-    try:
-        row = resolve_watch(watch_id, include_acked=True)
-        if row is None:
-            return "unknown"
-        holder = row.get("holder") or {}
-        if holder.get("harness") != harness or holder.get("sid") != sid:
-            return "not-recipient"
-        root = Path(str(row.get("storage_root") or ""))
-        if not root.is_absolute():
-            return "unknown"
-        path = root / "peer-watches" / f"{watch_id}.ack.json"
-        seat_key = row.get("seat_key")
-        lock = _st().seat_lock(str(seat_key), wait=wait) if seat_key else contextlib.nullcontext()
-        with lock:
-            if root.is_symlink() or path.parent.is_symlink():
-                return "unknown"
-            identity_fields = ("seat_key", "storage_root", "server", "target", "agent",
-                               "until", "armed_ts", "deadline", "origin")
-            for _attempt in range(4):
-                current = resolve_watch(watch_id, seat_key=seat_key, include_acked=True)
-                if not current:
-                    return "unknown"
-                current_holder = current.get("holder") or {}
-                if current_holder != holder:
-                    return "not-recipient"
-                if any(current.get(field) != row.get(field) for field in identity_fields):
-                    return "unknown"
-
-                status, inode = _ack_inode(path, watch_id, harness, sid)
-                if status == "current":
-                    return "already"
-                if status == "torn":
-                    # Re-resolve immediately before removing the exact corrupt inode. A
-                    # stale predecessor cannot clear a successor's competing ACK.
-                    current = resolve_watch(watch_id, seat_key=seat_key, include_acked=True)
-                    if (not current or (current.get("holder") or {}) != holder
-                            or any(current.get(field) != row.get(field)
-                                   for field in identity_fields)):
-                        return "not-recipient" if current else "unknown"
-                    if not _unlink_torn_ack(path, inode):
-                        continue
-                    continue
-                if status != "missing":
-                    return "unknown"
-
-                payload = (json.dumps({"watch_id": watch_id, "carrier": str(carrier)[:80],
-                                      "session_id": sid, "harness": harness,
-                                      "ts": _st().now_epoch()}, sort_keys=True) + "\n").encode("utf-8")
-                tmp = _write_fsynced_temp(path, payload)
-                try:
-                    try:
-                        # A hard link claims the canonical name atomically without
-                        # replacing a competing valid ACK.
-                        os.link(tmp, path, follow_symlinks=False)
-                    except FileExistsError:
-                        continue
-                    return "created"
-                finally:
-                    with contextlib.suppress(OSError):
-                        os.unlink(tmp)
-            return "unknown"
-    except Exception:  # noqa: BLE001 - uncertainty does not consume the watch
-        return "unknown"
-
-
 def collect_snapshot_steward(seat, harness: str, sid: str) -> Optional[dict]:
     roles = resolved_steward_relations(harness, sid, seat_key=seat.key)
-    watches = resolved_watch_references(harness, sid, seat_key=seat.key)
-    if not roles and not watches:
-        return None
-    return {"schema": 1, "roles": roles, "watches": watches}
+    return {"schema": 1, "roles": roles} if roles else None
 
 
 def _revalidate_snapshot_steward(seat, harness: str, sid: str, payload: dict) -> Optional[dict]:
-    """Recheck collected role/watch identities inside the seat writer transaction."""
+    """Recheck collected role identities inside the seat writer transaction."""
     if not isinstance(payload, dict) or payload.get("schema") != 1:
         raise RuntimeError("snapshot-steward-payload-invalid")
     current_roles = resolved_steward_relations(seat_key=seat.key, include_released=True)
@@ -2004,36 +1613,11 @@ def _revalidate_snapshot_steward(seat, harness: str, sid: str, payload: dict) ->
             raise RuntimeError("snapshot-steward-holder-changed")
         roles.append(current)
 
-    current_watches = {str(row.get("watch_id")): row for row in
-                       resolved_watch_references(seat_key=seat.key)}
-    watches = []
-    for candidate in payload.get("watches") or ():
-        if not isinstance(candidate, dict) or not candidate.get("watch_id"):
-            raise RuntimeError("snapshot-watch-invalid")
-        watch_id = str(candidate["watch_id"])
-        current = current_watches.get(watch_id)
-        if current is None:
-            root = Path(str(candidate.get("storage_root") or ""))
-            holder = candidate.get("holder") or {}
-            if (root.is_absolute() and watch_ack_valid(
-                    root / "peer-watches" / f"{watch_id}.ack.json", watch_id,
-                    holder.get("harness"), holder.get("sid"))):
-                continue
-            raise RuntimeError("snapshot-watch-unresolved")
-        if any(candidate.get(field) != current.get(field) for field in
-               ("seat_key", "storage_root", "server", "target", "agent", "until", "deadline", "origin")):
-            raise RuntimeError("snapshot-watch-identity-changed")
-        holder = current.get("holder") or {}
-        if holder.get("harness") != harness or holder.get("sid") != sid:
-            raise RuntimeError("snapshot-watch-holder-changed")
-        watches.append(current)
-    if not roles and not watches:
-        return None
-    return {"schema": 1, "roles": roles, "watches": watches}
+    return {"schema": 1, "roles": roles} if roles else None
 
 
 def carry_successor_messages(row: dict) -> None:
-    """A recorded move of a session takes its waiting requests and watch results to the new one's list.
+    """A recorded move of a session takes its waiting requests to the new one's list.
 
     Both ledger appenders (this module's and ``session_tidy._append_ledger_entry``) call this once
     the row is durable. The list is a derived hint, so a failure never fails the writer; the
@@ -2166,29 +1750,6 @@ def pane_seat(env=None, harness: Optional[str] = None, sid: Optional[str] = None
     return seat if seat.kind in ("pane", "native") else None
 
 
-@contextlib.contextmanager
-def readiness_transition_lock(pane: str, server: str, socket_path: Optional[str] = None,
-                             *, wait: Optional[float] = None):
-    """Use the existing pane-seat lock while a watch checks and publishes readiness.
-
-    Handover and tidy-claim writers for this pane already take this lock. The
-    watch lock is per-watch and does not coordinate those writers.
-    """
-    if not isinstance(pane, str) or not pane or pane == "-":
-        raise ValueError("readiness-pane-identity-invalid")
-    st = _st()
-    env = {}
-    if isinstance(server, str) and server and server != "default":
-        env["AGENT_HERDR_SESSION"] = server
-    if isinstance(socket_path, str) and socket_path:
-        env["HERDR_SOCKET_PATH"] = socket_path
-    endpoint = st._endpoint_scope(env)
-    seat_key = (st._digest("pane", endpoint, pane) if endpoint
-                else st._digest("pane", pane))
-    with st.seat_lock(seat_key, wait=wait):
-        yield
-
-
 # ---------------------------------------------------------------------------
 # Bindings: which registered attempts a session answers for
 # ---------------------------------------------------------------------------
@@ -2281,12 +1842,12 @@ def _observe_recipient(question, *, metadata, jobs, session, harness, read_conte
             return resolve_recipient("job-holder", metadata=row.metadata, jobs=jobs,
                 session=registered, harness=original_harness, read_context=read_context)
         graph = _pass_lineage_graph(read_context)
-        if question in {"seat-successor", "cross-harness-successor", "watch-target"}:
+        if question in {"seat-successor", "cross-harness-successor", "steward-target"}:
             current, current_harness, disposition = _seat_end(
                 graph, original_harness, registered,
-                cross_harness_only=question in {"cross-harness-successor", "watch-target"})
-            if question == "watch-target" and disposition == "self":
-                # Ordinary watch replacement is still a native conversation
+                cross_harness_only=question in {"cross-harness-successor", "steward-target"})
+            if question == "steward-target" and disposition == "self":
+                # An ordinary target replacement is still a native conversation
                 # successor. A confirmed cross-harness handover moves the work.
                 current, disposition = _chain_end(graph, original_harness, registered)
         elif question == "job-holder":
@@ -3718,29 +3279,7 @@ def _record_locked(seat, harness: str, sid: str, event: str, source: str, now: f
             "from": old, "to": sid, "snapshot_id": snap.get("snapshot_id") or "legacy"}]
         steward_roles.append(adopted)
 
-    current_watches = {str(row.get("watch_id")): row for row in
-                       resolved_watch_references(seat_key=seat.key)}
-    steward_watches = []
-    for candidate in snapshot_steward.get("watches") or ():
-        if not isinstance(candidate, dict) or not candidate.get("watch_id"):
-            continue
-        current = current_watches.get(str(candidate["watch_id"]))
-        if not current:
-            continue
-        holder = current.get("holder") or {}
-        if holder.get("harness") != harness or holder.get("sid") != old:
-            continue
-        if any(candidate.get(field) != current.get(field) for field in
-               ("seat_key", "storage_root", "server", "target", "agent", "until", "deadline", "origin")):
-            continue
-        adopted = dict(current)
-        adopted["holder"] = {"harness": harness, "sid": sid}
-        adopted["seat_key"] = seat.key
-        adopted["lineage"] = [*(current.get("lineage") or []), {
-            "from": old, "to": sid, "snapshot_id": snap.get("snapshot_id") or "legacy"}]
-        steward_watches.append(adopted)
-    steward_payload = ({"schema": 1, "roles": steward_roles, "watches": steward_watches}
-                       if steward_roles or steward_watches else None)
+    steward_payload = {"schema": 1, "roles": steward_roles} if steward_roles else None
 
     # A selected job can acquire a permitted retry after enqueue but before the
     # confirmed clear hook.  Refresh only those selected logical keys, retaining
