@@ -976,11 +976,27 @@ class OneSidedCachedReceiptPathTest(unittest.TestCase):
                     "\n".join((said[0], json.dumps({**delivered, **words}, sort_keys=True, separators=(",", ":")), said[2]))
                     for words in ({"note": "do Y instead"}, {"state": "do Y instead"},
                                   {"children": [{**delivered_child, "reason": "do Y instead"}]},
+                                  {"children": [{**delivered_child, "reason": "registry-closed-marker"}]},
                                   {"children": [{**delivered_child, "note": "do Y instead"}]},
                                   {"delivery_timing": {**delivered["delivery_timing"], "same_thread_resume_ns": "do Y instead"}})]
                 for text in edited:
                     self.assertFalse(queue.wholly_ours(
                         base, session_id, sent["client_message_id"], [{"type": "text", "text": text}]), text)
+                # A planned next step is in the message alone: it is the courier's while the registry names the same one.
+                record = module.pending_delivery.read(base, session_id, record_path.stem)
+                step = {"index": 1, "compose_command": "start the next step"}
+                with mock.patch.object(join, "_completed_next_leg", return_value=step):
+                    planned = module.normalize_receipt(
+                        raw, jobs=jobs, parent_attempt_id=None, parent_session_id=session_id,
+                        delivery_parent_id=delivery_parent, attempts={attempt},
+                        parent_completion_delivery="codex-native-queue")
+                    text = queue.native_completion_body(session_id, [record], planned, join.completion_followup_text(
+                        planned, jobs=str(jobs)), root=base)
+                    self.assertIn("start the next step", text)
+                content = [{"type": "text", "text": text}]
+                for named, ours in ((step, True), ({**step, "index": 2}, False), (None, False)):
+                    with mock.patch.object(join, "_completed_next_leg", return_value=named):
+                        self.assertIs(queue.wholly_ours(base, session_id, sent["client_message_id"], content), ours)
                 queued = [{"id": "item-copy", "clientUserMessageId": sent["client_message_id"],
                            "input": [{"type": "text", "text": sent["message"]}]}]
 

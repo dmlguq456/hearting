@@ -586,30 +586,30 @@ def wholly_ours(root: Path, storage_key: str, client_id: object, content: object
 
 
 def _couriers_receipt(root: Path, storage_key: str, members: list[dict], text: str) -> dict | None:
-    """The receipt a courier put into its own message for these records, as it projects one from the registry.
-
-    Read from the message are only what the records do not keep: the times that courier saw, and why a finished child
-    counts as finished, one of a fixed few."""
+    """The receipt a courier put into its own message for these records, from what they keep and what the registry says
+    of them; from the message itself only the times that courier saw. It settles nothing anew: a hook asks for this."""
+    import dispatch_completion_join as join
     import dispatch_pending_delivery as pending
-    from dispatch_completion_join import (
-        JoinContractError, _project_legacy_receipt, receipt_with_delivery_observability, validate_delivery_timing)
-    from dispatch_receipt_identity import COMPLETION_REASONS
+    from dispatch_receipt_identity import completion_classification
     import notice_text
     try:
         said = json.loads(notice_text.under_first_line(text).split("\n", 2)[1])
-        reasons = {child["attempt_id"]: child["reason"] for child in said["children"]}
-        if not set(reasons.values()) <= COMPLETION_REASONS:
-            return None
-        jobs = Path(root) / "jobs.log"
-        kept = _project_legacy_receipt(members[0]["receipt"], jobs,
-                                       "parent-session-" + pending.recipient_digest(storage_key))
-        children = [child for member in members for child in member["receipt"]["children"]]
-        seen = receipt_with_delivery_observability(
-            {**kept, "children": [{"reason": reasons[child["attempt_id"]], **child}
-                                  for child in sorted(children, key=lambda child: child["attempt_id"])]},
-            jobs=jobs, timing=validate_delivery_timing(said["delivery_timing"]))
-        return seen if said == seen else None
-    except (OSError, ValueError, KeyError, IndexError, TypeError, JoinContractError):
+        told = {child["attempt_id"]: child for child in said["children"]}
+        jobs, children = Path(root) / "jobs.log", []
+        for child in (child for member in members for child in member["receipt"]["children"]):
+            attempt = child["attempt_id"]
+            child = {"reason": "registry-closed", **child}      # its writer keeps the reason of no success
+            for key, read in (("next_leg", join._completed_next_leg), ("apply_followup", join._completed_apply_followup)):
+                if key in told[attempt]:
+                    child[key] = read(jobs, attempt)
+            children.append(child)
+        kept = {**join._project_legacy_receipt(members[0]["receipt"], jobs,
+                                               "parent-session-" + pending.recipient_digest(storage_key)),
+                "children": sorted(children, key=lambda child: child["attempt_id"]),
+                "delivery_classification": completion_classification(children),
+                "delivery_timing": join.validate_delivery_timing(said["delivery_timing"])}
+        return kept if said == kept else None
+    except (OSError, ValueError, KeyError, IndexError, TypeError, join.JoinContractError):
         return None
 
 
