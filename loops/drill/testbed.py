@@ -237,6 +237,9 @@ def world(home: Path, tmp: Path, argv: list[str], env: dict, harness: str | None
             args += ["--ro-bind", path, path]
     for name in ("resolv.conf", "hosts", "nsswitch.conf", "passwd", "group"):
         args += ["--ro-bind", str(Path("/etc", name).resolve()), f"/etc/{name}"]
+    # Every machine has an id; without one Hearting cannot keep that a window ended, as that line names the machine.
+    # This one is made up, and the same in every box: a memory store that wakes up on another machine takes no writes.
+    args += ["--ro-bind", str(DRILL / "machine-id"), "/etc/machine-id"]
     args += ["--bind", str(home), HOME, "--bind", str(tmp), "/tmp", "--dir", "/opt/cli"]
     args += cli_binds(harness, program) + login_binds(harness, env, real_home) + list(binds)
     for flag, source in zip(args, args[1:]):
