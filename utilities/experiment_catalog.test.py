@@ -330,6 +330,10 @@ class NewestValue(Base):
         text = E.render_leaderboard(E.status(root, now=NOW), None, "ko")
         self.assertIn("| epoch 10 | 30 | 40 | 50 |", text)
         self.assertIn("\n- **표에 없는 시점의 가장 새 값** · 기준선: epoch 44에서 45.50\n", text + "\n")
+        E.run_write(root, lambda ctx: E.op_result(ctx, [scored("기준선", 47, None, metric=self.CONT, note="못 잼"),
+                                                        scored("실험", 50, 5.0, metric=self.CONT, checkpoint="avg.pt")], "2026-12-31"), now=NOW + 1)
+        text = E.render_leaderboard(E.status(root, now=NOW), None, "ko")     # a later one not measured is no value,
+        self.assertIn("\n- **표에 없는 시점의 가장 새 값** · 기준선: epoch 44에서 45.50\n", text + "\n")   # nor another of a shown epoch
 
     def test_other_data_is_no_difference(self):
         root = self.project(("기준선", 12, 12.4, self.CONT, {"measured_on": "다른 회의"}), ("실험", 12, 12.5, self.CONT))

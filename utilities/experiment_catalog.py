@@ -2480,7 +2480,8 @@ def _group_sections(group: Mapping[str, Any], statuses: Mapping[str, Tuple[Mappi
             lines.append("| " + " | ".join(_md_cell(v) for v in values) + " |")
         elsewhere = []
         for cid in catalog_order:    # the columns are few: a newest value none of them holds is said, never left out
-            column = max([c for c in cells[cid] if c[0] == 0] or cells[cid])
+            held = [c for c, v in cells[cid].items() if _num(v.get("value")) is not None or v.get("nonfinite")] or cells[cid]
+            column = max([c for c in held if c[0] == 0] or held, key=lambda c: (c[:2], c in columns, c))
             if column in columns:
                 continue
             value, point = _value_cell(cells[cid][column], t), _point_name(column, cells[cid][column], True)
