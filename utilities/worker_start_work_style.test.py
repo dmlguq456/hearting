@@ -265,6 +265,35 @@ class WorkStylePromptTest(unittest.TestCase):
             self.assertLess(prompt.index("WS-REPORT-UNIT"), prompt.index("WS-REPORT-QUERY"))
             self.assertIn("format follows these conventions", prompt)
 
+    def test_a_stage_gets_the_rules_near_what_its_works_request_says_it_is_for(self):
+        for n in range(12):
+            self.add(f"WS-OTHER-{n:02d} 색인표 {n}번 이름은 영어로 쓴다.", "field:code")
+        self.add("WS-NEAR-SLIDES 발표 슬라이드 문구는 짧은 명사구로 쓴다.", "field:code")
+        self.add("WS-NEAR-PLOT 스펙트로그램 색은 어두운 바탕에 맞춘다.", "field:code")
+
+        def work(purpose):
+            path = Path(self.route())
+            route = json.loads(path.read_text(encoding="utf-8"))
+            route["work_request"] = {"text": f"Assignment:\nIntent: {purpose}\nWhy: 지금 것은 읽기 어렵다\nScope: src"}
+            path.write_text(json.dumps(route, ensure_ascii=False), encoding="utf-8")
+            return path
+
+        slides, plot = work("발표 슬라이드의 문구를 다듬는다"), work("스펙트로그램 색을 고친다")
+        for harness in HARNESSES:
+            seen = {}
+            for name, path in (("slides", slides), ("plot", plot)):
+                execute, _ = self.prompt(harness, unit="dev/frontend", worker_type="stage", route=path, node="execute")
+                test, _ = self.prompt(harness, unit="qa/test", worker_type="review", route=path, node="test")
+                seen[name] = self.records(execute)
+                self.assertEqual(seen[name], self.records(test), (harness, name))   # one order for one piece of work
+                near, far = ("WS-NEAR-SLIDES", "WS-NEAR-PLOT") if name == "slides" else ("WS-NEAR-PLOT", "WS-NEAR-SLIDES")
+                body = self.section(execute)
+                self.assertIn(near, body, (harness, name))
+                self.assertEqual(seen[name][0][0], "body")
+                self.assertTrue(body.index(near) < body.index("WS-OTHER") and (far not in body or body.index(near) < body.index(far)),
+                                (harness, name))
+            self.assertNotEqual(seen["slides"][0], seen["plot"][0], harness)
+
     def test_a_worker_no_label_matches_gets_the_users_shared_rules_the_same_in_every_harness(self):
         self.add("WS-EVERYONE say what was not checked.", "audience:all")
         self.add("WS-MAIN-ONLY ask in the panel.", "audience:main")
