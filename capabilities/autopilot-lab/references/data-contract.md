@@ -88,6 +88,7 @@ separate; `compaction` only says what this file left out.
   declaration. With a folder or a progress file, notices carry the step or epoch
   reached (an old value too), the latest metrics and the time since the files last
   changed.
+  `--total-epochs <N>` at either launch, or on a running run (`compute-hosts total-epochs <run-id> <N>`, or the same `observation` command), lets notices and tables say when it ends.
 - **Observed time.** `last_checkpoint.at` is when the run was last seen: a change the
   observer measured, or its evidence that the run is alive (a local process confirmed
   at that look, or the moment a compute run's own files under the shared run root last

@@ -555,7 +555,7 @@ def declares_training_output(node):
 _ROW_DETAIL_KEYS = ("admission", "stagnation", "observed_counters", "eta", "clock_scope")
 _ROW_KEYS = ("row_id", "started_at", "ended_at", "clock_scope", "output_dir",
              "last_checkpoint", "metric_summary", "elapsed_seconds", "planned_seconds",
-             "eta", "admission", "stagnation", "observed_counters")
+             "eta", "admission", "stagnation", "observed_counters", "progress")
 _SKELETON_IDENTITY = ("schema_version", "run_id", "observer_of", "campaign_id", "cycle_id",
                       "route_id", "node", "host", "output_dir", "output_dir_state",
                       "output_dir_reason", "status", "exit_code", "started_at", "ended_at")
@@ -2425,6 +2425,17 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
             and progress_signal["completed"] > old_tracker["last_sample"] else None)
         previous_progress_at = (old_tracker.get("last_sample_at")
                                 if previous_progress is not None else None)
+        # A total declared for the run (`--total-epochs`) completes an epoch count that has none of its
+        # own. It is filled only here, after the tracker: the comparison that judges a stop, and what it
+        # learned, never see it, so it can be written or corrected while the run goes.
+        declared_total = run.get("total_epochs")
+        total_filled = (type(declared_total) is int and isinstance(evaluation_progress, dict)
+                        and evaluation_progress.get("unit") == "epoch" and evaluation_progress.get("total") is None
+                        and evaluation_progress["completed"] <= declared_total)
+        if total_filled:
+            evaluation_progress["total"] = declared_total
+            if isinstance(previous_progress, dict):
+                previous_progress = {**previous_progress, "total": declared_total}
         observation = evaluate_observation(
             now=now, started_at=schedule_started, planned_seconds=plan,
             progress=evaluation_progress, previous_progress=previous_progress,
@@ -2671,6 +2682,8 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
                          "eta": published.get("eta_seconds"),
                          "admission": published.get("admission"),
                          "stagnation": published.get("stagnation")}
+            if total_filled:    # a catalog that links this row shows its count with the total, as the run's own
+                row_entry["progress"] = {key: record["progress"][key] for key in ("reached", "total", "unit")}
             record["rows"] = [row_entry]
             record["output_dir"] = str(metric_root) if metric_root is not None else None
             record["output_dir_state"], record["output_dir_reason"] = _public_output_state(

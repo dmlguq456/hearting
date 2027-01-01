@@ -1304,6 +1304,7 @@ def _resource_parent(values=None, route=None):
             "route_id": route["route_id"], "route_file": resolved_route,
             "route_hash": owner["route_hash"], "node": row.get("node"),
             "parent_attempt_id": row.get("parent_attempt_id"), "output_dir": row.get("output_dir"),
+            **({"total_epochs": row["total_epochs"]} if row.get("total_epochs") else {}),
             "contract": parent_contract}
 
 
@@ -3268,6 +3269,60 @@ PY
 """
 
 
+def _replace_meta(meta_path, meta):
+    """Swap a run's `meta.json` for `meta` whole; the caller holds the claim lock."""
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=meta_path.parent,
+                                         prefix=".claim-", delete=False) as handle:
+            temporary = Path(handle.name)
+            os.fchmod(handle.fileno(), stat.S_IMODE(meta_path.stat().st_mode))
+            json.dump(meta, handle, ensure_ascii=False, indent=1, sort_keys=True)
+            handle.write("\n")
+        os.replace(temporary, meta_path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def cmd_total_epochs(args):
+    """Record how many epochs a running run will train; its watcher reads `meta.json` at every look.
+
+    A wrong number is written again. An ended run is closed evidence (its `meta.json` is compared by
+    hash), so it is left unchanged."""
+    config = load_config()
+    _refuse_namespace_self(config, "total-epochs")
+    run_id = args.run_id
+    if Path(run_id).name != run_id or run_id in {".", ".."}:
+        raise ConfigError(f"not a run id: {run_id}")
+    root = Path(config["run_root"])
+    run_dir = root / run_id
+    meta_path = run_dir / "meta.json"
+    try:
+        with (root / OWNER_CLAIMS_LOCK).open("a+", encoding="utf-8") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            if run_dir.is_symlink() or meta_path.is_symlink():
+                raise ConfigError(f"run {run_id}: the run folder or meta.json is a symbolic link")
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if not isinstance(meta, dict) or meta.get("run_id") != run_id:
+                raise ConfigError(f"run {run_id}: meta.json is not this run's record")
+            if (run_dir / "exit_code").exists() or _read_stop_reason(run_dir):
+                raise ConfigError(f"run {run_id} has ended; its record is left unchanged")
+            meta["total_epochs"] = args.total_epochs
+            _replace_meta(meta_path, meta)
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"run {run_id}: meta.json cannot be read or replaced ({type(exc).__name__})") from exc
+    print(f"{run_id}: total epochs {args.total_epochs}")
+    return 0
+
+
+def _epoch_count(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("give a whole number of 1 or more")
+    return value
+
+
 def _claim_run_recipient(run_root, identity, claim):
     """Move a live standalone run's notices, independently of its GPU claim."""
     run_id = identity.get("run_id")
@@ -3337,18 +3392,7 @@ def _claim_run_recipient(run_root, identity, claim):
                 provenance["notify"] = recipient
             provenance["session"] = recipient
             history.append(handover)
-            temporary = None
-            try:
-                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=run_dir,
-                                                 prefix=".claim-", delete=False) as handle:
-                    temporary = Path(handle.name)
-                    os.fchmod(handle.fileno(), stat.S_IMODE(meta_path.stat().st_mode))
-                    json.dump(meta, handle, ensure_ascii=False, indent=1, sort_keys=True)
-                    handle.write("\n")
-                os.replace(temporary, meta_path)
-            finally:
-                if temporary is not None:
-                    temporary.unlink(missing_ok=True)
+            _replace_meta(meta_path, meta)
     except (OSError, ValueError, TypeError) as exc:
         return unchanged(f"meta.json 읽기·교체 실패 ({type(exc).__name__})")
 
@@ -3714,6 +3758,8 @@ def cmd_run(args):
             "gpu_observation": gpu_observation,
             "provenance": run_provenance,
             "started_at": datetime.datetime.now().isoformat(timespec="seconds")}
+    if getattr(args, "total_epochs", None):
+        meta["total_epochs"] = args.total_epochs
     if execution_contract is not None:
         meta["execution_contract"] = execution_contract
         meta["contract_sha256"] = resource_parent["contract_sha256"]
@@ -4002,6 +4048,8 @@ def _observe_compute_experiment(meta, run_dir, now, *, final=False):
         "session": provenance.get("session"), "notify": provenance.get("notify"),
         "started_at": started, "ended_at": now if final else None,
         "planned_seconds": resource.get("planned_seconds"),
+        # The run's own record first: it is the one `total-epochs` corrects.
+        "total_epochs": meta.get("total_epochs") or resource.get("total_epochs"),
         "observation": observation_meta or None,
         "status": "finished" if final else "running",
     }
@@ -5267,12 +5315,18 @@ def build_parser():
     p_run.add_argument("--share", action="store_true", help="Allow intentional GPU sharing")
     p_run.add_argument("--name", help="label appended to the run id")
     p_run.add_argument("--output-dir", help="folder on that host where the run's curves or progress file appear (without it, a GPU run is looked up by the tensorboard file it holds open)")
+    p_run.add_argument("--total-epochs", type=_epoch_count, help="epochs this run will train; its notices and tables then say when it ends")
     p_run.add_argument("--wait", action="store_true", default=os.environ.get("HEARTING_COMPUTE_WAIT") == "1",
                        help="stay until it ends and exit with its exit code (a smoke check always does)")
     p_run.add_argument("--dry-run", action="store_true")
     p_run.add_argument("--json", action="store_true")
     p_run.add_argument("command", nargs="*")
     p_run.set_defaults(func=cmd_run)
+
+    p_total = sub.add_parser("total-epochs", help="Record (or correct) a running run's total epochs")
+    p_total.add_argument("run_id")
+    p_total.add_argument("total_epochs", type=_epoch_count, metavar="N")
+    p_total.set_defaults(func=cmd_total_epochs)
 
     p_runs = sub.add_parser("runs", help="List recent runs and their state")
     p_runs.add_argument("--host")

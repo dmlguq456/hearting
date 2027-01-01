@@ -162,8 +162,9 @@ def settle(registry, run_id, run, *, data=None):
         if row is None: raise ValueError("unknown run id")
         if row.get("status") in TERMINAL_STATUSES:
             return row, False
-        # A folder recorded since `run` was read (`observation --output-dir`) settles all the same.
-        if {**row, "output_dir": None} != {**run, "output_dir": None}:
+        # What `observation` records on a running run since `run` was read settles all the same.
+        written_later = {"output_dir": None, "total_epochs": None}
+        if {**row, **written_later} != {**run, **written_later}:
             raise ValueError('resource-reservation-changed')
         row.update({"status":status,"exit_code":exit_code,"ended_at":time.time(),
                     "workflow_state":state,"failure_class":failure,
@@ -200,6 +201,26 @@ def record_output_dir(registry, run_id, folder):
         row["output_dir"] = folder
         return {"run_id": run_id, "output_dir": folder, "recorded": not recorded}
     return locked_update(registry, record)
+
+
+def record_total_epochs(registry, run_id, total):
+    """Record how many epochs a running run will train; the next look at the run reads it.
+
+    A wrong number is written again. Only a running row takes it, as with the output folder."""
+    def record(data):
+        row = data["runs"][run_id]
+        if row.get("status") != "running":
+            fail(f"run {run_id} is {row.get('status')}, not running; its record is left unchanged")
+        row["total_epochs"] = total
+        return {"run_id": run_id, "total_epochs": total}
+    return locked_update(registry, record)
+
+
+def epoch_count(text):
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("give a whole number of 1 or more")
+    return value
 
 
 class LaunchDeferred(Exception):
@@ -730,6 +751,8 @@ def controller_argv(registry, row):
             argv += ["--" + name.replace("_", "-"), request[name]]
     if row.get("output_dir"):
         argv += ["--output-dir", row["output_dir"]]
+    if row.get("total_epochs"):
+        argv += ["--total-epochs", str(row["total_epochs"])]
     if row.get("share"):
         argv += ["--share"]
     return argv + ["--", *row["command"]]
@@ -1249,9 +1272,9 @@ def sealed_compute_command(command):
             index += 1
             if index >= separator:
                 return None
-        elif part.startswith(("--name=", "--output-dir=")):
+        elif part.startswith(("--name=", "--output-dir=", "--total-epochs=")):
             pass
-        elif part in {"--name", "--output-dir"}:
+        elif part in {"--name", "--output-dir", "--total-epochs"}:
             index += 1
             if index >= separator:
                 return None
@@ -2727,6 +2750,7 @@ def _main(argv=None, *, controller=None):
         a.add_argument("--share", action="store_true", help="Allow intentional GPU sharing")
         if command_name == "start":
             a.add_argument("--output-dir", help="folder that will directly hold this run's tensorboard/, logs/epochs.jsonl or progress.json; there or not yet")
+            a.add_argument("--total-epochs", type=epoch_count, help="epochs this run will train; its notices and tables then say when it ends")
         a.add_argument("command",nargs=argparse.REMAINDER)
     for name in ("status","stop","tail","reap"):
         x=s.add_parser(name); x.add_argument("--run-id",required=True)
@@ -2734,6 +2758,7 @@ def _main(argv=None, *, controller=None):
     observation_cmd.add_argument("--run-id",required=True)
     observation_cmd.add_argument("--json",action="store_true",required=True)
     observation_cmd.add_argument("--output-dir",help="record this folder once on a running run that names none")
+    observation_cmd.add_argument("--total-epochs",type=epoch_count,help="record (or correct) a running run's total epochs")
     wait_cmd=s.add_parser("await-files", help="wake this route owner when files another run is making are out")
     wait_cmd.add_argument("--route",required=True); wait_cmd.add_argument("--node",required=True,help="the stage that needs the files")
     wait_cmd.add_argument("--producer",help="id of the run that makes them: its end without them wakes the owner at once")
@@ -2871,6 +2896,8 @@ def _main(argv=None, *, controller=None):
             placeholder["share"] = True
         if output_dir:
             placeholder["output_dir"] = output_dir
+        if args.total_epochs:
+            placeholder["total_epochs"] = args.total_epochs
         try:
             attestation = read_smoke_attestation(launch_inputs or {})
             payload_environ, payload_prefix = RESOURCE_ENV.smoke_payload_environment(
@@ -2980,6 +3007,8 @@ def _main(argv=None, *, controller=None):
                 run["share"] = True
             if output_dir:
                 run["output_dir"] = output_dir
+            if args.total_epochs:
+                run["total_epochs"] = args.total_epochs
             locked_update(registry,add)
             os.write(release, b"start\n")
         except Exception:
@@ -3004,8 +3033,13 @@ def _main(argv=None, *, controller=None):
         print(json.dumps(rows,sort_keys=True)); return
     run=data["runs"].get(args.run_id)
     if not run: fail("unknown run id")
-    if args.cmd=="observation" and args.output_dir:
-        print(json.dumps(record_output_dir(registry,args.run_id,args.output_dir),ensure_ascii=False,sort_keys=True))
+    if args.cmd=="observation" and (args.output_dir or args.total_epochs):
+        recorded={}
+        if args.output_dir:
+            recorded.update(record_output_dir(registry,args.run_id,args.output_dir))
+        if args.total_epochs:
+            recorded.update(record_total_epochs(registry,args.run_id,args.total_epochs))
+        print(json.dumps(recorded,ensure_ascii=False,sort_keys=True))
         return
     if args.cmd=="observation":
         root=run.get("artifact_root") or os.environ.get("AGENT_ARTIFACT_ROOT")

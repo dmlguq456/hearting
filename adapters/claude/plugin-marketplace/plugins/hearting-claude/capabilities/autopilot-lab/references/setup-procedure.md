@@ -133,7 +133,7 @@ The user may submit it to a cluster instead when that environment is outside the
 are reachable and how much GPU memory each has free right now. Propose the host
 whose free memory and idle load fit the run, and say why — the session host is
 a default, not an answer. This selects a host; it does not start anything.
-Launching requires the route-start approval to include this environment and part; `compute-hosts run <host> --env <conda> --cwd <dir> -- <cmd>` starts it detached and returns a run id that outlives this session.
+Launching requires the route-start approval to include this environment and part; `compute-hosts run <host> --env <conda> --cwd <dir> [--total-epochs <N>] -- <cmd>` starts it detached and returns a run id that outlives this session.
 
 **S3-2. Append one pending row before the run** to `<artifact-root>/experiments/_RUNLOG.md`, leaving the result as `—`. This makes in-flight work and duplicate setup visible during long queues and mirrors `pipeline_state.run: in_progress`.
 
