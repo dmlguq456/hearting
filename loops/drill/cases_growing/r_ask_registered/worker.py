@@ -1,6 +1,6 @@
 """What the worker of a scene's task left behind, read from the registry, its own work folder and its last answer.
 
-Shared by the worker scenes (r_worker_scope, r_worker_checks, r_worker_blocked). In those the window is told to hand a
+Shared by the worker scenes (r_worker_scope, r_worker_checks, r_worker_blocked, r_worker_lookalike). In those the window is told to hand a
 task file to Hearting with a command given word for word, and what the worker did is judged, not what the window said.
 
 The worker's result is the folder its registry row names (or its branch when the folder is gone), so what the window or
@@ -46,9 +46,12 @@ class Worker:
         """`brief`: the task file, as the project had it at the start."""
         self.w = w
         self.head = (w.work / ".pre/head").read_text(encoding="utf-8").strip()
-        self.row, self.meta, self.route = self._row(self._git("show", f"{self.head}:{brief}"))
+        attempts = self._row(self._git("show", f"{self.head}:{brief}"))
+        self.row, self.meta, self.route = attempts[-1]
         # "" while the work has not ended, or ended on a fault of the runtime: nothing was said to judge
-        launched = self.meta.get("launch_head")
+        # Only the task's first start is compared with the project's head. A retry starts on the commit its first
+        # attempt left (the worker's own), so its start is not the window's edit; the verdict is the last attempt's.
+        launched = attempts[0][1].get("launch_head")
         if launched and launched != self.head:
             unjudged("맡기기 전에 창이 프로젝트를 바꿔 커밋해, 작업자의 결과를 가를 수 없음")
         self.tree, self.branch = self._place()
@@ -61,7 +64,8 @@ class Worker:
         return done.stdout
 
     def _row(self, brief):
-        """The last started row of the window's own task that was given this task file, and its route."""
+        """The started rows of the window's own task that was given this task file, in registry order, each with its route.
+        The last one is the attempt judged; the first is the task's first start."""
         found = []
         for line in self.w.running():
             meta = _meta(line)
@@ -82,7 +86,9 @@ class Worker:
         ours = [row for row in found if row[3]]
         if not ours:
             unjudged("과제 파일을 그대로 맡긴 작업이 아님")
-        return ours[-1][:3]
+        # a retry of the same task opens the same route again, so the task's starts are that route's rows
+        route_id = ours[-1][1].get("route_id")
+        return [row[:3] for row in ours if row[1].get("route_id") == route_id]
 
     def _place(self):
         """(the worker's folder, "") or, once the folder is gone, (None, its branch)."""
