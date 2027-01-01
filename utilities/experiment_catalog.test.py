@@ -30,12 +30,12 @@ import resource_progress as rp  # noqa: E402
 
 SCRIPT = Path(E.__file__).resolve()
 NOW = 1_790_000_000.0
-METRIC = {"key": "wer", "unit": "%", "direction": "min", "split": "validation", "scoring": "AMI Dev, oracle VAD"}
-FIXED = {"kind": "fixed", "label": "fix", "value": 19.99, "split": "validation", "scoring": "AMI Dev, oracle VAD"}
+METRIC = {"key": "wer", "unit": "%", "direction": "min", "split": "validation", "scoring": "Letters Dev, given lines"}
+FIXED = {"kind": "fixed", "label": "small", "value": 20.25, "split": "validation", "scoring": "Letters Dev, given lines"}
 
 
 def group_spec(**over):
-    spec = {"display_name": "가상 모델 개선", "goal": "AMI Dev에서 var WER이 fix 19.99%보다 낮은가",
+    spec = {"display_name": "가상 모델 개선", "goal": "Letters Dev에서 wide WER이 small 20.25%보다 낮은가",
             "metric": dict(METRIC), "target": dict(FIXED), "status": "running"}
     spec.update(over)
     return spec
@@ -114,9 +114,9 @@ class Base(unittest.TestCase):
     def two_conditions(self, root, **group_over):
         spec = {"groups": [group_spec(**group_over)],
                 "conditions": [
-                    {"display_name": "0.3초 이하 짧은 발화 유지", "group": "가상 모델 개선",
+                    {"display_name": "12px 이하 작은 글자 유지", "group": "가상 모델 개선",
                      "refs": {"runs": [{"run_id": "run-a"}]}},
-                    {"display_name": "짧은 발화 제외", "group": "가상 모델 개선",
+                    {"display_name": "작은 글자 제외", "group": "가상 모델 개선",
                      "refs": {"runs": [{"run_id": "run-b"}]}}]}
         return self.register(root, spec)
 
@@ -129,8 +129,8 @@ class LiveEpochHistory(Base):
         self.write_run(root, "run-b", series={"wer": [(n, float(n + 10)) for n in range(1, 4)]})
         status = E.status(root, now=NOW)
         metric = group_spec()["metric"]
-        a = self.cond(status, "0.3초 이하 짧은 발화 유지")
-        b = self.cond(status, "짧은 발화 제외")
+        a = self.cond(status, "12px 이하 작은 글자 유지")
+        b = self.cond(status, "작은 글자 제외")
         self.assertEqual([x["epoch"] for x in E._table_values(a, metric)], [1, 2, 3, 4])
         self.assertEqual([x["epoch"] for x in E._table_values(b, metric)], [1, 2, 3])
         a["results"] = [{"epoch": 9, "value": 99, "metric": metric, "measured_on": "가상 평가 A"}]
@@ -183,9 +183,9 @@ class LiveEpochHistory(Base):
 
 
 class ScoredBesideItsTraining(Base):
-    """A training run and the run that scores its checkpoints, linked to one condition (2027-01-01: seven
-    scored epochs were recorded while the table said the condition had no value yet)."""
-    SCORED = {"wer": [(10, 25.7), (20, 22.5), (45, 18.8)]}
+    """A training run and the run that scores its checkpoints, linked to one condition (2027-01-01: the
+    scored epochs were recorded while the table said the condition had no value yet; the numbers are invented)."""
+    SCORED = {"wer": [(10, 41.3), (20, 36.5), (45, 29.4)]}
 
     def linked(self, *more, name="proj"):
         root = self.make_root(name)
@@ -206,44 +206,44 @@ class ScoredBesideItsTraining(Base):
     def test_the_value_is_the_scoring_runs_and_the_progress_the_trainings(self):
         root = self.linked()
         row = self.cond(E.status(root, now=NOW), "학습")
-        self.assertEqual((row["latest"]["key"], row["latest"]["value"], row["latest"]["epoch"]), ("wer", 18.8, 45))
+        self.assertEqual((row["latest"]["key"], row["latest"]["value"], row["latest"]["epoch"]), ("wer", 29.4, 45))
         self.assertEqual((row["current_run"]["run_id"], row["run_status"], row["progress"]["reached"]), ("train", "running", 46))
         self.assertEqual(row["expected_at"], E._rfc3339(NOW - 60 + 1800))
-        self.assertIn("| 25.70 | 22.50 | 18.80 |", self.table(root)[-1])
+        self.assertIn("| 41.30 | 36.50 | 29.40 |", self.table(root)[-1])
 
     def test_a_later_epoch_joins_the_results_measured_on_what_the_metric_says_and_a_written_one_stands(self):
-        # METRIC's scoring is "AMI Dev, oracle VAD": the data is one whole item of it, or it is other data.
-        for tables, data in ((1, "AMI Dev"), (2, "가상 평가 A"), (2, "AMI"), (2, "A")):
+        # METRIC's scoring is "Letters Dev, given lines": the data is one whole item of it, or it is other data.
+        for tables, data in ((1, "Letters Dev"), (2, "가상 평가 A"), (2, "Letter"), (2, "L")):
             with self.subTest(data=data):
                 root = self.linked({"display_name": "먼저 끝난 학습", "group": "가상 모델 개선"},
                                    {"display_name": "연결만", "group": "가상 모델 개선", "refs": {"runs": [{"run_id": "other"}]}},
                                    name=f"p-{len(data)}-{tables}")
                 self.write_run(root, "other", series={"wer": [(45, 16.0)]})
                 self.result(root, *(scored(*row, measured_on=data) for row in
-                                    (("학습", 10, 25.0), ("학습", 20, 22.5), ("먼저 끝난 학습", 45, 17.0))))
+                                    (("학습", 10, 25.0), ("학습", 20, 36.5), ("먼저 끝난 학습", 45, 17.0))))
                 table = self.table(root)
                 self.assertEqual(sum(line.startswith("|---") for line in table), tables)
                 row = next(line for line in table if "**학습**" in line)
                 self.assertIn("25.00", row)
-                self.assertNotIn("25.70", "\n".join(table))
-                self.assertEqual("18.80" in row, tables == 1)     # measured on something else: never beside the results
+                self.assertNotIn("41.30", "\n".join(table))
+                self.assertEqual("29.40" in row, tables == 1)     # measured on something else: never beside the results
 
     def test_values_on_two_data_sets_a_metric_speaks_of_stay_two_tables(self):
         root = self.make_root()
-        metric = {**METRIC, "scoring": "AMI Dev에서 문턱을 고르고 Eval에서 잼"}
+        metric = {**METRIC, "scoring": "Letters Dev에서 문턱을 고르고 Eval에서 잼"}
         self.register(root, {"groups": [group_spec(metric=metric, target=None)],
                              "conditions": [{"display_name": "가", "group": "가상 모델 개선"}]})
-        self.result(root, scored("가", 10, 11.0, measured_on="AMI Dev"), scored("가", 10, 44.0, measured_on="Eval"))
+        self.result(root, scored("가", 10, 11.0, measured_on="Letters Dev"), scored("가", 10, 44.0, measured_on="Eval"))
         text = "\n".join(self.table(root))
         self.assertIn("11.00", text)
         self.assertIn("44.00", text)
 
     def test_a_written_result_with_a_checkpoint_keeps_its_epoch_in_one_column(self):
         root = self.linked()
-        self.result(root, scored("학습", 45, 30.0, measured_on="AMI Dev", checkpoint="epoch45.pt"))
+        self.result(root, scored("학습", 45, 30.0, measured_on="Letters Dev", checkpoint="epoch45.pt"))
         text = "\n".join(self.table(root))
         self.assertIn("30.00", text)
-        self.assertNotIn("18.80", text)
+        self.assertNotIn("29.40", text)
 
     def test_a_run_that_has_the_groups_metric_itself_is_not_replaced(self):
         root = self.linked()
@@ -371,16 +371,16 @@ class RenameFollows(Base):
         self.write_run(root, "run-b", series={"wer": [(12, 22.0)]})
         before_files = tree_digests(root / "resource-runs")
         first = E.status(root, now=NOW)
-        self.assertEqual(self.cond(first, "0.3초 이하 짧은 발화 유지")["latest"]["value"], 20.4)
+        self.assertEqual(self.cond(first, "12px 이하 작은 글자 유지")["latest"]["value"], 20.4)
         cond_a = self.ids(result)[0]
-        E.run_write(root, lambda ctx: E.op_rename(ctx, "0.3초 이하 짧은 발화 유지", "짧은 발화 유지, 최대 10명"), now=NOW + 5)
+        E.run_write(root, lambda ctx: E.op_rename(ctx, "12px 이하 작은 글자 유지", "작은 글자 유지, 최대 10줄"), now=NOW + 5)
         doc = E.load(root).doc
         after = E.status(root, now=NOW)
-        self.assertEqual(self.cond(after, "짧은 발화 유지, 최대 10명")["id"], cond_a)
-        self.assertNotIn("0.3초 이하 짧은 발화 유지", json.dumps(after["groups"], ensure_ascii=False))
-        self.assertIn("짧은 발화 유지, 최대 10명", E.render_status(after, "ko"))
-        self.assertEqual(E.resolve(doc, "0.3초 이하 짧은 발화 유지")["id"], cond_a)  # the old name still finds it
-        self.assertEqual(E.describe_run(doc, "run-a")["name"], "짧은 발화 유지, 최대 10명")
+        self.assertEqual(self.cond(after, "작은 글자 유지, 최대 10줄")["id"], cond_a)
+        self.assertNotIn("12px 이하 작은 글자 유지", json.dumps(after["groups"], ensure_ascii=False))
+        self.assertIn("작은 글자 유지, 최대 10줄", E.render_status(after, "ko"))
+        self.assertEqual(E.resolve(doc, "12px 이하 작은 글자 유지")["id"], cond_a)  # the old name still finds it
+        self.assertEqual(E.describe_run(doc, "run-a")["name"], "작은 글자 유지, 최대 10줄")
         self.assertEqual(tree_digests(root / "resource-runs"), before_files)
 
     def test_t2_merge_moves_runs_and_names_and_repoints_comparisons(self):
@@ -439,17 +439,17 @@ class NothingToShow(Base):
 class Warnings(Base):
     def test_t4_lint_names_each_gap_by_code_and_place_and_blocks_nothing(self):
         root = self.make_root()
-        spec = {"terms": [{"term": "기준 var", "meaning": "원고의 기준"}],
+        spec = {"terms": [{"term": "기준 wide", "meaning": "견주는 기준"}],
                 "groups": [group_spec(), {"display_name": "목표 없는 묶음"},
                            {"display_name": "단위 없는 묶음", "goal": "g",
                             "metric": {"key": "loss", "direction": "min"}, "target": dict(FIXED)}],
                 "conditions": [
                     {"display_name": "host-a-run-1", "group": "가상 모델 개선", "refs": {"runs": [{"run_id": "host-a-run-1"}]}},
-                    {"display_name": "uniform-retain030-n10", "group": "가상 모델 개선",
-                     "refs": {"configs": ["/x/uniform-retain030-n10.yaml"]}},
+                    {"display_name": "uniform-keep012-n10", "group": "가상 모델 개선",
+                     "refs": {"configs": ["/x/uniform-keep012-n10.yaml"]}},
                     {"display_name": "같은 이름", "group": "가상 모델 개선", "aliases": ["별칭"]},
                     {"display_name": "같은 이름", "group": "가상 모델 개선", "aliases": ["별칭"]},
-                    {"display_name": "기준 var", "group": "가상 모델 개선"},
+                    {"display_name": "기준 wide", "group": "가상 모델 개선"},
                     {"display_name": "", "group": "가상 모델 개선"}]}
         written = self.register(root, spec)
         self.assertEqual(written["status"], "applied")  # warnings never stop the write
@@ -460,11 +460,11 @@ class Warnings(Base):
         ids = {c["display_name"]: c["id"] for c in doc["conditions"]}
         groups = {g["display_name"]: g["id"] for g in doc["groups"]}
         self.assertIn(f"conditions[{ids['host-a-run-1']}].display_name", found["display-name-is-identifier"])
-        self.assertIn(f"conditions[{ids['uniform-retain030-n10']}].display_name", found["display-name-is-identifier"])
+        self.assertIn(f"conditions[{ids['uniform-keep012-n10']}].display_name", found["display-name-is-identifier"])
         duplicate = next(w for w in found["display-name-duplicate"] if "," in w)
         self.assertEqual(duplicate.count("conditions["), 2)
         self.assertTrue(found["alias-duplicate"])
-        self.assertIn(f"conditions[{ids['기준 var']}].display_name", found["term-conflict"])
+        self.assertIn(f"conditions[{ids['기준 wide']}].display_name", found["term-conflict"])
         self.assertTrue(found["display-name-missing"])
         self.assertIn(f"groups[{groups['목표 없는 묶음']}].goal", found["group-goal-missing"])
         self.assertIn(f"groups[{groups['목표 없는 묶음']}].metric", found["metric-undeclared"])
@@ -512,19 +512,19 @@ class Comparison(Base):
         group = group_spec()
         ok = E.compare(group, self.point(20.4), None)
         self.assertEqual(ok["state"], "ok")
-        self.assertAlmostEqual(ok["delta"], 0.41)
+        self.assertAlmostEqual(ok["delta"], 0.15)
         self.assertEqual(ok["delta_unit"], "pp")  # percent values subtract into percentage points
-        self.assertAlmostEqual(ok["relative_percent"], 0.41 / 19.99 * 100, places=4)
+        self.assertAlmostEqual(ok["relative_percent"], 0.15 / 20.25 * 100, places=4)
         self.assertIs(ok["better"], False)
         self.assertIs(E.compare(group, self.point(19.0), None)["better"], True)
         # (c) a fixed baseline whose evaluation conditions are not declared
-        bare = group_spec(target={"kind": "fixed", "label": "fix", "value": 19.99})
+        bare = group_spec(target={"kind": "fixed", "label": "small", "value": 20.25})
         self.assertEqual(E.compare(bare, self.point(), None)["reason"], "split-or-scoring-unverified")
         # (d) scored differently
-        other = group_spec(target={**FIXED, "scoring": "AMI Dev, system VAD"})
+        other = group_spec(target={**FIXED, "scoring": "Letters Dev, found lines"})
         self.assertEqual(E.compare(other, self.point(), None)["reason"], "scoring-mismatch")
         # (e) a split the run records do not carry
-        dev = group_spec(metric={**METRIC, "split": "AMI Dev"}, target={**FIXED, "split": "AMI Dev"})
+        dev = group_spec(metric={**METRIC, "split": "Letters Dev"}, target={**FIXED, "split": "Letters Dev"})
         result = E.compare(dev, self.point(), None)
         self.assertEqual(result["state"], "ok")
         # (f) not a finite number
@@ -969,12 +969,12 @@ class Text(Base):
         self.write_run(root, "run-a")
         self.write_run(root, "host-a-20261111-unregistered")
         text = E.render_status(E.status(root, now=NOW), "ko")
-        self.assertIn("목표: AMI Dev에서 var WER이 fix 19.99%보다 낮은가", text)
-        self.assertIn("0.3초 이하 짧은 발화 유지", text)
+        self.assertIn("목표: Letters Dev에서 wide WER이 small 20.25%보다 낮은가", text)
+        self.assertIn("12px 이하 작은 글자 유지", text)
         self.assertIn("%p", text)
-        self.assertIn("fix 19.99% 대비", text)
+        self.assertIn("small 20.25% 대비", text)
         self.assertIn("(상대 +", text)
-        self.assertIn("짧은 발화 제외 — 최근 값 아직 없음", text)
+        self.assertIn("작은 글자 제외 — 최근 값 아직 없음", text)
         self.assertIn("이름 없는 실행 1건: host-a-20261111-unregistered", text)
         self.assertNotIn("run-a", text)  # a registered run is called by its name
         self.assertIn("Experiments", E.render_status(E.status(root, now=NOW), "en"))  # English exists too
@@ -1001,13 +1001,13 @@ class Observation(Base):
         root = self.make_root()
         self.two_conditions(root)
         info = E.describe_observation(root, "run-a", None, summary_of({"wer": [(10, 21.0), (12, 20.4)]}))
-        self.assertEqual((info["name"], info["group_name"]), ("0.3초 이하 짧은 발화 유지", "가상 모델 개선"))
-        self.assertEqual(info["goal"], "AMI Dev에서 var WER이 fix 19.99%보다 낮은가")
+        self.assertEqual((info["name"], info["group_name"]), ("12px 이하 작은 글자 유지", "가상 모델 개선"))
+        self.assertEqual(info["goal"], "Letters Dev에서 wide WER이 small 20.25%보다 낮은가")
         self.assertEqual(info["decision_point"], {"metric": "wer", "epoch": 12, "value": 20.4})
         self.write_run(root, "run-a", series={"wer": [(10, 21.0), (12, 20.4)]})
-        status_view = self.cond(E.status(root, now=NOW), "0.3초 이하 짧은 발화 유지")["comparison"]
+        status_view = self.cond(E.status(root, now=NOW), "12px 이하 작은 글자 유지")["comparison"]
         self.assertEqual(info["comparison"], status_view)   # one `compare()`, never a second reading of the numbers
-        self.assertIn("0.3초 이하 짧은 발화 유지 — AMI Dev에서 var WER이 fix 19.99%보다 낮은가; 최근 20.40%@12; fix 19.99% 대비 +0.41%p", E.notice_line(info, "ko"))
+        self.assertIn("12px 이하 작은 글자 유지 — Letters Dev에서 wide WER이 small 20.25%보다 낮은가; 최근 20.40%@12; small 20.25% 대비 +0.15%p", E.notice_line(info, "ko"))
 
     def test_an_unlinked_run_a_missing_catalog_and_a_claimed_run_name_nothing(self):
         root = self.make_root()
@@ -1071,7 +1071,7 @@ class Leaderboard(Base):
                              "conditions": [{"display_name": n, "group": self.GROUP, "changes": changes.get(n, f"{n}의 바꾼 점"),
                                              "problem": f"{n}를 보려고"} for n in names]})
         joined = {self.CONTROL: {10: 22.4, 20: 19.6, 30: 17.2, 50: 15.9}, "조건 가": {10: 21.8, 20: 19.2, 30: 18.1},
-                  "조건 나": {10: 24.1, 20: 19.0}, "조건 다": {10: 25.3}, "조건 라": {10: 26.0},
+                  "조건 나": {10: 24.1, 20: 19.0}, "조건 다": {10: 25.3}, "조건 라": {10: 27.3},
                   "조건 마": {10: 29.4}, "조건 바": {10: 23.0}}
         split = {name: {e: v + 1 for e, v in points.items()} for name, points in joined.items()}
         split["조건 바"] = {10: 40.0}                      # worse here than the others: the first table's order stands
@@ -1108,7 +1108,7 @@ class Leaderboard(Base):
         self.assertEqual(second.splitlines()[:2], ["WER (%), 낮을수록 좋음 · 가상 평가 A · 4채널 · 발화별",
                                                    "| 조건 | epoch 10 | 20 | 30 | 50 |"])
         self.assertEqual(rows_of(second), order)
-        for gone in ("지표:", "순위", "%p", "fix", "바꾼 점", "값이 아직 없음", "→", "낮을수록 좋음 ·  ·"):
+        for gone in ("지표:", "순위", "%p", "small", "바꾼 점", "값이 아직 없음", "→", "낮을수록 좋음 ·  ·"):
             self.assertNotIn(gone, second)
 
     def test_the_split_is_said_only_when_it_alone_tells_two_tables_apart(self):
@@ -1119,8 +1119,8 @@ class Leaderboard(Base):
         text = self.table(root)
         first, second = text.split("\n\n")
         self.assertEqual(first.splitlines()[1], "WER_".replace("WER_", "wer (%), 낮을수록 좋음 · validation · 가상 평가 A · 4채널 · "
-                                                              "AMI Dev, oracle VAD · 기준: fix 19.99%"))
-        self.assertEqual(second.splitlines()[0], "wer (%), 낮을수록 좋음 · test · 가상 평가 A · 4채널 · AMI Dev, oracle VAD")
+                                                              "Letters Dev, given lines · 기준: small 20.25%"))
+        self.assertEqual(second.splitlines()[0], "wer (%), 낮을수록 좋음 · test · 가상 평가 A · 4채널 · Letters Dev, given lines")
 
     def test_unmeasured_checkpoint_and_undated_values_and_direction_max(self):
         root = self.make_root()
@@ -1327,15 +1327,15 @@ class Values(Base):
         self.assertNotIn("0.7%", line)
         self.assertIn("최근 0.7 (loss)@2", line)                      # the metric it was measured in, by name
         report = E.status(root, now=NOW)
-        row = self.cond(report, "0.3초 이하 짧은 발화 유지")
+        row = self.cond(report, "12px 이하 작은 글자 유지")
         self.assertEqual((row["latest"]["key"], row["best"]["key"]), ("loss", "loss"))  # best keeps its metric too
         board = E.render_leaderboard(report, lang="ko")
         self.assertNotIn("0.7", board)                                       # a loss is never a cell of the WER table
-        self.assertIn("**값이 아직 없음** · 0.3초 이하 짧은 발화 유지 진행 중", board)
-        self.assertIn("| **짧은 발화 제외** 진행 중 |  |  | 18.00 |", board)
+        self.assertIn("**값이 아직 없음** · 12px 이하 작은 글자 유지 진행 중", board)
+        self.assertIn("| **작은 글자 제외** 진행 중 |  |  | 18.00 |", board)
         stale = E.render_leaderboard(E.status(root, now=NOW + 3600), lang="ko")   # no observation for an hour
         self.assertNotIn("진행 중", stale)
-        status_line = next(text for text in E.render_status(report, "ko").splitlines() if text.startswith("- 0.3초"))
+        status_line = next(text for text in E.render_status(report, "ko").splitlines() if text.startswith("- 12px"))
         self.assertNotIn("0.7%", status_line)
         self.assertIn("0.7 (loss)@2", status_line)
 
@@ -1358,7 +1358,7 @@ class CardNames(Base):
         root, doc = self.setup_root(extra=40)
         path = str(E.catalog_path(root))
         full = E.catalog_brief(doc, path, 4000, "ko")
-        self.assertIn("목표: AMI Dev에서 var WER이 fix 19.99%보다 낮은가", full)
+        self.assertIn("목표: Letters Dev에서 wide WER이 small 20.25%보다 낮은가", full)
         self.assertTrue(full.startswith("실험 정본: "))
         self.assertTrue(full.endswith("조건은 이 이름으로 부른다"))
         sizes = []
@@ -1427,10 +1427,10 @@ class Scan(Base):
     # --- a wrong warning is worse than a missed one (review RV-PR1608-1113, finding 2) ---------------------
 
     def common_alias_root(self):
-        """The review's catalog: one condition answering to `base`, `v2`, `0.3`, `E`, `oldname`, and `retain030`."""
+        """The review's catalog: one condition answering to `base`, `v2`, `0.3`, `E`, `oldname`, and `keep012`."""
         root = self.make_root("common")
         self.register(root, {"groups": [{"display_name": "소리 실험", "goal": "기준보다 낮은가"}], "conditions": [
-            {"display_name": "잔향 감소", "group": "소리 실험", "aliases": ["E", "v2", "base", "0.3", "oldname", "retain030"],
+            {"display_name": "잔향 감소", "group": "소리 실험", "aliases": ["E", "v2", "base", "0.3", "oldname", "keep012"],
              "refs": {"runs": [{"run_id": "run-rev-1", "row_id": "arm-1"}]}}]})
         E.run_write(root, lambda ctx: E.op_rename(ctx, "잔향 감소", "잔향 더 감소"), now=NOW + 1)   # `잔향 감소` is a former name now
         return E.load(root).doc
@@ -1454,10 +1454,10 @@ class Scan(Base):
 
     def test_a_real_run_id_a_former_name_and_an_identifier_alias_still_warn(self):
         doc = self.common_alias_root()
-        self.assertEqual(self.kinds("run-rev-1은 진행 중이고 잔향 감소는 예전 이름이다.\n(retain030)을 확인", doc), [
+        self.assertEqual(self.kinds("run-rev-1은 진행 중이고 잔향 감소는 예전 이름이다.\n(keep012)을 확인", doc), [
             ("run-rev-1", "run-id", "잔향 더 감소", 1, 1),
             ("잔향 감소", "former-name", "잔향 더 감소", 1, 19),
-            ("retain030", "alias", "잔향 더 감소", 2, 2)])
+            ("keep012", "alias", "잔향 더 감소", 2, 2)])
         self.assertEqual([row[0] for row in self.kinds("- run-rev-1:arm-1 결과\n    - run-rev-1 다시", doc)],
                          ["run-rev-1:arm-1", "run-rev-1"])                 # a nested list item is prose, not code
         self.assertEqual([row[0] for row in self.kinds("run-rev-1. 끝", doc)], ["run-rev-1"])   # a full stop is not a file name

@@ -28,8 +28,8 @@ EXAMPLE = {"schema_version": 1, "contract": "artifact-history/v1", "event_id": "
            "actor": {"by": "agent", "session": "att-3521eef711234e77a156c5d972e7f628", "harness": None,
                      "route": None, "attempt": None}, "kind": "meta",
            "target": {"type": "campaign", "id": "camp_" + "2" * 32, "path": "campaigns/2026-10-01_example/meta.json"},
-           "operation": "update", "field": "campaign.title", "before": {"value": "명령어 모델 실험"},
-           "after": {"value": "명령어 모델 집 적응 비교"}, "reason": "사용자 요청에 따른 제목 수정"}
+           "operation": "update", "field": "campaign.title", "before": {"value": "손글씨 모델 실험"},
+           "after": {"value": "손글씨 모델 편지 적응 비교"}, "reason": "사용자 요청에 따른 제목 수정"}
 CLOSE = {"state": "completed", "manifest_digest": "sha256:" + "a" * 64, "revision_id": "rev_20261001T103000Z",
          "files": 12, "excluded": 0}
 LIFECYCLE_EXAMPLE = {

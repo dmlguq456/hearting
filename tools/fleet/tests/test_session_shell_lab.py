@@ -52,8 +52,8 @@ class LabBase(T.Base):
     def project(self, *, failed=True):
         root = self.make_root()
         self.register(root, {"groups": [T.group_spec()], "conditions": [
-            condition("0.3초 이하 짧은 발화 유지", "run-a"), condition("짧은 발화 제외", "run-b"),
-            condition("화자 수 고정", "run-c")]})
+            condition("12px 이하 작은 글자 유지", "run-a"), condition("작은 글자 제외", "run-b"),
+            condition("줄 수 고정", "run-c")]})
         self.write_run(root, "run-a", stagnation=HEALTHY, series={"wer": [(10, 21.0), (12, 18.5)]})
         self.write_run(root, "run-b", status="failed" if failed else "running", stagnation=HEALTHY)
         self.write_run(root, "run-c", stagnation=STUCK)

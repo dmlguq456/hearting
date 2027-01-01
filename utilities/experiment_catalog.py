@@ -1742,7 +1742,7 @@ def lint_read(read: CatalogRead, expect: Sequence[str] = (), unlinked: Sequence[
 # A wrong warning is worse than a missed one, so the scan stays quiet whenever a token may be something
 # else: an ordinary word, number, or version string; code; a quoted saying; a path, URL, or file name; a
 # command line.  Only a token that by itself points at an experiment is reported: a run id or `run:row`,
-# an identifier-shaped alias (`rev-a`, `retain030`), or a former catalog name.
+# an identifier-shaped alias (`rev-a`, `keep012`), or a former catalog name.
 
 _FENCE_LINE = re.compile(r" {0,3}(`{3,}|~{3,})")
 _INDENTED_CODE = re.compile(r"(?: {4,}|\t)(?![-*+] |\d+[.)] )\S")
@@ -1769,7 +1769,7 @@ def _names_an_experiment(token: str, kind: str) -> bool:
     """Whether `token` alone points at an experiment rather than an ordinary word, number, or version.
 
     Run ids and aliases must look like an identifier: 3+ characters, no space, with a digit or a joined
-    part (`run-rev-1`, `rev-a`, `retain030`; not `E`, `base`, `v2`, `0.3`).  A former name is a catalog
+    part (`run-rev-1`, `rev-a`, `keep012`; not `E`, `base`, `v2`, `0.3`).  A former name is a catalog
     name the condition used to have, so a phrase counts; a single plain English word does not."""
     token = token.strip()
     if not any(ch.isalpha() for ch in token) or _NUMBER.match(token) or _VERSION.match(token):
@@ -2066,7 +2066,7 @@ def _other_names(cond: Mapping[str, Any]) -> List[str]:
 
 
 def metric_text(metric: Optional[Mapping[str, Any]], *, short: bool = False) -> str:
-    """Fleet LAB's metric row: `wer (%) ↓ · validation · AMI Dev`; `short` leaves the split and scoring
+    """Fleet LAB's metric row: `wer (%) ↓ · validation · Letters Dev`; `short` leaves the split and scoring
     out (`wer (%) ↓`); "" without a declared key."""
     if not isinstance(metric, Mapping) or not metric.get("key"):
         return ""
@@ -2076,7 +2076,7 @@ def metric_text(metric: Optional[Mapping[str, Any]], *, short: bool = False) -> 
 
 
 def _fixed_base(target: Mapping[str, Any], unit: Optional[str], t: Callable[..., str]) -> str:
-    """`기준: fix 19.99%` for a fixed target; "" for any other."""
+    """`기준: small 20.25%` for a fixed target; "" for any other."""
     if target.get("kind") != "fixed" or _num(target.get("value")) is None:
         return ""
     value = _unit_text(target["value"], unit) if unit else _fmt(target["value"])
@@ -2087,7 +2087,7 @@ def _fixed_base(target: Mapping[str, Any], unit: Optional[str], t: Callable[...,
 def metric_head(group: Mapping[str, Any], names: Mapping[str, Any], t: Callable[..., str], *, short: bool = False) -> str:
     """A card's and a notice's metric line: Fleet LAB's METRIC and BASE rows in one line, in their words.
 
-    `지표: wer (%) ↓ · validation · AMI Dev · 기준: fix 19.99%`; `names` gives a control condition its
+    `지표: wer (%) ↓ · validation · Letters Dev · 기준: small 20.25%`; `names` gives a control condition its
     name.  A metric or a baseline the catalog does not declare is said in Fleet's own words."""
     metric = group.get("metric") if isinstance(group.get("metric"), Mapping) else {}
     text = metric_text(metric, short=short)
@@ -2105,7 +2105,7 @@ def metric_head(group: Mapping[str, Any], names: Mapping[str, Any], t: Callable[
 
 
 def _mentions(folded: str, term: str) -> bool:
-    """Whether a (case-folded) text says `term` as a word: `var` in `E-var 0.3`, not in `variance`."""
+    """Whether a (case-folded) text says `term` as a word: `wide` in `E-wide 0.3`, not in `widen`."""
     word = _fold(term).strip()
     if not word:
         return False
@@ -2117,7 +2117,7 @@ def _mentions(folded: str, term: str) -> bool:
 def words_line(texts: Sequence[str], terms: Sequence[Mapping[str, Any]], names: Sequence[Tuple[str, Sequence[str]]],
                metrics: Sequence[Mapping[str, Any]], t: Callable[..., str], budget: Optional[int] = None,
                signs: bool = True, size: Optional[Callable[[str], int]] = None) -> str:
-    """`낱말: ↓ 낮을수록 좋음 · %p 퍼센트포인트 · retain030 → E-var · var: …`, or "" when there is nothing to say.
+    """`낱말: ↓ 낮을수록 좋음 · %p 퍼센트포인트 · keep012 → E-wide · wide: …`, or "" when there is nothing to say.
 
     Only what the shown text carries: the direction of each shown metric, `%p` when a value says it, the
     other names of each shown condition beside its name (a former name leads to the current one; nothing
