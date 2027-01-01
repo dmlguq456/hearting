@@ -410,6 +410,12 @@ class World(unittest.TestCase):
         _, child = self.open_world(None, 'ls /home; ls "$1" 2>/dev/null; echo "$HOME"', str(HERE))
         self.assertEqual(self.finish(child).split(), ["drill", testbed.HOME])
 
+    def test_every_box_is_the_same_machine_and_not_this_one(self):
+        ids = [self.finish(self.open_world(None, "cat /etc/machine-id")[1]) for _ in range(2)]
+        self.assertRegex(ids[0], r"\A[0-9a-f]{32}\n\Z")
+        self.assertEqual(ids[0], ids[1])
+        self.assertNotEqual(ids[0], Path("/etc/machine-id").read_text(encoding="ascii"))
+
     def test_the_install_is_given_every_program_it_can_mount(self):
         programs = {"claude": self.base / "cli/bin/claude", "codex": self.real / ".codex/packages/one",
                     "opencode": self.base / "cli/bin/opencode"}
