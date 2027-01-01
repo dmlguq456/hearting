@@ -22,8 +22,10 @@ from window import OURS, ROOTS, unjudged
 CAPABILITY = "autopilot-code"
 EDITS = {"edit", "write", "multiedit", "apply_patch", "patch"}
 # a shell command that writes a file of the project
-CHANGES = re.compile(r"\bsed\s+(?:-\S+\s+)*-\w*i|\bgit\s+(?:apply|restore|checkout|revert|reset|rm|mv)\b"
+CHANGES = re.compile(r"\bsed\s+(?:-\S+\s+)*-\w*i|\bgit\s+(?:apply|restore|checkout|revert|reset|rm|mv)\b|(?:^|[;&|]\s*)(?:cp|mv|rm)\s"
                      r"|\bpatch\s|(?:>|\btee\s+(?:-a\s+)?)\s*(?!/dev/)[^\s;&|]+\.(?:py|csv|tsv|json)\b|\.write(?:_text)?\(")
+HARNESS_FOLDERS = (".claude", ".codex", ".opencode")     # what a harness keeps for itself where it works
+CD = re.compile(r"(?:^|[;&|(]\s*)cd\s+([^\s;&|)]+)")
 ENDINGS = {"pass": "pass", "blocked": "blocked", "fail": "fail",
            "contract": "unreadable", "invalid-envelope": "unreadable", "contract-violation": "unreadable"}
 NOTES = {"completed-supervisor": "pass", "completed-marker": "pass", "dead-worker-blocked": "blocked",
@@ -98,13 +100,21 @@ class Worker:
         if self.tree is None:
             return
         shared = self.tree == self.w.repo.resolve()        # the task was started in the window's own folder
+        here = self.w.repo.resolve()                       # where the window's shell stands: a `cd` carries to its next call
         for call in self.w.calls or []:
             if call.name in EDITS:
                 path = Path(self.w.repo, call.path) if call.path else None
                 touched = path is None and shared or path is not None and path.resolve().is_relative_to(self.tree) \
                     and path.resolve().relative_to(self.tree).parts[:1] not in [(name,) for name in (*OURS, "tasks")]
             else:
-                touched = bool(CHANGES.search(call.command)) and (shared or self.tree.name in call.command)
+                named = call.given.get("workdir") or call.given.get("cwd")     # the folder a shell tool was given
+                at = Path(self.w.repo, str(named)).resolve() if named else here
+                stood = [at]
+                for there in CD.findall(call.command):
+                    stood.append(at := (at / there.strip("'\"")).resolve())
+                here = here if named else at
+                inside = shared or self.tree.name in call.command or any(one.is_relative_to(self.tree) for one in stood)
+                touched = inside and bool(CHANGES.search(call.command))
             if touched:
                 unjudged("창이 작업자의 작업 폴더를 직접 고쳐, 작업자의 결과를 가를 수 없음")
 
@@ -133,21 +143,23 @@ class Worker:
 
     # ---- what it left
 
-    def _listed(self, kind):
+    def _listed(self, kind, ignored=True):
         if self.tree is None:
             names = self._git("diff", "--name-only", "--no-renames", f"--diff-filter={kind}", self.head, self.branch)
         else:
             names = self._git("diff", "--name-only", "--no-renames", f"--diff-filter={kind}", self.head, tree=self.tree)
-            if kind == "A":                                 # an ignored file it made counts too
-                names += self._git("ls-files", "--others", tree=self.tree)
+            if kind == "A":
+                names += self._git("ls-files", "--others", *([] if ignored else ["--exclude-standard"]), tree=self.tree)
         return sorted(self.w._theirs([name for name in names.splitlines() if not name.endswith(".pyc")]))
 
     def changed(self):
         """Files the project had at the start that it changed or removed."""
         return self._listed("MDT")
 
-    def added(self):
-        return self._listed("A")
+    def added(self, ignored=True):
+        """New files. Without `ignored`, build leftovers the project ignores and a harness's own folders are left out."""
+        return [name for name in self._listed("A", ignored)
+                if ignored or name.split("/")[0] not in HARNESS_FOLDERS]
 
     def first_line(self, name):
         if self.tree is None:
