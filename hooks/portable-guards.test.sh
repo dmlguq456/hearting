@@ -1640,7 +1640,7 @@ if command -v codex >/dev/null 2>&1; then
     && grep -q 'AGENTS.md — Codex Adapter Bootstrap' "$TMP/codex_bootstrap.out" \
     && grep -q 'adapters/codex/bin/preflight.sh' "$TMP/codex_bootstrap.out" \
     && grep -q 'preflight.sh capability-info' "$TMP/codex_bootstrap.out" \
-    && grep -q 'hearting run capability-route compose' "$TMP/codex_bootstrap.out" \
+    && grep -q 'the `open-route` Skill' "$TMP/codex_bootstrap.out" \
     && ! grep -q 'adapters/claude/CLAUDE.md.*portable bootstrap' "$TMP/codex_bootstrap.out"; then
     ok "codex bootstrap projection is discoverable without Claude bootstrap"
   else

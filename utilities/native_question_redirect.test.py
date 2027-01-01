@@ -403,7 +403,7 @@ class WiringAndRulesTest(unittest.TestCase):
         self.assertIn("진행 / 수정 /\n중단", workflow)                         # the card keeps its three choices
         for name in ("claude", "codex", "opencode"):   # the start card is registered from the Skill that opens the route
             skill = (ROOT / "adapters" / name / "skills/open-route/SKILL.md").read_text(encoding="utf-8")
-            self.assertRegex(skill, r"진행\(권장\) / 수정 / 중단\)\s+with `hearting run questions ask`", name)
+            self.assertRegex(skill, r"`hearting run questions ask\s+--text-file <card>`, 진행\(권장\) / 수정 / 중단\)", name)
 
 
 if __name__ == "__main__":

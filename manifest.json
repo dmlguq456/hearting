@@ -369,7 +369,7 @@
       "modes": [],
       "blurb": "The opening session's first step for work whose result is kept: open it as a route instead of doing it there.",
       "invocation_class": "model-entry",
-      "use_when": "Use FIRST, before reading or writing anything, when the person asks for a result to keep: an analysis, a report or other draft, an evaluation or experiment, research, a spec, a release, or a change larger than one small edit. Opens it as a Hearting route, so later sessions find the result.",
+      "use_when": "Use FIRST, before reading or writing anything, when the person asks for a result to keep: an analysis or comparison, a document people will read, an evaluation or experiment, research, a spec, a release, or a change larger than one small edit. Opens it as a Hearting route, so later sessions find the result.",
       "not_for": "Not for a question one or two files answer, or for one small edit.",
       "argument_hint": "none"
     },

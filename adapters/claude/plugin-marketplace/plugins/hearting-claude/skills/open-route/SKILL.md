@@ -1,6 +1,6 @@
 ---
 # GENERATED METADATA — edit harness-manifest.json, then run tools/generate.py.
-description: "Use FIRST, before reading or writing anything, when the person asks for a result to keep: an analysis, a report or other draft, an evaluation or experiment, research, a spec, a release, or a change larger than one small edit. Opens it as a Hearting route, so later sessions find the result. Not for a question one or two files answer, or for one small edit."
+description: "Use FIRST, before reading or writing anything, when the person asks for a result to keep: an analysis or comparison, a document people will read, an evaluation or experiment, research, a spec, a release, or a change larger than one small edit. Opens it as a Hearting route, so later sessions find the result. Not for a question one or two files answer, or for one small edit."
 argument-hint: "none"
 user-invocable: false
 metadata:
@@ -9,7 +9,7 @@ metadata:
   invocation_class: model-entry
   modes: []
   blurb: "The opening session's first step for work whose result is kept: open it as a route instead of doing it there."
-  use_when: "Use FIRST, before reading or writing anything, when the person asks for a result to keep: an analysis, a report or other draft, an evaluation or experiment, research, a spec, a release, or a change larger than one small edit. Opens it as a Hearting route, so later sessions find the result."
+  use_when: "Use FIRST, before reading or writing anything, when the person asks for a result to keep: an analysis or comparison, a document people will read, an evaluation or experiment, research, a spec, a release, or a change larger than one small edit. Opens it as a Hearting route, so later sessions find the result."
   not_for: "Not for a question one or two files answer, or for one small edit."
 ---
 
@@ -34,9 +34,12 @@ Open what the person asked for as a route. Its owner does the work, not this win
      record). Independent review: `--unit qa/code-review`, another model, not another harness.
 5. Keep what the person or the frame chose: `quick`, `standard`, … as `--intensity` (not with `--unit`), a
    harness or model with `--owner` or `--pin`. Otherwise the runtime chooses.
-6. Before unapproved material work present the start card (§0.4) and register it (진행(권장) / 수정 / 중단)
-   with `hearting run questions ask`. Requests from another session need only compose's `[경로]` and scope
-   unless destructive or external-facing.
+6. When the person typed the request and has not approved this work yet, register the start card as a
+   question and end the turn. The card is the question's whole text (`hearting run questions ask
+   --text-file <card>`, 진행(권장) / 수정 / 중단): the lines `원문:`, `의도:`, `왜:`, `범위:`, `안 할 것:`,
+   `완료:` and `경로: <kind> · <shape/intensity>` (§0.4). After 진행, or when they said to start without
+   asking, start. Requests from another session need only compose's `[경로]` and scope unless
+   destructive or external-facing.
 7. Start it, then follow `next:` in what it prints.
 
 ```

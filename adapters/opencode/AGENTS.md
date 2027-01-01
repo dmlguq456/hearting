@@ -44,11 +44,11 @@ Take the first that fits what the person asked:
    changes).
 4. Broad, long-running work: goal document first (below), then a route.
 5. A question that a file or two answers: answer it here.
-6. One edit in this Git worktree that you finish and check now: do it here. One
-   reversible outcome with known scope, focused checks and no shared contract change,
-   long resource work, artifact handoff, independent verifier or strength named from
-   `standard` up. A small feature's source, tests and README are one edit, and so is a
-   small document correction anywhere. Records are automatic without task, compose,
+6. One small change to what is already in this Git worktree, finished and checked now: do
+   it here. One reversible outcome with known scope, focused checks and no shared contract
+   change, long resource work, artifact handoff, independent verifier or strength named
+   from `standard` up. A small feature's source, tests and README are one change, and so is
+   a small document correction anywhere. Records are automatic without task, compose,
    finish or capability-info calls. Compose before scope grows.
 7. Anything else, reading and writing included, and whatever you are asked to delegate
    (「맡겨 줘」): the `open-route` Skill, not a native subagent, even for small jobs. Later

@@ -336,7 +336,7 @@ grep -Fq 'completion_followup_text(' "$ROOT/utilities/dispatch_session_sweep.py"
 grep -Fq 'dispatch_session_sweep.py' "$ROOT/adapters/opencode/plugins/hearting-guards.js"
 has_entry_confirmation() {
   case "$1" in
-    *'before unapproved material work present the start card (§0.4)'*|*'before unapproved material work, present the §0.4 intent card'*|*'present the §0.4 intent card before'*|*'else the §0.4 card unless approved'*|*'for unapproved material work, use the §0.4 card'*) return 0 ;;
+    *'has not approved this work yet, register the start card as a question and end the turn'*|*'before unapproved material work, present the §0.4 intent card'*|*'present the §0.4 intent card before'*|*'else the §0.4 card unless approved'*|*'for unapproved material work, use the §0.4 card'*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -366,7 +366,7 @@ for bootstrap in \
   }
   # Removing the entry action must fail. Preserve the rest of the text verbatim.
   without_entry=$(printf '%s' "$opener_flat" | sed -E \
-    's/before unapproved material work present the start card \(§0\.4\)//g; s/before unapproved material work, present the §0\.4 intent card//g; s/present the §0\.4 intent card before//g; s/else the §0\.4 card unless approved//g; s/for unapproved material work, use the §0\.4 card//g')
+    's/has not approved this work yet, register the start card as a question and end the turn//g; s/before unapproved material work, present the §0\.4 intent card//g; s/present the §0\.4 intent card before//g; s/else the §0\.4 card unless approved//g; s/for unapproved material work, use the §0\.4 card//g')
   if has_entry_confirmation "$without_entry"; then
     echo "not ok - entry confirmation check accepts a missing action in $opener" >&2
     exit 1
