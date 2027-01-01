@@ -8826,8 +8826,6 @@ class OpenCodeSidRunnerInputTest(_TmpRootMixin, unittest.TestCase):
              mock.patch.object(peer_steward, "_prompt_current_candidate",
                                return_value=((candidate, None) if exact
                                              else (None, "target-identity-unverified"))), \
-             mock.patch.object(peer_steward, "_prompt_exact_candidate",
-                               return_value=(candidate, None)), \
              mock.patch.object(peer_steward, "_agent_state", side_effect=agent), \
              mock.patch.object(peer_steward, "_pane_readiness",
                                return_value=SimpleNamespace(state="ready", reason="")), \

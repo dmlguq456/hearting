@@ -389,6 +389,20 @@ class Comparison(Base):
 
 
 class UnknownValues(Base):
+    def test_an_end_already_gone_is_not_named(self):
+        root = self.make_root()
+        self.register(root, {"groups": [group_spec()], "conditions": [
+            {"display_name": name, "group": "가상 모델 개선", "refs": {"runs": [{"run_id": name}]}}
+            for name in ("run-ahead", "run-over", "run-used-up")]})
+        for name, eta in (("run-ahead", 1800.0), ("run-over", 60.0), ("run-used-up", 0.0)):
+            self.write_run(root, name, at=NOW - 180, eta=eta)
+        report = E.status(root, now=NOW)
+        self.assertEqual(self.cond(report, "run-ahead")["expected_at"], E._rfc3339(NOW - 180 + 1800))
+        for name in ("run-over", "run-used-up"):
+            row = self.cond(report, name)
+            self.assertEqual((row["run_status"], row["expected_at"]), ("running", None))
+            self.assertEqual(row["unknown"]["expected_at"], "eta-unknown")
+
     def test_t6_unknown_stays_unknown(self):
         root = self.make_root()
         spec = {"groups": [group_spec()], "conditions": [

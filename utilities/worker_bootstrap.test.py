@@ -30,6 +30,7 @@ import route_identity
 from split_module_fixture import patch_split
 
 ROOT = Path(__file__).resolve().parents[1]
+HANDOFF = "artifact: <canonical path | ->\nverdict: PASS | FAIL | BLOCKED\nblocker: none | <one line>"
 
 _OPA_SPEC = importlib.util.spec_from_file_location(
     "owner_preview_for_bootstrap", Path(__file__).with_name("owner_preview_approval.test.py"))
@@ -750,7 +751,7 @@ class WorkerBootstrapTest(unittest.TestCase):
         rendered = W.render_worker_bootstrap(ROOT, "stage")
         self.assertEqual(rendered.count("# Portable Worker Kernel"), 1)
         self.assertEqual(rendered.count("# Worker Type:"), 1)
-        self.assertIn(W.handoff_template(), rendered)
+        self.assertIn(HANDOFF, rendered)
         self.assertIn("nothing after them", rendered)
         self.assertNotIn("```text\nartifact:", rendered)
         self.assertNotIn("# Worker Type: Owner", rendered)
@@ -759,7 +760,7 @@ class WorkerBootstrapTest(unittest.TestCase):
     def test_recurring_terminal_contract_is_the_kernel_section_only(self):
         contract = W.worker_terminal_contract(ROOT)
         self.assertIn(contract, W.render_worker_bootstrap(ROOT, "stage"))
-        self.assertIn(W.handoff_template(), contract)
+        self.assertIn(HANDOFF, contract)
         self.assertIn("runtime_wait: registered-children", contract)
         self.assertIn("assigned completion", contract)
         prose = " ".join(contract.split())
@@ -787,7 +788,7 @@ class WorkerBootstrapTest(unittest.TestCase):
                 self.assertIn("`BLOCKED`", rendered)
         contract = W.worker_terminal_contract(ROOT)
         self.assertIn("native question tool", contract)
-        self.assertIn(W.handoff_template(), contract)
+        self.assertIn(HANDOFF, contract)
         self.assertIn("runtime_wait: registered-children", contract)
 
     def test_task_publication_scope_stays_with_the_approved_owner(self):
@@ -1996,8 +1997,10 @@ class LegPlanRoleTest(unittest.TestCase):
 
     def test_the_worker_contracts_define_blocked_the_same_way(self):
         stage = W.render_worker_bootstrap(ROOT, "stage")
-        self.assertIn("A producing stage's handed-over check is not\none of its unfinished items.",
-                      W.worker_terminal_contract(ROOT))
+        contract = " ".join(W.worker_terminal_contract(ROOT).split())
+        self.assertIn("A producing stage's handed-over check is not one of its unfinished items. A check whose input "
+                      "no one has supplied yet is not handed over, and made-up input does not pass it: that is "
+                      "`BLOCKED`.", contract)
         self.assertIn("the leg's wider\nverification belong to the later verification stage or the owner", stage)
         self.assertIn("a check that ran and failed is a `FAIL`, not a handed-over check", stage)
         self.assertIn("A verification\nstage runs the checks handed over to it", stage)

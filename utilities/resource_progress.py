@@ -278,11 +278,14 @@ def evaluate_observation(*, now, started_at, planned_seconds=None, progress=None
                          previous_progress=None, previous_progress_at=None,
                          samples=(), decision_metric=None, direction=None,
                          baseline=None, final=False, optional_rules=None,
-                         last_checkpoint_at=None, step_seconds=None):
+                         last_checkpoint_at=None, step_seconds=None,
+                         last_increase_at=None, increase_units=None):
     """Pure virtual-clock evaluator shared by local and remote resource watchers.
 
     `step_seconds` is the run's own time per unit between its last two increases (the tracker's
-    `unit_seconds`): the ETA is the units left times it, at any look. Until it is known (one
+    `unit_seconds`): the ETA is the units left times it, less the time already gone since the last
+    increase (`last_increase_at`), so the end it gives stays put between increases. No more is taken
+    off than one increase lasts (`increase_units` of them come at once). Until the step is known (one
     increase) the rate is the last look-to-look change, which only an increase seen within a look gives."""
     now, started_at = float(now), float(started_at)
     schedule = _schedule(started_at, planned_seconds, now, last_checkpoint_at)
@@ -310,7 +313,9 @@ def evaluate_observation(*, now, started_at, planned_seconds=None, progress=None
             progress_fresh = 0 <= progress_age <= 600
     step = _step_seconds(step_seconds)
     if step and type(reached) is int and type(total) is int and 0 <= reached <= total and total > 0:
-        rate, eta = 1 / step, (total - reached) * step
+        last, units = _number(last_increase_at), increase_units if type(increase_units) is int else 1
+        gone = min(max(0.0, now - last), units * step) if last is not None else 0.0
+        rate, eta = 1 / step, max(0.0, (total - reached) * step - gone)
         predicted_total = elapsed + eta
     elif (type(reached) is int and reached >= 0
             and (total is None or type(total) is int and total > 0 and reached <= total)
@@ -1231,6 +1236,7 @@ def _advance_progress_tracker(previous, signal, now, planned_seconds=None, start
         quiet_from = previous_increase = _number(previous.get("last_increase_at"))
         if previous_increase is not None and sample_at > previous_increase:
             tracker["unit_seconds"] = (sample_at - previous_increase) / delta  # this run's time per unit
+            tracker["increase_units"] = delta
         quiet_from = _number(previous.get("first_observed_at")) if quiet_from is None else quiet_from
         if quiet_from is not None and sample_at > quiet_from:
             tracker["longest_quiet_seconds"] = max(sample_at - quiet_from,
@@ -1246,6 +1252,7 @@ def _advance_progress_tracker(previous, signal, now, planned_seconds=None, start
             units = value - tracker["increase_seen_value"] if type(tracker.get("increase_seen_value")) is int else 0
             if units > 0:
                 tracker["unit_seconds"] = (moved - seen) / units
+                tracker["increase_units"] = units
     tracker.update(last_sample=value, last_sample_at=sample_at,
                    increase_seen_at=tracker.get("last_increase_at"), increase_seen_value=value)
     anchor = tracker.get("last_increase_at")
@@ -1888,8 +1895,9 @@ def _run_headline(run, event_kind, observation, context=None):
     still = number(stagnation.get("seconds_since_anchor")) if stagnation.get("state") == "stagnant" else None
     if planned and predicted and predicted - planned >= 60:
         details.append(t("resource.head.late", duration=duration(predicted - planned)))
-    elif not planned and still is None and at is not None and left is not None:
-        # When it ends, as the results table has it: the clock of this look plus the time left. Not of a run that stopped.
+    elif not planned and still is None and at is not None and left:
+        # When it ends, as the results table has it: the clock of this look plus the time left. Not of a run that
+        # stopped, nor once the expected time is used up (that would name a moment already gone).
         today, end = time.localtime(at), time.localtime(at + left)
         clock = time.strftime("%H:%M", end)
         day = (f"{end.tm_mon}월 {end.tm_mday}일" if getattr(t, "lang", None) == "ko"
@@ -2449,6 +2457,8 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
             now=now, started_at=schedule_started, planned_seconds=plan,
             progress=evaluation_progress, previous_progress=previous_progress,
             previous_progress_at=previous_progress_at, step_seconds=(progress_tracker or {}).get("unit_seconds"),
+            last_increase_at=(progress_tracker or {}).get("last_increase_at"),
+            increase_units=(progress_tracker or {}).get("increase_units"),
             samples=samples,
             decision_metric=(decision_metric.get("key") if isinstance(decision_metric, dict)
                              else decision_metric),

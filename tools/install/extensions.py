@@ -1213,10 +1213,6 @@ def _validate_registry(data: Any) -> dict:
     return data
 
 
-def _load_registry() -> dict:
-    return _load_registry_state()[0]
-
-
 def _load_registry_state() -> tuple[dict, Optional[bytes]]:
     path = _registry_path()
     if path.is_symlink():

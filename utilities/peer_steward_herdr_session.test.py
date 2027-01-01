@@ -84,9 +84,8 @@ class HerdrSessionTargeting(unittest.TestCase):
         module._pane_has_agent("w1:p3")
         module._close_pane("w1:p3")
         module._herdr_prompt("w1:p3", "hello", wait=False, timeout_ms=1000)
-        module._form_open("w1:p3")
-        module._blocking_screen_for_target("w1:p3", "codex")
-        module._bottom_form_tokens("w1:p3")
+        module._read_screen_reason("w1:p3")
+        module._resolve_target("w1:p3")
         lines = [json.loads(line) for line in self.log.read_text().splitlines()]
         self.assertGreaterEqual(len(lines), 5, lines)
         for argv in lines:

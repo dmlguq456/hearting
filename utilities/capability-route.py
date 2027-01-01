@@ -854,20 +854,6 @@ def build_continuation_route(
     )
     return route
 
-_STAGE_FALLBACK=None
-
-def _stage_fallback():
-    """Load the shared registry reader the launch guard uses, once."""
-    global _STAGE_FALLBACK
-    if _STAGE_FALLBACK is None:
-        spec=importlib.util.spec_from_file_location(
-            "_capability_route_stage_fallback",ROOT/"utilities"/"stage-dispatch-fallback.py",
-        )
-        module=importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        _STAGE_FALLBACK=module
-    return _STAGE_FALLBACK
-
 # Recommendation findings of the dispatch-defaults policy (`load_validated`)
 # collected while a route is sealed; `compose` prints them as `warning=` lines.
 # Warnings never change what is sealed beyond the normalization the loader
