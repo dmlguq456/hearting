@@ -59,9 +59,10 @@ within the approved scope. Use `BLOCKED` only when no judgment was reached and
 missing authority, missing input, an unresolved runtime condition, or a person's
 decision prevents further progress. Name what blocks progress on the blocker line.
 A `PASS` with a remark writes `blocker: none — <remark>`.
-A producing stage's handed-over check is not
-one of its unfinished items. `artifact: -` is allowed only for atomic read-only support
-with no durable output.
+A producing stage's handed-over check is not one of its unfinished items. A check whose
+input no one has supplied yet is not handed over, and made-up input does not pass it:
+that is `BLOCKED`. `artifact: -` is allowed only for atomic read-only support with no
+durable output.
 
 No one reads a registered worker's native question tool, and its `accepted` result is
 not delivery. A decision only a person can make goes on the blocker line of a `BLOCKED`
