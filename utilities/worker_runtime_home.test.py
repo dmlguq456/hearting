@@ -121,6 +121,33 @@ class WorkerHomes(unittest.TestCase):
         self.assertIsNone(values['OPENCODE_DB'])
         self.assertEqual((config / 'opencode.json').read_text(encoding='utf-8'), '{}')
 
+    def test_v2_worker_settings_travel_in_the_launch_config_the_run_reads(self):
+        root, builder = self._minimal_packaged_builder()
+        home = self.base / 'v2-skill-home'
+        config = self.base / 'v2-skill-config'
+        home.mkdir()
+        config.mkdir()
+        (config / 'opencode.json').write_text('{}', encoding='utf-8')
+        commit = {'action': 'shell', 'resource': 'git commit *', 'effect': 'deny'}
+        user = {'action': 'skill', 'resource': '*', 'effect': 'allow'}
+        env = {**self.env, 'HOME': str(home), 'OPENCODE_CONFIG_DIR': str(config),
+               'OPENCODE_RUNTIME_VERSION': '2.0.32',
+               'OPENCODE_CONFIG_CONTENT': json.dumps({'permissions': [user, commit]})}
+        destination = self.base / 'v2-skill-worker-home'
+        values = builder.build_worker_home(root, 'opencode', 'stage', 'v2-skills',
+                                           env=env, destination=destination)
+        deny = {'action': 'skill', 'resource': '*', 'effect': 'deny'}
+        content = json.loads(values['OPENCODE_CONFIG_CONTENT'])
+        self.assertEqual(content, {'permissions': [user, commit, deny], 'snapshot': False})
+        # A V2 run reads no config file in the worker home.
+        self.assertFalse((destination / 'opencode.json').exists())
+        # A worker starting a worker hands its own config down: still one deny, last.
+        nested = builder.build_worker_home(
+            root, 'opencode', 'stage', 'v2-skills-nested',
+            env={**env, 'OPENCODE_CONFIG_CONTENT': values['OPENCODE_CONFIG_CONTENT']},
+            destination=self.base / 'v2-skill-nested-home')
+        self.assertEqual(json.loads(nested['OPENCODE_CONFIG_CONTENT']), content)
+
     def tearDown(self):
         self.tmp.cleanup()
         for name, module in self._module_snapshot.items():
@@ -1497,11 +1524,9 @@ class WorkerHomes(unittest.TestCase):
         self.assertNotIn('XDG_DATA_HOME', result)
         self.assertNotIn('OPENCODE_CONFIG_DIR', result)
         home = Path(result['HEARTING_WORKER_HOME'])
-        projected = json.loads((home / 'opencode.json').read_text())
-        self.assertIn('permissions', projected)
-        self.assertNotIn('permission', projected)
-        self.assertEqual(projected['plugins'], [])
-        self.assertEqual(projected['mcp'], {'servers': {}})
+        self.assertFalse((home / 'opencode.json').exists())
+        self.assertEqual(json.loads(result['OPENCODE_CONFIG_CONTENT'])['permissions'],
+                         [{'action': 'skill', 'resource': '*', 'effect': 'deny'}])
         self.assertFalse((home / 'runtime/data/opencode/auth.json').exists())
         self.assertFalse((home / 'runtime/data/opencode/opencode.db').exists())
 
