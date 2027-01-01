@@ -119,12 +119,16 @@ def render(identifier: str, spec: dict, capability_file: Path) -> tuple[str, str
 3. Obey the reported status:"""
         route_guard = f"- Before capability grounding/spec-changing work: `adapters/codex/bin/preflight.sh route {identifier} [cwd] [session-id]`"
 
-    body = f"""---
+    frontmatter = f"""---
 name: {identifier}
 description: "{description}"
 ---
 
-# {identifier}
+"""
+    if invocation_class == "model-entry":
+        return identifier, frontmatter + harness_manifest.model_entry_body(identifier)
+
+    body = frontmatter + f"""# {identifier}
 
 This is a Codex-native Skill projection generated from the portable capability
 contract. It is adapter-owned output, not a legacy compatibility Skill copy.

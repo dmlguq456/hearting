@@ -19,7 +19,7 @@ def render(manifest: dict) -> str:
     lines = [
         "# GENERATED — edit harness-manifest.json, then run tools/generate.py.",
         "# Columns: skill<TAB>class<TAB>caller/intent",
-        "# Classes: user-only | parent-invoked | entry-router | model-support",
+        "# Classes: user-only | parent-invoked | entry-router | model-entry | model-support",
     ]
     for identifier, spec in manifest["capabilities"].items():
         invocation = spec["invocation"]

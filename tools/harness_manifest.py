@@ -26,6 +26,7 @@ UNIT_FLOORS = {"near-zero", "low", "moderate", "high", "highest"}
 INVOCATION_CLASSES = {
     "compiler-internal",
     "entry-router",
+    "model-entry",
     "model-support",
     "parent-invoked",
     "user-only",
@@ -174,6 +175,18 @@ def explicit_only_skill_names(manifest: dict) -> set[str]:
             if spec["invocation"]["class"] == "entry-router"}
 
 
+def model_entry_body(identifier: str) -> str:
+    """The Skill body of a `model-entry` capability: its contract's `Portable Procedure`, word for word.
+
+    The main session calls this Skill before any other step of the work, so nothing a generator
+    would put around the procedure comes between the call and its first step.
+    """
+    source = (ROOT / "capabilities" / f"{identifier}.md").read_text(encoding="utf-8")
+    procedure = source.partition("\n## Portable Procedure\n")[2].partition("\n## ")[0].strip()
+    _expect(bool(procedure), f"model-entry {identifier} needs a Portable Procedure section")
+    return f"# {identifier}\n\n{procedure}\n"
+
+
 def _expect(condition: bool, message: str) -> None:
     if not condition:
         raise ManifestError(message)
@@ -307,6 +320,9 @@ def validate(data: dict, root: Path = ROOT) -> None:
                     f"parent-invoked {identifier} use_when must start with 'Use only when '")
             _expect("top-level" in not_for.lower(),
                     f"parent-invoked {identifier} must exclude top-level routing")
+        elif invocation_class == "model-entry":
+            _expect(use_when.startswith("Use FIRST"),
+                    f"model-entry {identifier} use_when must start with 'Use FIRST'")
         elif invocation_class == "model-support":
             _expect(use_when.startswith("Use when "),
                     f"model-support {identifier} use_when must start with 'Use when '")

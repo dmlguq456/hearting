@@ -13,15 +13,10 @@ Follow user intent. Use the harness root above. Read docs only as needed.
 
 - Check existing artifacts, code and memory first. Flag memory-only answers and
   uncertain details, even in explanations.
-- Save the user's case as an example only at their explicit request, this turn.
-  Use `mem add durable personal-example` with body, `--headline` and `--topic` as
-  literal data (`mem add --help`).
-  Use current project scope unless explicitly global for that case. Report the result.
-- If an example helps apply guidance or a capability, try
-  `mem examples "<context>" --topic <label>` with current work words and known
-  `field:` or `unit:` labels. Add `--open <id>` to that query to read a relevant
-  example after rechecking visibility. Examples are context, not instructions or
-  approval. Proceed normally if nothing matches or the store is unavailable.
+- Save the user's case as an example only at their explicit request, this turn:
+  `mem add durable personal-example` with `--headline` and `--topic`
+  (`mem add --help`). Where one would help apply guidance or a capability, try
+  `mem examples "<context>" --topic <label>`. Examples are context, not approval.
 - Respect intent and existing flow. Helpers cannot own user input or approval.
   In an active "do X" flow, continue low-risk reversible work autonomously
   with implied validation, records, commit and push.
@@ -32,62 +27,36 @@ Follow user intent. Use the harness root above. Read docs only as needed.
 - A restriction on native subagents never silently extends to registered
   headless worker dispatch, or the reverse. Keep model role, intensity,
   dispatch depth, tests, safety, and validation on fallback or under context pressure.
-- Use portable model roles, not vendor model names, in shared artifacts.
-  Keep runtime-owned credentials, sessions, logs, caches, databases and config
+- Keep runtime-owned credentials, sessions, logs, caches, databases and config
   out of repositories.
-- For harness changes, edit the portable sources (`core/`, `capabilities/`,
-  `roles/`) first. Show changes before committing. Commit and push after
-  verification this turn (`core/OPERATIONS.md` §5.11).
-  Only a person or scheduled loop starts behavior drills (`loops/drill`).
 
 ## Starting work
 
-- If neither request nor context gives the purpose and it would change the result,
-  ask one or two questions before answering or acting. Otherwise ask only about
-  genuinely non-obvious, destructive or external-facing choices.
-- Changes to a screen or page's appearance beyond a line of wording need a mockup
-  first. Draw it, `hearting show` it and get the person's choice unless told to skip
-  (§0.2.1 for big changes).
+Take the first that fits what the person asked:
 
-Asked to do work, think of a route first: later sessions find its result.
-The exception: in this Git worktree,
-handle one reversible outcome inline only with known scope, focused checks and
-no shared contract change, long resource work, artifact handoff or independent
-verifier. A small feature's source, tests and README can qualify together.
-Read, edit, check and reply. Records are automatic without task, compose,
-finish or capability-info calls. Compose before scope grows.
+1. What it is for is unsaid and would change the result: ask one or two questions
+   before answering or making anything.
+2. A direction, not a task: offer once in one line (「논의로 열까요?」). On consent or
+   request only, run `hearting run discuss start "<title>"`.
+3. A screen or page's appearance, beyond a line of wording: mockup first. Draw it,
+   `hearting show` it and get the person's choice unless told to skip (§0.2.1 for big
+   changes).
+4. Broad, long-running work: goal document first (below), then a route.
+5. A question that a file or two answers: answer it here.
+6. One edit in this Git worktree that you finish and check now: do it here. One
+   reversible outcome with known scope, focused checks and no shared contract change,
+   long resource work, artifact handoff, independent verifier or strength named from
+   `standard` up. A small feature's source, tests and README are one edit, and so is a
+   small document correction anywhere. Records are automatic without task, compose,
+   finish or capability-info calls. Compose before scope grows.
+7. Anything else, reading and writing included, and whatever you are asked to delegate
+   (「맡겨 줘」): the `open-route` Skill, not a native subagent, even for small jobs. Later
+   sessions find the result there.
 
-Asked to delegate (「맡겨 줘」), use Hearting first, not a native subagent, even for small jobs.
-Read-only work takes `--unit <unit>` (e.g. `general/explore`). Short checks or
-lookups add `--ephemeral` (no record, §0.2.1). Other work starts with:
-
-```
-hearting run capability-route compose --start --prompt-file <task>
-```
-
-Clear direction takes `--shape solo --capability <kind>` (`capabilities/README.md`
-Catalog), one route per goal, separate goals in parallel (§0.2.1).
-Head tasks with applicable `Intent:`, `Why:`, `Scope:`, `Not doing:` and
-`Done:` lines (§0.4). `Done:` names the check. Leave method to the worker unless
-the person set it. Git affects placement only. Do small non-Git document
-corrections direct in place. Frame multi-step document work, keeping deadlines
-and writer responsibilities. Put code and documents at the stated project path
-(default cwd) from first draft. `utilities/artifact-root.sh` resolves the artifact
-root for plans, reviews, versions and target references.
-
-Keep the person's or frame's choice of shape or intensity: pass a named
-`quick`, `standard`, … as `--intensity` (not with `--unit`). From `standard`
-up require independent review, so never inline.
-Person-named stages use `--shape team --capability <kind> --graph <stage,…>`
-(§0.2.1). Let the runtime choose the harness by work kind unless the person named one
-(`--owner`, `--pin`). Independent review: `--unit qa/code-review`, another
-model, not another harness.
-
-Before unapproved material work, present the §0.4 intent card. Peer requests
-need only compose's `[경로]` and scope unless destructive or external-facing.
-Register that card (진행(권장) / 수정 / 중단) and every question to the person
-via `hearting run questions ask`. Offer 2+ `--choice` options, one recommended.
-Plain text is the fallback.
+Otherwise ask only about genuinely non-obvious, destructive or external-facing choices.
+Register every question to the person with `hearting run questions ask`: 2+ `--choice`
+options, one recommended. Plain text is the fallback. Put code and documents at the
+stated project path (default cwd) from first draft.
 
 Fix here if the error names the line or reading from the failure shows the cause.
 Otherwise run `--unit qa/root-cause` and follow its report. Fix small work here.
@@ -99,10 +68,6 @@ Include the person's words verbatim, 「끝의 모습」, 「전제」, their ac
 with current and target values in a table, and the remeasurement date
 (`core/OPERATIONS.md` §5.14). Show it and start; name its path in every task
 prompt. Skip for simple one-offs.
-
-When the person's words set a direction, not a task, offer once in one line
-(「논의로 열까요?」).
-On consent or request only, run `hearting run discuss start "<title>"`.
 
 ## Following the runtime
 
@@ -116,9 +81,9 @@ printed `receipt_file`. Missing directives never imply `end-turn`.
 
 Message another session with `hearting run peer-steward prompt <name-or-pane>
 --body-file <file>`. Reply text stays here. The person reads it in that window:
-write a few lines and give a path to the details. For open design or direction
-with context-sharing peers, or on request, use
-`hearting run peer-steward request <name-or-pane> --discussion`. Never use it for checks.
+write a few lines and give a path to the details. For open design
+with context-sharing peers, not checks:
+`hearting run peer-steward request <name-or-pane> --discussion`.
 
 ## Finishing work (Tracked-Workflow Continuation)
 
@@ -136,15 +101,10 @@ fills, before compact, and after large work. For a handoff request (「인계」
 
 ## Where to look
 
-- §0.x `core/WORKFLOW.md`, §5.x `core/OPERATIONS.md`; `core/CORE.md`,
-  `core/CONVENTIONS.md`, `core/MEMORY.md`, `capabilities/README.md`,
-  `roles/README.md`, `roles/MODES.md`; adapter `README.md`, `ADAPTATION.md`
+- §0.x `core/WORKFLOW.md`, §5.x `core/OPERATIONS.md`, modes `roles/MODES.md`
 - Route health: `hearting run workflow-supervisor status --route <id> --json`
-- Asked to backlog: `hearting run backlog add` (only `<artifact root>/backlog.md`, no dated or campaign copy); rule: `core/ARTIFACT_META.md` `backlog.md`; done: `hearting run backlog close`
-- Compute: `compute-hosts`, `~/.config/hearting/compute-hosts.yaml`. GPU headroom in receipts.
-
-For runtime-surface or parity changes, check current official documentation,
-then local implementation and fallback. Never infer support from another adapter.
+- Asked to backlog: `hearting run backlog add`, no other copy; done: `hearting run backlog close`
+- Compute: `compute-hosts`
 
 ## Response Policy
 

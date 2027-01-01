@@ -584,7 +584,7 @@ class ThePress(unittest.TestCase):
 class TheOffer(unittest.TestCase):
     def test_7_the_same_short_offer_in_the_three_adapters(self):
         body = (ROOT / "core/fragments/bootstrap-body.md").read_text(encoding="utf-8")
-        offer, = [part for part in body.split("\n\n") if "hearting run discuss start" in part]
+        offer, = [part for part in re.split(r"\n\n|\n(?=\d+\. )", body) if "hearting run discuss start" in part]
         self.assertIn("once", offer)
         self.assertLess(len(offer.encode()), 420)
         for target in ("adapters/claude/CLAUDE.md", "adapters/codex/AGENTS.md", "adapters/opencode/AGENTS.md"):

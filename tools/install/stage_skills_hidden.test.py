@@ -29,6 +29,7 @@ VISIBLE = {n for n, s in MANIFEST["capabilities"].items()
            if s["invocation"]["class"] not in ("parent-invoked", "compiler-internal")}
 ENTRY = {n for n, s in MANIFEST["capabilities"].items() if s["invocation"]["class"] == "entry-router"}
 SUPPORT = {n for n, s in MANIFEST["capabilities"].items() if s["invocation"]["class"] == "model-support"}
+OPENER = {n for n, s in MANIFEST["capabilities"].items() if s["invocation"]["class"] == "model-entry"}
 
 
 def _skill_names(entries, home):
@@ -88,6 +89,25 @@ class StageSkillsHiddenTest(unittest.TestCase):
             self.assertFalse((ROOT / "adapters/codex/skills" / name / "agents").exists(), name)
             self.assertNotIn("disable-model-invocation",
                              (ROOT / "adapters/claude/skills" / name / "SKILL.md").read_text(), name)
+
+    def test_the_model_lists_three_skills_and_the_person_cannot_call_the_opener(self):
+        self.assertEqual(OPENER, {"open-route"})
+        self.assertEqual(VISIBLE - ENTRY, OPENER | SUPPORT)
+        self.assertEqual(VISIBLE - ENTRY, {"interview", "open-route", "session-tidy"})
+        for name in OPENER:
+            spec = MANIFEST["capabilities"][name]["invocation"]
+            contract = (ROOT / "capabilities" / f"{name}.md").read_text(encoding="utf-8")
+            body = contract.split("\n## Portable Procedure\n")[1].split("\n## ")[0].strip()
+            for tree in ("skills", "adapters/claude/skills", "adapters/codex/skills", "adapters/opencode/skills",
+                         "adapters/codex/plugins/hearting-codex/skills",
+                         "adapters/claude/plugin-marketplace/plugins/hearting-claude/skills"):
+                front, text = (ROOT / tree / name / "SKILL.md").read_text(encoding="utf-8").split("---\n", 2)[1:]
+                self.assertEqual(text, f"\n# {name}\n\n{body}\n", tree)      # nothing added around the procedure
+                self.assertIn(f'description: "{spec["use_when"]} {spec["not_for"]}"\n', front, tree)
+                self.assertNotIn("disable-model-invocation", front, tree)
+                self.assertEqual("user-invocable: false\n" in front, tree == "skills" or "claude" in tree, tree)
+            self.assertFalse((ROOT / "adapters/codex/skills" / name / "agents").exists())
+            self.assertFalse((ROOT / "adapters/opencode/commands" / f"{name}.md").exists())
 
     def test_codex_plugin_copies_carry_the_policy(self):
         for name in ENTRY:

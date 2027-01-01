@@ -120,7 +120,8 @@ compact pre-approval router exposes only manifest-owned routing metadata and a
 single owner edge. After route approval, the selected capability owner loads
 only `capabilities/<entry>/references/owner-execution.md` and follows the printed Route steps; an assigned
 stage worker loads only its stage contract. Parent-invoked and model-support
-Skills are not primary-router candidates.
+Skills are not primary-router candidates. The model-entry Skill `open-route`
+comes before them: the opening session calls it to open the route.
 
 ```text
 Orchestrator → Agent: file paths plus a one-line task directive
@@ -290,7 +291,8 @@ Four design levers:
    when” trigger and “Not for” boundary, main proposes one of them from compact
    metadata, and the user confirms intent before the Skill owns execution.
    Parent-invoked and model-support Skills remain outside the top-level primary
-   candidate set. Consider orthogonal `user-invocable: false` only to hide menu
+   candidate set. A step the model must take before the work itself goes in one
+   model-entry Skill, whose one-line description stays in the model's list. Consider orthogonal `user-invocable: false` only to hide menu
    exposure.
 2. **Information hierarchy:** use three-rung progressive disclosure. Keep only the router, contract, and mapping table in `SKILL.md`; move examples, delegate prompts, templates, and execution detail to one-depth `references/*.md` loaded on demand.
 3. **Steering:** start with one leading-concept line and end with checkable completion. Negative safety gates remain valid steering when they protect destructive or irreversible boundaries.
