@@ -328,7 +328,8 @@ def next_step(route, route_file, node_id):
     node = next(node for node in route["nodes"] if node.get("id") == node_id)
     if not WB._dispatchable_stage(node):
         return f"go on with {node_id} yourself"
-    return f"start {node_id} with `{WB.route_start_command(route_file, node_id)}`"
+    ready = WB.owner_prepares(node)
+    return (f"once {ready} are in place, " if ready else "") + f"start {node_id} with `{WB.route_start_command(route_file, node_id)}`"
 
 
 def outcome(route, route_file, row):

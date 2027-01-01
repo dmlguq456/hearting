@@ -247,6 +247,9 @@ A graph ending at training without a completion callback cannot advance evaluati
 For `eval`, `eval-run` is likewise a supervised detached run whose termination
 advances `metrics`, and `sync` is the terminal node.
 
+No stage of the `eval` graph writes the evaluation runner, its input list or the
+config snapshot, and the `eval-smoke` worker only runs and checks: the owner has
+them ready, with any record `eval-spec.md` asks of it, before that stage starts.
 When another run is still making a file the smoke stage needs (a checkpoint and
 its `.sha256`), no smoke worker starts yet. The owner runs the `await-files` line
 its Route steps print right before that stage, once, and ends the turn. An owner
