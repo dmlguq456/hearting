@@ -2742,6 +2742,10 @@
    "en": "{count} run(s) not in the table ({jobs} job(s)). Latest {few}:",
    "ko": "표에 없는 실행 {count}건(작업 {jobs}개). 가장 최근 {few}:"
   },
+  "experiment.table.unlinked_scored": {
+   "en": "{count} run(s) have a value of a table's metric but are not in it (link each to its condition):",
+   "ko": "표의 지표로 값이 나왔는데 표에 없는 실행 {count}건(그 조건에 연결하면 나옴):"
+  },
   "experiment.table.unlinked_uncounted": {
    "en": "{count} run(s) not in the table. Latest {few}:",
    "ko": "표에 없는 실행 {count}건. 가장 최근 {few}:"
