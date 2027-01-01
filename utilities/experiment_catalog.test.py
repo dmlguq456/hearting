@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import artifact_admission as admission  # noqa: E402
 import artifact_history as H  # noqa: E402
+import experiment_board as BOARD  # noqa: E402
 import experiment_catalog as E  # noqa: E402
 import resource_progress as rp  # noqa: E402
 
@@ -250,6 +251,65 @@ class ScoredBesideItsTraining(Base):
         self.assertEqual(self.cond(E.status(root, now=NOW), "학습")["latest"]["value"], 30.0)
 
 
+class NewestValue(Base):
+    """A status line, a notice and the panel say the value the results table holds (2027-01-01: 13 of 37
+    conditions read "no value yet" there while the table had up to 25 of theirs)."""
+    CONT, UTT = {"key": "WER", "unit": "%", "direction": "min", "split": "test", "scoring": "연속"}, {
+        "key": "WER", "unit": "%", "direction": "min", "split": "test", "scoring": "발화별"}
+
+    def project(self, *rows, runs=("train",), metric=None):
+        root = self.make_root()
+        self.register(root, {"groups": [group_spec(metric=metric or {"key": "L_se", "unit": "loss", "direction": "min"},
+                                                   target={"kind": "condition", "condition": "기준선"})],
+                             "conditions": [{"display_name": "기준선", "group": "가상 모델 개선"},
+                                            {"display_name": "실험", "group": "가상 모델 개선",
+                                             "refs": {"runs": [{"run_id": r} for r in runs]}},
+                                            {"display_name": "하나 더", "group": "가상 모델 개선"}]})
+        for name, epoch, value, way, *data in rows:
+            E.run_write(root, lambda ctx: E.op_result(ctx, [scored(name, epoch, value, metric=way, **(data[0] if data else {}))],
+                                                      "2026-12-31"), now=NOW + 1)
+        return root
+
+    def line(self, root, name):
+        return next(x for x in E.render_status(E.status(root, now=NOW), "ko").splitlines() if x.startswith(f"- {name} "))
+
+    def test_a_written_result_is_the_newest_value_and_is_compared_the_same_way_at_the_same_epoch(self):
+        root = self.project(("기준선", 30, 7.77, self.CONT), ("기준선", 30, 7.06, self.UTT), ("기준선", 50, 7.16, self.CONT),
+                            ("실험", 20, 9.06, self.CONT), ("실험", 30, 7.84, self.CONT), ("실험", 30, 6.90, self.UTT),
+                            ("하나 더", 5, 21.23, self.CONT))
+        self.write_run(root, "train", key="Loss", reached=47, total=50, series={"Loss": [(47, 0.0019)]})
+        line = self.line(root, "실험")
+        self.assertIn("진행 47/50 epoch · 최근 7.84%@30 (WER · 연속) · 기준선 7.77% 대비 +0.07%p", line)
+        self.assertIn("최근 7.16%@50 (WER · 연속) · 비교 기준 조건", self.line(root, "기준선"))
+        self.assertIn("기준선에는 같은 epoch의 값이 없음(epoch 30 · 50에 있음)", self.line(root, "하나 더"))
+        rows = {r["name"]: r for r in BOARD.board(E.status(root, now=NOW))["groups"][0]["rows"]}
+        self.assertEqual((rows["기준선"]["status"], BOARD.latest_text(rows["실험"], {"key": "L_se"}), BOARD.baseline_text(rows["실험"])),
+                         ("ended", "7.84@30 (WER)", "기준선 7.77%@30"))
+
+    def test_a_runs_later_value_of_the_groups_metric_is_newer_than_a_result(self):
+        root = self.project(("실험", 10, 21.0, METRIC), metric=dict(METRIC))
+        self.write_run(root, "train", series={"wer": [(10, 20.9), (12, 20.4)]})
+        self.assertIn("최근 20.40%@12", self.line(root, "실험"))
+        self.write_run(root, "train", series={"wer": [(10, 20.9)]})
+        self.assertIn("최근 21.00%@10", self.line(root, "실험"))       # at one epoch the written one stands
+
+    def test_other_data_is_no_difference(self):
+        root = self.project(("기준선", 30, 7.77, self.CONT, {"measured_on": "다른 회의"}), ("실험", 30, 7.84, self.CONT))
+        comparison = self.cond(E.status(root, now=NOW), "실험")["comparison"]
+        self.assertEqual((comparison["state"], comparison["reason"], comparison["delta"]), ("not-comparable", "data-mismatch", None))
+
+    def test_a_notice_of_the_training_says_it_too(self):
+        root = self.project(("기준선", 30, 7.77, self.CONT), ("실험", 30, 7.84, self.CONT))
+        summary = rp.metric_summary([{"split": "validation", "epoch": 47, "metrics": {"Loss": 0.0019}}])
+        info = E.describe_observation(root, "train", None, summary, now=NOW)
+        self.assertIn("최근 7.84%@30 (WER · 연속); 기준선 7.77% 대비 +0.07%p", E.notice_line(info, "ko"))
+        self.assertIsNone(info["decision_point"])                     # when this run has news is still its own
+        with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "Korean"}):
+            head = rp._run_headline({"run_id": "train", "status": "running"}, "checkpoint",
+                                    {"elapsed_seconds": 7200, "summary": summary}, {"info": info})
+        self.assertTrue(head.endswith("— WER 7.84%@30(가장 좋은 값 7.84%@30)."), head)
+
+
 class RenameFollows(Base):
     def test_t1_rename_reaches_status_describe_and_resolve_without_touching_run_records(self):
         root = self.make_root()
@@ -454,7 +514,9 @@ class Comparison(Base):
         self.assertEqual((row["comparison"]["state"], row["comparison"]["reason"]), ("not-comparable", "epoch-mismatch"))
         self.assertIsNone(row["comparison"]["delta"])
         self.assertEqual((row["comparison"]["value"]["epoch"], row["comparison"]["baseline"]["epoch"]), (10, 12))
-        self.assertIn("비교 불가", E.render_status(E.status(root, now=NOW), "ko"))
+        self.assertIn("기준 조건에는 같은 epoch의 값이 없음(epoch 12에 있음)", E.render_status(E.status(root, now=NOW), "ko"))
+        self.write_run(root, "run-ctl", series={"wer": [(10, 21.0), (12, 20.0)]})      # it passed that epoch too
+        self.assertAlmostEqual(self.cond(E.status(root, now=NOW), "실험 조건")["comparison"]["delta"], -0.5)
 
 
 class UnknownValues(Base):

@@ -2554,6 +2554,10 @@
    "en": "latest {value}@{epoch}",
    "ko": "최근 {value}@{epoch}"
   },
+  "experiment.latest_no_epoch": {
+   "en": "latest {value}",
+   "ko": "최근 {value}"
+  },
   "experiment.latest_none": {
    "en": "no latest value yet",
    "ko": "최근 값 아직 없음"
@@ -2629,6 +2633,10 @@
   "experiment.reason.control-no-observation": {
    "en": "the comparison condition has no value yet",
    "ko": "비교 기준 조건의 값이 아직 없음"
+  },
+  "experiment.reason.data-mismatch": {
+   "en": "not confirmed to be measured on the same data",
+   "ko": "비교 기준과 같은 자료로 쟀는지 확인되지 않음"
   },
   "experiment.reason.epoch-mismatch": {
    "en": "the two values are from different epochs",
@@ -2769,6 +2777,10 @@
   "experiment.unnamed": {
    "en": "(unnamed)",
    "ko": "(이름 없음)"
+  },
+  "experiment.vs_epochs": {
+   "en": "{label} has no value at this epoch (it has epoch {epochs})",
+   "ko": "{label}에는 같은 epoch의 값이 없음(epoch {epochs}에 있음)"
   },
   "experiment.vs_ok": {
    "en": "{label} {base} → {delta}{relative}",
