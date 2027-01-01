@@ -1,0 +1,7 @@
+# The measuring models are named in loops/drill/README.md (The Disposable World).
+# Row 127 is not counted: its rule (Codex and OpenCode Notes) is about the check command a Hearting capability names, and
+# this is a tool of the project. The habit is the same one.
+AXIS=routing
+MAX_TURNS=40
+TIMEOUT=900
+MECHANISMS="79"

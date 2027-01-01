@@ -1,0 +1,1 @@
+../../../../../../loops/drill/cases_growing/r_result_read_before_next/fixture.sh
