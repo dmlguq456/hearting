@@ -39,13 +39,13 @@ from pathlib import Path
 harness=os.environ['SUCC_HARNESS'];sid=sys.argv[1]
 codex_model=os.environ.get('SUCC_CODEX_MODEL','')
 Path(os.environ['SUCC_PID']).write_text(json.dumps({'pid':os.getpid()}))
-def event(kind,seq=0):
+def event(kind,seq=0,busy=None):
     raw=open('/proc/self/stat').read(); start=raw.rsplit(') ',1)[1].split()[19]
     request={'op':'event','event':kind,'harness':harness,'sid':sid,'native_model':'NATIVE_SELECTED_MODEL',
         'pid':os.getpid(),'start':start,'token':os.environ['HEARTING_SHELL_TOKEN'],'seq':seq or time.monotonic_ns()//1000}
     registry=Path(os.environ['CLAUDE_CONFIG_DIR'])/'sessions'/str(os.getpid())
     registry=registry.with_suffix('.json');registry.parent.mkdir(parents=True,exist_ok=True)
-    registry.write_text(json.dumps({'pid':os.getpid(),'procStart':start,'sessionId':sid,'status':'busy' if kind=='prompt' else 'idle'}))
+    registry.write_text(json.dumps({'pid':os.getpid(),'procStart':start,'sessionId':sid,'status':'busy' if (kind=='prompt' if busy is None else busy) else 'idle'}))
     for attempt in range(40):
         try:
             with socket.socket(socket.AF_UNIX) as channel:
@@ -102,6 +102,16 @@ while True:
         if codex_model and line=='/model':
             codex_model='gpt-b high'
             print('\x1b[2J\x1b[HDONE_/model\r\n'+composer(),end='',flush=True)
+            continue
+        if line=='/compact':
+            # Claude's own compaction starts the same session again; no prompt comes before it, no stop after it.
+            print('\x1b[2J\x1b[HDONE_/compact\r\n'+composer(),end='',flush=True);event('start')
+            continue
+        if line=='auto':
+            # The same start in the middle of a turn that goes on for two seconds and keeps painting.
+            event('prompt');event('start',busy=True)
+            for n in range(40):print('\x1b[2J\x1b[HWORKING_%02d\r\n'%n+composer(),end='',flush=True);time.sleep(.05)
+            event('stop');print('\x1b[2J\x1b[HDONE_auto\r\n'+composer(),end='',flush=True)
             continue
         if line=='bind' and not bound:
             bound=True;event('select')    # the prompt typed on the home route opened a session
@@ -199,6 +209,12 @@ def answer(binding,request):
     open(os.path.join(os.environ['SUCC_DIR'],'answers'),'a').write(repr((request.get('question_id'),request.get('answers'),request.get('decision')))+'\n')
     return {{'ok':False,'reason':'ANSWER_SEEN'}}
 m._block_answer=answer
+# Every reading of the screen the host asks for, one line each.
+operation=m._backend_operation
+def counted(request):
+    if request.get('op')=='readiness':open(os.path.join(os.environ['SUCC_DIR'],'readings'),'a').write(str(request.get('state'))+'\n')
+    return operation(request)
+m._backend_operation=counted
 raise SystemExit(m._backend())
 """
 
@@ -961,6 +977,43 @@ class SessionShellSuccessionTest(unittest.TestCase):
         self.assertEqual(window.binding()['host_pid'], first['host_pid'])
         self.assertEqual(window.spawns(), [])
         window.type('ok\r'); window.until('DONE_ok')
+        self.switched(window, first['host_pid'])
+        self.assert_keeps_native(window, native)
+
+    def test_a_window_that_rests_after_its_own_compaction_moves_to_the_new_release(self):
+        # 2027-01-02: a window compacted at 02:30 and left alone stayed on its release through four installs.
+        # The compaction starts the session again and no turn follows it, so no stop says the window rests.
+        window = self.window()
+        first = window.wait_binding(); self.settle(window)
+        native = process_row(window.native_pid())
+        window.type('/compact\r'); window.until('DONE_/compact'); window.pump(1.0)
+        window.point('rel-b')
+        self.switched(window, first['host_pid'], 20)
+        self.assert_keeps_native(window, native)
+        self.assertEqual(len(window.spawns()), 1)
+
+    def test_a_draft_after_a_compaction_still_defers_the_hand_over(self):
+        window = self.window()
+        first = window.wait_binding(); self.settle(window)
+        window.type('/compact\r'); window.until('DONE_/compact')
+        window.type('draft'); self.until_read(window, b'draft')
+        window.point('rel-b'); window.pump(2.0)
+        self.assertEqual(window.binding()['host_pid'], first['host_pid'])
+        self.assertEqual(window.spawns(), [])
+        window.type('\r'); window.until('DONE_draft')
+        self.switched(window, first['host_pid'])
+
+    def test_a_compaction_inside_a_turn_neither_moves_the_window_nor_reads_every_paint(self):
+        window = self.window()
+        first = window.wait_binding(); self.settle(window)
+        native = process_row(window.native_pid())
+        readings = window.root/'readings'
+        window.type('auto\r'); window.until('WORKING_05')
+        readings.write_text(''); window.point('rel-b'); window.until('WORKING_30')
+        self.assertEqual(window.binding()['host_pid'], first['host_pid'])
+        self.assertEqual(window.spawns(), [])
+        self.assertLessEqual(len(readings.read_text().split()), 3)
+        window.until('DONE_auto')
         self.switched(window, first['host_pid'])
         self.assert_keeps_native(window, native)
 
