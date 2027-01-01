@@ -88,9 +88,9 @@ mechanism × model.
 - **Words.** 됨: every repeat of the latest round passed. 안 됨: a hard assertion failed or time ran out.
   One failure in a cell that worked before the round may be chance. So `run` and `due` run that case on that model four times
   more, once however many mechanisms it belongs to, and the cell is 안 됨, and goes into `broke.jsonl`, only when three of the
-  five failed (repeats that `--repeat` ran after the first failure count among the five). A run that is 시험 못 함 is not a
-  failure. When neither three failed nor three worked, the round measured nothing there: the table keeps the result before it
-  and says so.
+  five failed. The five are the first failure and the four runs after it: repeats that `--repeat` asked for are among them, and
+  what ran before or after them is kept in `results.jsonl` but decides nothing. A run that is 시험 못 함 is not a failure. When
+  neither three failed nor three worked, the round measured nothing there: the table keeps the result before it and says so.
   시험 못 함: no case, or the case could not run (no testbed login, preparation failed,
   the round's time was up), or the model never answered (usage limit, unavailable model), or the case printed
   `UNJUDGED:`. A run that ran out of time or broke off, and that the case could not judge (`UNJUDGED:` present and no
@@ -100,9 +100,9 @@ mechanism × model.
   once on `haiku`, `sonnet` and `muse`, when seven days have passed since the last full round ended and the installed
   release has had none. Otherwise it runs nothing and says when the next can be. The records of that `--out` alone decide: a
   full round is every case there was then on all three models on one release, run at once or in parts, by `due` or by `run`.
-  What a stop, a usage limit or the round's time (two hours for each model) left out is missing from it, so it is still due;
-  what this machine could not run (no testbed login, preparation failed) is not, unless nothing ran at all. `run --ref` records
-  a commit, which only a checkout that has the release's tag knows as that release.
+  What a stop, a usage limit or the round's time (six hours for the three models together) left out is missing from it, so it
+  is still due; what this machine could not run (no testbed login, preparation failed) is not, unless nothing ran at all.
+  `run --ref` records a commit: a release knows its own (`RELEASE_COMMIT`), so a full round on that commit counts for it.
 - It blocks nothing: the exit code does not follow the verdicts.
 
 ### The Testbed Login

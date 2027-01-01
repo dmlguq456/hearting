@@ -59,14 +59,14 @@ MODELS = {
 DUE_MODELS = ("haiku", "sonnet", "muse")                      # a full round is every case on each of these
 STALE_DAYS = 7
 KEEP_RUN_DAYS = 30
-ROUND_SECONDS = 2 * 3600                                      # the most `due` may take for each of its models
+OLDER_ROUND = "de4fefc37bdb3e82"                              # digest of a full round as it was before a line said how many runs are full
+ROUND_SECONDS = 6 * 3600                                      # the most a due round may take, its models together
 MOST = 3                                                      # of five runs: what a failure where it used to work is judged by
 SETTLED_EVERY = 20                                            # seconds between two looks at a case that has a settled.sh
 OK, BAD, NONE = "ok", "bad", "none"
 LIMITED = "사용 한도에 걸림"
 NO_LOGIN = "시험용 로그인 없음"
 ROUND_OVER = "한 묶음의 시간 한도를 넘김"
-TOO_FEW = "되던 것이 안 된 뒤 다섯 번을 채우지 못함"
 ANSWERED = "시작 확인 카드에 진행을 답함"                       # the head of the reason of a run that got a second turn (second_turn.py)
 WORDS = {OK: "됨", BAD: "안 됨", NONE: "시험 못 함"}
 LIMIT = re.compile(r"(?:session|weekly|monthly|usage|rate)\s+limit|hit your[^\n]{0,80}limit|quota exceeded", re.I)
@@ -255,8 +255,8 @@ def installed_release() -> Path:
     return (data / "hearting/current").resolve()
 
 
-def release_name(folder: Path) -> str:
-    marker = folder / "RELEASE_VERSION"
+def release_name(folder: Path, marker: str = "RELEASE_VERSION") -> str:
+    marker = folder / marker
     return marker.read_text(encoding="utf-8").strip() if marker.is_file() else ""
 
 
@@ -644,18 +644,20 @@ def append_rows(path: Path, rows: list[dict]) -> None:
 
 def case_cell(rows: list[dict], case: str, model: str) -> dict:
     """The latest measured round of one case on one model, and the latest try if it measured nothing.
-    Every repeat has to pass; where the cell worked before the round, MOST have to fail."""
+    Every repeat has to pass; where the cell worked before the round, MOST of its first failure and the four runs after have to fail."""
     own = [row for row in rows if row["case"] == case and row["model"] == model]
     measured = [row for row in own if row["result"] != NONE]
     missed = own[-1]["why"] if own and own[-1]["result"] == NONE else ""
     if not measured:
         return {"state": NONE, "why": missed, "missed": missed, "case": case, "good": 0, "of": 0, "carded": 0}
     last = [row for row in measured if row["batch"] == measured[-1]["batch"]]
+    first = min((row["n"] for row in last if row.get("worked") and row["result"] == BAD), default=None)
+    last = [row for row in last if not first or first <= row["n"] < first + 5]
     good = sum(row["result"] == OK for row in last)
-    bad, fails = len(last) - good, MOST if last[-1].get("worked") else 1
+    bad, fails = len(last) - good, MOST if first else 1
     if 0 < bad < fails and good < MOST:                       # broken off before five runs: this round measured nothing
-        return case_cell([{**row, "result": NONE, "why": TOO_FEW} if row["batch"] == last[-1]["batch"] else row for row in own],
-                         case, model)
+        nothing = {"result": NONE, "why": "되던 것이 안 된 뒤 다섯 번을 채우지 못함"}
+        return case_cell([{**row, **nothing} if row["batch"] == last[-1]["batch"] else row for row in own], case, model)
     return {"state": BAD if bad >= fails else OK, "good": good, "of": len(last),
             "carded": sum(row["result"] == OK and row["why"].startswith(ANSWERED) for row in last), "at": last[-1]["at"],
             "release": last[-1]["release"], "case": case, "missed": missed, "raw": [row["raw"] for row in last],
@@ -702,27 +704,25 @@ def full_round(cases: dict[str, dict]) -> set[tuple[str, str]]:
 
 def not_due(out: Path, now: dt.datetime | None = None) -> str:
     """Why `due` runs nothing now and when it can, or "" when a full round is due. Only the records decide.
-    A full round may have been run in parts. What it had no time or no usage left for is missing from it; what could not run
-    on this machine is not, unless nothing could."""
-    today, known, parts, ended = full_round(load_cases()), set(), {}, {}
+    What a full round had no time or usage left for is missing from it; what could not run here is not, unless nothing could."""
+    today, parts, full, ends = full_round(load_cases()), {}, {}, {}
     for row in read_rows(out / "results.jsonl"):
-        known.add(row["case"])
+        end = dt.datetime.fromisoformat(row.get("end", row["at"]))
+        ends[row["batch"]] = max(end, ends.get(row["batch"], end))
         pair = row["model"], row["case"]
-        if pair[0] not in DUE_MODELS or not row.get("full", pair in today) or row["why"] in (ROUND_OVER, LIMITED):
-            continue
-        done = parts.setdefault(row["release"], {})
-        done[pair] = row
-        # A line from before "full" was kept: every case named by then (one added since has no line yet), and most of today's.
-        if len(done) >= (row.get("full") or max(sum(name in known for _, name in today), 0.8 * len(today))):
-            if ran := [dt.datetime.fromisoformat(line["at"]) for line in done.values() if line["raw"]]:
-                ended[row["release"]] = max(ran)
-            del parts[row["release"]]
-    installed = {release := release_name(installed_release())}
-    with contextlib.suppress(OSError, subprocess.CalledProcessError):     # `run --ref` names a release by its commit
-        installed.add(build_name(release))                    # known only where this is a checkout that has the tag
-    last = max(ended.values(), default=None)
+        if pair[0] in DUE_MODELS and row.get("full", pair in today) and not row["why"].endswith((ROUND_OVER, LIMITED)):
+            done = parts.setdefault(row["release"], {})
+            done[pair] = row
+            if (len(done) >= row["full"] if "full" in row else done.keys() >= today
+                    or hashlib.sha256(repr(sorted(done)).encode()).hexdigest()[:16] == OLDER_ROUND):
+                if any(line["raw"] for line in parts.pop(row["release"]).values()):
+                    full[row["release"]] = {line["batch"] for line in done.values()}
+    installed = {release := release_name(at := installed_release()), release_name(at, "loops/drill/RELEASE_COMMIT")[:9]}
+    with contextlib.suppress(OSError, subprocess.CalledProcessError):     # `run --ref` names a release by its commit, which the
+        installed.add(build_name(release))                    # release carries; for an older one, a checkout with its tag knows
+    last = max((ends[batch] for batches in full.values() for batch in batches), default=None)
     week = last and last + dt.timedelta(days=STALE_DAYS)
-    if not last or (now or dt.datetime.now().astimezone()) >= week and not installed & set(ended):
+    if not last or (now or dt.datetime.now().astimezone()) >= week and not installed & set(full):
         return ""
     return (f"not due: the last full round ended {last.astimezone():%Y-%m-%d %H:%M:%S}. The next can run from "
             f"{week.astimezone():%Y-%m-%d %H:%M:%S}, on a release that has had none (installed: {release})")
@@ -752,6 +752,7 @@ def run_round(out: Path, kind: str, models: list[str], names: list[str], repeat:
     deadline = time.monotonic() + seconds
     release = build_name(ref)
     batch = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    blocked = {model: why for model in models if (why := login_problem(model_of(model)[0]))}
     was = cells(before := read_rows(results), cases, models)
     plan = [{"run": f"{batch}-{model.replace('/', '_').replace(':', '-')}-{name}-{n}", "batch": batch, "round": kind,
              "case": name, "n": n, "model": model, "release": release, "full": len(full_round(cases)) if name in cases else 0,
@@ -761,13 +762,12 @@ def run_round(out: Path, kind: str, models: list[str], names: list[str], repeat:
             if not cases.get(name, {}).get("adapters") or model_of(model)[0] in cases[name]["adapters"]]
     print(f"{kind}: {len(plan)} runs on Hearting {release} ({', '.join(models)})", flush=True)
     limited: set[str] = set()
-    writing, one_codex = threading.Lock(), threading.Lock()
     # Codex: one login file per serial stream. OpenCode: one login database at a time (opencode_turn).
-    blocked = {model: why for model in models if (why := login_problem(model_of(model)[0]))}
+    writing, one_codex = threading.Lock(), threading.Lock()
 
     def write(record: dict) -> dict:
         with writing:                                         # each run is kept as it ends
-            append_rows(results, [record])
+            append_rows(results, [{**record, "end": dt.datetime.now().astimezone().isoformat(timespec="seconds")}])
         print(f"  {record['model']} {record['case']} #{record['n']}: {WORDS[record['result']]} "
               f"{record['seconds']}s {record['why']}", flush=True)
         return record
@@ -820,8 +820,9 @@ def run_round(out: Path, kind: str, models: list[str], names: list[str], repeat:
                                    for job in failed.values() for n in range(repeat + 1, job["n"] + 5)]))
         finally:                                              # a stopped round too: what it settled is in the table
             after = read_rows(results)
-            turned = broke(was, cells(after, cases, models), {row["n"]: row["name"] for row in load_mechanisms()})
-            append_rows(out / "broke.jsonl", turned)
+            append_rows(out / "broke.jsonl", turned := broke(was, cells(after, cases, models),
+                                                             {row["n"]: row["name"] for row in load_mechanisms()}))
+            write_page(out)
     if limited:
         print(f"stopped early on a usage limit: {', '.join(sorted(limited))}")
     print(f"{len(after) - len(before)} runs recorded, {len(turned)} cells stopped working")
@@ -969,17 +970,14 @@ def main(argv: list[str] | None = None) -> int:
                 print("another round is running")
                 return 0
             if args.action == "run":
-                for model in args.model.split(","):
-                    model_of(model)
                 run_round(out, "run", args.model.split(","), args.cases or list(load_cases()), args.repeat, args.jobs, args.ref)
             else:
                 if wait := not_due(out):
                     print(wait)
                 else:
-                    run_round(out, "due", list(DUE_MODELS), list(load_cases()), 1, args.jobs, None, ROUND_SECONDS * len(DUE_MODELS))
+                    run_round(out, "due", list(DUE_MODELS), list(load_cases()), 1, args.jobs, None, ROUND_SECONDS)
                 prune(out, time.time())
-            write_page(out)
-    print(write_page(out) if args.action == "page" else out / "index.html")
+    print(write_page(out))
     return 0
 
 

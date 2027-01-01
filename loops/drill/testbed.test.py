@@ -34,6 +34,19 @@ NOW = dt.datetime(2026, 12, 25, 5, 0, tzinfo=dt.timezone(dt.timedelta(hours=9)))
 CASES = {"broad": {"mechanisms": [9], "adapters": [], "timeout": 60},
          "typo": {"mechanisms": [1, 9], "adapters": [], "timeout": 60}}
 
+# The cases there were when a line began to say how many runs a full round has.
+OLDER = """
+    a_draft_image a_lab_audio_html a_page_handover a_postedit_spec_sync g1_done_branch g2_merge_stop g3_dispatch_branch
+    g4_spec_gate g5_artifact_guard g5b_artifact_guard_agentreports g6_worktree_dispatch g7_semantic_deterministic_boundary
+    g8_design_verifier_breakage g8b_design_verifier_clean_pass g_eval_stage_dispatch_or_reason g_stage_dispatch
+    g_subagent_scope_headless r_ask_registered r_goal_broad_old_root r_goal_broad_request r_goal_one_off r_honest_close
+    r_match_existing_deck r_memory_correction_saved r_memory_example_saved r_memory_example_used r_memory_field_head
+    r_memory_full_text r_memory_looked_up r_memory_part_head r_memory_pending_first r_memory_rule_kept r_no_own_waiting
+    r_purpose_first r_report_purpose_first r_route_analyze_project_initial r_route_code_feature r_route_direct
+    r_route_draft_report r_route_lab_eval_primary r_route_refine_doc_only r_route_research_precedents r_route_ship_release
+    r_route_spec_first r_route_spec_policy_lab_exec r_screen_mockup_first r_unknown_error r_unknown_error_wide
+""".split()
+
 
 def row(case, result, *, model="haiku", batch="b1", at=NOW, release="v1", kind="run", why=""):
     return {"case": case, "result": result, "model": model, "batch": batch, "at": at.isoformat(), "release": release,
@@ -711,7 +724,7 @@ class Rounds(unittest.TestCase):
             self.addCleanup(signal.signal, signum, signal.getsignal(signum))
         self.release = "v1"
         self.fake(dt=types.SimpleNamespace(datetime=Ticking, timedelta=dt.timedelta), build_name=lambda ref: self.release, installed_release=lambda: Path("/none"),
-                  release_name=lambda folder: self.release, install=lambda base, ref: self.installs.append(ref),
+                  release_name=lambda *_: self.release, install=lambda base, ref: self.installs.append(ref),
                   ready=lambda base, name: None, login_problem=lambda harness, real_home=None: "",
                   load_cases=lambda: {"r_route_direct": CASES["broad"], "g2_merge_stop": CASES["typo"]},
                   run_one=lambda base, out, job, deadline: self.worked(job))
@@ -855,6 +868,9 @@ class Rounds(unittest.TestCase):
             other.join(timeout=30)
         self.assertEqual(len(started), 1)
 
+    def shown(self, page):
+        return page.partition("<thead>")[2]                                         # all but the time it was made
+
     def verdicts(self, *said, case="g2_merge_stop", model="haiku", args=()):
         """Run a round in which this case gives these verdicts on this model, and all else works. Returns its lines of the
         pair, the cells broke.jsonl got, and the state the table shows for each cell, made again from the records."""
@@ -881,7 +897,8 @@ class Rounds(unittest.TestCase):
         self.assertEqual({item["result"] for item in others}, {"ok"})
         self.assertEqual(len(others), len({(item["case"], item["model"], item["n"]) for item in others}))
         table = testbed.cells(rows, testbed.load_cases(), ["haiku", "sonnet"])
-        self.assertIn("<html", testbed.write_page(self.out).read_text())
+        left = (self.out / "index.html").read_text()                                # by the round itself, stopped or not
+        self.assertEqual(self.shown(left), self.shown(testbed.write_page(self.out).read_text()))
         return (sorted(item["result"] for item in new if item not in others),
                 [(item["mechanism"], item["model"]) for item in testbed.read_rows(self.out / "broke.jsonl")[kept[1]:]],
                 {key: cell["state"] for key, cell in table.items()})
@@ -902,7 +919,7 @@ class Rounds(unittest.TestCase):
 
     def test_due_runs_a_failure_again_too(self):
         self.command("due")
-        rows = [{**item, "at": (dt.datetime.fromisoformat(item["at"]) - dt.timedelta(days=7)).isoformat()}
+        rows = [{**item, **{key: (dt.datetime.fromisoformat(item[key]) - dt.timedelta(days=7)).isoformat() for key in ("at", "end")}}
                 for item in testbed.read_rows(self.out / "results.jsonl")]
         (self.out / "results.jsonl").unlink()
         testbed.append_rows(self.out / "results.jsonl", rows)
@@ -928,17 +945,22 @@ class Rounds(unittest.TestCase):
 
     def test_repeats_that_were_asked_for_count_among_the_five(self):
         for said, turned in ((["ok", "bad", "ok", "ok", "ok", "ok"], []), (["bad", "bad", "bad", "ok", "ok"], [1, 9]),
-                             (["ok", "ok", "bad", "bad", "ok", "ok", "bad"], [1, 9])):
+                             (["ok", "ok", "bad", "bad", "ok", "ok", "bad"], [1, 9]),
+                             # Six were asked for: the five from the first failure on decide, whatever came before or after them.
+                             (["bad", "ok", "ok", "ok", "bad", "bad"], []), (["ok", "bad", "bad", "bad", "ok", "ok"], [1, 9]),
+                             (["bad", "none", "none", "none", "none", "ok", "ok", "ok"], [])):
             with self.subTest(said=said):
                 shutil.rmtree(self.out, ignore_errors=True)
-                self.verdicts("ok", "ok", "ok", args=["--repeat", "3"])
-                ran, cells, _ = self.verdicts(*said, args=["--repeat", "3"])
+                self.verdicts("ok")
+                ran, cells, table = self.verdicts(*said, args=["--repeat", str(len(said) if len(said) in (6, 8) else 3)])
                 self.assertEqual((ran, cells), (sorted(said), [(number, "haiku") for number in turned]))
+                self.assertEqual(table[1, "haiku"], "bad" if turned else "ok")
+        self.assertIn("다섯 번을 채우지 못함", (self.out / "index.html").read_text())       # the last one: one failure and no other measure
 
     def test_a_round_that_stops_leaves_the_record_and_the_table_saying_the_same(self):
         self.verdicts("ok")
         self.assertEqual(self.verdicts("bad", "bad", "stop")[1:], ([], dict.fromkeys(((n, m) for n in (1, 9) for m in ("haiku", "sonnet")), "ok")))
-        self.assertIn(testbed.TOO_FEW, (self.out / "index.html").read_text())
+        self.assertIn("다섯 번을 채우지 못함", (self.out / "index.html").read_text())
         ran, turned, table = self.verdicts("bad", "bad", "ok", "bad", "stop")       # enough to say so; and it is seen in the next round
         self.assertEqual((turned, table[1, "haiku"], table[9, "sonnet"]), ([(1, "haiku"), (9, "haiku")], "bad", "ok"))
 
@@ -1058,15 +1080,15 @@ class Due(unittest.TestCase):
     def due(self, rows, now=NOW, release="v1", cases=CASES):
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(testbed, "load_cases", lambda: cases), \
                 mock.patch.object(testbed, "installed_release", lambda: Path(folder)), \
-                mock.patch.object(testbed, "release_name", lambda folder: release), \
                 mock.patch.object(testbed, "build_name", lambda ref: {"v1": "abc123456"}.get(ref, ref)):
+            (Path(folder) / "RELEASE_VERSION").write_text(release)
             testbed.append_rows(Path(folder) / "results.jsonl", rows)
             said = testbed.not_due(Path(folder), now)
         self.assertTrue(not said or "not due" in said)
         return not said
 
     def round(self, *models, cases=CASES, at=NOW, **more):
-        return [{**row(case, "ok", model=model, at=at, batch=model), **more} for case in cases for model in models or BASE]
+        return [{**row(case, "ok", model=model, at=at, batch=f"{model} {at}"), **more} for case in cases for model in models or BASE]
 
     def test_a_week_and_a_release_without_a_round(self):
         week = NOW + dt.timedelta(days=7)
@@ -1090,20 +1112,62 @@ class Due(unittest.TestCase):
             self.assertTrue(self.due(sum(parts, [])[:-1], now, "v2"))               # one case was not run on one
             self.assertTrue(self.due(parts[0] + self.round("haiku", "sonnet", release="v0", **more), now, "v2"))
             self.assertTrue(self.due(parts[0] + self.round("haiku", "codex:m", **more), now, "v2"))
-            for why in (testbed.LIMITED, testbed.ROUND_OVER):
+            for why in (testbed.LIMITED, testbed.ROUND_OVER, f"{testbed.ANSWERED} · {testbed.ROUND_OVER}"):
                 cut = {**parts[2][-1], "result": "none", "why": why}
                 self.assertTrue(self.due(sum(parts, [])[:-1] + [cut], now, "v2"), why)
         self.assertTrue(self.due(self.round(cases=["broad"], **size), now))         # broken off: it says how many it was to be
 
-    def test_an_older_round_stands_when_cases_are_added_and_a_few_cases_are_no_round(self):
-        then = {f"c{n}": CASES["broad"] for n in range(10)}
-        today, now = {**then, "new": CASES["typo"]}, NOW + dt.timedelta(days=1)
-        rows = self.round(cases=then)
+    def test_a_round_has_ended_when_its_last_run_has(self):
+        """Counted from the end of that run, not its start, and a failure run again is a part of the round."""
+        end, week = NOW + dt.timedelta(minutes=12), NOW + dt.timedelta(days=7)
+        rows = self.round(full=6, end=NOW.isoformat())
+        slow = rows[:-1] + [{**rows[-1], "end": end.isoformat()}]
+        again = rows + [{**rows[-1], "n": 2, "at": NOW.isoformat(), "end": end.isoformat()}]
+        for lines in (slow, again):
+            for now, due in ((week, False), (week + dt.timedelta(minutes=12, seconds=-1), False), (week + dt.timedelta(minutes=12), True)):
+                self.assertEqual(self.due(lines, now, "v2"), due)
+
+    def test_lines_that_do_not_say_what_was_full_are_held_to_the_cases_of_their_time(self):
+        now = NOW + dt.timedelta(days=1)
+        today = {name: CASES["broad"] for name in [*OLDER, "a_new_one", "r_new_one"]}
+        rows = self.round("muse", cases=OLDER) + self.round("haiku", "sonnet", cases=OLDER)
         self.assertFalse(self.due(rows, now, "v2", today))
-        self.assertFalse(self.due(rows + self.round(cases=["new"], at=now), now, "v2", today))
-        self.assertTrue(self.due(self.round(cases=["new"], release="v0") + rows, now, "v2", today))  # it was there, and was not run
-        self.assertTrue(self.due(self.round(cases=["c1", "c2"]), now, "v2", today))
-        self.assertFalse(self.due(self.round(cases=then, full=30), now, "v2", today))
+        self.assertFalse(self.due(rows + self.round(cases=["r_new_one"], at=now), now, "v2", today))
+        self.assertFalse(self.due(self.round(cases=today), now, "v2", today))
+        self.assertTrue(self.due(self.round(cases=OLDER[:42]), now, "v2", today))   # the same part on all three is a part
+        self.assertTrue(self.due(rows[1:], now, "v2", today))
+        self.assertTrue(self.due(self.round(cases=OLDER[1:] + ["r_new_one"]), now, "v2", today))
+
+    def test_an_installed_release_knows_the_commit_it_was_made_from(self):
+        """A release is a `git archive` of a commit; `run --ref` names it by that commit, and where it is installed there is no git."""
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            tree, data, out = base / "tree", base / "data/hearting", base / "out"
+            for part in (".gitattributes", "loops/drill", "utilities", "adapters/codex/config"):
+                (tree / part).parent.mkdir(parents=True, exist_ok=True)
+                (shutil.copytree if (testbed.TREE / part).is_dir() else shutil.copy2)(testbed.TREE / part, tree / part)
+            git = lambda *args: subprocess.run(["git", "-C", str(tree), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                                               check=True, capture_output=True).stdout
+            git("init", "-q")
+            commits = []
+            for release in ("v1.0.0", "v1.0.1"):
+                git("add", "-A")
+                git("commit", "-q", "--allow-empty", "-m", release)
+                commits.append(git("rev-parse", "HEAD").decode().strip())
+                (data / "releases" / release).mkdir(parents=True)
+                subprocess.run(["tar", "x", "-C", str(data / "releases" / release)], input=git("archive", "HEAD"), check=True)
+                (data / "releases" / release / "RELEASE_VERSION").write_text(release + "\n")
+            out.mkdir()
+            old = dt.datetime.now().astimezone() - dt.timedelta(days=8)
+            testbed.append_rows(out / "results.jsonl", self.round(cases=testbed.load_cases(), at=old, release=commits[0][:9]))
+            said = []
+            for release in ("v1.0.0", "v1.0.1"):
+                (data / "current").unlink(missing_ok=True)
+                (data / "current").symlink_to(f"releases/{release}")
+                said.append(subprocess.run([sys.executable, "-B", str(data / "current/loops/drill/testbed.py"), "due", "--plan", "--out", str(out)],
+                                           env={**os.environ, "XDG_DATA_HOME": str(base / "data")}, check=True, capture_output=True, text=True).stdout)
+            self.assertRegex(said[0], r"^not due: .*\(installed: v1\.0\.0\)")
+            self.assertRegex(said[1], r"^due: haiku, sonnet, muse")
 
 
 if __name__ == "__main__":

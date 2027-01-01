@@ -4,3 +4,5 @@
 # by each side, or a row left for a utility the other side removed, is failed by
 # tools/check-utility-census.py (also run by check-adaptation-boundary.sh).
 tools/adaptation-census.tsv merge=union
+# `git archive`, which a release is made with, writes the release's commit here.
+loops/drill/RELEASE_COMMIT export-subst
