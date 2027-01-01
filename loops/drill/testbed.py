@@ -267,6 +267,13 @@ def build_name(ref: str | None) -> str:
                           check=True, capture_output=True, text=True).stdout.strip()
 
 
+def commit_of(build: str) -> str:
+    """The commit a release was made from, as `run --ref` names it: its folder or this checkout's tag says. Else the name it has."""
+    with contextlib.suppress(OSError, subprocess.CalledProcessError):     # "$Format..." is a file no `git archive` has filled in
+        build = release_name(installed_release().parent / build, "loops/drill/RELEASE_COMMIT").partition("$")[0][:9] or build_name(build)
+    return build
+
+
 def release_assets(ref: str | None, assets: Path) -> str:
     """Write the installer and archive of a git ref of this checkout, or of the installed release."""
     source = TREE if ref else installed_release()
@@ -705,14 +712,12 @@ def full_round(cases: dict[str, dict]) -> set[tuple[str, str]]:
 def not_due(out: Path, now: dt.datetime | None = None) -> str:
     """Why `due` runs nothing now and when it can, or "" when a full round is due. Only the records decide.
     What a full round had no time or usage left for is missing from it; what could not run here is not, unless nothing could."""
-    release = commit = release_name(at := installed_release())
-    with contextlib.suppress(OSError, subprocess.CalledProcessError):     # an older release carries no commit: a checkout with its tag knows
-        commit = release_name(at, "loops/drill/RELEASE_COMMIT")[:9] or build_name(release)
-    today, parts, full, ends = full_round(load_cases()), {}, {}, {}
-    for row in read_rows(out / "results.jsonl"):
-        ends.setdefault(row["batch"], []).append(dt.datetime.fromisoformat(row.get("end", row["at"])))
-        pair = row["model"], row["case"]
-        build = commit if (name := row.get("commit") or row["release"]) == release else name     # one build, whichever name it ran by
+    rows, release = read_rows(out / "results.jsonl"), release_name(installed_release())
+    # A release and its commit are one build, whichever name each run has.
+    commits = {name: commit_of(name) for name in {release, *(row.get("commit") or row["release"] for row in rows)}}
+    today, parts, full = full_round(load_cases()), {}, {}
+    for row in rows:
+        pair, build = (row["model"], row["case"]), commits[row.get("commit") or row["release"]]
         if pair[0] in DUE_MODELS and row.get("full", pair in today) and not row["why"].endswith((ROUND_OVER, LIMITED)):
             done = parts.setdefault(build, {})
             done[pair] = row
@@ -720,8 +725,9 @@ def not_due(out: Path, now: dt.datetime | None = None) -> str:
                     or hashlib.sha256(repr(sorted(done)).encode()).hexdigest()[:16] == OLDER_ROUND):
                 if any(line["raw"] for line in parts.pop(build).values()):
                     full[build] = {line["batch"] for line in done.values()}
-    last = max((end for batches in full.values() for batch in batches for end in ends[batch]), default=None)
-    if not last or (now or dt.datetime.now().astimezone()) >= last + dt.timedelta(days=STALE_DAYS) and commit not in full:
+    batches = set().union(*full.values())                     # a round ends with its last run, also one that runs a failure again
+    last = max((dt.datetime.fromisoformat(row.get("end", row["at"])) for row in rows if row["batch"] in batches), default=None)
+    if not last or (now or dt.datetime.now().astimezone()) >= last + dt.timedelta(days=STALE_DAYS) and commits[release] not in full:
         return ""
     return (f"not due: the last full round ended {last.astimezone():%Y-%m-%d %H:%M:%S}. The next can run from "
             f"{(last + dt.timedelta(days=STALE_DAYS)).astimezone():%Y-%m-%d %H:%M:%S}, on a release that has had none (installed: {release})")
@@ -750,7 +756,7 @@ def run_round(out: Path, kind: str, models: list[str], names: list[str], repeat:
     results = out / "results.jsonl"
     deadline = time.monotonic() + seconds
     release = build_name(ref)
-    commit = release if ref else release_name(installed_release(), "loops/drill/RELEASE_COMMIT")[:9]
+    commit = commit_of(release)
     batch = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     blocked = {model: why for model in models if (why := login_problem(model_of(model)[0]))}
     was = cells(before := read_rows(results), cases, models)
@@ -850,10 +856,8 @@ def usage_rows(rows: list[dict], cases: dict[str, dict], models: list[str]) -> s
     """Average time and tokens of one run, per model and case."""
     lines = []
     for model in models:
-        for name in sorted({row["case"] for row in rows if row["model"] == model}):
+        for name in sorted({row["case"] for row in rows if row["model"] == model and row["result"] != NONE}):
             own = [row for row in rows if row["model"] == model and row["case"] == name and row["result"] != NONE]
-            if not own:
-                continue
             mean = lambda key: sum(row["tokens"][key] for row in own) / len(own)
             cell = case_cell(rows, name, model)
             lines.append(
@@ -867,12 +871,9 @@ def usage_rows(rows: list[dict], cases: dict[str, dict], models: list[str]) -> s
 
 
 def cell_html(cell: dict | None, applies: bool, now: dt.datetime) -> str:
-    if not applies:
-        return f"<td class=none>{WORDS[NONE]}<small>이 하네스에는 없는 장치</small></td>"
-    if cell is None:
-        return f"<td class=none>{WORDS[NONE]}<small>장면 없음</small></td>"
-    if cell["state"] == NONE:
-        return f"<td class=none>{WORDS[NONE]}<small>{html.escape(cell['why'] or '아직 돌리지 않음')}</small></td>"
+    if not applies or cell is None or cell["state"] == NONE:
+        why = "이 하네스에는 없는 장치" if not applies else "장면 없음" if cell is None else cell["why"] or "아직 돌리지 않음"
+        return f"<td class=none>{WORDS[NONE]}<small>{html.escape(why)}</small></td>"
     good = sum(part.get("good", 0) for part in cell["parts"])
     of = sum(part.get("of", 0) for part in cell["parts"])
     notes = [f"{cell['at'][5:10]} · {cell['release']}"]
@@ -881,8 +882,7 @@ def cell_html(cell: dict | None, applies: bool, now: dt.datetime) -> str:
     warnings = [] if cell["state"] == BAD else sorted({line for part in cell["parts"] for line in part.get("warnings", [])})
     if warnings:
         notes.append(f"경고 {len(warnings)}개: {plain(warnings[0])}")
-    if any(part["missed"] for part in cell["parts"]):
-        notes.append("마지막 시도는 재지 못함: " + next(part["missed"] for part in cell["parts"] if part["missed"]))
+    notes += [f"마지막 시도는 재지 못함: {part['missed']}" for part in cell["parts"] if part["missed"]][:1]
     old = stale(cell["at"], now)
     return (f"<td class='{cell['state']}{' stale' if old else ''}' data-at='{cell['at']}'><b>{WORDS[cell['state']]}</b> {good}/{of}"
             f"<i class=old>오래됨</i>" + "".join(f"<small>{html.escape(note)}</small>" for note in notes) + "</td>")
@@ -971,11 +971,12 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if args.action == "run":
                 run_round(out, "run", args.model.split(","), args.cases or list(load_cases()), args.repeat, args.jobs, args.ref)
-            elif wait := not_due(out):
-                print(wait)
-                write_page(out)
             else:
-                run_round(out, "due", list(DUE_MODELS), list(load_cases()), 1, args.jobs, None, ROUND_SECONDS)
+                if wait := not_due(out):
+                    print(wait)
+                    write_page(out)
+                else:
+                    run_round(out, "due", list(DUE_MODELS), list(load_cases()), 1, args.jobs, None, ROUND_SECONDS)
                 prune(out, time.time())
     print(write_page(out) if args.action == "page" else out / "index.html")
     return 0

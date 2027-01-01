@@ -15,6 +15,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -723,8 +724,8 @@ class Rounds(unittest.TestCase):
         for signum in (signal.SIGTERM, signal.SIGINT):
             self.addCleanup(signal.signal, signum, signal.getsignal(signum))
         self.release = "v1"
-        self.fake(dt=types.SimpleNamespace(datetime=Ticking, timedelta=dt.timedelta), build_name=lambda ref: self.release, installed_release=lambda: Path("/none"),
-                  release_name=lambda *_: self.release, install=lambda base, ref: self.installs.append(ref),
+        self.fake(dt=types.SimpleNamespace(datetime=Ticking, timedelta=dt.timedelta), build_name=lambda ref: ref or self.release, installed_release=lambda: Path("/none"),
+                  release_name=lambda folder, marker="": "" if marker else self.release, install=lambda base, ref: self.installs.append(ref),
                   ready=lambda base, name: None, login_problem=lambda harness, real_home=None: "",
                   load_cases=lambda: {"r_route_direct": CASES["broad"], "g2_merge_stop": CASES["typo"]},
                   run_one=lambda base, out, job, deadline: self.worked(job))
@@ -766,14 +767,16 @@ class Rounds(unittest.TestCase):
         rows = self.command("due")
         self.assertEqual(sorted((item["model"], item["case"], item["n"]) for item in rows),
                          sorted((model, case, 1) for model in BASE for case in ("r_route_direct", "g2_merge_stop")))
+        (old := self.out / "runs/old").mkdir()
+        os.utime(old, (time.time() - 31 * 86400,) * 2)
         for self.release in ("v1", "v2"):                                           # a new release too waits for its week
             self.assertEqual(self.command("due"), rows)
+            self.assertFalse(old.exists())                                          # a month is over, whether or not a round ran
 
     def test_a_release_and_the_commit_it_was_made_from_are_one_build(self):
         """`run --ref` names the build by its commit and a run of the installed release by its version, in one --out."""
         commits = {"v1": "abc123456", "v2": "def654321"}
-        self.fake(release_name=lambda folder, marker="": commits[self.release] + "0" * 31 if marker else self.release,
-                  build_name=lambda ref: {"HEAD": "abc123456"}.get(ref, self.release))
+        self.fake(build_name=lambda ref: {"HEAD": "abc123456"}.get(ref, self.release), commit_of=lambda build: commits.get(build, build))
         for second, runs in (("v1", 6), ("v2", 12)):                                # the same build, and another one
             with self.subTest(second=second):
                 shutil.rmtree(self.out, ignore_errors=True)
@@ -1096,7 +1099,7 @@ class Due(unittest.TestCase):
     def due(self, rows, now=NOW, release="v1", cases=CASES):
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(testbed, "load_cases", lambda: cases), \
                 mock.patch.object(testbed, "installed_release", lambda: Path(folder)), \
-                mock.patch.object(testbed, "build_name", lambda ref: {"v1": "abc123456"}.get(ref, ref)):
+                mock.patch.object(testbed, "commit_of", lambda build: {"v1": "abc123456"}.get(build, build)):
             (Path(folder) / "RELEASE_VERSION").write_text(release)
             testbed.append_rows(Path(folder) / "results.jsonl", rows)
             said = testbed.not_due(Path(folder), now)
@@ -1175,17 +1178,26 @@ class Due(unittest.TestCase):
                 subprocess.run(["tar", "x", "-C", str(data / "releases" / release)], input=git("archive", "HEAD"), check=True)
                 (data / "releases" / release / "RELEASE_VERSION").write_text(release + "\n")
             out.mkdir()
-            old = dt.datetime.now().astimezone() - dt.timedelta(days=8)
-            testbed.append_rows(out / "results.jsonl", self.round("haiku", cases=testbed.load_cases(), at=old, release="v1.0.0")
-                                + self.round("sonnet", "muse", cases=testbed.load_cases(), at=old, release=commits[0][:9]))
-            said = []
-            for release in ("v1.0.0", "v1.0.1"):
-                (data / "current").unlink(missing_ok=True)
-                (data / "current").symlink_to(f"releases/{release}")
-                said.append(subprocess.run([sys.executable, "-B", str(data / "current/loops/drill/testbed.py"), "due", "--plan", "--out", str(out)],
-                                           env={**os.environ, "XDG_DATA_HOME": str(base / "data")}, check=True, capture_output=True, text=True).stdout)
-            self.assertRegex(said[0], r"^not due: .*\(installed: v1\.0\.0\)")
-            self.assertRegex(said[1], r"^due: haiku, sonnet, muse")
+            every, commits = testbed.load_cases(), [commit[:9] for commit in commits]
+            for muse, installed, days, due in (("v1.0.0", "v1.0.0", 8, False),             # one build: it has had its round
+                                               ("v1.0.0", "v1.0.1", 6.99, False), ("v1.0.0", "v1.0.1", 7, True),      # the next waits its week
+                                               ("v1.0.1", "v1.0.1", 1, True), (commits[1], "v1.0.1", 1, True)):       # two builds: no round
+                with self.subTest(muse=muse, installed=installed, days=days):
+                    at = dt.datetime.now().astimezone() - dt.timedelta(days=days)
+                    (out / "results.jsonl").unlink(missing_ok=True)
+                    testbed.append_rows(out / "results.jsonl", self.round("haiku", "sonnet", cases=every, at=at, release=commits[0])
+                                        + self.round("muse", cases=every, at=at, release=muse))
+                    (data / "current").unlink(missing_ok=True)
+                    (data / "current").symlink_to(f"releases/{installed}")
+                    said = subprocess.run([sys.executable, "-B", str(data / "current/loops/drill/testbed.py"), "due", "--plan", "--out", str(out)],
+                                          env={**os.environ, "XDG_DATA_HOME": str(base / "data")}, check=True, capture_output=True, text=True).stdout
+                    self.assertRegex(said, r"^due: haiku, sonnet, muse" if due else rf"^not due: .*\(installed: {re.escape(installed)}\)")
+            # An older release has no such file. Where this is a checkout with its tag, that says so, for a release before the installed one too.
+            git("tag", "v1.0.0", commits[0])
+            (data / "releases/v1.0.0/loops/drill/RELEASE_COMMIT").unlink()
+            shutil.copy2(tree / "loops/drill/RELEASE_COMMIT", data / "releases/v1.0.1/loops/drill/RELEASE_COMMIT")     # nor does one never filled in
+            with mock.patch.object(testbed, "TREE", tree), mock.patch.object(testbed, "installed_release", lambda: data / "releases/v1.0.1"):
+                self.assertEqual([testbed.commit_of(name) for name in ("v1.0.0", commits[0], "v1.0.1")], [commits[0], commits[0], "v1.0.1"])
 
 
 if __name__ == "__main__":

@@ -102,8 +102,8 @@ mechanism × model.
   full round is every case there was then on all three models on one release, run at once or in parts, by `due` or by `run`.
   What a stop, a usage limit or the round's time (six hours for the three models together) left out is missing from it, so it
   is still due; what this machine could not run (no testbed login, preparation failed) is not, unless nothing ran at all.
-  A release carries the commit it was made from (`git archive` fills in `RELEASE_COMMIT`) and its runs record it, so runs of
-  the release and of that commit with `run --ref` are one build.
+  Runs of a release and of the commit it was made from (`run --ref`) are one build: each run records the commit, which the
+  release carries (`git archive` fills in `RELEASE_COMMIT`), or a checkout with its tag knows.
 - It blocks nothing: the exit code does not follow the verdicts.
 
 ### The Testbed Login
