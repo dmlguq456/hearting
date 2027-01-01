@@ -491,7 +491,7 @@ def cairn_state():
             return None
         command = setting.get("cairn_command") or command
         on = None
-        if command and "cairn_server" not in setting and "inbox_path" not in setting:
+        if command and "cairn_server" not in setting:
             said = cairn.contracts({"cairn_command": command}, CAIRN_LOOK_SECONDS)
             on = said["state"] == "on" if said["ok"] else None
         last = cairn.last_check(setting) if setting["state"] == "valid" else None
@@ -524,8 +524,6 @@ def _cairn_way(setting, t) -> str:
     """What a setting names, for the two values shown when it is another Cairn."""
     if "cairn_server" in setting:
         return t("connect.cairn.value.server", server=setting["cairn_server"])
-    if "inbox_path" in setting:
-        return t("connect.cairn.value.inbox", path=setting["inbox_path"])
     return t("connect.cairn.value.local", root=setting["server_root"])
 
 
@@ -585,11 +583,6 @@ def _connect_cairn(cairn, server, t, paint) -> dict:
         else:
             if server is not None:
                 return other(t("connect.cairn.value.server", server=server))
-            if "inbox_path" in setting:
-                if command is not None:
-                    return other(t("connect.cairn.value.here", command=command))
-                # An inbox takes no trial and answers no question: nothing to check now or later.
-                return done("configured", 3, t("connect.cairn.inbox"), reason="inbox")
             command = command or setting.get("cairn_command")
             if command is not None:
                 said = cairn.contracts({"cairn_command": command})
