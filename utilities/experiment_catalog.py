@@ -1351,7 +1351,7 @@ def _record_view(root: Path, ref: Mapping[str, Any], now: float, key: Optional[s
     view["observed_age_seconds"] = None if age is None else int(age)
     if observed_at is None:
         view["unknown"].setdefault("observed_age_seconds", "observation-unknown")
-    if observed_at is not None and eta is not None and running:
+    if observed_at is not None and eta is not None and running and observed_at + eta > now:   # never a moment already gone
         view["expected_at"] = _rfc3339(observed_at + eta)
     else:
         view["expected_at"] = None

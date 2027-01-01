@@ -154,6 +154,9 @@ class HeadlineDelivery(unittest.TestCase):
                 self.assertTrue(head.endswith(ending), head)
             self.assertTrue(progress._run_headline({"run_id": "r1", "status": "running"}, "checkpoint", said)
                             .endswith("has been running for 14 h 1 min."))      # no total: nothing about an end
+            over = {**observation, "eta_seconds": 0.0, "predicted_total_seconds": 50460}
+            self.assertTrue(progress._run_headline({"run_id": "r1", "status": "running"}, "checkpoint", over)
+                            .endswith("has been running for 14 h 1 min."))      # nor once the expected time is used up
             stopped = {**observation, "stagnation": {"state": "stagnant", "seconds_since_anchor": 9000}}
             self.assertTrue(progress._run_headline({"run_id": "r1", "status": "running"}, "attention", stopped)
                             .endswith("has not moved on for 2 h 30 min (running for 14 h 1 min)."))      # nor of one that stopped

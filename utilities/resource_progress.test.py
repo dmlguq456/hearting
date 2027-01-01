@@ -1560,8 +1560,8 @@ class ExperimentObservationTest(unittest.TestCase):
                 self.assertEqual(told[:1], [rises[-1] + 1.5 * 130 * minute])   # the stop after them still is
 
     def _epoch_run(self, *, step=None, total, first=0, until, poll=600, planned=None, unit="epoch", stop=None,
-                   rises=None, start=None):
-        """The real observer on a virtual clock for a run whose counter rises every `step` seconds
+                   rises=None, start=None, each=1):
+        """The real observer on a virtual clock for a run whose counter rises by `each` every `step` seconds
         (or at each of `rises`) from `first`; returns `{time: observation}` for every look, the
         first at `start` (default: one poll in)."""
         looks = {}
@@ -1586,7 +1586,7 @@ class ExperimentObservationTest(unittest.TestCase):
                     looks[now] = progress.observe_experiment(run, registry, now, row_key="run",
                         started_at=0, status="running", alive=True, notify_events=False,
                         poll_interval_seconds=min(poll, 60),
-                        progress={"completed": first + done, "total": total, "unit": unit,
+                        progress={"completed": first + done * each, "total": total, "unit": unit,
                                   "updated_at": written, "age_s": now - written})["observation"]
         return looks
 
@@ -1670,8 +1670,20 @@ class ExperimentObservationTest(unittest.TestCase):
                 now -= now % 600
                 with self.subTest(epochs=epochs, lag=lag):
                     seen = looks[now]
-                    self.assertAlmostEqual(seen["predicted_total_seconds"], 50 * step, delta=0.1 * 50 * step)
-                    self.assertEqual(seen["eta_seconds"], (50 - epochs) * step)
+                    self.assertEqual(seen["predicted_total_seconds"], 50 * step)
+                    self.assertEqual(seen["eta_seconds"], 50 * step - now)
+
+    def test_the_end_stays_put_between_increases_and_is_never_a_moment_already_gone(self):
+        # Epochs of two hours; the fifth one lasts three, and the last one never ends.
+        hour = 3600
+        looks = self._epoch_run(rises=[2 * hour, 4 * hour, 6 * hour, 8 * hour, 11 * hour], total=6, until=17 * hour)
+        end = {now: now + seen["eta_seconds"] for now, seen in looks.items() if now >= 4 * hour}
+        self.assertEqual({end[now] for now in end if now <= 10 * hour}, {12 * hour})
+        self.assertEqual(end[11 * hour - 600], 13 * hour - 600)     # over its time: an epoch is still to come after it
+        self.assertEqual({end[now] - now for now in end if now >= 14 * hour}, {0})      # all used up, and no less
+        # Counted five at a time: what is taken off is as long as five of them take.
+        looks = self._epoch_run(step=10 * hour, each=5, total=50, until=29 * hour)
+        self.assertEqual({now + looks[now]["eta_seconds"] for now in looks if now >= 20 * hour}, {100 * hour})
 
     def test_eta_total_of_a_fine_step_run_is_what_the_observed_rate_gave(self):
         looks = self._epoch_run(step=60, total=1000, until=3600, poll=60, unit="step")
@@ -1684,8 +1696,8 @@ class ExperimentObservationTest(unittest.TestCase):
         looks = self._epoch_run(step=step, total=50, first=30, until=5 * step + 3600)
         seen = looks[4 * step + 1800 - (4 * step + 1800) % 600]
         self.assertEqual(seen["reached"], 34)
-        self.assertEqual(seen["eta_seconds"], 16 * step)
-        self.assertAlmostEqual(seen["predicted_total_seconds"], seen["elapsed_seconds"] + 16 * step, places=3)
+        self.assertEqual(seen["eta_seconds"], 20 * step - seen["elapsed_seconds"])
+        self.assertEqual(seen["predicted_total_seconds"], 20 * step)
 
     def test_eta_stays_unknown_until_the_step_is_known(self):
         step = 130 * 60
@@ -1982,10 +1994,10 @@ class ExperimentObservationTest(unittest.TestCase):
             self.assertEqual([row[:2] for row in before], [row[:2] for row in bare_told if row[0] < declared_at])
             first = next(look for now, _, _, look in with_total if now == declared_at)
             # The step learned before the total was written gives the time left at once.
-            self.assertEqual((first["reached"], first["total"], first["eta_seconds"]), (43, 50, 7 * step))
+            self.assertEqual((first["reached"], first["total"], first["eta_seconds"]), (43, 50, 9 * step - declared_at))
             self.assertEqual((bare[-1][3]["total"], bare[-1][3]["eta_seconds"]), (None, None))
             self.assertEqual((record["progress"]["reached"], record["progress"]["total"]), (45, 50))
-            self.assertEqual(record["eta"], 5 * step)
+            self.assertEqual(record["eta"], 4 * step)     # three hours without an increase: one epoch of them counts
             # A catalog that links the run by its row reads the row entry.
             self.assertEqual(record["rows"][0]["progress"], {"reached": 45, "total": 50, "unit": "epoch"})
             self.assertNotIn("progress", bare_record["rows"][0])
