@@ -927,7 +927,8 @@ While a Codex turn runs, an ordinary session notice belongs to the in-turn carri
 the peer courier (`peer-steward` session-notice pass) leaves an unprepared notice pending
 while `thread/turns/list` reports the thread's latest turn `inProgress`, and queues it as
 before once the turn has ended. Under Herdr the courier no longer turns a mid-turn notice
-into the next automatic turn, and one notice never has two carriers.
+into the next automatic turn, and one notice never has two carriers. The runner's copy of a
+registered completion, as for a job another session handed over, waits the same way.
 
 A supervision notice the queue never had waits in Hearting while that turn runs, so one
 that resolves meanwhile is never said. A queued item cannot be taken back for it: the

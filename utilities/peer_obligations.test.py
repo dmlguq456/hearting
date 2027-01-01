@@ -198,7 +198,7 @@ class ObligationStoreTest(unittest.TestCase):
         self.assertEqual(len(list(obligations._registered_delivery_bindings(transfer))), member_count)
         return ref, recipient, claimed, metas
 
-    def resume_registered_case(self, late):
+    def resume_registered_case(self, late, working=False):
         import dispatch_pending_delivery as pending
         import dispatch_seat_handover as handover
         import session_tidy as tidy
@@ -230,6 +230,13 @@ class ObligationStoreTest(unittest.TestCase):
                 mock.patch.object(peer_steward, "cmd_prompt", side_effect=courier), \
                 mock.patch("dispatch_notice_state.keep_claim", return_value=True), \
                 mock.patch("dispatch_supervision.continue_for_parent", side_effect=continued):
+            if working:
+                with mock.patch.object(peer_steward, "_codex_turn_in_progress", return_value=True):
+                    self.assertEqual(peer_steward._resume_registered_obligation(duties[0], self.store),
+                                     peer_steward._HELD_HERE)
+                self.assertEqual(sent, [])
+                self.assertEqual({pending.read(self.root, sid, record["delivery_id"])["state"] for record in records},
+                                 {"pending"}, "free for the hooks of that turn")
             peer_steward._resume_registered_obligation(duties[0], self.store)
         self.assertEqual(len(sent), 0 if late else 1)
         for record in records:
@@ -303,6 +310,10 @@ class ObligationStoreTest(unittest.TestCase):
 
     def test_registered_resume_producer_binds_every_real_route_member(self):
         self.resume_registered_case(False)
+
+    def test_registered_resume_waits_while_the_codex_receiver_works_and_sends_once_after(self):
+        """Queued behind the turn, a completion its hooks show there would come again as the next turn."""
+        self.resume_registered_case(False, working=True)
 
     def test_registered_resume_holds_group_after_later_member_continuation_redirects_first(self):
         self.resume_registered_case(True)

@@ -5923,11 +5923,9 @@ def _resume_registered_obligation(duty, store, *, read_context=None):
         if fresh_row is None:
             return _HELD_HERE
         row = fresh_row
-        if ((gate or record and (record.get("receipt") or {}).get("kind") == "supervision")
-                and recipient_harness == "codex" and _codex_turn_in_progress(recipient_sid)):
-            # A gate's queue would show the question after this turn, answered or not; the rest that
-            # follows gets it. A supervision notice may settle before the turn ends, so it is not
-            # put into the turn either.
+        if recipient_harness == "codex" and _codex_turn_in_progress(recipient_sid):
+            # Queued now it would open a turn of its own after this one: for a gate's question answered by
+            # then, a supervision notice settled by then, a completion this turn's hooks have shown.
             return _HELD_HERE
         if recipient_harness == "claude" and (gate or not notice_id and row.status == "done"):
             # A Claude completion or gate is injected only through a resting shell. Anywhere
