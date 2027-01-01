@@ -862,7 +862,7 @@ def discover_unstarted_partial_group(jobs: Path, route: dict, nodes: list[dict],
         if not valid or len(no_starts) != 1:
             continue
         gap = next(node for node in nodes if str(node["id"]) == str(no_starts[0][0]["route_node"]))
-        if DISPATCH_NODE.REVIEW_ROUND_CAP.owner_completion(route, gap, jobs):
+        if DISPATCH_NODE.REVIEW_ROUND_CAP.current_completion(route, gap, jobs, owner=True):
             continue  # the owner completed this leg itself: no gap is left
         if peer_unsettled:
             error = BatchError("partial-continuation-peer-unsettled",
@@ -2791,7 +2791,7 @@ def current_completed_group_peers(jobs: Path, route: dict, nodes: list[dict], gr
     from route_form import one_shot_review_node_ids
     solo_review = bool(nodes) and {str(node["id"]) for node in nodes} <= set(one_shot_review_node_ids(route))
     owner_completed = {str(node["id"]) for node in nodes
-                       if DISPATCH_NODE.REVIEW_ROUND_CAP.owner_completion(route, node, jobs)}
+                       if DISPATCH_NODE.REVIEW_ROUND_CAP.current_completion(route, node, jobs, owner=True)}
     if not design and not solo_review and not owner_completed:
         return {}
     expected_assignment = "sha256:" + hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
@@ -2818,9 +2818,9 @@ def current_completed_group_peers(jobs: Path, route: dict, nodes: list[dict], gr
     roots = dispatch_state_roots(agent_home, jobs)
     for digest, rows in rows_by_manifest.items():
         try:
-            # A batch that started only the legs left beside an owner-completed one holds just their rows.
-            payload = read_batch_input(jobs, [metadata for _fields, metadata in rows],
-                source_route=route, group=group, complete=not owner_completed, node_ids=node_ids)
+            # A batch that started only the legs left beside a finished one holds just their rows.
+            payload = read_batch_input(jobs, [metadata for _fields, metadata in rows], source_route=route,
+                group=group, complete=design and not owner_completed, node_ids=node_ids)
             manifest, verified_digest, leg_digests = verify_manifest(payload["manifest"])
         except (RecoveryHistoryError, ReplicaBatchContractError, BatchError, KeyError, TypeError, ValueError):
             continue

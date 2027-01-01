@@ -306,18 +306,19 @@ def _convergence_fields(fields, node_kind, state, *, route, node, jobs, budget):
             "recovery_hint": hint if text in hint else text + (" " + hint if hint else "")}
 
 
-def owner_completion(route, node, jobs):
-    """The completion the owner wrote for a node bound by its verdict-less rounds, while it describes the
-    current content; None for any other completion, a stale one, or none."""
+def current_completion(route, node, jobs, *, owner=False):
+    """The node's completion while it describes the current content, else None. `owner`: only the one its owner
+    wrote after the node was bound by its verdict-less rounds."""
     import json
     import dispatch_contract as contract
     path = contract._route_module().completion_dir(route["route_id"], jobs=jobs) / (str(node["id"]) + ".json")
     try:
         marker = json.loads(path.read_text(encoding="utf-8"))
-        bound = marker["round_census"]["closure_class"] in {"review-verdictless-bound", "owner-run-verdictless"}
+        if owner and marker["round_census"]["closure_class"] not in {"review-verdictless-bound", "owner-run-verdictless"}:
+            return None
     except (OSError, ValueError, KeyError, TypeError):
         return None
-    return marker if bound and contract.completion_marker_is_current(route, node, path, marker, jobs=jobs) else None
+    return marker if contract.completion_marker_is_current(route, node, path, marker, jobs=jobs) else None
 
 
 def _owner_completion_fields(route, node, jobs, route_file):
@@ -331,7 +332,7 @@ def _owner_completion_fields(route, node, jobs, route_file):
     import worker_bootstrap
     from route_authority import decide_continuation
     try:
-        if owner_completion(route, node, jobs) is not None:
+        if current_completion(route, node, jobs, owner=True) is not None:
             return {"next_action": "successor-start", "required_action": "use-current-pass",
                     "recovery_hint": "You already completed this node for the current content; "
                                      "continue with the next node's printed start."}
