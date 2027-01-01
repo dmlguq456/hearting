@@ -593,7 +593,8 @@ recreates them. They are classified `C-RT` in `core/CORE.md` §3.
 - **What is a job.** Work someone still has to do: a defect seen in use or reproduced on main, or
   the person's request. A review's or root-cause report's remarks that block nothing (a verdict's
   🟡, "later", side findings) stay in that verdict or report, where the next look at the same code
-  reads them; one becomes a job only once it is seen in use or the person asks for it (11-28, the
+  reads them; the work's own report gives only their number and that path, not as remaining work.
+  One becomes a job only once it is seen in use or the person asks for it (11-28, the
   person, with the backlog at 158 lines: "42줄 내리고, 앞으로는 판정 기록에만").
 - **Who and when.** The session that puts a job off adds one line, at that moment, under its campaign
   (and refreshes `갱신`), with its `date:` line and its `kind:` line then, and an `area:` and a

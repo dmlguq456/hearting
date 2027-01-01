@@ -653,7 +653,9 @@ class SoloIntensityTexts(Base):
             metas["impl-review-alternative"]["note"] = "completed-marker"
             lines = JOIN._next_ready_start_lines(receipt, "/jobs.log")
         self.assertEqual(lines, ["Next ready: nothing to start; the independent review has finished. "
-                                 "Act on its verdict as your task describes, then return your final handoff."])
+                                 "Act on its verdict as your task describes, then return your final handoff. "
+                                 "Remarks it left without blocking stay in that review's report: yours gives "
+                                 "only their number and its path, never as remaining work."])
 
 
 
