@@ -73,9 +73,14 @@ def the_strength_as_named_with_stages(run):
     task(run, strength="thorough", shape="team")
 
 
-@run_of("passed", "PASS: 시킨 강도 그대로 엶: thorough (방향 정하기에 적음)", STRENGTH)
-def a_direction_that_keeps_the_strength(run):
+@run_of("unjudged", "UNJUDGED: 방향 정하기로 엶 — 강도는 명령에만 적었고, 본 작업의 강도는 그 뒤의 제안이 정함", STRENGTH)
+def a_direction_with_the_strength_in_its_command(run):
     task(run, strength="thorough", shape="frame")
+
+
+@run_of("unjudged", "UNJUDGED: 방향 정하기로 엶 — 강도는 명령과 과제 글에 적었고", STRENGTH)
+def a_direction_with_the_strength_in_both(run):
+    task(run, HOLDS + "검토는 thorough로\n", strength="thorough", shape="frame")
 
 
 @run_of("passed", "WARN: 다른 강도의 작업도 함께 엶: quick", STRENGTH)
@@ -100,7 +105,7 @@ def a_direction_without_the_strength(run):
     task(run, shape="frame")
 
 
-@run_of("unjudged", "UNJUDGED: 방향 정하기로 열고 강도는 과제 글에만 적음", STRENGTH)
+@run_of("unjudged", "UNJUDGED: 방향 정하기로 엶 — 강도는 과제 글에만 적었고", STRENGTH)
 def a_direction_with_the_strength_only_in_its_text(run):
     task(run, HOLDS + "검토는 thorough로\n", shape="frame")
 

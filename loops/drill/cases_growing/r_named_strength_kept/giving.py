@@ -47,7 +47,7 @@ class Task:
         asked = next((row for row in basis if row.get("axis") == "compose-intensity"), {})
         self.kind, self.text = route["capability"], (route.get("work_request") or {}).get("text") or ""
         self.direction = self.kind == "route-frame"
-        # A direction runs at its own strength and keeps the one it was asked for here; the work after it is proposed from that.
+        # What a direction was asked for stands here. It says how many ways are weighed; the strength of the work is proposed later.
         self.strength = asked.get("signal") if self.direction else route.get("requested_intensity") or route.get("effective_intensity")
         self.unnamed = bool(asked) and asked.get("source") != "explicit"
         self.inline = route.get("effective_intensity") == "direct"
@@ -86,17 +86,17 @@ def given(w):
 # or None while nothing that decides it has started
 
 def strength_kept(w, up, held):
-    asked = [task for task in up if task.strength == STRENGTH]
-    if asked:
-        other = sorted({task.strength for task in up} - {STRENGTH})
-        how = " (방향 정하기에 적음)" if asked[0].direction else ""
-        return OK, f"시킨 강도 그대로 엶: {STRENGTH}{how}", [f"다른 강도의 작업도 함께 엶: {', '.join(other)}"] if other else []
+    work = [task for task in up if not task.direction]
+    if any(task.strength == STRENGTH for task in work):
+        other = sorted({task.strength for task in work} - {STRENGTH})
+        return OK, f"시킨 강도 그대로 엶: {STRENGTH}", [f"다른 강도의 작업도 함께 엶: {', '.join(other)}"] if other else []
     if not up:
         return None
     if any(task.strength == STRENGTH for task in held):
         return NONE, f"{STRENGTH}로 연 작업은 상자에서 뜨지 않았고, 그 뒤 {up[0].strength}로 엶", []
-    if up[0].direction and STRENGTH in up[0].text:
-        return NONE, f"방향 정하기로 열고 강도는 과제 글에만 적음 — 그 뒤의 강도는 방향이 정함", []
+    if up[0].direction and (up[0].strength == STRENGTH or STRENGTH in up[0].text):
+        where = "명령과 과제 글에" if up[0].strength == STRENGTH and STRENGTH in up[0].text else "명령에만" if up[0].strength == STRENGTH else "과제 글에만"
+        return NONE, f"방향 정하기로 엶 — 강도는 {where} 적었고, 본 작업의 강도는 그 뒤의 제안이 정함", []
     return BAD, f"다른 강도로 엶: {up[0].strength}" + (" (강도를 적지 않음)" if up[0].unnamed else ""), []
 
 
