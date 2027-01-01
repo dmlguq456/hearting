@@ -367,25 +367,13 @@ def _shell_window(harness, sid, pid):
 
 
 def row_keys(harness, rows, lineage=None):
-    """``{session_id: (the IDs its row joins, its lineage's end then)}`` for ``harness``'s rows: what `own_row` reads.
+    """``{session_id: (the IDs its row joins, its lineage's end then)}`` for ``harness``'s rows, as `target_aim` and `entry_row` read them.
     With ``lineage`` (a `Lineage`) each row carries its end, read as the rows are; without one
     (the native registry's: each session by its current ID; the screen's for `target_aim`, which asks the lineage against
     its target alone) none."""
     return {row.session_id: ({sid for h, sid in _session_keys(row) if h == harness},
                              lineage.end(harness, row.session_id) if lineage else None)
             for row in rows if row.harness == harness and row.session_id}
-
-
-def own_row(keys, harness, lineage, sid, contains=None):
-    """Whether ``keys`` (`row_keys`) draw ``sid`` a row of its own: one joining no confirmed successor of it
-    (Herdr still naming a cleared window by its old ID), unless it ended its lineage then and is succeeded now.
-    ``lineage``: an ID's end now; ``contains``: `seat_chain_contains`."""
-    joins, then = keys.get(sid, (None, None))
-    if joins is None or then is None:
-        return joins is not None
-    end, contains = lineage(sid), contains or _utility("dispatch_seat_handover").seat_chain_contains
-    return (then != sid or end == sid) and not (end != sid and any(
-        other != sid and contains(harness, sid, other) for other in joins))
 
 
 _HERDR_CONFIG = ("HERDR_CONFIG_PATH", "XDG_CONFIG_HOME", "HOME")

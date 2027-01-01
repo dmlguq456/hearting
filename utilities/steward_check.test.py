@@ -1351,7 +1351,7 @@ class StewardCheckRetireTest(CheckBase):
         steward = self.peer_steward()
         with mock.patch.object(steward, "_herdr_agent_list", create=True) as listed, \
              mock.patch("subprocess.run") as run:
-            steward._resume_ordinary_notice_obligation(run_notice[0], self.store)
+            steward._resume_session_notice_obligations([run_notice[0]], self.store)
         self.assertEqual(run.call_count, 0)
         self.assertEqual(listed.call_count, 0)
         self.assertEqual(self.store.get(run_notice[0]["id"])["state"], "complete")

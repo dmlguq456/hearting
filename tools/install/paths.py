@@ -55,11 +55,6 @@ def runtime_home(runtime, scope="global"):
     raise ValueError(f"unknown runtime: {runtime!r}")
 
 
-def opencode_data_home():
-    """Return OpenCode's runtime-owned data directory (read-only to installer)."""
-    return xdg_data_home() / "opencode"
-
-
 def xdg_config_home():
     """Freedesktop config root; relative overrides are rejected."""
     return _absolute_env_path("XDG_CONFIG_HOME", Path.home() / ".config")
@@ -103,11 +98,6 @@ def harness_state_dir(runtime, scope="global"):
 def resolve_source(relpath):
     """Resolve a repository-relative path to an absolute path."""
     return agent_home() / relpath
-
-
-def source_exists(relpath):
-    """Return whether a source exists, following directory symlinks."""
-    return resolve_source(relpath).exists()
 
 
 def _checkout_of_common_dir(common_dir):

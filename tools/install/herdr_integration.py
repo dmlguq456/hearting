@@ -1273,16 +1273,6 @@ def asset_specs(runtime: str, source_root: Path, runtime_home: Path):
             for source, dest, integration_id in mapping[runtime]]
 
 
-def project_assets(runtime: str, source_root: Path, runtime_home: Path, *,
-                   dry_run: bool = False) -> list[dict]:
-    reports = []
-    home = Path(runtime_home)
-    for source, dest, integration_id in asset_specs(runtime, source_root, home):
-        reports.append(project_asset(source, dest, integration_id,
-                                     dry_run=dry_run, allowed_root=home))
-    return reports
-
-
 def manifest_assets(runtime: str, source_root: Path, runtime_home: Path) -> dict:
     """Return installed-file hashes for pinned Herdr assets in the ownership manifest."""
     specs = asset_specs(runtime, source_root, runtime_home)

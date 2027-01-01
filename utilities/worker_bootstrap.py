@@ -4551,11 +4551,3 @@ def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None)
         return BOOTSTRAP_SECTION_HEAD + "\n" + "".join(lines) + tail + "\n"
     except Exception:
         return ""
-
-
-def handoff_template() -> str:
-    return (
-        "artifact: <canonical path | ->\n"
-        "verdict: PASS | FAIL | BLOCKED\n"
-        "blocker: none | <one line>"
-    )
