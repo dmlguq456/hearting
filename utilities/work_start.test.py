@@ -1018,6 +1018,14 @@ class WorkStartTest(unittest.TestCase):
         self.assertEqual(self.jobs.read_bytes(), before)
         self.assertEqual(len(self.calls), 3)
 
+    def test_an_experiment_can_be_the_first_task_of_a_machine(self):
+        self.route['nodes'].append({'id': 'eval-run', 'kind': 'resource-runner'})
+        self.ready = self.released = True
+        self.jobs.unlink(missing_ok=True)
+        result = self.start()
+        self.assertNotIn('jobs-authority-invalid', str(result.get('detail')))
+        self.assertTrue(result['owner_started'], result)
+
     def test_changed_owner_pin_is_observed_before_the_resource_watch_receipt(self):
         import dispatch_resource_wait as RESOURCE
         self.start(); self.ready = self.released = True; created = self.start()
