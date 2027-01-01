@@ -1110,6 +1110,7 @@ class HandedOnWordsTest(CardBase):
         env.start()
         self.addCleanup(env.stop)
         for patch in (mock.patch("human_wait_state._ensure_producer"),       # no background refresh outlives a test
+                      mock.patch.object(st, "_window_process", return_value=None),    # not the window these tests are run from
                       mock.patch.object(st, "_ago", return_value="방금")):   # two hand-overs may straddle a day's edge
             patch.start()
             self.addCleanup(patch.stop)

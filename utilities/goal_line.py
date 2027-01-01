@@ -14,6 +14,7 @@ is found in the project's artifact folder (:func:`_project_goals`) and says for 
 """
 from __future__ import annotations
 
+import contextlib
 import glob
 import hashlib
 import json
@@ -34,6 +35,7 @@ MAX_LINE = 160
 MAX_GOALS = 2
 WORDS_BYTES = 2_000              # the person's words under a card's goal line, on top of the card's own limit
 RECENT_WORDS = 3
+PRIOR_CHARS = 1_500              # the closed windows' words in a new window's first input, on top of its limit too
 CARD_GOALS = 1                  # a saved card carries the latest one: it is injected within 2,400 bytes
 MAX_ROUTES = 30                 # the launches looked back over, newest first
 ENDED = ("achieved", "stopped") # what a goal's status line closes it with; nothing else, and no time that passes, does (12-29)
@@ -329,24 +331,53 @@ def _fleet_on_path() -> None:
         sys.path.insert(0, tools)
 
 
-def recorded_words(harness: str, sid: str, t) -> list[str]:
-    """The card lines of the latest prompts a session's timeline knows to be the person's own.
+def _recorded_lines(harness: str, sid: str):
+    """``(when, line)`` of each prompt a session's timeline knows to be the person's own, the newest first.
 
     The record keeps one line of a prompt, so a longer one ends in ``…``."""
     _fleet_on_path()
     from fleet import titles
+    for row in reversed(titles.read_timeline(sid, harness=harness)):
+        if row["kind"] == "prompt" and _said(row):
+            more = " …" if row.get("lines", 1) != 1 and not row["text"].endswith("…") else ""
+            yield row["at"], f"- ({datetime.fromtimestamp(row['at']):%m-%d %H:%M}) 「{row['text']}{more}」"
+
+
+def recorded_words(harness: str, sid: str, t) -> list[str]:
+    """The card lines of the latest prompts a session's timeline knows to be the person's own."""
     latest: list[str] = []
     room = WORDS_BYTES
-    for row in reversed(titles.read_timeline(sid, harness=harness)):
-        if row["kind"] != "prompt" or not _said(row):
-            continue
-        more = " …" if row.get("lines", 1) != 1 and not row["text"].endswith("…") else ""
-        text = f"- ({datetime.fromtimestamp(row['at']):%m-%d %H:%M}) 「{row['text']}{more}」"
+    for _at, text in _recorded_lines(harness, sid):
         room -= len(text.encode("utf-8")) + 1
         if len(latest) == RECENT_WORDS or room < 0:
             break
         latest.insert(0, text)
     return [t("goal.words_record"), *latest, t("goal.words_end")] if latest else []
+
+
+def prior_words(sid: str, cwd: str, t) -> str:
+    """What the person said in this project's closed windows, for a window they open anew; "" without any.
+
+    The whole text stays within ``PRIOR_CHARS``, filled from the window written to last and its newest words, no
+    line cut, and shown oldest first."""
+    import session_tidy
+    _fleet_on_path()
+    from fleet import titles
+    opening, end, suffix = t("goal.prior_words"), t("goal.prior_end"), ".timeline.jsonl"
+    files, kept, room = [], [], PRIOR_CHARS - len(opening) - len(end) - 1
+    for harness in session_tidy.HARNESSES:
+        for path in glob.glob(os.path.join(glob.escape(titles.titles_dir(harness)), "*" + suffix)):
+            with contextlib.suppress(OSError):
+                files.append((os.stat(path).st_mtime, harness, os.path.basename(path)[:-len(suffix)]))
+    closed = session_tidy.closed_windows_of(cwd)
+    said = (line for _at, harness, other in sorted(files, reverse=True)
+            if other != sid and closed(harness, other) for line in _recorded_lines(harness, other))
+    for line in said:
+        room -= len(line[1]) + 1
+        if room < 0:
+            break
+        kept.append(line)
+    return "\n".join([opening, *(text for _at, text in sorted(reversed(kept), key=lambda line: line[0])), end]) if kept else ""
 
 
 def card_words(field: str, author: dict, artifact_root, t) -> list[str]:

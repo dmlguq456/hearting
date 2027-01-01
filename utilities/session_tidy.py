@@ -2310,6 +2310,19 @@ def recorded_end(rows: list[dict]) -> Optional[dict]:
     return last
 
 
+def closed_windows_of(cwd: str) -> Callable[[str, str], bool]:
+    """The question whether a session was opened in ``cwd``'s project and its end is on record. Another folder
+    counts only by its stored project key: ``git`` is not asked about each."""
+    cache = read_json(_project_key_cache())
+
+    def closed(harness: str, sid: str) -> bool:
+        rows = session_rows(harness, sid)
+        folder = next((row["cwd"] for row in rows if row.get("cwd")), "")
+        key = cached_project_key(folder, cache) if folder != cwd else ""
+        return bool(recorded_end(rows) and folder and (folder == cwd or key and key == project_key_for(cwd)))
+    return closed
+
+
 def record_event(seat: Seat, harness: str, sid: str, event: str, *, source: str = "",
                  transcript: str = "", cwd: str = "", now: Optional[float] = None,
                  bump_epoch: bool = False, compact_identity: str = "",
@@ -3553,22 +3566,104 @@ def _prompt_shape(text: str, lines=None) -> tuple:
     return count, bool(wrapped)
 
 
-def _person_said(seat: Seat, harness: str, sid: str, sequence: int, prompt_text: str, line: str) -> bool:
+def _carried(words: list, text: str) -> bool:
+    """Whether a command line holds this prompt: as one of its words, or inside it (attached files' text follows)."""
+    text = " ".join(text.split())
+    values = [" ".join(value.split()) for word in words for value in (word, word.partition("=")[2])]
+    return any(value == text or " " in value and value in text for value in values if value)
+
+
+def _command_words(pid: int) -> list:
+    import process_row
+    return [os.fsdecode(word) for word in process_row.argv(pid) or () if word]
+
+
+def _window_process(harness: str, sid: str, text: str, env, first: bool = True) -> Optional[int]:
+    """The process of this session's window or one-time run; None when it cannot be told.
+
+    Who came through OpenCode's shared service is looked for with the ``first`` prompt alone, as it takes a search."""
+    import process_row
+    from pane_ownership import _caller_runtime
+    if harness != "opencode":
+        import session_shell
+        found = (session_shell._lifecycle_owner(harness, sid, env) or [None])[0]
+        # The service above a conversation Claude keeps in the background was given the text, not this process.
+        return found["pid"] if found and not (harness == "claude" and _caller_runtime(found["parent"], harness)[1]) else None
+    owner, service = _caller_runtime(os.getpid(), harness)
+    if service and "--service" not in _command_words(owner[0]):          # a server of the window's or run's own
+        owner, service = _caller_runtime(owner[1], harness)
+    if not service or not first:
+        return owner[0] if owner and not service else None
+    import opencode_tui_exit
+    if shown := opencode_tui_exit._live_owner(None, sid, env):
+        return shown[0]
+    runs = [pid for pid in process_row.pids() or () if (words := _command_words(pid)) and "run" in words[1:]
+            and os.path.basename(words[0]) == harness and _carried(words[1:], text)]
+    return runs[0] if len(runs) == 1 else None
+
+
+def _person_wrote(harness: str, pid: Optional[int], text: str) -> Optional[bool]:
+    """Whether the person gave this prompt to the process it came through; None when that cannot be told.
+
+    A window's command line carries the text another session opened it with; what it does not carry was typed in
+    the window. A one-time run always carries it: an agent's own shell hands its session's number down to one."""
+    import process_row
+    import session_identity
+    words = _command_words(pid) if pid else []
+    row = process_row.row(pid) if words else None
+    if row is None:
+        return None
+    once = {"claude": {"-p", "--print"}, "codex": {"exec", "e", "review"}, "opencode": {"run"}}[harness]
+    if row["tty"] and not once & set(words[1:]):
+        return not _carried(words[1:], text)
+    given = process_row.environ(pid)
+    return not session_identity.session_ids(dict(
+        os.fsdecode(entry).partition("=")[::2] for entry in given)) if given else None
+
+
+def _forked(harness: str, sid: str, transcript: str) -> bool:
+    """Whether the harness's own record says this conversation was copied from another (Claude says it at the start)."""
+    if harness == "codex":
+        import goal_line
+        goal_line._fleet_on_path()
+        from fleet.collectors import codex
+        return bool(codex._rollout_meta(transcript).get("forked_from_id"))
+    if harness == "opencode":
+        import sqlite3
+        import tidy_transcripts
+        with contextlib.suppress(sqlite3.Error), tidy_transcripts._opencode_view(tidy_transcripts.opencode_db_path()) as con:
+            return bool((con.execute("SELECT fork_session_id FROM session_v2 WHERE id = ?", (sid,)).fetchone() or [None])[0])
+    return False
+
+
+def _prompt_opening(seat: Seat, harness: str, sid: str, sequence: int, text: str, transcript: str, env) -> dict:
+    """What the process a prompt came through says of it: ``person``, whether the person wrote it; ``new``, whether it
+    opens a window the person opened anew.
+
+    Only the first prompt after the session's process opened is asked about, and every one of OpenCode's: it
+    records no start that says another process took the session up."""
+    starts = [row for row in _read_ledger_lines(seat) if row.get("event") == "start"
+              and (row.get("harness"), row.get("sid")) == (harness, sid)]
+    last = starts[-1] if starts else {}
+    first = last.get("source") not in {"clear", "compact"} and sequence == int(last.get("prompt_seq") or 0) + 1
+    if not first and harness != "opencode":
+        return {"person": True}
+    wrote = None
+    with contextlib.suppress(Exception):
+        wrote = _person_wrote(harness, _window_process(harness, sid, text, env, first), text)
+    return {"person": wrote is True or not first and wrote is None,
+            "new": bool(first and wrote and sequence == 1 and last.get("source") in {"startup", None if harness == "opencode" else "startup"}
+                        and not _forked(harness, sid, transcript))}
+
+
+def _person_said(harness: str, sid: str, prompt_text: str, line: str) -> bool:
     """Whether ``line``, all a timeline row keeps of a prompt, is known to be the person's own words.
 
-    Judged on the whole prompt: another session's or a runtime's mark can stand in a later line.
-    The first prompt after the session's process opened is not known to be: a launch command can
-    carry it (``peer-steward start … -- <brief>``, a handover, a resume with text) and every
-    runtime reports it like a typed one. An answer to a secret question is not said to be either:
-    what reads these words shows them again."""
+    Judged on the whole prompt: another session's or a runtime's mark can stand in a later line. An answer to a
+    secret question is not said to be either: what reads these words shows them again."""
     try:
         import goal_line
         import human_wait_state
-        starts = [row for row in _read_ledger_lines(seat) if row.get("event") == "start"
-                  and (row.get("harness"), row.get("sid")) == (harness, sid)]
-        last = starts[-1] if starts else {}
-        if last.get("source") not in {"clear", "compact"} and sequence == int(last.get("prompt_seq") or 0) + 1:
-            return False
         return (bool(goal_line.own_words(prompt_text))
                 and prompt_first_line(_PROMPT_PASTE_BLOCK.sub("", prompt_text)) == line
                 and not human_wait_state.may_answer_secret(harness, sid, prompt_text))
@@ -4028,12 +4123,12 @@ def _capture_handoff_input(seat: Seat, sequence: int, body: str, origin: dict, n
 def record_prompt_display(seat: Seat, harness: str, sid: str, sequence: int,
                           prompt_text: str, now: float, answered: bool = False,
                           transcript: str = "", prompt_meta: Optional[dict] = None, *,
-                          handoff_capture=_HANDOFF_CAPTURE_UNREAD) -> None:
+                          handoff_capture=_HANDOFF_CAPTURE_UNREAD, person: bool = False) -> None:
     """Retain only the existing classifier's final result in its existing frontier.
 
     ``prompt_meta`` is what the harness knows of the prompt itself: ``child`` (an OpenCode task
     session, whose prompt is its parent agent's, not a person's: no timeline row) and ``lines``
-    (the person's own line count)."""
+    (the person's own line count). ``person`` is what its process says of it (``_prompt_opening``)."""
     seat = session_seat(seat, harness, sid)
     path = _prompt_seq_path(seat)
     current = read_json(path)
@@ -4076,7 +4171,7 @@ def record_prompt_display(seat: Seat, harness: str, sid: str, sequence: int,
         with contextlib.suppress(Exception):    # the timeline never fails the prompt hook
             _record_prompt_timeline(harness, sid, sequence, now, row["text"], prompt_text,
                                     answered, transcript, lines=meta.get("lines"),
-                                    said=_person_said(seat, harness, sid, sequence, prompt_text, row["text"]))
+                                    said=person and _person_said(harness, sid, prompt_text, row["text"]))
 
 
 def prompt_display(seat: Seat, harness: str, sid: str, *, current=_PROMPT_DISPLAY_UNREAD, peers=None) -> dict:
@@ -4826,6 +4921,7 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
             old_sid = str(origin.get("sid") or "")
             if origin.get("harness") == harness and old_sid and old_sid != sid:
                 state_seats.append(session_seat(seat, harness, old_sid))
+    opening: dict = {}
     with _session_state_locks(state_seats):
         if reread:
             saved = read_json(_reread_path(harness, sid))
@@ -4890,7 +4986,10 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
                 if not claimed and not notification:
                     clear.note_real_prompt_locked(seat, harness, sid, sequence, now)
             with contextlib.suppress(Exception):
-                record_prompt_display(seat, harness, sid, sequence, prompt_text, now,
+                if not notification and (prompt_meta or {}).get("child") is not True:
+                    opening = _prompt_opening(seat, harness, sid, sequence, prompt_text, transcript, env)
+            with contextlib.suppress(Exception):
+                record_prompt_display(seat, harness, sid, sequence, prompt_text, now, person=opening.get("person", False),
                                       answered=answered_wait, transcript=transcript,
                                       prompt_meta=prompt_meta, handoff_capture=handoff_capture)
         sessions = session_summary(seat)
@@ -5106,6 +5205,12 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
             lab = _lab_block(cwd, INJECTION_MAX_BYTES - 1 - len(said.encode("utf-8")) - 1 + tool_bytes)
             if lab:
                 parts.append(lab)
+        if opening.get("new") and not (card_due or memory_due or handed or predecessor):
+            with contextlib.suppress(Exception):    # on top of the budget too, after everything that shares it
+                import goal_line
+                if words := goal_line.prior_words(sid, cwd, _ui_translator()):
+                    parts.append(words)
+                    tool_bytes += len(words.encode("utf-8")) + 1
         text = "\n".join(parts)
         # The person-only "previous conversation" line needs the whole shared
         # lineage (every seat ledger, about half of a 1 s start). Past
