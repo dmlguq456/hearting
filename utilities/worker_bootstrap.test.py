@@ -1996,8 +1996,10 @@ class LegPlanRoleTest(unittest.TestCase):
 
     def test_the_worker_contracts_define_blocked_the_same_way(self):
         stage = W.render_worker_bootstrap(ROOT, "stage")
-        self.assertIn("A producing stage's handed-over check is not\none of its unfinished items.",
-                      W.worker_terminal_contract(ROOT))
+        contract = " ".join(W.worker_terminal_contract(ROOT).split())
+        self.assertIn("A producing stage's handed-over check is not one of its unfinished items. A check whose input "
+                      "no one has supplied yet is not handed over, and made-up input does not pass it: that is "
+                      "`BLOCKED`.", contract)
         self.assertIn("the leg's wider\nverification belong to the later verification stage or the owner", stage)
         self.assertIn("a check that ran and failed is a `FAIL`, not a handed-over check", stage)
         self.assertIn("A verification\nstage runs the checks handed over to it", stage)
