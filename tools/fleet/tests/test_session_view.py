@@ -216,12 +216,23 @@ class SessionViewTest(unittest.TestCase):
             "seven_day": {"used_percentage": 67, "resets_at": 1800200000}}})
         for account, shown in (({"rl_7d": 79, "rs_7d": 1800200000.0}, 79),      # the same period, read later
                                ({"rl_7d": 60, "rs_7d": 1800200000.0}, 67),      # the same period, read earlier
-                               ({"rl_7d": 79, "rs_7d": 1800804800.0}, 67),      # another period, or another account
-                               ({"rl_7d": 79, "rs_7d": None}, 67), ({"rl_7d": None, "rs_7d": 1800200000.0}, 67)):
+                               ({"rl_7d": 79, "rs_7d": None}, 67), ({"rl_7d": None, "rs_7d": 1800804800.0}, 67)):
             with patch.object(usage_cache, "read", return_value={"payload": account, "freshness": "fresh"}):
                 values, _ = view.observe("claude", os.getpid(), self.start, self.sid)
             self.assertEqual(values["quota_windows"], [("5h", 31, 1800000000), ("7d", shown, 1800200000)], account)
             self.assertEqual(values["weekly_pct"], shown, account)
+        # Another weekly reset: a new week, or the person logged in to another account since this window's last turn.
+        for freshness in ("fresh", "stale"):
+            for reset in (1800804800.0, 1800100000.0):
+                account = {"rl_5h": None, "rs_5h": None, "rl_7d": 5, "rs_7d": reset, "rl_ms": [["fable", 3]]}
+                with patch.object(usage_cache, "read", return_value={"payload": account, "freshness": freshness}):
+                    values, _ = view.observe("claude", os.getpid(), self.start, self.sid)
+                self.assertEqual((values["weekly_pct"], values["quota_windows"], values["model_quotas"]),
+                                 (5, [("5h", None, None), ("7d", 5, reset)], [["fable", 3]]), (freshness, reset))
+        # No record of the login in use now (just changed, not read yet): the window's own value stays.
+        with patch.object(usage_cache, "read", return_value={"payload": None, "freshness": "unknown"}):
+            values, _ = view.observe("claude", os.getpid(), self.start, self.sid)
+        self.assertEqual(values["weekly_pct"], 67)
 
     def test_a_callback_without_model_windows_keeps_the_cached_model_quota(self):
         # Correction 7 (2026-11-13): Claude's statusline callback carries only `five_hour` and
