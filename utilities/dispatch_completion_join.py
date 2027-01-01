@@ -1791,6 +1791,8 @@ def _next_ready_start_lines(receipt: dict, jobs: str) -> list[str]:
                 if meta.get("note") == review_round_cap.REVIEW_BLOCKING_NOTE and not one_shot_review_route(route):
                     completed -= {meta.get("route_node")}  # an earlier PASS marker of this node opens nothing now
                 started = dispatch_stage_advance.started_nodes(Path(jobs), route["route_id"], route["route_hash"])
+                if one_shot_review_route(route):
+                    started -= {"one-shot"}  # the owner reading this has its own row: that is not a start to skip
                 for node in dispatch_stage_advance.runnable_successors(route, completed, started):
                     if test is not None and node.get("id") == test["id"]:
                         continue  # decided above, on current markers (a marker kept from an earlier round is not)

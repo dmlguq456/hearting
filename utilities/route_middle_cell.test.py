@@ -493,6 +493,22 @@ class CellTexts(Cell):
         self.assertIn("independent review blocks your current work", unread)
         self.assertNotIn("has not run", unread)
 
+    def test_the_owner_hears_that_its_review_passed_although_its_own_row_has_started(self):
+        import dispatch_completion_join as JOIN
+        import dispatch_stage_advance as ADVANCE
+        route = self.cell()
+        path = self.route_file(route)
+        meta = {"dispatch_depth": "2", "worker_type": "review", "route_file": str(path),
+                "route_id": route["route_id"], "route_hash": route["route_hash"], "note": "completed-marker",
+                "route_node": "impl-review", "attempt_id": "att-r"}
+        for completed, told in (({"impl-review"}, True), (set(), False)):
+            with self.subTest(completed=completed), \
+                 mock.patch.object(JOIN, "exact_attempt_row", return_value=SimpleNamespace(metadata=meta)), \
+                 mock.patch.object(ADVANCE, "completed_nodes", return_value=completed), \
+                 mock.patch.object(ADVANCE, "started_nodes", return_value=frozenset({"one-shot", "impl-review"})):
+                lines = JOIN._next_ready_start_lines({"children": [{"attempt_id": "att-r"}]}, "/jobs.log")
+            self.assertEqual(any("the independent review has finished." in line for line in lines), told, lines)
+
     def test_the_task_states_the_review_limit_and_the_next_ready_line_does_not_contradict_a_block(self):
         text = W.owner_route_steps_prompt(self.owner_args(self.cell()), {})
         self.assertIn("when a notice says no further check is admitted, correct no further, write "
