@@ -769,6 +769,22 @@ class Rounds(unittest.TestCase):
         for self.release in ("v1", "v2"):                                           # a new release too waits for its week
             self.assertEqual(self.command("due"), rows)
 
+    def test_a_release_and_the_commit_it_was_made_from_are_one_build(self):
+        """`run --ref` names the build by its commit and a run of the installed release by its version, in one --out."""
+        commits = {"v1": "abc123456", "v2": "def654321"}
+        self.fake(release_name=lambda folder, marker="": commits[self.release] + "0" * 31 if marker else self.release,
+                  build_name=lambda ref: {"HEAD": "abc123456"}.get(ref, self.release))
+        for second, runs in (("v1", 6), ("v2", 12)):                                # the same build, and another one
+            with self.subTest(second=second):
+                shutil.rmtree(self.out, ignore_errors=True)
+                self.command("run", "--ref", "HEAD", "--model", "haiku,sonnet")
+                self.release = second
+                rows = self.command("run", "--model", "muse")
+                self.assertEqual({item["release"] for item in rows}, {"abc123456", second})
+                self.assertEqual(len(self.command("due")), runs)
+                self.release = "v2" if second == "v1" else "v1"                     # and when the next one is installed, its week holds
+                self.assertEqual(len(self.command("due")), runs)
+
     def test_a_model_that_is_not_ready_leaves_the_others_alone(self):
         def ready(base, name):
             if name == "muse":
@@ -1098,6 +1114,7 @@ class Due(unittest.TestCase):
                                   (week + dt.timedelta(days=90), "v1", False)):
             self.assertEqual(self.due(rows, now, release), due, (now, release))
         self.assertFalse(self.due(self.round(release="abc123456"), week))           # v1, by the name `run --ref` gives it
+        self.assertFalse(self.due(self.round("muse") + self.round("haiku", "sonnet", release="abc123456"), week))
         # A round asked for by hand on the same release is the last one; a few cases by hand are not.
         later = NOW + dt.timedelta(days=5)
         self.assertFalse(self.due(rows + self.round(at=later), week, "v2"))
@@ -1159,7 +1176,8 @@ class Due(unittest.TestCase):
                 (data / "releases" / release / "RELEASE_VERSION").write_text(release + "\n")
             out.mkdir()
             old = dt.datetime.now().astimezone() - dt.timedelta(days=8)
-            testbed.append_rows(out / "results.jsonl", self.round(cases=testbed.load_cases(), at=old, release=commits[0][:9]))
+            testbed.append_rows(out / "results.jsonl", self.round("haiku", cases=testbed.load_cases(), at=old, release="v1.0.0")
+                                + self.round("sonnet", "muse", cases=testbed.load_cases(), at=old, release=commits[0][:9]))
             said = []
             for release in ("v1.0.0", "v1.0.1"):
                 (data / "current").unlink(missing_ok=True)

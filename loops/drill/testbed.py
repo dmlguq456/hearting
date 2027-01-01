@@ -558,7 +558,7 @@ def not_run(job: dict, why: str) -> dict:
             "at": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "release": job["release"],
             "model": job["model"], "harness": harness, "asked": model, "used": [], "result": NONE, "why": why,
             "warnings": [], "seconds": 0, "turns": "?", "worked": job.get("worked", False), "full": job.get("full", 0),
-            "tokens": {"input": 0, "cache_write": 0, "cache_read": 0, "output": 0}, "raw": ""}
+            "tokens": {"input": 0, "cache_write": 0, "cache_read": 0, "output": 0}, "raw": "", "commit": job.get("commit", "")}
 
 
 def run_one(base: Path, out: Path, job: dict, deadline: float) -> dict:
@@ -705,27 +705,26 @@ def full_round(cases: dict[str, dict]) -> set[tuple[str, str]]:
 def not_due(out: Path, now: dt.datetime | None = None) -> str:
     """Why `due` runs nothing now and when it can, or "" when a full round is due. Only the records decide.
     What a full round had no time or usage left for is missing from it; what could not run here is not, unless nothing could."""
+    release = commit = release_name(at := installed_release())
+    with contextlib.suppress(OSError, subprocess.CalledProcessError):     # an older release carries no commit: a checkout with its tag knows
+        commit = release_name(at, "loops/drill/RELEASE_COMMIT")[:9] or build_name(release)
     today, parts, full, ends = full_round(load_cases()), {}, {}, {}
     for row in read_rows(out / "results.jsonl"):
-        end = dt.datetime.fromisoformat(row.get("end", row["at"]))
-        ends[row["batch"]] = max(end, ends.get(row["batch"], end))
+        ends.setdefault(row["batch"], []).append(dt.datetime.fromisoformat(row.get("end", row["at"])))
         pair = row["model"], row["case"]
+        build = commit if (name := row.get("commit") or row["release"]) == release else name     # one build, whichever name it ran by
         if pair[0] in DUE_MODELS and row.get("full", pair in today) and not row["why"].endswith((ROUND_OVER, LIMITED)):
-            done = parts.setdefault(row["release"], {})
+            done = parts.setdefault(build, {})
             done[pair] = row
             if (len(done) >= row["full"] if "full" in row else done.keys() >= today
                     or hashlib.sha256(repr(sorted(done)).encode()).hexdigest()[:16] == OLDER_ROUND):
-                if any(line["raw"] for line in parts.pop(row["release"]).values()):
-                    full[row["release"]] = {line["batch"] for line in done.values()}
-    installed = {release := release_name(at := installed_release()), release_name(at, "loops/drill/RELEASE_COMMIT")[:9]}
-    with contextlib.suppress(OSError, subprocess.CalledProcessError):     # `run --ref` names a release by its commit, which the
-        installed.add(build_name(release))                    # release carries; for an older one, a checkout with its tag knows
-    last = max((ends[batch] for batches in full.values() for batch in batches), default=None)
-    week = last and last + dt.timedelta(days=STALE_DAYS)
-    if not last or (now or dt.datetime.now().astimezone()) >= week and not installed & set(full):
+                if any(line["raw"] for line in parts.pop(build).values()):
+                    full[build] = {line["batch"] for line in done.values()}
+    last = max((end for batches in full.values() for batch in batches for end in ends[batch]), default=None)
+    if not last or (now or dt.datetime.now().astimezone()) >= last + dt.timedelta(days=STALE_DAYS) and commit not in full:
         return ""
     return (f"not due: the last full round ended {last.astimezone():%Y-%m-%d %H:%M:%S}. The next can run from "
-            f"{week.astimezone():%Y-%m-%d %H:%M:%S}, on a release that has had none (installed: {release})")
+            f"{(last + dt.timedelta(days=STALE_DAYS)).astimezone():%Y-%m-%d %H:%M:%S}, on a release that has had none (installed: {release})")
 
 
 @contextlib.contextmanager
@@ -751,11 +750,12 @@ def run_round(out: Path, kind: str, models: list[str], names: list[str], repeat:
     results = out / "results.jsonl"
     deadline = time.monotonic() + seconds
     release = build_name(ref)
+    commit = release if ref else release_name(installed_release(), "loops/drill/RELEASE_COMMIT")[:9]
     batch = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     blocked = {model: why for model in models if (why := login_problem(model_of(model)[0]))}
     was = cells(before := read_rows(results), cases, models)
     plan = [{"run": f"{batch}-{model.replace('/', '_').replace(':', '-')}-{name}-{n}", "batch": batch, "round": kind,
-             "case": name, "n": n, "model": model, "release": release, "full": len(full_round(cases)) if name in cases else 0,
+             "case": name, "n": n, "model": model, "release": release, "commit": commit, "full": len(full_round(cases)) if name in cases else 0,
              "worked": any(was[number, model]["state"] == OK for number in cases.get(name, {}).get("mechanisms", ())),
              "timeout": cases.get(name, {}).get("timeout", 1800), "answer": cases.get(name, {}).get("answer", "")}
             for n in range(1, repeat + 1) for name in names for model in models
@@ -971,13 +971,13 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if args.action == "run":
                 run_round(out, "run", args.model.split(","), args.cases or list(load_cases()), args.repeat, args.jobs, args.ref)
+            elif wait := not_due(out):
+                print(wait)
+                write_page(out)
             else:
-                if wait := not_due(out):
-                    print(wait)
-                else:
-                    run_round(out, "due", list(DUE_MODELS), list(load_cases()), 1, args.jobs, None, ROUND_SECONDS)
+                run_round(out, "due", list(DUE_MODELS), list(load_cases()), 1, args.jobs, None, ROUND_SECONDS)
                 prune(out, time.time())
-    print(write_page(out))
+    print(write_page(out) if args.action == "page" else out / "index.html")
     return 0
 
 
