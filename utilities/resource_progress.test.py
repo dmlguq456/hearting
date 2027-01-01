@@ -1938,6 +1938,75 @@ class ExperimentObservationTest(unittest.TestCase):
             self.assertEqual(saved["progress_sample"]["completed"], 7)
             self.assertEqual(saved["progress_tracker"]["last_sample_at"], 1120)
 
+    def test_a_declared_total_completes_an_epoch_count_and_leaves_the_stop_comparison_alone(self):
+        # Epochs of 100 minutes with no total of their own; 50 is declared during the third one. The two
+        # runs are replayed minute by minute, through the fourth increase and three hours without one.
+        minute, step = 60, 100 * 60
+        rises = [step * number for number in range(1, 5)]
+        declared_at = 2 * step + 40 * minute
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            def replay(name, declare):
+                (base / name).mkdir()
+                run = {"run_id": "long", "started_at": 0, "artifact_root": str(base / name)}
+                state, looks, told, seen = base / f"{name}.json", [], [], set()
+                with mock.patch.object(progress, "_observation_state_path", return_value=state):
+                    for now in range(minute, rises[-1] + 3 * 3600, minute):
+                        if declare and now >= declared_at:
+                            run["total_epochs"] = 50
+                        completed = 41 + sum(at <= now for at in rises)
+                        result = progress.observe_experiment(
+                            run, base / "registry.json", now, row_key="run", started_at=0, status="running",
+                            progress={"completed": completed, "unit": "epoch",
+                                      "updated_at": max([at for at in (0, *rises) if at <= now])})
+                        saved = progress._read_observation_state(state)
+                        tracker = dict(saved["progress_tracker"])
+                        tracker.pop("active_episode_id")
+                        stop = dict(saved["observation"]["stagnation"])
+                        stop.pop("episode_id", None)
+                        looks.append((now, tracker, stop, result["observation"]))
+                        for event in saved["outbox"]:
+                            if event["key"] not in seen:
+                                seen.add(event["key"])
+                                told.append((now, event["kind"], event["text"]))
+                record = progress.read_public_run_record(base / name, "long")
+                return looks, told, record
+
+            bare, bare_told, bare_record = replay("bare", False)
+            with_total, total_told, record = replay("declared", True)
+            self.assertEqual([(now, tracker, stop) for now, tracker, stop, _ in with_total],
+                             [(now, tracker, stop) for now, tracker, stop, _ in bare])
+            self.assertLessEqual(len(total_told), len(bare_told) + 1)
+            before = [row for row in total_told if row[0] < declared_at]
+            self.assertEqual([row[:2] for row in before], [row[:2] for row in bare_told if row[0] < declared_at])
+            first = next(look for now, _, _, look in with_total if now == declared_at)
+            # The step learned before the total was written gives the time left at once.
+            self.assertEqual((first["reached"], first["total"], first["eta_seconds"]), (43, 50, 7 * step))
+            self.assertEqual((bare[-1][3]["total"], bare[-1][3]["eta_seconds"]), (None, None))
+            self.assertEqual((record["progress"]["reached"], record["progress"]["total"]), (45, 50))
+            self.assertEqual(record["eta"], 5 * step)
+            # A catalog that links the run by its row reads the row entry.
+            self.assertEqual(record["rows"][0]["progress"], {"reached": 45, "total": 50, "unit": "epoch"})
+            self.assertNotIn("progress", bare_record["rows"][0])
+            self.assertEqual((bare_record["progress"]["total"], bare_record["eta"]), (None, None))
+            self.assertTrue(any("45/50" in text for _, _, text in total_told))
+
+    def test_a_declared_total_is_not_put_on_another_unit_its_own_total_or_a_passed_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cases = {"scorings": ({"completed": 5, "unit": "epochs and scorings"}, None),
+                     "own": ({"completed": 5, "total": 40, "unit": "epoch"}, 40),
+                     "passed": ({"completed": 51, "unit": "epoch"}, None),
+                     "reached": ({"completed": 50, "unit": "epoch"}, 50)}
+            for name, (value, total) in cases.items():
+                with self.subTest(name=name), mock.patch.object(
+                        progress, "_observation_state_path", return_value=base / f"{name}.json"):
+                    result = progress.observe_experiment(
+                        {"run_id": name, "started_at": 0, "total_epochs": 50}, base / "registry.json", 100,
+                        progress=value, notify_events=False)
+                    self.assertEqual(result["observation"]["total"], total)
+
     def test_a_carried_round_keeps_a_standing_eta_attention(self):
         # A real read raised eta-over-plan; the carried round after it keeps
         # that item in the observation and the public record (no flicker), and

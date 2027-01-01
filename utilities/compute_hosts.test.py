@@ -574,6 +574,51 @@ class RunGPUObservationTest(unittest.TestCase):
         (folder / "logs" / "epochs.jsonl").write_text('{"epoch":1,"split":"valid","losses":{"L_se":-8.0}}\n')
         self.assertEqual(observe(now + 61), ("present", None, str(folder)))
 
+    def test_total_epochs_given_at_start_or_later_reaches_the_public_record(self):
+        import gpu_leases
+        import resource_progress
+        base = self.run_root.parent.resolve()
+        folder = base / "curves"
+        folder.mkdir()
+        (folder / "progress.json").write_text('{"reached_epoch": 45}')
+        config = mock.patch.object(self.module, "load_config", return_value=self.config)
+        args = self.module.parse_argv(["run", "here", "--cwd", str(base), "--output-dir", "curves",
+                                       "--total-epochs", "40", "--json", "--", "python", "train.py", "--epochs", "9"])
+        self.assertEqual(args.command, ["python", "train.py", "--epochs", "9"])
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, {"AGENT_ARTIFACT_ROOT": str(base / "artifacts")}, clear=True), \
+                mock.patch.object(gpu_leases, "state_path", return_value=base / "gpu-leases.json"), config, \
+                mock.patch.object(self.module, "_run_gpu_observation", return_value={}), \
+                mock.patch.object(self.module, "remote", return_value=subprocess.CompletedProcess(
+                    [], 0, '{"gpus": null}', "")), \
+                mock.patch.object(self.module, "_launcher_provenance", return_value={}), \
+                mock.patch.object(self.module, "_launcher_route", return_value=None), \
+                mock.patch.object(self.module, "_spawn_completion_watch", return_value=False), \
+                mock.patch("sys.stdout", output), mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(self.module.cmd_run(args), 0)
+        run_id = json.loads(output.getvalue())["run_id"]
+        run_dir = self.run_root / run_id
+
+        def meta():
+            return json.loads((run_dir / "meta.json").read_text())
+
+        def correct(total):
+            with mock.patch.object(self.module, "load_config", return_value=self.config), \
+                    mock.patch("sys.stdout", io.StringIO()), mock.patch("sys.stderr", io.StringIO()):
+                return self.module.main(["total-epochs", run_id, str(total)])
+        started = meta()
+        self.assertEqual(started["total_epochs"], 40)
+        self.assertEqual(correct(50), 0)
+        self.assertEqual(meta(), {**started, "total_epochs": 50})
+        with mock.patch.object(resource_progress, "_observation_state_path", return_value=base / "state.json"):
+            self.module._observe_compute_experiment(meta(), run_dir, time.time())
+        record = resource_progress.read_public_run_record(base / "artifacts", run_id)
+        self.assertEqual((record["progress"]["reached"], record["progress"]["total"]), (45, 50))
+        (run_dir / "exit_code").write_text("0\n")
+        before = (run_dir / "meta.json").read_bytes()
+        self.assertEqual(correct(60), 2)                      # an ended run's record is compared by hash
+        self.assertEqual((run_dir / "meta.json").read_bytes(), before)
+
     def test_clear_alias_conflict_records_and_exports_the_route_writer_session(self):
         tools = str(ROOT.parent / "tools")
         if tools not in sys.path:

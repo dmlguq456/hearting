@@ -1365,10 +1365,12 @@ class LaunchNoteFromRunnerStartTest(unittest.TestCase):
         import resource_run_registry as RR
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             root = Path(tmp)
-            got = self._start(root, "train", self._route(root), "pass", "Korean", options=("--output-dir", "out/curves"))
+            got = self._start(root, "train", self._route(root), "pass", "Korean",
+                              options=("--output-dir", "out/curves", "--total-epochs", "50"))
             self.assertIsNone(got["code"], got["stderr"])
             self.assertNotIn("참고:", got["stderr"])
             row = json.loads(got["registry"].read_text())["runs"]["train"]
+            self.assertEqual(row["total_epochs"], 50)
             folder = root.resolve() / "out" / "curves"      # relative to --cwd, and not there yet
             self.assertEqual(row["output_dir"], str(folder))
 
@@ -1463,6 +1465,32 @@ class RecordOutputDirTest(unittest.TestCase):
         self.assertIn(str(self.folder), err)
         self.assertEqual(self.registry.read_bytes(), before)
 
+    def test_total_epochs_are_recorded_and_corrected_on_a_running_run_only(self):
+        def record(run_id, total):
+            out, code = io.StringIO(), 0
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    R.main(["--registry", str(self.registry), "observation", "--run-id", run_id,
+                            "--total-epochs", str(total), "--json"])
+                except SystemExit as exc:
+                    code = exc.code
+            return code, out.getvalue()
+        before = self.registry.read_bytes()
+        for run_id, total in (("ended", 50), ("launching", 50), ("live", 0)):
+            with self.subTest(run_id=run_id, total=total):
+                self.assertNotEqual(record(run_id, total)[0], 0)
+                self.assertEqual(self.registry.read_bytes(), before)
+        stale = self.runs()["live"]                      # what an observer read before the total was recorded
+        self.assertEqual(record("live", 40)[0], 0)
+        code, out = record("live", 50)                   # a wrong number is written again
+        self.assertEqual((code, json.loads(out)), (0, {"run_id": "live", "total_epochs": 50}))
+        self.assertEqual(self.runs()["live"], {**self.row, "total_epochs": 50})
+        self.child.kill()
+        self.child.wait()
+        Path(self.row["sentinel"]).write_text("0")
+        row, settled = R.settle(self.registry, "live", stale)
+        self.assertEqual((settled, row["status"], row["total_epochs"]), (True, "succeeded", 50))
+
     def test_a_relative_folder_is_read_from_the_runs_own_working_directory(self):
         # Worktrees of one project share a layout: the same relative path exists where the command is typed.
         for tree in ("worktree", "checkout"):
@@ -1539,10 +1567,14 @@ class ComputeCommandOutputDirTest(unittest.TestCase):
         self.assertNotIn("--output-dir", R.controller_argv("/reg", row))
         argv = R.controller_argv("/reg", {**row, "output_dir": "/out"})
         self.assertEqual(argv[argv.index("--output-dir"):], ["--output-dir", "/out", "--", "true"])
+        self.assertNotIn("--total-epochs", argv)
+        argv = R.controller_argv("/reg", {**row, "total_epochs": 50})
+        self.assertEqual(argv[argv.index("--total-epochs"):], ["--total-epochs", "50", "--", "true"])
 
     def test_a_sealed_compute_command_may_name_its_output_folder(self):
         base = ["compute-hosts", "run", "gpu-a", "--cwd", "/w", "--env", "e"]
-        for option in (["--output-dir", "/out"], ["--output-dir=/out"]):
+        for option in (["--output-dir", "/out"], ["--output-dir=/out"], ["--total-epochs", "50"],
+                       ["--total-epochs=50"]):
             with self.subTest(option=option):
                 parsed = R.sealed_compute_command([*base, *option, "--", "python", "train.py"])
                 self.assertEqual((parsed["cwd"], parsed["env"], parsed["command"]), ("/w", "e", ["python", "train.py"]))
