@@ -32,9 +32,8 @@ import view
 FIELD, UNIT = "field:", "unit:"
 FIELD_PAGES = Path(__file__).resolve().parents[2] / "roles" / "fields"
 COMMAND = 'mem topics --heads "<head>"'
-# When a session is to read a head, and the command that finds in it what is close to the work (D-107).
-START_TITLE = ("## Memory index — before you start work in a field or part below, read its records closest to that work: "
-               '`mem recall "<the work>" --head "<field or part>"`')
+# The names the command takes (D-107). When to run it is said where a request arrives (``mem_base._render_candidate_block``).
+START_TITLE = '## Memory index — the fields and parts of `mem recall "<the work>" --head "<field or part>"`'
 # One line of a session start; what does not fit is counted at its end.
 START_LINE_CHARS = 240
 # How many heads a write may give one record.
@@ -140,9 +139,16 @@ def heads_answer(index, project) -> dict:
         "unread": [_shown(name) for name in index["unread"]]}
 
 
+def _named(names, asked):
+    """The heads ``asked`` stands for, or None. A piece of a name does for it while only one head holds that piece."""
+    key = _key(asked)
+    holding = {tuple(sorted(its)): its for name, its in names.items() if key and key in name}
+    return names.get(key) or (next(iter(holding.values())) if len(holding) == 1 else None)
+
+
 def head_answer(mem, con, index, asked, limit):
     """One head's records as ``mem view`` shows them, the newest ``limit``; None when ``asked`` names no head."""
-    heads = index["names"].get(_key(asked))
+    heads = _named(index["names"], asked)
     if heads is None:
         return None
     ids = set().union(*heads.values())
@@ -163,7 +169,7 @@ def head_answer(mem, con, index, asked, limit):
 def under(mem, con, asked):
     """``([head], ids)``: the heads ``asked`` stands for in this folder and the records under them, those
     ``head_answer`` counts; None when it names no head."""
-    heads = read(mem, con, mem.project_key(Path.cwd()))["names"].get(_key(asked))
+    heads = _named(read(mem, con, mem.project_key(Path.cwd()))["names"], asked)
     return None if heads is None else ([_shown(name) for name in heads], set().union(*heads.values()))
 
 

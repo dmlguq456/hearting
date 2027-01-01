@@ -25,8 +25,7 @@ sys.path.insert(0, str(ROOT / "tools" / "memory"))
 from test_mem_reach import ReachCase, ELSEWHERE  # noqa: E402
 import structure  # noqa: E402
 
-TITLE = ("## Memory index — before you start work in a field or part below, read its records closest to that work: "
-         "`mem recall \"<the work>\" --head \"<field or part>\"`")
+TITLE = "## Memory index — the fields and parts of `mem recall \"<the work>\" --head \"<field or part>\"`"
 LEFT_OUT = "(omitted by session-start cap:"
 PLAIN = """project-parts
 The parts of the shared records.
@@ -220,6 +219,12 @@ class OneHeadTest(HeadsCase):
         missing = self.mem("topics", "--heads", "nothing of the kind")
         self.assertEqual((missing.returncode, missing.stdout), (1, ""))
         self.assertIn("no such head", missing.stderr)
+
+    def test_a_piece_of_a_name_finds_the_one_head_that_holds_it(self):
+        self.fill(PLACED)
+        self.assertCountEqual(self.ids("calls"), [self.letter])
+        self.assertIn(self.letter, self.mem("recall", "letter", "--head", "calls").stdout)
+        self.assertIn("no such head", self.mem("topics", "--heads", "i").stderr)      # several hold it
 
     def test_the_records_are_those_mem_view_shows_masked_and_newest_first(self):
         self.fill(PLACED)

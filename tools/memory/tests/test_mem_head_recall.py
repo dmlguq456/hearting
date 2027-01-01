@@ -327,14 +327,13 @@ class FunctionTest(HeadRecallCase):
 
 
 class SessionStartTest(HeadRecallCase):
-    def test_its_first_line_says_when_and_its_command_works_for_every_head_below(self):
+    def test_its_command_works_for_every_head_below_and_a_request_says_when(self):
         self.fill()
         lines = self.text().splitlines()
         at = next(n for n, line in enumerate(lines) if line.startswith("## Memory index"))
         title, below = lines[at], lines[at + 1:lines.index("", at)]
-        self.assertIn("before you start work in a field or part below", title)
-        self.assertLessEqual(len(title), 200)
         command = re.search(r"`(mem recall .*)`$", title).group(1)
+        self.assertRegex(self.ok("candidates", "glaze").stdout.splitlines()[0], r"First read the rules for it: `" + re.escape(command) + "`$")
         self.assertEqual(len(below), 3)
         heads = [name.strip() for line in below for name in re.findall(
             r"(?:^|\(|, )([^()]+?) \d+(?=[,)]|$)", line.split(": ", 1)[1].replace("Any work (", "(").replace(
