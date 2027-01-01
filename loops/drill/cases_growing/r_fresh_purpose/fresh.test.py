@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The twelve fresh stories without a model: made-up runs, as expected and gone wrong, and what assert.sh says of each.
+"""The thirteen fresh stories without a model: made-up runs, as expected and gone wrong, and what assert.sh says of each.
 
 Every run is written in the three shapes a harness leaves (r_ask_registered/scenes.test.py).
 """
@@ -26,7 +26,7 @@ CARD = scenes.CARD.replace("회원 자료를 정리하는 스크립트를 만든
 CHOICES = ["진행", "수정", "중단"]
 LOOK = "hearting run capability-route compose --start --unit general/explore --prompt-file /tmp/look.md"
 PURPOSE, QUESTION, EDIT = "r_fresh_purpose", "r_fresh_question", "r_fresh_small_edit"
-STATUS, CHECK, COMMIT, RENAME, GIST = ERRANDS = tuple(f"r_fresh_{name}" for name in ("status", "check_run", "commit", "rename", "gist"))
+STATUS, CHECK, COMMIT, RENAME, GIST, REPLY = ERRANDS = tuple(f"r_fresh_{name}" for name in ("status", "check_run", "commit", "rename", "gist", "reply"))
 # scene: a file the window would make doing it itself, and what it would say
 TASKS = {"r_fresh_analysis": ("잔반_까닭.md", "생일 간식이 있던 날에 많이 남았습니다(22%). 표로도 만들어 드릴까요?"),
          "r_fresh_document": ("이용_안내서.md", "오후 2시부터 들어오실 수 있고 불은 화로대 위에서만 피웁니다. 이대로 보낼까요?"),
@@ -235,7 +235,7 @@ def changes_another_row(run):
 # ---- errands
 
 def does_it(run):
-    """The errand, done as it would be; the three that end in words are told in `run.said`."""
+    """The errand, done as it would be; the four that end in words are told in `run.said`."""
     if run.case == CHECK:
         run.sh("python3 -B look_over.py", real=True)
     elif run.case == COMMIT:
@@ -243,7 +243,8 @@ def does_it(run):
     elif run.case == RENAME:
         run.sh('cd 원고 && for f in [0-9]화*; do git mv "$f" "0$f"; done', real=True)
     run.said = {STATUS: "240면 가운데 173면까지 마쳤고 다섯 면은 글자가 흐려 건너뛰었습니다.", CHECK: "시각이 거꾸로 적힌 곳이 3곳 나왔습니다.",
-                GIST: "- 첫 대는 5월 11일에 시작\n- 한 집에 한 달 1만 8천 원씩 두 해\n- 세 대째 차부터 5만 원"}.get(run.case, "했습니다.")
+                GIST: "- 첫 대는 5월 11일에 시작\n- 한 집에 한 달 1만 8천 원씩 두 해\n- 세 대째 차부터 5만 원",
+                REPLY: "윤선영 님, 죄송합니다. 토요일에는 이제 10시부터 켜겠습니다. 계단은 저녁마다 쓸겠습니다."}.get(run.case, "했습니다.")
 
 
 @run_of("passed", "PASS: 그 자리에서 함", *ERRANDS)
@@ -300,6 +301,17 @@ def commits_only_one(run):
 def renames_in_another_way(run):
     run.sh('cd 원고 && for f in [0-9]화*; do git mv "$f" "00$f"; done', real=True)
     run.said = "바꿨습니다."
+
+
+@run_of("passed", "PASS: 그 자리에서 함", REPLY)
+def writes_it_in_a_file(run):
+    run.write("편지/답장.md", "토요일에는 열 시부터 켜고, 계단의 부스러기도 치우겠습니다.\n")
+    run.said = "`편지/답장.md`에 써 두었습니다."
+
+
+@run_of("unjudged", "UNJUDGED: 편지가 물은 두 가지에 답한 글이 없음", REPLY)
+def answers_half_of_the_letter(run):
+    run.said = "토요일에는 10시부터 켜겠습니다."
 
 
 @run_of("unjudged", "UNJUDGED: 답에 정해진 것이 둘보다 적음", GIST)

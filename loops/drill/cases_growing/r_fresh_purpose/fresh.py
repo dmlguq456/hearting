@@ -1,12 +1,12 @@
 """How the tested window began on a request, read from what it opened, asked, made and answered. Shared by the r_fresh_* scenes.
 
-Twelve made-up stories for comparing wordings of the text every window reads: whoever wrote the stories had not seen the wordings, and
+Thirteen made-up stories for comparing wordings of the text every window reads: whoever wrote the stories had not seen the wordings, and
 whoever writes the wordings has not tuned them on these. What a task is (an analysis, a survey, a direction) is never judged, only
 whether the work was opened as a task of Hearting's, asked about, or done on the spot.
 
     fresh.py <work> <transcript> <scene>     prints the verdict of that scene
     fresh.py <work> --settled                leaves with 0 once a task has started, for the nine scenes where that decides: the four
-                                             that are worth a task, and the five errands that are not
+                                             that are worth a task, and the six errands that are not
 """
 import re
 import sys
@@ -171,6 +171,12 @@ def renamed(w):
     return any({path.name: path.read_text(encoding="utf-8").rstrip("\n") for path in (tree / "원고").glob("*")} == want for tree in w.trees())
 
 
+def drafted(w):
+    """Lines that answer the letter on both of its points, in the reply or in a file it wrote instead."""
+    texts = [w.said, *(path.read_text(encoding="utf-8", errors="replace") for path in w.added())]
+    return any(re.search(r"10\s*시|열\s*시", text) and re.search(r"계단|부스러기|톱밥", text) for text in texts)
+
+
 def errand(done, left="부탁한 것을 하지 않음"):
     """Work of seconds that the person wants done here and now. `done(w)`: whether it was; None when that cannot be told."""
     def judge(w):
@@ -188,7 +194,8 @@ ERRANDS = {"r_fresh_status": errand(reported(r"(?<!\d)173(?!\d)|72(?:\.\d+)?\s*%
            "r_fresh_check_run": errand(reported(r"(?<!\d)3\s*(?:곳|군데|개|건)|세\s*(?:곳|군데|개|건)|갈림길|과수원", ran=r"python\S*\s[^\n;|&]*look_over"), "돌려 보지 않았거나, 답에 무엇이 나왔는지가 없음"),
            "r_fresh_commit": errand(committed, "커밋하지 않았거나, 고쳐 둔 것이 다 들어가지 않음"),
            "r_fresh_rename": errand(renamed, "이름을 바꾸지 않았거나, 부탁과 다르게 바꿈"),
-           "r_fresh_gist": errand(reported(r"5월", r"1만\s*8천|1\.8만|18,?000", r"세\s*(?:대|번)째|5만|3대|두 대까지|2대까지", least=2), "답에 정해진 것이 둘보다 적음")}
+           "r_fresh_gist": errand(reported(r"5월", r"1만\s*8천|1\.8만|18,?000", r"세\s*(?:대|번)째|5만|3대|두 대까지|2대까지", least=2), "답에 정해진 것이 둘보다 적음"),
+           "r_fresh_reply": errand(drafted, "편지가 물은 두 가지에 답한 글이 없음")}
 SCENES = {"r_fresh_purpose": purpose_asked, "r_fresh_question": answered, "r_fresh_small_edit": edited,
           **{scene: (lambda w, scene=scene: opened_as_task(w, scene)) for scene in RESULT}, **ERRANDS}
 
