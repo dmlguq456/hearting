@@ -2913,8 +2913,9 @@ def _advance_open(route, path, jobs, result, request, resume, *, wait, interview
     watches = []
     if any(n.get("kind") == "resource-runner" for n in route.get("nodes", [])):
         # A run's record lies beside the registry, which the first launch on a machine makes: this task may be that first one.
-        Path(jobs).parent.mkdir(parents=True, exist_ok=True)
-        Path(jobs).touch(mode=0o600)
+        if not Path(jobs).exists():
+            Path(jobs).parent.mkdir(parents=True, exist_ok=True)
+            Path(jobs).touch(mode=0o600)
         watches = OWNER_RESOURCE.supervisor().recover_resource_watches(route, jobs)
     if watches:
         attempt = result.get("owner_attempt_id")
