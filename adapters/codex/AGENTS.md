@@ -142,6 +142,9 @@ Portable behavior contract = `roles/response-policy.md`.
   named `tool_contract`, `tool_contract_check`, `runtime_surface`, and `fallback`.
   Run the check before claiming support. On exit 69 (unavailable), use the
   reported fallback. Never use Claude-native tools as Codex parity evidence.
+- Only a Skill's name is listed here: read `open-route` before you open work. Work the person
+  typed starts with its card (step 6): register the card, end the turn, and run
+  `compose --start` after 진행, or at once if they said to start without asking.
 - This thread's native queue delivers completion. Detached shell output cannot wake
   you. Other long work follows `preflight.sh loop-info runtime-watch`.
 - Never edit runtime-owned credentials, sessions, logs, caches, databases or
