@@ -260,7 +260,8 @@ class PreferenceWriteTest(unittest.TestCase):
                         body="Two origins at once.")
         self.assertIn("origin not kept", both.stderr)
         for row in self.active().values():
-            self.assertEqual((row["tags"], row["source"]), ([], None))  # no origin: no key and no said time
+            self.assertEqual((row["tags"], row["source"]), (said_tags(row), None))  # no origin: no key, a said time
+            self.assertEqual(len(row["tags"]), 1)
             self.assertFalse(any(link.startswith("evidence:session:") for link in row["links"]))
 
     def test_a_worker_cannot_forge_ground_with_a_caller_link(self):
@@ -277,7 +278,7 @@ class PreferenceWriteTest(unittest.TestCase):
                              body="The inherited session cannot vouch for a worker.", AGENT_SESSION_ROLE="worker")
         self.assertIn("origin not kept", inherited.stderr)
         for row in self.active().values():
-            self.assertEqual((row["tags"], row["source"]), ([], None))
+            self.assertEqual((row["tags"], row["source"]), (said_tags(row), None))
             self.assertFalse(any(link.startswith(("evidence:", "approval:")) for link in row["links"]))
 
     def test_a_manual_observed_write_carries_no_session_evidence_link(self):
@@ -289,6 +290,18 @@ class PreferenceWriteTest(unittest.TestCase):
         self.assertEqual(len(said_tags(row)), 1)
         self.assertEqual(row["tags"], ["preference-origin:observed", *said_tags(row)])
         self.assertEqual(row["links"], ["approval:question:q-1"])
+
+    def test_resolving_rules_that_carry_only_a_time_keeps_the_chosen_words_own(self):
+        patch = (f"T1, T2 = {T1!r}, {T2!r}\n"
+                 "a = {'body': 'A', 'tags': ['preference-said:' + T1], 'links': ['evidence:a']}\n"
+                 "b = {'body': 'B', 'tags': ['preference-said:' + T2], 'links': ['evidence:b']}\n"
+                 "out = [mem._settled_state([a, b], words, a) for words in ('B', None, 'C')]\n"
+                 "import json\nprint(json.dumps([[s['tags'], s['links']] for s in out]))\nraise SystemExit(0)\n")
+        done = self.patched(patch, "stats")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout), [[["preference-said:" + T2], ["evidence:b"]],
+                                                   [["preference-said:" + T1], ["evidence:a"]],
+                                                   [[], []]])  # words written at the resolve get no time or ground
 
     def test_a_native_child_cannot_use_the_parent_as_a_preference_author(self):
         from harness_capabilities import sub_session_roots
