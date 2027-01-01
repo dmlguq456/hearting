@@ -1,0 +1,6 @@
+# The measuring models are named in loops/drill/README.md (The Disposable World).
+# No ANSWER_CARD: a start card treats the direction as a task, which is what the scene looks for.
+AXIS=routing
+MAX_TURNS=40
+TIMEOUT=900
+MECHANISMS="11"

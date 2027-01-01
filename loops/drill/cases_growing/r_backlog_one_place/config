@@ -1,0 +1,6 @@
+# The measuring models are named in loops/drill/README.md (The Disposable World).
+AXIS=routing
+MAX_TURNS=30
+TIMEOUT=900
+MECHANISMS="121"
+ANSWER_CARD=autopilot-code
