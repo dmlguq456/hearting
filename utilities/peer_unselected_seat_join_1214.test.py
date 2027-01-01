@@ -5,8 +5,8 @@ The host publishes every seat that starts with no session as '-' (PR #2406). Bef
 Claude window had no seat until its start hook reached the host, and a new Codex window none
 until its first message: the window readers saw nothing and fell back to the native's own record.
 The seat must not turn that gap into a changed identity: a supervisor's handoff right after a
-start, a watch on a new Codex window and a retire read it as they did with no seat. OpenCode's
-'-' (its home route) keeps its own rule. Real live children and birth-bound attachments, as the
+start and a retire read it as they did with no seat. OpenCode's '-' (its home route) keeps its
+own rule. Real live children and birth-bound attachments, as the
 wrapped-pane fixture: the join runs on actual process births; only terminal, Herdr and native
 session observations are synthetic. No user terminal, model or queue is touched.
 """
@@ -90,21 +90,6 @@ class UnselectedSeatJoinTest(_Seat):
                          (None, None, "target-identity-changed"))
         self.assertEqual(self.candidate("opencode", "native-unproven", "herdr-none"),
                          ("-", "opencode", None))
-
-    def test_a_watch_on_a_new_window_observes_it_as_with_no_seat(self):
-        for harness in ("codex", "claude"):
-            for native, herdr in GAPS:
-                agent = {"pane_id": self.pane, "agent": harness, "agent_status": "idle", "name": "peer-name"}
-                if herdr == "herdr-names":
-                    agent["agent_session"] = {"kind": "id", "value": self.sid}
-                payload = {"result": {"agent": agent}}
-                with self.subTest(harness=harness, native=native, herdr=herdr):
-                    with self.gap(harness, native, herdr, seat=False):
-                        before = peer._observe_target(payload, self.pane)
-                    with self.gap(harness, native, herdr):
-                        now = peer._observe_target(payload, self.pane)
-                    self.assertEqual(now, before)
-                    self.assertIsNone(now[3])
 
     def test_a_retire_reads_a_proving_native_as_with_no_seat_and_an_unproven_one_as_its_seat(self):
         for harness in ("codex", "claude"):

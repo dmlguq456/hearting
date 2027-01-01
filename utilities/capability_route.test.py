@@ -4286,7 +4286,8 @@ class TestContinuation(unittest.TestCase):
    self.assertNotEqual(moved,pinned)
 
  def _stage_rows(self,jobs,route_id):
-  fallback=R._stage_fallback()
+  spec=importlib.util.spec_from_file_location("stage_fallback_rows",P.with_name("stage-dispatch-fallback.py"))
+  fallback=importlib.util.module_from_spec(spec); spec.loader.exec_module(fallback)
   return fallback.registry_route_rows(Path(jobs),[route_id])
 
  def test_a_sd156_7_pruned_release_registry_source_jobs_falls_through_to_live(self):

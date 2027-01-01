@@ -26,11 +26,6 @@ def config_path() -> Path:
     return paths.hearting_config_dir() / "memory-sync.json"
 
 
-def default_exchange_dir() -> Path:
-    """Per-host exchange root; the transport requires a private location."""
-    return paths.xdg_state_home() / "hearting" / "memory-sync" / "exchange"
-
-
 def _absolute(value: Union[str, Path], label: str) -> Path:
     path = Path(value).expanduser()
     if not path.is_absolute():

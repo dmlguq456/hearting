@@ -1519,20 +1519,6 @@ def _opencode_npm_present(scope: str = "global") -> bool:
     return False
 
 
-def _opencode_jsonc_harness_present(scope: str = "global") -> bool:
-    for config in _opencode_config_paths(scope):
-        if config.suffix != ".jsonc" or not config.is_file():
-            continue
-        data = _read_opencode_config(config)
-        for key in ("plugin", "plugins"):
-            values = data.get(key)
-            if isinstance(values, list) and any(
-                _is_harness_npm_plugin_entry(value) for value in values
-            ):
-                return True
-    return False
-
-
 def _jsonc_without_comments(text: str) -> str:
     """Remove JSONC comments without interpreting comment text as config."""
     output: List[str] = []
@@ -1818,25 +1804,6 @@ def _normalize_claude_hook_command(command):
     return command.replace(
         "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/", "$HOME/.claude/"
     )
-
-
-def _claude_hook_group_identity(item) -> str:
-    """Serialize a previous group while treating only root spelling as equal."""
-    if not isinstance(item, dict) or not isinstance(item.get("hooks"), list):
-        return json.dumps(item, sort_keys=True)
-    normalized = dict(item)
-    hooks = []
-    for hook in item["hooks"]:
-        if isinstance(hook, dict) and isinstance(hook.get("command"), str):
-            normalized_hook = dict(hook)
-            normalized_hook["command"] = _normalize_claude_hook_command(
-                hook["command"]
-            )
-            hooks.append(normalized_hook)
-        else:
-            hooks.append(hook)
-    normalized["hooks"] = hooks
-    return json.dumps(normalized, sort_keys=True)
 
 
 def _recorded_hook_keys(entries):

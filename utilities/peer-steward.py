@@ -716,19 +716,6 @@ def _resolve_prompt_address(target, *, allow_unselected=False):
     return candidate, None, candidate_panes
 
 
-def _prompt_exact_candidate(pane, *, expected_harness, expected_sid, target_observation=None):
-    """Revalidate a pinned address for prompt and its existing continuation."""
-    current, error = _prompt_current_candidate(
-        pane, expected_harness=expected_harness, expected_sid=expected_sid,
-        require_process_session=True, target_observation=target_observation)
-    if current is None and error == "target-identity-unverified" and expected_harness == "codex":
-        current, error, _panes = _resolve_prompt_target(pane)
-        if current is not None and (current["harness"], current["session_id"], current["pane"]) != (
-                expected_harness, expected_sid, pane):
-            return None, "target-identity-changed"
-    return current, error
-
-
 def _prompt_failure_ledger(target, reason, candidate_panes, *, kind="steer", ref=(),
                            from_identity=None, from_name=_UNSET_NAME):
     """Record a bounded resolution failure without persisting or publishing its body."""
@@ -929,39 +916,6 @@ def _mark_observed(to_harness, to_session_id, to_name, from_identity=None, *, pa
                                         steward_seat=steward_seat, admit=admit, chosen=chosen, same=same)
     _print_steward_limited(result)
     return result
-
-
-def _observe_target(payload, target, *, server=None):
-    """Normalize observation identity without granting native input or activity."""
-    observed = _interpret_payload(payload, target)
-    state, ident, code, reason = observed
-    if reason or state in {"timeout", "herdr-unavailable"}:
-        return observed
-    harness = ident.get("harness")
-    sid = peer_message.usable_session_id(ident.get("session_id"))
-    pane = ident.get("pane")
-    if pane in {None, "", "-"}:
-        if (not isinstance(target, str) or any(c.isspace() for c in target)
-                or not (":" in target or terminal_surface.is_tmux_pane(target))):
-            return observed
-        pane = target
-    try:
-        binding, conflict = _pane_shell_binding_result(
-            pane, harness if harness in _PROMPT_HARNESSES else None, server=server)
-    except ImportError:
-        return observed
-    if conflict:
-        return "unknown", ident, 4, conflict
-    if binding is None or _seat_claims_no_session(binding):
-        return observed
-    if sid and sid != binding["sid"]:
-        return "unknown", ident, 4, "target-identity-changed"
-    current = dict(ident, harness=binding["harness"], session_id=binding["sid"], pane=pane)
-    # The attachment proves the conversation, not its activity. An absent
-    # transport agent has no idle/done evidence; retain a typed unknown.
-    native_state = (state if harness in _PROMPT_HARNESSES and sid == binding["sid"]
-                    and state != "agent-not-found" else "unknown")
-    return native_state, current, 0, None
 
 
 def _aims_at(harness, sid, screens=None, *, release=False, whole=True):
@@ -4681,31 +4635,6 @@ def _native_idle_prompt_guard(target, harness, expected_sid, expected_pane,
     return None, proof
 
 
-def _form_open(target):
-    """Compatibility wrapper for the shared observed-harness screen classifier."""
-    harness, _sid, _name = _resolve_target(target)
-    return _blocking_screen_for_target(target, harness) is not None
-
-
-def _blocking_screen_for_target(target, harness, *, window=15):
-    if terminal_surface.is_tmux_pane(target):
-        tmux = _tmux_surface(target)
-        return _blocking_screen(harness, _screen_lines((tmux.read_visible(target) if tmux else "") or ""),
-                                window=window)
-    try:
-        proc = subprocess.run(_herdr_argv("agent", "read", target, "--source", "visible"),
-                              capture_output=True, text=True, timeout=_herdr_get_timeout())
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return _blocking_screen(harness, _screen_lines(proc.stdout or ""), window=window)
-
-
-def _bottom_form_tokens(target, window=15):
-    """Compatibility wrapper for the shared classifier's trailing-row window."""
-    harness, _sid, _name = _resolve_target(target)
-    return _blocking_screen_for_target(target, harness, window=window) is not None
-
-
 def _pane_readiness(target, state, *, expected_harness=None, expected_sid=None, expected_pane=None,
                     purpose="completion", target_observation=None, pane_info=None,
                     native_session_id=None, registry_append_only=False, read_context=None,
@@ -5576,11 +5505,6 @@ def _offer_to_codex(ref, sid, attachment, pane, *, sessions=None):
     return peer_message.deliver_pending_codex(
         ref, timeout=0.25, start_interrupted=_codex_shell_start_gate(attachment),
         **_codex_submission(sid, attachment, pane))
-
-
-def _resume_ordinary_notice_obligation(duty, store):
-    """Compatibility entry for one canonical duty; the normal courier owns notices."""
-    _resume_session_notice_obligations([duty], store)
 
 
 def _pass_native_sessions(read_context):
