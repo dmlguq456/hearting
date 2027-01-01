@@ -344,7 +344,7 @@ def _owner_completion_fields(route, node, jobs, route_file):
         output = worker_bootstrap.cycle_output_dir(route, route_file)
         if not output:
             return {}
-        # An attempt completes once: a completion of later content takes the next id and its own evidence file.
+        # An attempt completes once: a completion of later content takes the next id.
         module, number = contract._route_module(), 1
         owner = os.environ.get("AGENT_DISPATCH_ATTEMPT_ID") or route["route_id"]
         while True:
@@ -353,14 +353,14 @@ def _owner_completion_fields(route, node, jobs, route_file):
             if not module._attempt_completion_path(route, node["id"], attempt, jobs=jobs).exists():
                 break
             number += 1
-        evidence = Path(output) / f"{node['id']}.owner-check{suffix}.md"
+        evidence = Path(output) / f"{attempt}.owner-check.md"  # no other completion's evidence, whoever owns it
         command = worker_bootstrap.inline_complete_command(
             node["id"], evidence, Path(route_file).resolve(), attempt)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return {}  # a hint carries no authority; the refusal stands without it
     return {"recovery_surface": "capability-route complete --inline", "recovery_complete_command": command,
             "recovery_hint": "Its rounds ended without a verdict and no new one is admitted, so make this check "
-                f"yourself or in a native subagent and write what was checked and found to {evidence}. When nothing "
+                f"yourself or in a native subagent and write what was checked and found this time to {evidence}. When nothing "
                 "blocks, run recovery_complete_command: it records an owner-run, degraded completion, not a review "
                 "PASS (add `--reviewer-subagent <its transcript>` when a subagent made the check). "
                 + ("Then repeat this same start for the rest of the group. Correct what another review of the group "

@@ -49,6 +49,8 @@ FAILURES = Path(f'/tmp/hearting-review-batch-failures-{os.getuid()}')
 
 class RevisionBatchFixture(unittest.TestCase):
     route_recipe = ("autopilot-code", "debug", "strong", ["shared-contract"])
+    review_node = "impl-review"  # the anchor of the review group a case starts
+    next_node = "test"
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -410,6 +412,21 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
     def _case_test_live_peer_preserved_and_unknown_unsettled_refused(self):
         self.admitted_resume_scenario('off', 1, peer_live=True)
 
+    @contextlib.contextmanager
+    def refused_after_reservation(self, nodes):
+        """Inject a refusal at the outer child-command boundary, after full
+        group admission/reservation. Shared selection/admission/readiness are
+        real; subsequent resume launches the real dispatch-node and wrapper."""
+        fault_dir = self.base / 'fault'
+        fault_dir.mkdir()
+        (fault_dir / 'sitecustomize.py').write_text('import os, subprocess, sys\nOriginal = subprocess.Popen\nclass FaultPopen(Original):\n    def __init__(self, args, *a, **kw):\n        if isinstance(args, list) and any(str(x).endswith(\'/utilities/dispatch-node.py\') for x in args):\n            node = args[args.index(\'--node\') + 1]\n            if node in os.environ.get(\'FIXTURE_REFUSE_NODES\', \'\').split(\',\'):\n                args = [sys.executable, \'-c\', "print(\'check=failed\'); print(\'reason=prior-attempt-unverifiable\'); print(\'detail=fixture-injected-after-reservation\'); print(\'child_spawned=0\'); print(\'registered=0\'); print(\'started=0\'); raise SystemExit(78)"]\n        super().__init__(args, *a, **kw)\nsubprocess.Popen = FaultPopen\n')
+        self.env.update(PYTHONPATH=str(fault_dir), FIXTURE_REFUSE_NODES=','.join(nodes))
+        try:
+            yield
+        finally:
+            self.env.pop('FIXTURE_REFUSE_NODES')
+            self.env.pop('PYTHONPATH')
+
     def admitted_resume_scenario(self, gates, missing_count, closure=False, peer_live=False):
         first = self.launch()
         self.settle(first)
@@ -428,22 +445,12 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
             (self.repo / 'x').write_text('source B\n')
             self.revise_execute(first, 6)
         self.prompt.write_text('Exact admitted pending generation ' + gates)
-        # Inject a refusal at the outer child-command boundary, after full
-        # group admission/reservation. Shared selection/admission/readiness are
-        # real; subsequent resume launches the real dispatch-node and wrapper.
-        fault_dir = self.base / 'fault'
-        fault_dir.mkdir()
-        (fault_dir / 'sitecustomize.py').write_text('import os, subprocess, sys\nOriginal = subprocess.Popen\nclass FaultPopen(Original):\n    def __init__(self, args, *a, **kw):\n        if isinstance(args, list) and any(str(x).endswith(\'/utilities/dispatch-node.py\') for x in args):\n            node = args[args.index(\'--node\') + 1]\n            if node in os.environ.get(\'FIXTURE_REFUSE_NODES\', \'\').split(\',\'):\n                args = [sys.executable, \'-c\', "print(\'check=failed\'); print(\'reason=prior-attempt-unverifiable\'); print(\'detail=fixture-injected-after-reservation\'); print(\'child_spawned=0\'); print(\'registered=0\'); print(\'started=0\'); raise SystemExit(78)"]\n        super().__init__(args, *a, **kw)\nsubprocess.Popen = FaultPopen\n')
-        self.env['PYTHONPATH'] = str(fault_dir)
-        self.env['FIXTURE_REFUSE_NODES'] = ','.join(
-            leg['node'] for leg in first['legs'][:missing_count])
-        partial = self.launch(expected=70)
+        with self.refused_after_reservation(leg['node'] for leg in first['legs'][:missing_count]):
+            partial = self.launch(expected=70)
         self.assertEqual(partial['newly_started'], 2 - missing_count, partial)
         self.assertTrue(all(leg['exit_code'] == 78 for leg in partial['legs']
                             if leg['child_spawned'] == '0'), partial)
         ids = {leg['attempt_id'] for leg in partial['legs']}
-        self.env.pop('FIXTURE_REFUSE_NODES')
-        self.env.pop('PYTHONPATH')
         started = [leg for leg in partial['legs'] if leg['child_spawned'] == '1']
         if started:
             self.settle({'legs': started})
@@ -501,7 +508,7 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
 
     def launch(self, expected=0, slug="fixture-review"):
         result = self.run_cmd([sys.executable, str(ROOT / "utilities/stage-dispatch-fallback.py"),
-            "--route", str(self.path), "--node", "impl-review", "--slug", slug,
+            "--route", str(self.path), "--node", self.review_node, "--slug", slug,
             "--parent", self.owner_slug, "--jobs", str(self.jobs), "--prompt-file", str(self.prompt),
             "--start"], expected)
         receipts = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("{")]
@@ -950,61 +957,134 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         self.assertEqual([leg["attempt_id"] for leg in replay["legs"]],
                          [leg["attempt_id"] for leg in receipt["legs"]])
 
-    def _case_test_review_group_continues_once_then_stops_at_the_verdictless_bound(self):
-        # A round-capped review group counts its launched original as a verdict-less round, so
-        # it continues at most once: a successor that also ends without a result binds the node.
+    def correct_work(self, peer, turn):
+        """Change the reviewed content the way its owner corrects it, and republish the work."""
+        (self.repo / "x").write_text("corrected " + str(turn) + "\n")
+        self.revise_execute({"legs": [peer]}, 2 * turn)
+
+    def group_legs(self, receipt):
+        """(the leg the fixture ends without a result, its peer)"""
+        return tuple(sorted(receipt["legs"], key=lambda leg: leg["node"] != self.review_node))
+
+    def bound_beside_a_passed_peer(self):
+        """A round-capped group counts its launched original as a verdict-less round, so it continues at most
+        once: a successor that also ends without a result binds the node. The refusal changes nothing."""
         once = self.base / "death-once"
-        self.env.update(FIXTURE_DEAD_NODE="impl-review", FIXTURE_DEATH_ONCE=str(once))
-        first = self.launch()
-        gap = next(leg for leg in first["legs"] if leg["node"] == "impl-review")
-        sibling = next(leg for leg in first["legs"] if leg["node"] != "impl-review")
+        self.env.update(FIXTURE_DEAD_NODE=self.review_node, FIXTURE_DEATH_ONCE=str(once))
+        gap, sibling = self.group_legs(self.launch())
         self.settle({"legs": [sibling]})
         self.close_dead_leg(gap)
         self.fixture_row(gap["attempt_id"], note="dead-parent-terminated")  # one harness: keep it
         once.unlink()  # the successor dies the same way
         continued = self.launch()
         self.assertEqual((continued["admitted"], continued["newly_started"]), (1, 1), continued)
-        successor = next(leg for leg in continued["legs"] if leg["node"] == gap["node"])
-        self.close_dead_leg(successor)
+        self.close_dead_leg(self.group_legs(continued)[0])
         self.assertEqual(self.admission(gap["node"]).budget.state, "verdictless-bound")
         seals = self.jobs.parent / "recovery" / "partial-group"
         before = sorted(seals.glob("*.json"))
         refused = self.assert_atomic_refusal(reason="review-verdictless-bound")
         self.assertEqual(sorted(seals.glob("*.json")), before)
-        # The refusal carries the completion the owner may publish now, accepted exactly as printed.
-        # With its peer passed nothing is left: the same start reuses both and launches nothing.
-        self.complete_bound_leg(refused, gap["node"], "-inline")
+        return gap, sibling, refused
+
+    def assert_group_finished(self):
+        """Every leg is finished: the same start keeps both, launches nothing, and the next stage may start."""
         finished = self.launch()
         self.assertEqual((finished["state"], finished["newly_started"], finished["existing"]),
                          ("idempotent-existing", 0, 2), finished)
-        self.assertEqual({leg["node"] for leg in finished["legs"]}, {gap["node"], sibling["node"]})
-        # Later content is not what the owner checked: that completion is not reused, and the refusal
-        # prints a fresh one for the new content.
-        (self.repo / "x").write_text("changed after the owner's check\n")
-        refused = self.assert_atomic_refusal(reason="review-verdictless-bound")
-        self.complete_bound_leg(refused, gap["node"], "-inline-2")
+        self.assertEqual({leg["reason"] for leg in finished["legs"]}, {"reused-current-completion"}, finished)
+        if self.next_node:
+            self.run_cmd([sys.executable, str(ROOT / "utilities/stage-dispatch-fallback.py"), "--route",
+                str(self.path), "--node", self.next_node, "--parent", self.owner_slug, "--jobs", str(self.jobs),
+                "--prompt-file", str(self.prompt), "--dry-run"])
+
+    def _case_test_an_owner_completed_leg_beside_a_passed_peer_ends_the_group(self):
+        gap, _sibling, refused = self.bound_beside_a_passed_peer()
+        self.complete_bound_leg(refused, gap["node"], "-inline")
+        self.assert_group_finished()
+
+    def _case_test_review_group_continues_once_then_stops_at_the_verdictless_bound(self):
+        gap, _sibling, refused = self.bound_beside_a_passed_peer()
+        # The refusal carries the completion the owner may publish now, accepted exactly as printed.
+        # With its peer passed nothing is left.
+        kept = [self.complete_bound_leg(refused, gap["node"], "-inline")]
+        self.assert_group_finished()
+        # Later content is not what the owner checked: that completion is not reused, and the refusal prints
+        # a fresh one for the new content. So does the next owner's; no completion touches an earlier one's evidence.
+        for owner, suffix in (("same", "-inline-2"), ("next", "-inline")):
+            (self.repo / "x").write_text("changed after the last check by the " + owner + " owner\n")
+            if owner == "next":
+                self.replace_owner()
+            refused = self.assert_atomic_refusal(reason="review-verdictless-bound")
+            kept.append(self.complete_bound_leg(refused, gap["node"], suffix))
+        self.assertEqual(len({marker["evidence"]["path"] for marker in kept}), 3, kept)
+        for marker in kept:
+            self.assertEqual(hashlib.sha256(Path(marker["evidence"]["path"]).read_bytes()).hexdigest(),
+                             marker["evidence"]["sha256"], marker)
 
     def _case_test_an_owner_completed_leg_leaves_the_same_start_only_its_blocking_peer(self):
         # Both rounds: one leg ends BLOCKED with no verdict while its peer blocks and is corrected.
         once = self.base / "death-once"
-        self.env.update(FIXTURE_DEAD_NODE="impl-review", FIXTURE_DEATH_ONCE=str(once),
-                        FIXTURE_FAIL_NODE="impl-review-alternative")
+        self.env.update(FIXTURE_DEAD_NODE=self.review_node, FIXTURE_DEATH_ONCE=str(once),
+                        FIXTURE_FAIL_NODE=self.review_node + "-alternative")
         for turn in (1, 2):
             once.unlink(missing_ok=True)
-            receipt = self.launch(expected=(0, 70))
-            bound = next(leg for leg in receipt["legs"] if leg["node"] == "impl-review")
-            peer = next(leg for leg in receipt["legs"] if leg["node"] != "impl-review")
+            bound, peer = self.group_legs(self.launch(expected=(0, 70)))
             self.settle({"legs": [peer]})
-            self.close_dead_leg(bound)
-            self.fixture_row(bound["attempt_id"], note="dead-worker-blocked", failure_class="blocked")
-            (self.repo / "x").write_text("corrected " + str(turn) + "\n")
-            self.revise_execute({"legs": [peer]}, 2 * turn)
-        self.complete_bound_leg(self.assert_atomic_refusal(reason="review-verdictless-bound"), "impl-review", "-inline")
+            self.end_without_verdict(bound)
+            self.correct_work(peer, turn)
+        self.complete_bound_leg(self.assert_atomic_refusal(reason="review-verdictless-bound"), bound["node"], "-inline")
         self.env.pop("FIXTURE_FAIL_NODE")
-        # The owner's completion does not stand for the bound attempt's process: while that runs, nothing starts.
+        self.assert_bound_process_still_counts(bound)
+        # A start cut short before the peer's worker ran is resumed with that peer's own attempt.
+        with self.refused_after_reservation([peer["node"]]):
+            cut = self.group_legs(self.launch(expected=70))[1]
+        # The peer's own round may also end without a verdict: the same start opens its next one.
+        once.unlink()
+        self.env["FIXTURE_DEAD_NODE"] = peer["node"]
+        seen = {peer["attempt_id"], bound["attempt_id"]}
+        for outcome in ("none", "pass"):
+            left = self.launch()
+            self.assertEqual((left["newly_started"], left["existing"]), (1, 1), left)
+            started = self.group_legs(left)[1]
+            self.assertEqual(started["launch_state"], "started", left)
+            self.assertNotIn(started["attempt_id"], seen)
+            if outcome == "none":
+                self.assertEqual(started["attempt_id"], cut["attempt_id"], left)
+            seen.add(started["attempt_id"])
+            self.end_without_verdict(started) if outcome == "none" else self.settle({"legs": [started]})
+        self.assertEqual(self.marker(peer["node"])["review_independence"], "independent")
+        self.assert_group_finished()
+
+    def _case_test_an_owner_completed_leg_resumes_the_peer_its_own_batch_never_started(self):
+        # The bound leg's last round was cut short before its peer's worker ran: that peer is still owed its start.
+        once = self.base / "death-once"
+        self.env.update(FIXTURE_DEAD_NODE=self.review_node, FIXTURE_DEATH_ONCE=str(once),
+                        FIXTURE_FAIL_NODE=self.review_node + "-alternative")
+        bound, peer = self.group_legs(self.launch(expected=(0, 70)))
+        self.settle({"legs": [peer]})
+        self.end_without_verdict(bound)
+        self.correct_work(peer, 1)
+        once.unlink()
+        self.env.pop("FIXTURE_FAIL_NODE")
+        with self.refused_after_reservation([peer["node"]]):
+            bound, cut = self.group_legs(self.launch(expected=70))
+        self.end_without_verdict(bound)
+        self.complete_bound_leg(self.assert_atomic_refusal(reason="review-verdictless-bound"), bound["node"], "-inline")
+        resumed = self.launch()
+        self.assertEqual((resumed["newly_started"], resumed["existing"]), (1, 1), resumed)
+        self.assertEqual(self.group_legs(resumed)[1]["attempt_id"], cut["attempt_id"], resumed)
+        self.settle({"legs": [self.group_legs(resumed)[1]]})
+        self.assert_group_finished()
+
+    def end_without_verdict(self, leg):
+        self.close_dead_leg(leg)
+        self.fixture_row(leg["attempt_id"], note="dead-worker-blocked", failure_class="blocked")
+
+    def assert_bound_process_still_counts(self, bound):
+        """The owner's completion does not stand for the bound attempt's process: while it runs, nothing starts."""
         governor = self.governor()
         seat = {"agent_home": str(ROOT), "attempt_id": bound["attempt_id"], "jobs": str(self.jobs), "route": str(self.path)}
-        fresh = {"route_id": self.route["route_id"], "parallel_group": "impl-review", "members": [
+        fresh = {"route_id": self.route["route_id"], "parallel_group": self.review_node, "members": [
             {"attempt_id": bound["attempt_id"], "route_node": bound["node"], "harness": bound["adapter"]}]}
         digest = "sha256:" + "0" * 64
         with self.live_fixture_attempt(bound["attempt_id"], status="done"):
@@ -1015,19 +1095,6 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
                 governor._finished_leg_peer(seat, fresh, digest)
         with mock.patch.dict(os.environ, self.env, clear=True):
             self.assertEqual(governor._finished_leg_peer(seat, fresh, digest)["batch_peer_proof"]["state"], "completed")
-        left = self.launch()
-        self.assertEqual((left["newly_started"], left["existing"]), (1, 1), left)
-        started = next(leg for leg in left["legs"] if leg["node"] == peer["node"])
-        self.assertEqual(started["launch_state"], "started", left)
-        self.assertNotIn(started["attempt_id"], {peer["attempt_id"], bound["attempt_id"]})
-        self.settle({"legs": [started]})
-        self.assertEqual(self.marker(peer["node"])["review_independence"], "independent")
-        finished = self.launch()
-        self.assertEqual((finished["state"], finished["newly_started"]), ("idempotent-existing", 0), finished)
-        # Every review is complete, so the next stage's start is admitted.
-        self.run_cmd([sys.executable, str(ROOT / "utilities/stage-dispatch-fallback.py"), "--route",
-            str(self.path), "--node", "test", "--parent", self.owner_slug, "--jobs", str(self.jobs),
-            "--prompt-file", str(self.prompt), "--dry-run"])
 
     def governor(self):
         spec = importlib.util.spec_from_file_location("finished_leg_governor", ROOT / "utilities/model-worker-governor.py")
@@ -1040,13 +1107,14 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         command = shlex.split(refused["recovery_complete_command"])
         evidence = Path(command[command.index("--evidence") + 1])
         self.assertIn(str(evidence), refused["recovery_hint"])
-        evidence.write_text("Checked by the owner: nothing blocks (" + attempt_suffix + ").\n")
+        evidence.write_text("Checked by the owner for " + evidence.stem + ": nothing blocks.\n")
         self.run_cmd([sys.executable, *command[1:]])
         marker = self.marker(node_id)
         self.assertEqual((marker["attempt_id"], marker["reviewer_kind"], marker["review_independence"],
                           marker["round_census"]["closure_class"]),
                          (self.owner + "-" + node_id + attempt_suffix, "owner-inline", "degraded",
                           "review-verdictless-bound"), marker)
+        return marker
 
     def _case_test_a_real_group_gap_puts_its_start_before_the_inspection(self):
         # No mocks past the outer CLI: the notice the supervisors render and the poll-fallback
@@ -1380,6 +1448,27 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
             time.sleep(min(0.1, remaining))
 
 
+class DesignReviewBatchFixture(RevisionBatchFixture):
+    """The same group-start path for the visual verification of a design build."""
+
+    route_recipe = ("autopilot-design", "default", "strong", [])
+    review_node, next_node = "visual-verify", None
+
+    def predecessor_evidence_name(self, node_id):
+        return "designs/03_components/index.html" if node_id == "build" else super().predecessor_evidence_name(node_id)
+
+    def seed_predecessors(self, seed):
+        (self.output / "designs/03_components").mkdir(parents=True)
+        seed("build")
+
+    def correct_work(self, _peer, turn):
+        page = self.output / "designs/03_components/index.html"
+        page.write_text("corrected page " + str(turn) + "\n")
+        self.route_cmd("revise", "--node", "build", "--evidence", str(page), "--basis", "owner-correction",
+            "--reason", "correct the page", "--author-attempt-id", self.owner)
+        self.inline("build", page, "att-inline-build-" + str(turn + 1))
+
+
 class SoloReviewBatchFixture(RevisionBatchFixture):
     """The same group start on a `solo` route: its owner made the work, so nothing precedes the reviews."""
 
@@ -1397,16 +1486,13 @@ class SoloReviewBatchFixture(RevisionBatchFixture):
         pass
 
     def _case_test_a_solo_group_restarts_only_the_leg_without_a_verdict(self):
-        self.env.update(FIXTURE_DEAD_NODE="impl-review", FIXTURE_DEATH_ONCE=str(self.base / "death-once"))
-        first = self.launch()
-        lost = next(leg for leg in first["legs"] if leg["node"] == "impl-review")
-        passed = next(leg for leg in first["legs"] if leg["node"] != "impl-review")
+        self.env.update(FIXTURE_DEAD_NODE=self.review_node, FIXTURE_DEATH_ONCE=str(self.base / "death-once"))
+        lost, passed = self.group_legs(self.launch())
         self.settle({"legs": [passed]})
-        self.close_dead_leg(lost)
-        self.fixture_row(lost["attempt_id"], note="dead-worker-blocked", failure_class="blocked")
+        self.end_without_verdict(lost)
         again = self.launch()
         self.assertEqual((again["newly_started"], again["existing"]), (1, 1), again)
-        started = next(leg for leg in again["legs"] if leg["node"] == lost["node"])
+        started = self.group_legs(again)[0]
         self.assertNotEqual(started["attempt_id"], lost["attempt_id"])
         self.settle({"legs": [started]})
         finished = self.launch()
@@ -1418,6 +1504,15 @@ class DocumentReviewBatchFixture(RevisionBatchFixture):
 
     Only the setup differs: the predecessors stop at the two plans, whose evidence is `plan.md` and
     `plan.alternative.md`, so a plan correction is a real input change of the review."""
+
+    review_node, next_node = "plan-check", None
+
+    def correct_work(self, _peer, turn):
+        plan = self.output / "plan.md"
+        plan.write_text("corrected plan " + str(turn) + "\n")
+        self.route_cmd("revise", "--node", "plan", "--evidence", str(plan), "--basis", "owner-correction",
+            "--reason", "correct the plan", "--author-attempt-id", self.owner)
+        self.inline("plan", plan, "att-inline-plan-" + str(turn + 1))
 
     def predecessor_evidence_name(self, node_id):
         return {"plan": "plan.md", "plan-alternative": "plan.alternative.md"}.get(
@@ -1537,6 +1632,15 @@ class ResearchReviewBatchFixture(RevisionBatchFixture):
     folders `report/**` (written by `report`) and `cards/**` (written by `synthesis`)."""
 
     route_recipe = ("autopilot-research", "market", "strong", [])
+    review_node, next_node = "claim-verify", None
+
+    def correct_work(self, _peer, turn):
+        report = self.output / "report/REPORT.md"
+        report.write_text("corrected report " + str(turn) + "\n")
+        self.route_cmd("revise", "--node", "report", "--evidence", str(report), "--basis", "owner-correction",
+            "--reason", "correct the report", "--author-attempt-id", self.owner)
+        self.inline("report", report, "att-inline-report-" + str(turn + 1))
+
     predecessor_names = {"retrieval": "shards/retrieval/notes.md",
                          "retrieval-alternative": "shards/retrieval-alternative/notes.md",
                          "synthesis": "analysis_summary.md", "report": "report/REPORT.md"}

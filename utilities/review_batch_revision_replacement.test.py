@@ -16,6 +16,9 @@ class RevisionBatchCLI(RevisionBatchFixture):
     def test_an_owner_completed_leg_leaves_the_same_start_only_its_blocking_peer(self):
         self._case_test_an_owner_completed_leg_leaves_the_same_start_only_its_blocking_peer()
 
+    def test_an_owner_completed_leg_resumes_the_peer_its_own_batch_never_started(self):
+        self._case_test_an_owner_completed_leg_resumes_the_peer_its_own_batch_never_started()
+
     def test_r2_unknown_deferred_and_verdictless_bound_are_atomic(self):
         self._case_test_r2_unknown_deferred_and_verdictless_bound_are_atomic()
 

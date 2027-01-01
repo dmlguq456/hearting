@@ -1374,9 +1374,9 @@ def _validate_batch_peers(
 def _finished_leg_peer(
     peer: dict[str, object], manifest: dict[str, object], manifest_digest: str,
 ) -> dict[str, object] | None:
-    """Prove a member that finished in an earlier batch of this group; None when that is not what it is.
+    """Prove a member that finished outside this batch; None when that is not what it is.
 
-    Its row stays bound to that earlier batch. What finished the leg is its completion of the current content:
+    Its row stays bound to the batch that started it. What finished the leg is its completion of the current content:
     the member's own PASS, or the one its owner wrote after the leg was bound by its verdict-less rounds.
     Either way the member's process must have ended, as for any other peer."""
     from dispatch_contract import (
@@ -1396,14 +1396,14 @@ def _finished_leg_peer(
             for metadata in (parse_registry_metadata(fields[5]),) if metadata.get("attempt_id") == peer["attempt_id"]]
     except (OSError, ValueError, KeyError, TypeError, StopIteration):
         return None  # the ordinary peer proof names what is wrong
-    if (fields[1] != "done" or metadata.get("batch_manifest_sha256") == manifest_digest
+    passed = verdict_pass(metadata)
+    if (fields[1] != "done" or passed and metadata.get("batch_manifest_sha256") == manifest_digest
             or route.get("route_id") != manifest["route_id"]
             or any(metadata.get(key) != value for key, value in (
                 ("route_id", route["route_id"]), ("route_hash", route.get("route_hash")), ("route_node", node["id"]),
                 ("batch_group", manifest.get("parallel_group") or manifest.get("replica_group")),
                 ("harness", member["harness"])))):
         return None
-    passed = verdict_pass(metadata)
     marker = current_completion(route, node, paths["jobs"], owner=not passed)
     if marker is None or (passed and marker.get("attempt_id") != peer["attempt_id"]):
         return None

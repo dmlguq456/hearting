@@ -4,7 +4,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import unittest
-from review_batch_revision_fixture import (RevisionBatchFixture, AdmissionSelectionFixture,
+from review_batch_revision_fixture import (DesignReviewBatchFixture, RevisionBatchFixture, AdmissionSelectionFixture,
                                           CurrentDesignPeerSelectionTest)
 
 class RevisionBatchCLI(RevisionBatchFixture):
@@ -16,6 +16,14 @@ class RevisionBatchCLI(RevisionBatchFixture):
 
     def test_one_sided_revision_uses_canonical_writer_and_reader(self):
         self._case_test_one_sided_revision_uses_canonical_writer_and_reader()
+
+
+class DesignReviewBatchCLI(DesignReviewBatchFixture):
+    def test_an_owner_completed_leg_beside_a_passed_peer_ends_the_group(self):
+        self._case_test_an_owner_completed_leg_beside_a_passed_peer_ends_the_group()
+
+    def test_an_owner_completed_leg_leaves_the_same_start_only_its_blocking_peer(self):
+        self._case_test_an_owner_completed_leg_leaves_the_same_start_only_its_blocking_peer()
 
 
 class CurrentDesignPeerSelection(CurrentDesignPeerSelectionTest):
