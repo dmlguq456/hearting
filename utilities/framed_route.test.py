@@ -522,6 +522,9 @@ class RegistryRegistrationTest(unittest.TestCase):
         self._assert_write_unit_delta_and_restore(layout)
         self._assert_media_mode_delta_and_restore(layout)
         self._assert_outside_raw_results_delta_and_restore(layout)
+        # The lab's final report check runs with the access `run-verify` has.
+        self.assertEqual(layout["part_catalog"]["parts"]["autopilot-lab:independent-verify"]
+                         .pop("execution_needs"), ["compute-hosts"])
         return layout
 
     def _assert_outside_raw_results_delta_and_restore(self, registry):
