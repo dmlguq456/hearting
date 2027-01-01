@@ -1147,7 +1147,8 @@ box's top line the routes popup, the table; a request row the MESSAGES popup, on
   110 on a dark or unknown face, 166, 68, 31 on a light one, `FACES.*.harnessName`; none in mono, eight colors or `NO_COLOR`), then the windows that harness reports as the last row showed
   them (`5h 12%(↻ 2h) │ 7d 66%`, Fleet's level colors; a window not reported is left out; a harness with none reported reads a
   dim `?`). The values are the usage records Fleet already keeps (`~/.local/state/agent-fleet/usage/<harness>.json`, read
-  by `usage_cache`; this window's own harness keeps the values its panel observed, a Claude callback included); nothing is
+  by `usage_cache`; this window's own harness keeps the values its panel observed, a Claude callback included while its
+  weekly reset is the record's: another one is an ended week or the login used before, and the record is shown); nothing is
   fetched, and a change to any of the three records redraws the section where the 5h/7d row was redrawn. The last row
   carries the gear and the fold button at its right end; the last harness's row stands there while it fits beside them,
   else it keeps the row above and the buttons stand alone. Every harness window shows the same three rows. 11-27 (the person:

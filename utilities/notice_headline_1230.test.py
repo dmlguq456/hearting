@@ -5,6 +5,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -130,6 +131,35 @@ class HeadlineDelivery(unittest.TestCase):
         self.assertRegex(sent["receipt"]["headline"], r"^Hearting notice — ‘separate overlapping .*…’ has been running for 2 h 0 min — "
                          r"validation_signal_distortion_ratio 14\.91 \(best 14\.91\), 1 h 41 min behind plan\.$")
         self.assertEqual(sent["receipt"]["text"], "predicted to run over its plan")
+
+    def test_a_run_with_a_known_total_says_when_it_ends(self):
+        """The person should not have to add 91 hours to the clock: a day and a time, or today and a time."""
+        at = time.mktime((2027, 1, 1, 14, 1, 0, 0, 0, -1))
+        said = {"at": at, "elapsed_seconds": 50460, "summary": {}}
+        cases = ((time.mktime((2027, 1, 4, 16, 50, 0, 0, 0, -1)), "1월 4일 16:50쯤 끝날 듯", "likely to end around 16:50 on Jan 4"),
+                 (time.mktime((2027, 1, 1, 19, 54, 0, 0, 0, -1)), "오늘 19:54쯤 끝날 듯", "likely to end around 19:54 today"),
+                 (time.mktime((2027, 1, 2, 0, 5, 0, 0, 0, -1)), "1월 2일 00:05쯤 끝날 듯", "likely to end around 00:05 on Jan 2"))
+        for end, korean, english in cases:
+            observation = {**said, "eta_seconds": end - at, "predicted_total_seconds": 50460 + end - at}
+            for language, words in (("Korean", f"실행이 14시간 1분째 돌고 있습니다 — {korean}."),
+                                    ("English", f"has been running for 14 h 1 min — {english}.")):
+                with self.subTest(end=end, language=language), mock.patch.dict(os.environ, {"FLEET_NOW_LANG": language}):
+                    head = progress._run_headline({"run_id": "r1", "status": "running"}, "checkpoint", observation)
+                    self.assertTrue(head.endswith(words), head)
+        with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "English"}):
+            for planned, ending in ((7200, "1 h 41 min behind plan."), (13260, "2 h 0 min.")):   # a plan is told as before
+                head = progress._run_headline({"run_id": "r1", "status": "running"}, "attention", {
+                    "at": at, "elapsed_seconds": 7200, "planned_seconds": planned, "predicted_total_seconds": 13260,
+                    "eta_seconds": 6060, "summary": {}})
+                self.assertTrue(head.endswith(ending), head)
+            self.assertTrue(progress._run_headline({"run_id": "r1", "status": "running"}, "checkpoint", said)
+                            .endswith("has been running for 14 h 1 min."))      # no total: nothing about an end
+            over = {**observation, "eta_seconds": 0.0, "predicted_total_seconds": 50460}
+            self.assertTrue(progress._run_headline({"run_id": "r1", "status": "running"}, "checkpoint", over)
+                            .endswith("has been running for 14 h 1 min."))      # nor once the expected time is used up
+            stopped = {**observation, "stagnation": {"state": "stagnant", "seconds_since_anchor": 9000}}
+            self.assertTrue(progress._run_headline({"run_id": "r1", "status": "running"}, "attention", stopped)
+                            .endswith("has not moved on for 2 h 30 min (running for 14 h 1 min)."))      # nor of one that stopped
 
     def test_a_run_that_ended_is_not_also_said_to_be_running(self):
         """Its last checkpoint and its end reached one turn: the first line and the window's line are its end's."""

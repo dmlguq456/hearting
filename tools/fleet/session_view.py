@@ -200,6 +200,11 @@ def observe(harness, pid, proc_start, sid, *, previous=None, raise_unread=False,
     quota = dict(cached.get("payload") or {})
     if callback:
         native_quota = claude_quota(callback)
+        weekly = native_quota.get("rs_7d"), quota.get("rs_7d")
+        if None not in weekly and weekly[0] != weekly[1] and quota.get("rl_7d") is not None:
+            # The cached record is bound to the login in use now. With another weekly reset this callback, of the window's
+            # last turn, tells an ended week or the login used before it; the panel shows the login in use (11-16).
+            native_quota = {}
         if native_quota:
             # This terminal mirrors its exact native callback; Fleet account
             # quota admission remains credential-bound and unchanged. Claude's

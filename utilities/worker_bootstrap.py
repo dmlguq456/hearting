@@ -3746,7 +3746,7 @@ def read_memory_ahead(args, environ) -> None:
 
 
 def _bootstrap_memory_block(topics, task, worktree, *, root=None, timeout_s: float = 3.0,
-                            environ=None, labels=(), turn="") -> str:
+                            environ=None, labels=(), turn="", purpose="") -> str:
     """Bounded read-only preference bodies through ``mem bootstrap-context``; failure is ``""``.
 
     ``labels`` are exact capsule labels (``unit:<family/name>``, ``field:<id>``) and ``turn`` the piece of
@@ -3756,7 +3756,7 @@ def _bootstrap_memory_block(topics, task, worktree, *, root=None, timeout_s: flo
     if not worktree:
         return ""
     cmd, context, worktree, child_env = _memory_command(
-        topics, task, worktree, root=root, environ=environ, labels=labels, turn=turn)
+        topics, task, worktree, root=root, environ=environ, labels=labels, turn=turn, purpose=purpose)
     reader, answer = _MEMORY_AHEAD.pop((tuple(cmd), context), (None, None))
     if reader is not None:
         reader.join()
@@ -3765,7 +3765,7 @@ def _bootstrap_memory_block(topics, task, worktree, *, root=None, timeout_s: flo
     return _read_memory(cmd, context, worktree, child_env, timeout_s)
 
 
-def _memory_command(topics, task, worktree, *, root=None, environ=None, labels=(), turn=""):
+def _memory_command(topics, task, worktree, *, root=None, environ=None, labels=(), turn="", purpose=""):
     """``(command, standard input, folder, environment)`` of one memory read."""
     q1 = " ".join(BOOTSTRAP_MEMORY_TOPICS[t] for t in topics if t in BOOTSTRAP_MEMORY_TOPICS)
     mem = Path(root or _REPO_ROOT) / "tools" / "memory" / "mem.py"
@@ -3780,7 +3780,7 @@ def _memory_command(topics, task, worktree, *, root=None, environ=None, labels=(
         if q2:
             cmd += ["--query", q2]
     cmd += ["--max-bytes", str(_MEMORY_BLOCK_MAX_BYTES)]
-    context = task[:1200] if task and labels else None
+    context = (purpose + task)[:1200] if task and labels else None
     if context:
         cmd.append("--examples-stdin")
     # The complete result and TimeoutExpired's partial bytes use the same wire encoding.
@@ -4433,7 +4433,40 @@ def memory_record_states(items, since: str = "", *, labels=None, worktree=None,
 _FIELD_LABEL_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 
 
-def _work_style_labels(args) -> tuple[str, ...]:
+def _worker_route(args) -> dict:
+    """This worker's route record; ``{}`` when it has none or it cannot be read."""
+    try:
+        route_file = getattr(args, "route_file", None) or getattr(
+            getattr(args, "owner_route_binding", None), "route_file", None)
+        loaded = json.loads(Path(route_file).read_text(encoding="utf-8")) if route_file else {}
+        return loaded if isinstance(loaded, dict) else {}
+    except Exception:
+        return {}
+
+
+def _request_purpose(args, task: str, route: dict) -> str:
+    """The ``Intent:`` and ``Why:`` lines of the work's request, for a stage worker whose first 1,200 task
+    characters have none (a stage's task is one fixed text); ``""`` for every other, and on any failure.
+    ``_memory_command`` puts them in front of the task, so the rules near what the work is for come first."""
+    if getattr(args, "worker_type", None) not in BOOTSTRAP_STAGE_TYPES:
+        return ""
+    try:
+        request = (route.get("work_request") or {}).get("text")
+        if not request:
+            return ""
+        mem_dir = str(_REPO_ROOT / "tools" / "memory")
+        if mem_dir not in sys.path:
+            sys.path.insert(0, mem_dir)
+        from reach import _PURPOSE   # the lines the order reads are the lines taken
+
+        if _PURPOSE.search(task[:1200]):
+            return ""
+        return "".join(found.group(0) + "\n" for found in _PURPOSE.finditer(request))
+    except Exception:
+        return ""
+
+
+def _work_style_labels(args, route: dict | None = None) -> tuple[str, ...]:
     """Exact capsule labels for this node: its ``unit:`` label, then the route's sealed ``field:``.
 
     A conductor owner (a route whose stages run at dispatch depth 2) gets none: its stages' units do
@@ -4446,14 +4479,8 @@ def _work_style_labels(args) -> tuple[str, ...]:
         labels: list[str] = []
         if unit and unit not in RESERVED_UNITS and UNIT_REF_RE.match(unit) and worker_type in WORKER_TYPES[1:]:
             labels.append(f"unit:{unit}")
-        route: dict = {}
-        try:   # an unreadable route costs only its own labels; the unit label stays
-            route_file = getattr(args, "route_file", None) or getattr(
-                getattr(args, "owner_route_binding", None), "route_file", None)
-            loaded = json.loads(Path(route_file).read_text(encoding="utf-8")) if route_file else {}
-            route = loaded if isinstance(loaded, dict) else {}
-        except Exception:
-            route = {}
+        # An unreadable route costs only its own labels; the unit label stays.
+        route = _worker_route(args) if route is None else route
         nodes = route.get("nodes") or []
         # A one-shot owner does the work itself even when its route also has independent review
         # nodes at depth 2; only an owner that runs the stages is a conductor.
@@ -4500,8 +4527,10 @@ def _memory_request(args, task: str, environ, *, root: Path | None = None, decl:
     worktree = getattr(args, "worktree", None)
     if decl is None or not worktree:
         return None
+    route = _worker_route(args)
     return ((decl.get("memory", ()), task, worktree),
-            {"root": root, "environ": environ, "labels": _work_style_labels(args), "turn": _work_turn(args)})
+            {"root": root, "environ": environ, "labels": _work_style_labels(args, route), "turn": _work_turn(args),
+             "purpose": _request_purpose(args, task, route)})
 
 
 def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None) -> str:
@@ -4551,11 +4580,3 @@ def unit_bootstrap_prompt(args, task: str, environ, *, root: Path | None = None)
         return BOOTSTRAP_SECTION_HEAD + "\n" + "".join(lines) + tail + "\n"
     except Exception:
         return ""
-
-
-def handoff_template() -> str:
-    return (
-        "artifact: <canonical path | ->\n"
-        "verdict: PASS | FAIL | BLOCKED\n"
-        "blocker: none | <one line>"
-    )

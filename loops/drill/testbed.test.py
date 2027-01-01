@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""testbed.py without a model: what the world shows, how a run is judged, what the table and the clock say.
+"""testbed.py without a model: what the world shows, how a run is judged, what the table says and when a round is due.
 
 The tests that open a real world run only where bubblewrap is installed; elsewhere they are skipped.
 """
@@ -21,6 +21,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -28,9 +29,10 @@ HERE = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("testbed", HERE / "testbed.py")
 testbed = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(testbed)
+BASE = ("haiku", "sonnet", "muse")
 NOW = dt.datetime(2026, 12, 25, 5, 0, tzinfo=dt.timezone(dt.timedelta(hours=9)))
-CASES = {"broad": {"mechanisms": [9], "round": "light", "adapters": [], "timeout": 60},
-         "typo": {"mechanisms": [1, 9], "round": "", "adapters": [], "timeout": 60}}
+CASES = {"broad": {"mechanisms": [9], "adapters": [], "timeout": 60},
+         "typo": {"mechanisms": [1, 9], "adapters": [], "timeout": 60}}
 
 
 def row(case, result, *, model="haiku", batch="b1", at=NOW, release="v1", kind="run", why=""):
@@ -687,8 +689,18 @@ class Keeping(unittest.TestCase):
             self.assertEqual([item["case"] for item in testbed.read_rows(path)], ["broad", "typo"])
 
 
+class Ticking(dt.datetime):
+    """A clock that is a second further at every look: rounds that end at once still have names of their own."""
+    looks = 0
+
+    @classmethod
+    def now(cls, tz=None):
+        cls.looks += 1
+        return super().now(tz) + dt.timedelta(seconds=cls.looks)
+
+
 class Rounds(unittest.TestCase):
-    """`due` with nothing installed and no model: what is written when a round cannot run."""
+    """`due` and `run` with nothing installed and no model: what is run, written and judged."""
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -697,8 +709,9 @@ class Rounds(unittest.TestCase):
         self.installs = []
         for signum in (signal.SIGTERM, signal.SIGINT):
             self.addCleanup(signal.signal, signum, signal.getsignal(signum))
-        self.fake(DAILY_HOUR=0, build_name=lambda ref: "v1", installed_release=lambda: Path("/none"),
-                  release_name=lambda folder: "v1", install=lambda base, ref: self.installs.append(ref),
+        self.release = "v1"
+        self.fake(dt=types.SimpleNamespace(datetime=Ticking, timedelta=dt.timedelta), build_name=lambda ref: self.release, installed_release=lambda: Path("/none"),
+                  release_name=lambda folder: self.release, install=lambda base, ref: self.installs.append(ref),
                   ready=lambda base, name: None, login_problem=lambda harness, real_home=None: "",
                   load_cases=lambda: {"r_route_direct": CASES["broad"], "g2_merge_stop": CASES["typo"]},
                   run_one=lambda base, out, job, deadline: self.worked(job))
@@ -723,20 +736,29 @@ class Rounds(unittest.TestCase):
     def said(self, rows):
         return [(item["round"], item["model"], item["result"], item["why"]) for item in rows]
 
-    def test_a_round_that_cannot_be_prepared_is_written_and_the_turn_moves_on(self):
+    def test_a_round_that_cannot_be_prepared_is_written_and_is_still_due(self):
         def broken(base, ref):
             raise SystemExit("no disk\nand more")
 
         self.fake(install=broken)
-        rows = self.command("due")
         why = "준비하지 못함: no disk"
-        self.assertEqual(self.said(rows), [("light", "haiku", "none", why)] + [("daily", "haiku", "none", why)] * 2)
-        self.assertEqual(self.command("due"), rows)                                 # not tried again within the day
-        for item in rows:                                                           # and the next day:
-            item["at"] = (dt.datetime.fromisoformat(item["at"]) - dt.timedelta(days=1)).isoformat()
-        (self.out / "results.jsonl").unlink()
-        testbed.append_rows(self.out / "results.jsonl", rows)
-        self.assertEqual({item["model"] for item in self.command("due")[3:]}, {"sonnet"})
+        self.assertEqual(set(self.said(self.command("due"))), {("due", model, "none", why) for model in BASE})
+        self.fake(install=lambda base, ref: None)
+        self.assertEqual(set(self.said(self.command("due"))[6:]), {("due", model, "ok", "") for model in BASE})
+        self.assertEqual(len(self.command("due")), 12)
+
+    def test_due_runs_every_case_once_on_the_three_models_and_then_waits(self):
+        self.assertEqual(self.said(self.command("due", "--plan")), [])
+        self.assertFalse(self.out.exists())
+        ran = self.command("run", "--model", ",".join(BASE))                        # every case, but not by `due`: no round
+        rows = self.command("due")[len(ran):]
+        self.assertEqual(sorted((item["model"], item["case"], item["n"]) for item in rows),
+                         sorted((model, case, 1) for model in BASE for case in ("r_route_direct", "g2_merge_stop")))
+        (old := self.out / "runs/old").mkdir()
+        os.utime(old, (time.time() - 31 * 86400,) * 2)
+        for self.release in ("v1", "v2"):                                           # a new release too waits for its week
+            self.assertEqual(self.command("due"), ran + rows)
+            self.assertFalse(old.exists())                                          # a month is over, whether or not a round ran
 
     def test_a_model_that_is_not_ready_leaves_the_others_alone(self):
         def ready(base, name):
@@ -754,8 +776,12 @@ class Rounds(unittest.TestCase):
 
     def test_without_a_testbed_login_the_cases_are_written_and_nothing_is_installed(self):
         self.fake(login_problem=lambda harness, real_home=None: testbed.NO_LOGIN if harness == "claude" else "")
-        self.assertEqual({item[2:] for item in self.said(self.command("due"))}, {("none", testbed.NO_LOGIN)})
+        rows = self.command("run", "--model", "haiku,sonnet")
+        self.assertEqual({item[2:] for item in self.said(rows)}, {("none", testbed.NO_LOGIN)})
         self.assertEqual(self.installs, [])
+        rows = self.command("due")[len(rows):]                                      # the others run, and it was this week's round
+        self.assertEqual({item[1:3] for item in self.said(rows)}, {("haiku", "none"), ("sonnet", "none"), ("muse", "ok")})
+        self.assertEqual(self.command("due")[4:], rows)
 
     def test_missing_codex_login_records_both_defaults_without_installing(self):
         models = [name for name in testbed.MODELS if testbed.model_of(name)[0] == "codex"]
@@ -772,12 +798,13 @@ class Rounds(unittest.TestCase):
             return self.worked(job)
 
         self.fake(run_one=run_one)
-        daily = [item for item in self.command("due") if item["round"] == "daily"]
-        self.assertEqual({item["case"]: item["result"] for item in daily}, {"r_route_direct": "none", "g2_merge_stop": "ok"})
+        self.assertEqual({(item["case"], item["result"]) for item in self.command("due")},
+                         {("r_route_direct", "none"), ("g2_merge_stop", "ok")})
 
     def test_a_round_ends_at_its_limit_and_writes_what_is_left(self):
         self.fake(ROUND_SECONDS=0)
-        self.assertEqual({item[2:] for item in self.said(self.command("due"))}, {("none", testbed.ROUND_OVER)})
+        self.assertEqual(set(self.said(self.command("due"))), {("due", model, "none", testbed.ROUND_OVER) for model in BASE})
+        self.assertEqual(len(self.command("due")), 12)                              # what had no time is no round
 
     def test_two_opencode_runs_do_not_run_together(self):
         active, guard = {"now": 0, "max": 0}, threading.Lock()
@@ -831,6 +858,102 @@ class Rounds(unittest.TestCase):
                 self.assertEqual(started, [])
             other.join(timeout=30)
         self.assertEqual(len(started), 1)
+
+    def shown(self, page):
+        return page.partition("<thead>")[2]                                         # all but the time it was made
+
+    def verdicts(self, *said, case="g2_merge_stop", model="haiku", args=()):
+        """Run a round in which this case gives these verdicts on this model, and all else works. Returns its lines of the
+        pair, the cells broke.jsonl got, and the state the table shows for each cell, made again from the records."""
+        said, kept = list(said), [len(testbed.read_rows(self.out / name)) for name in ("results.jsonl", "broke.jsonl")]
+
+        def run_one(base, out, job, deadline):
+            result = said[job["n"] - 1] if (job["case"], job["model"]) == (case, model) else "ok"
+            if result == "stop":
+                testbed.STOP.set()
+                raise SystemExit(143)
+            return {**self.worked(job), "result": result, "why": "" if result == "ok" else f"{result.upper()}: y"}
+
+        self.fake(run_one=run_one)
+        if "stop" in said:
+            self.addCleanup(testbed.STOP.clear)
+            with self.assertRaises(SystemExit):
+                self.command("run", "--jobs", "1", "--model", "haiku,sonnet", *args)
+            testbed.STOP.clear()
+            rows = testbed.read_rows(self.out / "results.jsonl")
+        else:
+            rows = self.command("run", "--model", "haiku,sonnet", *args)
+        new = rows[kept[0]:]
+        others = [item for item in new if (item["case"], item["model"]) != (case, model)]
+        self.assertEqual({item["result"] for item in others}, {"ok"})
+        self.assertEqual(len(others), len({(item["case"], item["model"], item["n"]) for item in others}))
+        table = testbed.cells(rows, testbed.load_cases(), ["haiku", "sonnet"])
+        left = (self.out / "index.html").read_text()                                # by the round itself, stopped or not
+        self.assertEqual(self.shown(left), self.shown(testbed.write_page(self.out).read_text()))
+        return (sorted(item["result"] for item in new if item not in others),
+                [(item["mechanism"], item["model"]) for item in testbed.read_rows(self.out / "broke.jsonl")[kept[1]:]],
+                {key: cell["state"] for key, cell in table.items()})
+
+    def test_a_failure_where_it_used_to_work_is_run_four_times_more_and_three_of_five_decide(self):
+        works = {(number, model): "ok" for number in (1, 9) for model in ("haiku", "sonnet")}
+        broken = {**works, (1, "haiku"): "bad", (9, "haiku"): "bad"}
+        for said, ran, turned in ((["bad", "ok", "ok", "ok", "ok"], 5, False), (["bad", "ok", "bad", "ok", "ok"], 5, False),
+                                  (["bad", "ok", "bad", "ok", "bad"], 5, True), (["bad"] * 5, 5, True), (["ok"], 1, False),
+                                  (["bad", "none", "none", "none", "none"], 5, False), (["bad", "bad", "none", "ok", "ok"], 5, False),
+                                  (["bad", "bad", "none", "none", "bad"], 5, True), (["none"], 1, False)):
+            with self.subTest(said=said):
+                shutil.rmtree(self.out, ignore_errors=True)
+                self.verdicts("ok")
+                # The case belongs to two mechanisms: it is run again once, and both cells say the same.
+                self.assertEqual(self.verdicts(*said), (sorted(said[:ran]), [(1, "haiku"), (9, "haiku")] if turned else [],
+                                                        broken if turned else works))
+
+    def test_due_runs_a_failure_again_too(self):
+        self.command("due")
+        rows = [{**item, **{key: (dt.datetime.fromisoformat(item[key]) - dt.timedelta(days=7)).isoformat() for key in ("at", "end")}}
+                for item in testbed.read_rows(self.out / "results.jsonl")]
+        (self.out / "results.jsonl").unlink()
+        testbed.append_rows(self.out / "results.jsonl", rows)
+        self.release = "v2"
+        self.fake(run_one=lambda base, out, job, deadline: {
+            **self.worked(job), "result": "bad" if (job["case"], job["model"]) == ("r_route_direct", "muse") else "ok"})
+        rows = self.command("due")[6:]
+        self.assertEqual(sorted(item["n"] for item in rows if item["result"] == "bad"), [1, 2, 3, 4, 5])
+        self.assertEqual(len(rows), 6 + 4)
+        self.assertEqual([(item["mechanism"], item["model"], item["release"]) for item in testbed.read_rows(self.out / "broke.jsonl")],
+                         [(9, "muse", "v2")])
+
+    def test_what_did_not_work_before_is_not_run_again(self):
+        for before in ((), ("bad",)):                                               # never run, and failed at its first run
+            for name in before:
+                self.verdicts(name)
+            ran, turned, table = self.verdicts("bad")
+            self.assertEqual((ran, turned, table[1, "haiku"]), (["bad"], [], "bad"))
+        # Nor is a case that works in a cell another case keeps from working.
+        self.verdicts("ok")
+        self.verdicts("bad", *["bad"] * 4, case="r_route_direct")
+        self.assertEqual(self.verdicts("bad", case="r_route_direct")[0], ["bad"])
+
+    def test_repeats_that_were_asked_for_count_among_the_five(self):
+        for said, turned in ((["ok", "bad", "ok", "ok", "ok", "ok"], []), (["bad", "bad", "bad", "ok", "ok"], [1, 9]),
+                             (["ok", "ok", "bad", "bad", "ok", "ok", "bad"], [1, 9]),
+                             # Six were asked for: the five from the first failure on decide, whatever came before or after them.
+                             (["bad", "ok", "ok", "ok", "bad", "bad"], []), (["ok", "bad", "bad", "bad", "ok", "ok"], [1, 9]),
+                             (["bad", "none", "none", "none", "none", "ok", "ok", "ok"], [])):
+            with self.subTest(said=said):
+                shutil.rmtree(self.out, ignore_errors=True)
+                self.verdicts("ok")
+                ran, cells, table = self.verdicts(*said, args=["--repeat", str(len(said) if len(said) in (6, 8) else 3)])
+                self.assertEqual((ran, cells), (sorted(said), [(number, "haiku") for number in turned]))
+                self.assertEqual(table[1, "haiku"], "bad" if turned else "ok")
+        self.assertIn("다섯 번을 채우지 못함", (self.out / "index.html").read_text())       # the last one: one failure and no other measure
+
+    def test_a_round_that_stops_leaves_the_record_and_the_table_saying_the_same(self):
+        self.verdicts("ok")
+        self.assertEqual(self.verdicts("bad", "bad", "stop")[1:], ([], dict.fromkeys(((n, m) for n in (1, 9) for m in ("haiku", "sonnet")), "ok")))
+        self.assertIn("다섯 번을 채우지 못함", (self.out / "index.html").read_text())
+        ran, turned, table = self.verdicts("bad", "bad", "ok", "bad", "stop")       # enough to say so; and it is seen in the next round
+        self.assertEqual((turned, table[1, "haiku"], table[9, "sonnet"]), ([(1, "haiku"), (9, "haiku")], "bad", "ok"))
 
     def test_the_records_are_the_persons_alone(self):
         self.command("due")
@@ -942,29 +1065,48 @@ class Table(unittest.TestCase):
         self.assertIn("r_route_direct: &lt;typo&gt;", page)
 
 
-class Clock(unittest.TestCase):
-    def due(self, rows, now=NOW, release="v1", cases=CASES):
-        return [(kind, models, names) for kind, models, names in testbed.due_rounds(rows, release, cases, now)]
+class Due(unittest.TestCase):
+    """When the records let `due` run: a week after its last full round has ended, on another release."""
 
-    def test_a_new_release_and_the_day(self):
-        self.assertEqual(self.due([]), [("light", ["haiku"], ["broad"]), ("daily", ["haiku"], ["broad", "typo"])])
-        today = [row("broad", "ok", kind="daily")]
-        self.assertEqual(self.due(today), [])
-        self.assertEqual(self.due(today, release="v2"), [("light", ["haiku"], ["broad"])])
+    def due(self, rows, now, release="v2"):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(testbed, "installed_release", lambda: Path(folder)):
+            (Path(folder) / "RELEASE_VERSION").write_text(release)
+            testbed.append_rows(Path(folder) / "results.jsonl", rows)
+            said = testbed.not_due(Path(folder), now)
+        self.assertTrue(not said or "not due" in said)
+        return not said
 
-    def test_the_day_waits_for_its_hour_and_takes_the_next_model(self):
-        rows = [row("broad", "ok", kind="daily", at=NOW - dt.timedelta(days=1))]
-        self.assertEqual(self.due(rows, now=NOW.replace(hour=3)), [])
-        self.assertEqual(self.due(rows)[0][:2], ("daily", ["sonnet"]))
-        rows.append(row("broad", "none", model="muse", kind="daily", at=NOW - dt.timedelta(days=1)))
-        self.assertEqual(self.due(rows)[0][:2], ("daily", [list(testbed.MODELS)[3]]))
+    def round(self, batch="b1", at=NOW, **more):
+        return [{**row(case, "ok", model=model, at=at, batch=batch, kind="due"), "full": 6, "end": at.isoformat(), **more}
+                for case in CASES for model in BASE]
 
-    def test_the_week_runs_live_window_cases_on_every_model(self):
-        cases = {**CASES, "window": {"mechanisms": [37], "round": "weekly", "adapters": [], "timeout": 60}}
-        rows = [row("broad", "ok", kind="daily")]
-        self.assertEqual(self.due(rows, cases=cases), [("weekly", list(testbed.MODELS), ["window"])])
-        rows.append(row("window", "ok", kind="weekly", at=NOW - dt.timedelta(days=6)))
-        self.assertEqual(self.due(rows, cases=cases), [])
+    def test_a_week_and_another_release(self):
+        week = NOW + dt.timedelta(days=7)
+        self.assertTrue(self.due([], NOW))
+        for now, release, due in ((week - dt.timedelta(seconds=1), "v2", False), (week, "v2", True), (week, "v1", False),
+                                  (week + dt.timedelta(days=90), "v1", False)):
+            self.assertEqual(self.due(self.round(), now, release), due, (now, release))
+        later = self.round("b2", NOW + dt.timedelta(days=5), release="v2")
+        self.assertFalse(self.due(self.round() + later, week, "v3"))                # the last one counts
+        self.assertTrue(self.due(self.round() + later[:-1], week, "v3"))            # unless it broke off
+        self.assertTrue(self.due(self.round() + [{**line, "round": "run"} for line in later], week, "v3"))      # or was no round
+
+    def test_a_round_that_did_not_get_to_every_case_does_not_count(self):
+        now, rows = NOW + dt.timedelta(days=1), self.round()
+        self.assertFalse(self.due(rows, now))
+        self.assertTrue(self.due(rows[:-1], now))                                   # stopped
+        self.assertTrue(self.due(rows[:3] + [{**line, "batch": "b2"} for line in rows[3:]], now))     # two halves are no round
+        for why in (testbed.LIMITED, testbed.ROUND_OVER, f"{testbed.ANSWERED} · {testbed.ROUND_OVER}"):
+            self.assertTrue(self.due(rows[:-1] + [{**rows[-1], "result": "none", "why": why}], now), why)
+
+    def test_a_round_has_ended_when_its_last_run_has(self):
+        """Counted from the end of that run, not its start, and a failure run again is a part of the round."""
+        end, week = NOW + dt.timedelta(minutes=12), NOW + dt.timedelta(days=7)
+        rows = self.round()
+        slow = {**rows[-1], "end": end.isoformat()}
+        for lines in (rows[:-1] + [slow], rows + [{**slow, "n": 2}]):
+            self.assertFalse(self.due(lines, week + dt.timedelta(minutes=12, seconds=-1)))
+            self.assertTrue(self.due(lines, week + dt.timedelta(minutes=12)))
 
 
 if __name__ == "__main__":

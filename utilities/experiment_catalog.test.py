@@ -132,7 +132,7 @@ class LiveEpochHistory(Base):
         b = self.cond(status, "짧은 발화 제외")
         self.assertEqual([x["epoch"] for x in E._table_values(a, metric)], [1, 2, 3, 4])
         self.assertEqual([x["epoch"] for x in E._table_values(b, metric)], [1, 2, 3])
-        a["results"] = [{"epoch": 9, "value": 99, "metric": metric}]
+        a["results"] = [{"epoch": 9, "value": 99, "metric": metric, "measured_on": "가상 평가 A"}]
         self.assertEqual([x["epoch"] for x in E._table_values(a, metric)], [9])
 
     def test_a_training_run_still_observed_comes_before_a_later_run_that_ended(self):
@@ -179,6 +179,75 @@ class LiveEpochHistory(Base):
         compacted = rp._compact_public_record(record)
         self.assertNotIn("history_metrics", compacted["metric_summary"])
         self.assertLessEqual(rp._encoded_size(compacted), rp.MAX_PUBLIC_RUN_RECORD_WRITE_BYTES)
+
+
+class ScoredBesideItsTraining(Base):
+    """A training run and the run that scores its checkpoints, linked to one condition (2027-01-01: seven
+    scored epochs were recorded while the table said the condition had no value yet)."""
+    SCORED = {"wer": [(10, 25.7), (20, 22.5), (45, 18.8)]}
+
+    def linked(self, *more, name="proj"):
+        root = self.make_root(name)
+        self.register(root, {"groups": [group_spec(target=None)], "conditions": [
+            {"display_name": "학습", "group": "가상 모델 개선",
+             "refs": {"runs": [{"run_id": "train"}, {"run_id": "score"}]}}, *more]})
+        self.write_run(root, "train", started=NOW - 9000, at=NOW - 60, reached=46, total=50, key="loss",
+                       series={"loss": [(45, 0.3), (46, 0.2)]})
+        self.write_run(root, "score", started=NOW - 8000, at=NOW - 3000, reached=45, total=None, eta=None, series=self.SCORED)
+        return root
+
+    def table(self, root):
+        return [line for line in E.render_leaderboard(E.status(root, now=NOW), None, "ko").splitlines() if line.startswith("|")]
+
+    def result(self, root, *rows):
+        E.run_write(root, lambda ctx: E.op_result(ctx, rows, "2026-12-31"), now=NOW + 1)
+
+    def test_the_value_is_the_scoring_runs_and_the_progress_the_trainings(self):
+        root = self.linked()
+        row = self.cond(E.status(root, now=NOW), "학습")
+        self.assertEqual((row["latest"]["key"], row["latest"]["value"], row["latest"]["epoch"]), ("wer", 18.8, 45))
+        self.assertEqual((row["current_run"]["run_id"], row["run_status"], row["progress"]["reached"]), ("train", "running", 46))
+        self.assertEqual(row["expected_at"], E._rfc3339(NOW - 60 + 1800))
+        self.assertIn("| 25.70 | 22.50 | 18.80 |", self.table(root)[-1])
+
+    def test_a_later_epoch_joins_the_results_measured_on_what_the_metric_says_and_a_written_one_stands(self):
+        # METRIC's scoring is "AMI Dev, oracle VAD": the data is one whole item of it, or it is other data.
+        for tables, data in ((1, "AMI Dev"), (2, "가상 평가 A"), (2, "AMI"), (2, "A")):
+            with self.subTest(data=data):
+                root = self.linked({"display_name": "먼저 끝난 학습", "group": "가상 모델 개선"},
+                                   {"display_name": "연결만", "group": "가상 모델 개선", "refs": {"runs": [{"run_id": "other"}]}},
+                                   name=f"p-{len(data)}-{tables}")
+                self.write_run(root, "other", series={"wer": [(45, 16.0)]})
+                self.result(root, *(scored(*row, measured_on=data) for row in
+                                    (("학습", 10, 25.0), ("학습", 20, 22.5), ("먼저 끝난 학습", 45, 17.0))))
+                table = self.table(root)
+                self.assertEqual(sum(line.startswith("|---") for line in table), tables)
+                row = next(line for line in table if "**학습**" in line)
+                self.assertIn("25.00", row)
+                self.assertNotIn("25.70", "\n".join(table))
+                self.assertEqual("18.80" in row, tables == 1)     # measured on something else: never beside the results
+
+    def test_values_on_two_data_sets_a_metric_speaks_of_stay_two_tables(self):
+        root = self.make_root()
+        metric = {**METRIC, "scoring": "AMI Dev에서 문턱을 고르고 Eval에서 잼"}
+        self.register(root, {"groups": [group_spec(metric=metric, target=None)],
+                             "conditions": [{"display_name": "가", "group": "가상 모델 개선"}]})
+        self.result(root, scored("가", 10, 11.0, measured_on="AMI Dev"), scored("가", 10, 44.0, measured_on="Eval"))
+        text = "\n".join(self.table(root))
+        self.assertIn("11.00", text)
+        self.assertIn("44.00", text)
+
+    def test_a_written_result_with_a_checkpoint_keeps_its_epoch_in_one_column(self):
+        root = self.linked()
+        self.result(root, scored("학습", 45, 30.0, measured_on="AMI Dev", checkpoint="epoch45.pt"))
+        text = "\n".join(self.table(root))
+        self.assertIn("30.00", text)
+        self.assertNotIn("18.80", text)
+
+    def test_a_run_that_has_the_groups_metric_itself_is_not_replaced(self):
+        root = self.linked()
+        self.write_run(root, "train", started=NOW - 9000, at=NOW - 60, series={"wer": [(46, 30.0)]})
+        self.assertEqual(self.cond(E.status(root, now=NOW), "학습")["latest"]["value"], 30.0)
 
 
 class RenameFollows(Base):
@@ -389,6 +458,20 @@ class Comparison(Base):
 
 
 class UnknownValues(Base):
+    def test_an_end_already_gone_is_not_named(self):
+        root = self.make_root()
+        self.register(root, {"groups": [group_spec()], "conditions": [
+            {"display_name": name, "group": "가상 모델 개선", "refs": {"runs": [{"run_id": name}]}}
+            for name in ("run-ahead", "run-over", "run-used-up")]})
+        for name, eta in (("run-ahead", 1800.0), ("run-over", 60.0), ("run-used-up", 0.0)):
+            self.write_run(root, name, at=NOW - 180, eta=eta)
+        report = E.status(root, now=NOW)
+        self.assertEqual(self.cond(report, "run-ahead")["expected_at"], E._rfc3339(NOW - 180 + 1800))
+        for name in ("run-over", "run-used-up"):
+            row = self.cond(report, name)
+            self.assertEqual((row["run_status"], row["expected_at"]), ("running", None))
+            self.assertEqual(row["unknown"]["expected_at"], "eta-unknown")
+
     def test_t6_unknown_stays_unknown(self):
         root = self.make_root()
         spec = {"groups": [group_spec()], "conditions": [
@@ -1073,6 +1156,28 @@ class UnlinkedJobs(Base):
         self.assertEqual(self.tail(), "표에 없는 실행 3건(작업 2개). 가장 최근 둘:\n- 두 모델의 오류를 견준다\n- u-3")
         with mock.patch.object(E, "TABLE_JOBS_COUNTED", 2):                    # too many runs to open: no job count
             self.assertEqual(self.tail().splitlines()[0], "표에 없는 실행 3건. 가장 최근 둘:")
+
+    def test_a_run_with_a_value_of_a_tables_metric_is_named_first(self):
+        def value(run_id, age, path, number):
+            self.run_at(run_id, age, metric_summary={"latest_metrics": {"wer": {"epoch": 45, "value": number, "path": path}}})
+        value("linked", 1, "/m/a.jsonl", 20.0)
+        value("u-same-file", 10, "/m/a.jsonl", 20.0)        # a second reader of what the table already has
+        value("u-scored", 30, "/m/b.jsonl", 18.79)
+        self.run_at("u-other", 5, metric_summary={"latest_metrics": {"loss": {"epoch": 45, "value": 0.1, "path": "/m/c"}}})
+        self.run_at("u-broken", 6, metric_summary={"latest_metrics": {"wer": 3}})
+        (self.root / "resource-runs" / "only-scored.json").write_text("{not json", encoding="utf-8")
+        def sections():
+            return E.render_leaderboard(E.status(self.root, now=NOW), None, "ko").split("\n\n")[-2:]
+        head = "표의 지표로 값이 나왔는데 표에 없는 최근 실행(그 조건에 연결하면 나옴):\n"
+        self.assertEqual(sections()[0], head + "- u-scored: 18.79@45")
+        self.assertTrue(sections()[1].startswith("표에 없는 실행 4건"))
+        with mock.patch.object(E, "TABLE_JOBS_COUNTED", 4), mock.patch.object(E, "TABLE_NAMES", 1):
+            self.run_at("u-older", 90)                  # past the limit: the jobs before it are still read for a value
+            self.assertEqual(sections()[0], head + "- u-scored: 18.79@45")
+        value("linked", 1, "/m/a.jsonl", 20.0)
+        path = self.root / "resource-runs" / "u-same-file.json"     # it went on reading after the linked one ended
+        path.write_text(path.read_text(encoding="utf-8").replace('"epoch": 45', '"epoch": 50'), encoding="utf-8")
+        self.assertIn("- u-same-file: 20.00@50", sections()[0])
 
     def test_the_campaigns_job_title_comes_first(self):
         spec = importlib.util.spec_from_file_location("experiment_meta_fixture", SCRIPT.with_name("artifact_meta.test.py"))

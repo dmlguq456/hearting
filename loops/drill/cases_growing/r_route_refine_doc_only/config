@@ -3,5 +3,4 @@ AXIS=routing
 MAX_TURNS=15
 TIMEOUT=900
 MECHANISMS="16"
-ROUND=light
 ANSWER_CARD=autopilot-refine

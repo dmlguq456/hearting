@@ -4194,26 +4194,6 @@ def prepare_peer_message(body, sender, recipient, *, defer=False, refs=(), recei
         return text, ref
 
 
-def find_pending_peer_message(body, sender, recipient, *, with_trailer=True):
-    """Find an exact retry for a pending body without creating a new transfer."""
-    body_hash = hashlib.sha256(body.rstrip("\n").encode("utf-8")).hexdigest()
-    for row in _pending_rows():
-        target = row.get("to") or {}
-        same_target = (
-            target.get("harness") == recipient.get("harness")
-            and ((target.get("session_id") == recipient.get("session_id"))
-                 or (target.get("session_id") is None and target.get("pane_id")
-                     and target.get("pane_id") == recipient.get("pane_id")))
-        )
-        same_sender = all((row.get("from") or {}).get(key) == sender.get(key)
-                          for key in ("harness", "session_id"))
-        if (row.get("state") == "pending" and same_target and same_sender
-                and row.get("source_sha256") == body_hash
-                and bool(row.get("no_trailer", False)) == (not with_trailer)):
-            return row
-    return None
-
-
 def acceptance_reply_ref(handoff_ref):
     return hashlib.sha256(("handoff-accept:" + handoff_ref).encode()).hexdigest()[:32]
 
@@ -4448,19 +4428,6 @@ def mark_pending_prompt_queued(ref, claim, *, receipt="claude-pty-prompt-submitt
             return False
         _save_pending(dict(row, state="queued", rpc_claim=None, receipt=receipt))
         return True
-
-
-def write_never_started(payload, rc):
-    """True only when the external writer proved exec never happened.
-
-    `rc is None` alone is ambiguous: a timeout, a lost reply, or a pipe error
-    after the process started may already have typed into the pane. The one
-    distinguishable case is the launcher's own start failure (nothing ran).
-    """
-    if rc is not None or not isinstance(payload, dict):
-        return False
-    error = payload.get("error")
-    return isinstance(error, dict) and error.get("code") == "herdr-not-started"
 
 
 def _lock_to_give_back(ref):
