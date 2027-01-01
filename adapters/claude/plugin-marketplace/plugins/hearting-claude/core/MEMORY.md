@@ -126,24 +126,6 @@ that missing content explicitly rather than showing a blank change.
 
 Purely deterministic monitors may surface candidates but cannot promote, skip, merge, or prune based on semantic rules. A user-directed `mem note` / durable-preference write flow or an agent-backed curator pass may perform the mutation. The script then enforces only the mechanical action contract and recovery boundary.
 
-#### D-43 — On-call incident-to-proposal bridge
-
-An agent-backed on-call loop may use bounded recent memory mutation events only
-as incident leads. It must read any selected record in full and corroborate the
-claim against current source, tests, logs, artifacts, or runtime evidence
-before sending it to the offline improvement proposal inbox. Memory remains
-unchanged and is never sufficient evidence by itself.
-
-The acting agent chooses one stable incident identity. Deterministic proposal
-code may compare that identity exactly, append bounded recurrence evidence
-under the inbox lock, and fail closed on ambiguous duplicates; it must not infer
-semantic equivalence. A named automated collector may create `observed` and
-advance only through `reproduced` to `proposed`. It cannot change a reviewed or
-terminal decision, impersonate a human approver, edit source or runtime state,
-or activate a realization. This bounded task operation is not automatic memory
-lifecycle: the on-call worker does not inject, curate, sync, consume, or mutate
-memory, preserving D-42.
-
 ### §7.4. Recall — On-Demand Retrieval
 
 For each record, an authored topic takes precedence over a matching local inference, even when added later. SessionStart, candidate notes and related suggestions in text recall follow the same rule as the relation file.

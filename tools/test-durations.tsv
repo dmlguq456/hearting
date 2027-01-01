@@ -376,8 +376,6 @@ tools/fleet/tests/test_wrapped_codex_identity.py	1.95
 tools/fleet/tests/test_zen_go_usage.py	4.33
 tools/generated-projections.test.sh	76.41
 tools/i18n/ui_text.test.py	0.66
-tools/improvement/proposals.test.sh	0.96
-tools/improvement/test_proposals.py	0.89
 tools/install/carrier_release_prune.test.py	4.14
 tools/install/claude_managed_settings.test.py	1.84
 tools/install/codex_driver.test.py	2.67
