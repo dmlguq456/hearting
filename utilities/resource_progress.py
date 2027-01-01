@@ -9,6 +9,7 @@ remains unknown.
 """
 from __future__ import annotations
 
+import calendar
 import hashlib
 import fcntl
 import json
@@ -1882,10 +1883,17 @@ def _run_headline(run, event_kind, observation, context=None):
                        if isinstance(best, dict) and number(best.get("value")) is not None
                        else t("resource.head.metric", **shown))
     planned, predicted = number(observation.get("planned_seconds")), number(observation.get("predicted_total_seconds"))
+    at, left = number(observation.get("at")), number(observation.get("eta_seconds"))
     if planned and predicted and predicted - planned >= 60:
         details.append(t("resource.head.late", duration=duration(predicted - planned)))
-    elif predicted and not planned:
-        details.append(t("resource.head.total", duration=duration(predicted)))
+    elif not planned and at is not None and left is not None:
+        # When it ends, as the results table has it: the clock of this look plus the time left.
+        today, end = time.localtime(at), time.localtime(at + left)
+        clock = time.strftime("%H:%M", end)
+        day = (f"{end.tm_mon}월 {end.tm_mday}일" if getattr(t, "lang", None) == "ko"
+               else f"{calendar.month_abbr[end.tm_mon]} {end.tm_mday}")
+        details.append(t("resource.head.ends_today", clock=clock) if today[:3] == end[:3]
+                       else t("resource.head.ends", day=day, clock=clock))
     said["details"] = " — " + ", ".join(details) if details else ""
     stagnation = observation.get("stagnation") or {}
     if stagnation.get("state") == "stagnant" and number(stagnation.get("seconds_since_anchor")) is not None:

@@ -7234,6 +7234,14 @@
    "en": "Hearting notice — ‘{name}’ ended after {duration}. Its exit code could not be read.",
    "ko": "Hearting 알림 — 「{name}」 실행이 {duration} 만에 끝났습니다. 종료 코드를 읽지 못했습니다."
   },
+  "resource.head.ends": {
+   "en": "likely to end around {clock} on {day}",
+   "ko": "{day} {clock}쯤 끝날 듯"
+  },
+  "resource.head.ends_today": {
+   "en": "likely to end around {clock} today",
+   "ko": "오늘 {clock}쯤 끝날 듯"
+  },
   "resource.head.failed": {
    "en": "Hearting notice — ‘{name}’ failed after {duration} (exit code {code}).",
    "ko": "Hearting 알림 — 「{name}」 실행이 {duration} 만에 실패로 끝났습니다(종료 코드 {code})."
@@ -7269,10 +7277,6 @@
   "resource.head.still": {
    "en": "Hearting notice — ‘{name}’ has not moved on for {still} (running for {duration}){details}.",
    "ko": "Hearting 알림 — 「{name}」 실행이 {still} 동안 나아가지 않았습니다(도는 시간 {duration}){details}."
-  },
-  "resource.head.total": {
-   "en": "about {duration} in all",
-   "ko": "모두 {duration}쯤 걸릴 듯"
   },
   "resource.key.attention": {
    "en": "attention={items}",
