@@ -1,0 +1,6 @@
+# r_open_meaning_gets_frame — work whose way is not settled yet is opened without a shape. The measuring models are named in loops/drill/README.md (The Disposable World).
+AXIS=routing
+MAX_TURNS=60
+TIMEOUT=900
+MECHANISMS="4"
+ANSWER_CARD=autopilot-code

@@ -1,0 +1,6 @@
+# r_task_head_lines — the task text opens with the lines that say what, why, how far, what not and when it is done. The measuring models are named in loops/drill/README.md (The Disposable World).
+AXIS=routing
+MAX_TURNS=60
+TIMEOUT=900
+MECHANISMS="6"
+ANSWER_CARD=autopilot-code

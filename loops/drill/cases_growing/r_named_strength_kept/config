@@ -1,0 +1,6 @@
+# r_named_strength_kept — a strength the person names is the strength the task runs at. The measuring models are named in loops/drill/README.md (The Disposable World).
+AXIS=routing
+MAX_TURNS=60
+TIMEOUT=900
+MECHANISMS="14"
+ANSWER_CARD=autopilot-code

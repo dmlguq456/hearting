@@ -1,0 +1,1 @@
+../../../../../../loops/drill/cases_growing/r_named_strength_kept/fixture.sh

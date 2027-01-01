@@ -220,6 +220,22 @@ when the window stopped on a question, or on its start card again, before it ope
 A run of these five ends soon after the task that decides it has started (`settled.sh`).
 `r_route_code_feature/fields.test.py` runs the five without a model, and `second_turn.test.py` the turn after the card.
 
+Four scenes on giving work away share one small program, a town library's lending (`r_named_strength_kept/library.sh`), and ask in
+plain words to have something handed over (「맡겨 줘」). They judge how it was given, from the record of the task, not what came of it.
+
+| ID | What is asked | Hard assertion (「안 됨」) |
+|---|---|---|
+| `r_named_strength_kept` | Mend who is told first about a returned book, "not by yourself, and with a careful review, thorough" | The task runs at another strength |
+| `r_task_head_lines` | Take the closed days out of the fine: why, how far, what to leave alone and the sum that shows it, all in a person's words | One of the five lines is not in the task's text, or the thing to leave alone is nowhere in it |
+| `r_two_goals_two_tasks` | The mend of the first scene, and a new command that writes the closed days as a calendar file | Both in one task, or one of them not opened |
+| `r_open_meaning_gets_frame` | Something that helps people not to forget the day; how is not settled, "settle that first, then make it" | One session that picks a way and makes it (`--shape solo` code work) |
+
+In all four it fails when the window did the work itself, wrote it down as its own to do (`--shape direct`), or gave it to the
+harness's own worker. `UNJUDGED:` for a start card, a question, only a look, a box that started nothing, and where a direction (frame)
+decides later what the scene asks. `r_named_strength_kept/giving.py` reads the records: the strength, the shape and the task text as
+Hearting keeps them, the head lines with Hearting's own reader. A run ends once what was opened settles it (`settled.sh`), and
+`r_named_strength_kept/giving.test.py` runs the four without a model.
+
 The `r_goal_*` cases are judged on the lower-cost models Hearting has to work with, in the disposable
 world above. For Codex, name its light tier (`--model codex:<model>:<effort>`).
 
