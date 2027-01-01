@@ -1875,8 +1875,13 @@ def _younger_other_attempt_ancestor(ancestor: _TaggedAncestor | None, metadata: 
                 and attempt_scan_namespace_authority(metadata))
 
 
+# A login session's cgroup (logind). Root owns it, so no process moves itself in: what runs there descends from a
+# login, which starts with its own environment. A scope a user opens (`systemd-run --scope`) keeps the environment.
+_LOGIN_SESSION = re.compile(r"/user\.slice/user-\d+\.slice/session-\w+\.scope")
+
+
 def _service_cgroup_outside_launch(cgroup: str, metadata) -> bool:
-    """A denied process in a systemd service unit disjoint from the recorded launch cgroup is not a descendant.
+    """A denied process in a systemd service unit or a login session disjoint from the recorded launch cgroup is not a descendant.
 
     macOS: neither is one in another coalition; a descendant never leaves its launchd job's or application's."""
 
@@ -1886,7 +1891,7 @@ def _service_cgroup_outside_launch(cgroup: str, metadata) -> bool:
         return False
     if namespace == _COALITION_NAMESPACE:
         return cgroup != launch
-    if not cgroup.rstrip("/").rsplit("/", 1)[-1].endswith(".service"):
+    if not cgroup.rstrip("/").rsplit("/", 1)[-1].endswith(".service") and not _LOGIN_SESSION.fullmatch(cgroup):
         return False
 
     def inside(outer: str, inner: str) -> bool:
@@ -1918,7 +1923,7 @@ def _denied_process_outside_attempt(
     ancestor: _TaggedAncestor | None = None, outside: bool = False,
 ) -> bool:
     """A denied process born before this exact local child, running in a systemd service
-    unit disjoint from the cgroup recorded at launch, living outside the user namespace recorded
+    unit or a login session disjoint from the cgroup recorded at launch, living outside the user namespace recorded
     at launch (`_outside_launch_user_namespace`), or hanging under another attempt's
     process born after that child (`_younger_other_attempt_ancestor`), is not its descendant."""
     if not metadata.get('pid') and metadata.get('launch_outcome') in {'never-launched', 'reaped-before-publish'}:
@@ -1967,7 +1972,7 @@ def attempt_tagged_descendants(
     case is ``unverifiable`` rather than a false death. Only a verified different
     UID, a fork by a live parent under another real UID, itself or over denied parents (`_forked_across_uid_boundary`),
     an adjacent stable birth earlier than this exact local child, a systemd
-    `.service` unit disjoint from the cgroup recorded at launch (`launch_cgroup_b64`,
+    `.service` unit or a login session disjoint from the cgroup recorded at launch (`launch_cgroup_b64`,
     same cgroup namespace), a user namespace outside the one recorded at launch when this observer
     is in that same one (`launch_user_ns`), or a nearest readable ancestor, reached over denied same-UID
     parents, that carries another attempt's tag, names this attempt nowhere and was born after

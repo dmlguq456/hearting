@@ -6028,7 +6028,7 @@ class DeniedLateProcess(unittest.TestCase):
 
 class LaunchCgroupDeniedEnvironTest(DeniedLateProcess):
  """A same-UID process whose environment cannot be read is outside the attempt when it runs in a
- systemd service unit disjoint from the cgroup recorded at launch; anything else stays unverifiable."""
+ systemd service unit or a login session disjoint from the cgroup recorded at launch; anything else stays unverifiable."""
 
  LAUNCH="/user.slice/user-1000.slice/session-7.scope"
  NS="cgroup:[4026531835]"
@@ -6057,9 +6057,20 @@ class LaunchCgroupDeniedEnvironTest(DeniedLateProcess):
     self.assertEqual(self.probes(self.recorded).state,"empty")
     self.assertEqual(D.attempt_process_quiescence(self.recorded,terminal_receipt=True).state,"quiescent")
 
- def test_a_disjoint_scope_stays_unverifiable(self):
+ def test_a_denied_process_in_another_login_session_is_not_a_descendant(self):
+  # a training started over ssh while the attempt ran: launched from a terminal server's service, or from a login itself
+  served=dict(self.plain,**D.launch_cgroup_values("/user.slice/user-1000.slice/user@1000.service",self.NS))
+  for path in ("/user.slice/user-1000.slice/session-8.scope","/user.slice/user-1000.slice/session-c2.scope"):
+   for recorded in (self.recorded,served):
+    with self.denied(),self.cgroup(path),self.same_ns():
+     self.assertEqual(self.probes(recorded).state,"empty")
+     self.assertEqual(D.attempt_process_quiescence(recorded,terminal_receipt=True).state,"quiescent")
+
+ def test_a_disjoint_scope_a_user_can_open_stays_unverifiable(self):
   for path in ("/user.slice/user-1000.slice/user@1000.service/app.slice/vte-spawn-1.scope",
-               "/user.slice/user-1000.slice/session-8.scope"):
+               "/user.slice/user-1000.slice/user@1000.service/app.slice/session-8.scope",
+               "/user.slice/user-1000.slice/user@1000.service/app.slice/run-u8.scope",
+               "/user.slice/user-1000.slice/session-8.scope/below"):
    with self.denied(),self.cgroup(path),self.same_ns():
     self.unverifiable(self.recorded)
 
