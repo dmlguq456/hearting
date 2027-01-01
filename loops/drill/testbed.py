@@ -44,6 +44,7 @@ TREE = DRILL.parents[1]
 sys.path.insert(0, str(TREE / "utilities"))
 
 HOME = "/home/drill"
+from dispatch_contract import state_root
 from model_config import parse_config
 
 _codex_profiles = parse_config(TREE / "adapters/codex/config/models.conf")
@@ -59,7 +60,6 @@ MODELS = {
 DUE_MODELS = ("haiku", "sonnet", "muse")                      # a full round is every case on each of these
 STALE_DAYS = 7
 KEEP_RUN_DAYS = 30
-OLDER_ROUND = "de4fefc37bdb3e82"                              # digest of a full round as it was before a line said how many runs are full
 ROUND_SECONDS = 6 * 3600                                      # the most a due round may take, its models together
 MOST = 3                                                      # of five runs: what a failure where it used to work is judged by
 SETTLED_EVERY = 20                                            # seconds between two looks at a case that has a settled.sh
@@ -123,7 +123,6 @@ def world_env(extra: dict | None = None) -> dict[str, str]:
 
 def testbed_login(harness: str) -> Path:
     """The folder that holds the testbed's own login of one harness, and nothing the person uses."""
-    from dispatch_contract import state_root
     return state_root(os.environ) / "testbed-login" / harness
 
 
@@ -255,8 +254,8 @@ def installed_release() -> Path:
     return (data / "hearting/current").resolve()
 
 
-def release_name(folder: Path, marker: str = "RELEASE_VERSION") -> str:
-    marker = folder / marker
+def release_name(folder: Path) -> str:
+    marker = folder / "RELEASE_VERSION"
     return marker.read_text(encoding="utf-8").strip() if marker.is_file() else ""
 
 
@@ -265,13 +264,6 @@ def build_name(ref: str | None) -> str:
         return release_name(installed_release())
     return subprocess.run(["git", "-C", str(TREE), "rev-parse", "--short=9", f"{ref}^{{commit}}"],
                           check=True, capture_output=True, text=True).stdout.strip()
-
-
-def commit_of(build: str) -> str:
-    """The commit a release was made from, as `run --ref` names it: its folder or this checkout's tag says. Else the name it has."""
-    with contextlib.suppress(OSError, subprocess.CalledProcessError):     # "$Format..." is a file no `git archive` has filled in
-        build = release_name(installed_release().parent / build, "loops/drill/RELEASE_COMMIT").partition("$")[0][:9] or build_name(build)
-    return build
 
 
 def release_assets(ref: str | None, assets: Path) -> str:
@@ -564,8 +556,8 @@ def not_run(job: dict, why: str) -> dict:
     return {"run": job["run"], "batch": job["batch"], "round": job["round"], "case": job["case"], "n": job["n"],
             "at": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "release": job["release"],
             "model": job["model"], "harness": harness, "asked": model, "used": [], "result": NONE, "why": why,
-            "warnings": [], "seconds": 0, "turns": "?", "worked": job.get("worked", False), "full": job.get("full", 0),
-            "tokens": {"input": 0, "cache_write": 0, "cache_read": 0, "output": 0}, "raw": "", "commit": job.get("commit", "")}
+            "warnings": [], "seconds": 0, "turns": "?", "worked": job.get("worked", False),
+            "tokens": {"input": 0, "cache_write": 0, "cache_read": 0, "output": 0}, "raw": ""}
 
 
 def run_one(base: Path, out: Path, job: dict, deadline: float) -> dict:
@@ -704,33 +696,19 @@ def broke(before: dict, after: dict, names: dict[int, str]) -> list[dict]:
 
 # ---------------------------------------------------------------- what is due
 
-def full_round(cases: dict[str, dict]) -> set[tuple[str, str]]:
-    return {(model, name) for model in DUE_MODELS for name, case in cases.items()
-            if not case["adapters"] or model_of(model)[0] in case["adapters"]}
-
-
 def not_due(out: Path, now: dt.datetime | None = None) -> str:
-    """Why `due` runs nothing now and when it can, or "" when a full round is due. Only the records decide.
-    What a full round had no time or usage left for is missing from it; what could not run here is not, unless nothing could."""
-    rows, release = read_rows(out / "results.jsonl"), release_name(installed_release())
-    # A release and its commit are one build, whichever name each run has.
-    commits = {name: commit_of(name) for name in {release, *(row.get("commit") or row["release"] for row in rows)}}
-    today, parts, full = full_round(load_cases()), {}, {}
-    for row in rows:
-        pair, build = (row["model"], row["case"]), commits[row.get("commit") or row["release"]]
-        if pair[0] in DUE_MODELS and row.get("full", pair in today) and not row["why"].endswith((ROUND_OVER, LIMITED)):
-            done = parts.setdefault(build, {})
-            done[pair] = row
-            if (len(done) >= row["full"] if "full" in row else done.keys() >= today
-                    or hashlib.sha256(repr(sorted(done)).encode()).hexdigest()[:16] == OLDER_ROUND):
-                if any(line["raw"] for line in parts.pop(build).values()):
-                    full[build] = {line["batch"] for line in done.values()}
-    batches = set().union(*full.values())                     # a round ends with its last run, also one that runs a failure again
-    last = max((dt.datetime.fromisoformat(row.get("end", row["at"])) for row in rows if row["batch"] in batches), default=None)
-    if not last or (now or dt.datetime.now().astimezone()) >= last + dt.timedelta(days=STALE_DAYS) and commits[release] not in full:
-        return ""
-    return (f"not due: the last full round ended {last.astimezone():%Y-%m-%d %H:%M:%S}. The next can run from "
-            f"{(last + dt.timedelta(days=STALE_DAYS)).astimezone():%Y-%m-%d %H:%M:%S}, on a release that has had none (installed: {release})")
+    """Why `due` runs nothing now and when it can, or "" when a round is due: a week after its last full one, on another release.
+    A round that was stopped, or had no usage or time left for a case, is not full; nor is one in which nothing could run."""
+    rows = [row for row in read_rows(out / "results.jsonl") if row["round"] == "due" and not row["why"].endswith((ROUND_OVER, LIMITED))]
+    for batch in reversed(dict.fromkeys(row["batch"] for row in rows)):
+        lines = [row for row in rows if row["batch"] == batch]
+        if any(row["raw"] for row in lines) and len({(row["model"], row["case"]) for row in lines}) == lines[0]["full"]:
+            last, release = max(dt.datetime.fromisoformat(row["end"]) for row in lines), lines[0]["release"]
+            week = last + dt.timedelta(days=STALE_DAYS)
+            if (now or dt.datetime.now().astimezone()) >= week and release != release_name(installed_release()):
+                break
+            return f"not due: the last full round ended {last:%F %T} on {release}; the next can run from {week:%F %T}, on another release"
+    return ""
 
 
 @contextlib.contextmanager
@@ -756,12 +734,11 @@ def run_round(out: Path, kind: str, models: list[str], names: list[str], repeat:
     results = out / "results.jsonl"
     deadline = time.monotonic() + seconds
     release = build_name(ref)
-    commit = commit_of(release)
     batch = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     blocked = {model: why for model in models if (why := login_problem(model_of(model)[0]))}
     was = cells(before := read_rows(results), cases, models)
     plan = [{"run": f"{batch}-{model.replace('/', '_').replace(':', '-')}-{name}-{n}", "batch": batch, "round": kind,
-             "case": name, "n": n, "model": model, "release": release, "commit": commit, "full": len(full_round(cases)) if name in cases else 0,
+             "case": name, "n": n, "model": model, "release": release,
              "worked": any(was[number, model]["state"] == OK for number in cases.get(name, {}).get("mechanisms", ())),
              "timeout": cases.get(name, {}).get("timeout", 1800), "answer": cases.get(name, {}).get("answer", "")}
             for n in range(1, repeat + 1) for name in names for model in models
@@ -773,7 +750,7 @@ def run_round(out: Path, kind: str, models: list[str], names: list[str], repeat:
 
     def write(record: dict) -> dict:
         with writing:                                         # each run is kept as it ends
-            append_rows(results, [{**record, "end": dt.datetime.now().astimezone().isoformat(timespec="seconds")}])
+            append_rows(results, [{**record, "full": len(plan), "end": dt.datetime.now().astimezone().isoformat(timespec="seconds")}])
         print(f"  {record['model']} {record['case']} #{record['n']}: {WORDS[record['result']]} "
               f"{record['seconds']}s {record['why']}", flush=True)
         return record
@@ -934,7 +911,6 @@ def write_page(out: Path, now: dt.datetime | None = None) -> Path:
 # ---------------------------------------------------------------- commands
 
 def default_out() -> Path:
-    from dispatch_contract import state_root
     return state_root(os.environ) / "testbed"
 
 

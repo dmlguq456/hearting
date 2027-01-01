@@ -97,13 +97,11 @@ mechanism × model.
   `FAIL`), is 시험 못 함, not 안 됨. One that printed `SETTLED:` and no `FAIL` before it ran out of time or broke off is 됨.
   A cell not measured again for more than seven days also says 오래됨.
 - **Due.** Whoever installs a new release calls `due` next; nothing calls it by itself. It runs one full round, every case
-  once on `haiku`, `sonnet` and `muse`, when seven days have passed since the last full round ended and the installed
-  release has had none. Otherwise it runs nothing and says when the next can be. The records of that `--out` alone decide: a
-  full round is every case there was then on all three models on one release, run at once or in parts, by `due` or by `run`.
-  What a stop, a usage limit or the round's time (six hours for the three models together) left out is missing from it, so it
-  is still due; what this machine could not run (no testbed login, preparation failed) is not, unless nothing ran at all.
-  Runs of a release and of the commit it was made from (`run --ref`) are one build: each run records the commit, which the
-  release carries (`git archive` fills in `RELEASE_COMMIT`), or a checkout with its tag knows.
+  once on `haiku`, `sonnet` and `muse`, when seven days have passed since its last full round ended and another release is
+  installed. Otherwise it runs nothing and says when the next can be. The records of that `--out` alone decide, and what `run`
+  ran is no round. A round that was stopped, or that a usage limit or its time (six hours for the three models together) left
+  incomplete, does not count; one in which this machine could not run some cases (no testbed login, preparation failed) does,
+  unless nothing ran at all.
 - It blocks nothing: the exit code does not follow the verdicts.
 
 ### The Testbed Login
