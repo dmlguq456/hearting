@@ -2475,10 +2475,10 @@ def _group_sections(group: Mapping[str, Any], statuses: Mapping[str, Tuple[Mappi
             values += [_value_cell(cells[cid].get(c), t) for c in columns]
             lines.append("| " + " | ".join(_md_cell(v) for v in values) + " |")
         elsewhere = []
-        for cid in catalog_order:
-            if cid in shown:
+        for cid in catalog_order:    # the columns are few: a newest value none of them holds is said, never left out
+            column = max([c for c in cells[cid] if c[0] == 0] or cells[cid])
+            if column in columns:
                 continue
-            column = max(cells[cid])
             value, point = _value_cell(cells[cid][column], t), _point_name(column, cells[cid][column], True)
             elsewhere.append(f"{name_of(cid)}: " + (t("experiment.table.at", point=point, value=value) if point else value))
         if elsewhere:
@@ -2587,7 +2587,7 @@ def render_leaderboard(doc: Mapping[str, Any], group: Optional[str] = None, lang
     """Per group, what each condition changed, why, and what it scored, from a `status()` document.
 
     A table holds values measured one way (`_method`), its columns time points; the control leads,
-    then the conditions measured furthest along.  Conditions with a value only at another point, or
+    then the conditions measured furthest along.  A newest value at a point no column holds, and conditions with
     none yet, are named under it, and the runs no condition claims are summed up by job.  Markdown that
     pastes whole: only list lines follow a table without a blank line.  The same catalog and run
     records give the same text on every call."""

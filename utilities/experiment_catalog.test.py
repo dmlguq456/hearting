@@ -293,6 +293,14 @@ class NewestValue(Base):
         self.write_run(root, "train", series={"wer": [(10, 20.9)]})
         self.assertIn("최근 21.00%@10", self.line(root, "실험"))       # at one epoch the written one stands
 
+    def test_a_newest_value_no_column_holds_is_said_under_the_table(self):
+        # 2027-01-01: the control read 18.56 at its last column while it stood at 24.73 sixteen epochs later.
+        root = self.project(*(("기준선", epoch, value, self.CONT) for epoch, value in ((10, 23.42), (30, 18.56), (46, 24.73))),
+                            *((name, epoch, 20.0, self.CONT) for name in ("실험", "하나 더") for epoch in (10, 30, 40, 50)))
+        text = E.render_leaderboard(E.status(root, now=NOW), None, "ko")
+        self.assertIn("| epoch 10 | 30 | 40 | 50 |", text)
+        self.assertIn("\n- **표에 없는 시점의 가장 새 값** · 기준선: epoch 46에서 24.73\n", text + "\n")
+
     def test_other_data_is_no_difference(self):
         root = self.project(("기준선", 30, 7.77, self.CONT, {"measured_on": "다른 회의"}), ("실험", 30, 7.84, self.CONT))
         comparison = self.cond(E.status(root, now=NOW), "실험")["comparison"]
@@ -1050,7 +1058,7 @@ class Leaderboard(Base):
         self.assertEqual(rows_of(first), order)                              # furthest along first, then the better value
         self.assertIn("| 한 \\| 칸 |", first)
         self.assertIn("| " + "가" * 39 + "… |", first)                         # 80 columns wide
-        self.assertEqual(lines[-2], "- **다른 시점에만 값이 있음** · 다른 시점: epoch 5에서 31.70")
+        self.assertEqual(lines[-2], "- **표에 없는 시점의 가장 새 값** · 다른 시점: epoch 5에서 31.70")
         self.assertEqual(lines[-1], "- **값이 아직 없음** · 값 없음")
         self.assertEqual(second.splitlines()[:2], ["WER (%), 낮을수록 좋음 · 가상 평가 A · 4채널 · 발화별",
                                                    "| 조건 | epoch 10 | 20 | 30 | 50 |"])
@@ -1164,7 +1172,7 @@ class Leaderboard(Base):
         E.run_write(root, lambda ctx: E.op_result(ctx, rows, "2026-12-31"), now=NOW + 1)
         text = self.table(root)
         self.assertIn("| 조건 | 바꾼 점 | 왜 | epoch 10 | 20 | 30 | 50 |", text)     # 5 has four conditions but no control
-        self.assertIn("**다른 시점에만 값이 있음** · 라: epoch 5에서 95.00", text)
+        self.assertIn("**표에 없는 시점의 가장 새 값** · 라: epoch 5에서 95.00", text)
 
     def test_the_command_is_exit_zero_even_for_a_broken_or_missing_catalog(self):
         root = self.setup_root()

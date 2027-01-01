@@ -2743,8 +2743,8 @@
    "ko": "값이 아직 없음"
   },
   "experiment.table.other_points": {
-   "en": "values only at other time points",
-   "ko": "다른 시점에만 값이 있음"
+   "en": "newest values at time points not in the table",
+   "ko": "표에 없는 시점의 가장 새 값"
   },
   "experiment.table.unlinked": {
    "en": "{count} run(s) not in the table ({jobs} job(s)). Latest {few}:",
