@@ -2083,6 +2083,10 @@ def _decision_pieces(root):
     return [path for _, path in sorted(pieces)]
 
 
+# What ``_project_result_path`` drops at the top of a work tree, said to git so it is never walked.
+_OUTSIDE_ARTIFACTS = ("--", ".", ":(top,exclude).agent_reports", ":(top,exclude).claude_reports")
+
+
 def _project_result_path(path, artifact_root):
     return (not path.is_relative_to(artifact_root)
             and not {".agent_reports", ".claude_reports"}.intersection(path.parts))
@@ -2099,7 +2103,7 @@ def _capture_inventory(cwd, artifact_root, *, git, deadline):
         env = dict(os.environ)
         env.update(GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
         result = subprocess.run(["git", "--no-optional-locks", "-C", str(cwd), "status",
-                                 "--porcelain=v1", "-z", "--untracked-files=all"],
+                                 "--porcelain=v1", "-z", "--untracked-files=all", *_OUTSIDE_ARTIFACTS],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=remaining, env=env, check=False)
         if result.returncode:
             raise ValueError("start-inventory-git-failed")
@@ -4121,15 +4125,20 @@ def finish_rows(route, node, commit, cwd, observation, *, root):
         if common and commit and source:
             diff = _git_read(common, ["diff", "--name-status", "-z", "--no-textconv", "--no-ext-diff",
                                       "--no-renames", source, commit], timeout=_remaining(deadline))
-            status = subprocess.run(["git", "-C", str(checkout), "status", "--porcelain=v1", "-z", "--untracked-files=all"],
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=_remaining(deadline),
-                                    env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}, check=False)
-            if diff.returncode or status.returncode:
+            # Two questions: a rename may pair with an artifact, so only the untracked listing leaves those out.
+            questions = (["ls-files", "-z", "--others", "--exclude-standard", *_OUTSIDE_ARTIFACTS],
+                         ["status", "--porcelain=v1", "-z", "--untracked-files=no"])
+            listed, status = [subprocess.run(
+                ["git", "-C", str(checkout), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=_remaining(deadline),
+                env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}, check=False)
+                for args in questions]
+            if diff.returncode or listed.returncode or status.returncode:
                 raise ValueError("finish-git-failed")
             values = diff.stdout.split(b"\0")
             changed = {os.fsdecode(values[i + 1]) for i in range(0, len(values) - 1, 2)
                        if values[i] in (b"M", b"A", b"T")}
-            tracked, untracked, staged = _status_names(status.stdout)
+            tracked, _, staged = _status_names(status.stdout)
+            untracked = {os.fsdecode(name) for name in listed.stdout.split(b"\0") if name}
             current_rows = []
             if start_rows is not None:
                 for name in sorted(untracked):
