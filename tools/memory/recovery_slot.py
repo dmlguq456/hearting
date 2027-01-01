@@ -253,35 +253,13 @@ def view(con) -> dict:
             if old[0] not in boots and len(kept) < EARLIER:
                 kept.append(old)
                 boots.add(old[0])
-        out[source] = {"body": entry[1], "order": _order(entry[2]), "earlier": [old[1] for old in kept],
+        out[source] = {"body": entry[1], "earlier": [old[1] for old in kept],
                        "exchange": exchange, "updated": changed_at}
     return out
 
 
-def merge_rows(con, rows: list[dict]) -> list[dict]:
-    """``rows`` of the memory records (`recovery-records`) with this place read along: per source the newer one
-    (``_order``). One record in each place is the ordinary mixed-release state, never two records."""
-    held = view(con)
-    if not held:
-        return rows
-    rules, known = _rules(), {}
-    for index, row in enumerate(rows):
-        try:
-            record = _record(rules, row["body"])
-        except SlotError:
-            continue          # stays listed, so the reader reports it
-        if row["source"] == f"herdr-recovery:{record['source'].replace('/', ':')}":
-            known.setdefault(record["source"], []).append((index, _order(record)))
-    dropped, added = set(), []
-    for source, entry in sorted(held.items()):
-        older = known.get(source, [])
-        if any(order > entry["order"] for _index, order in older):
-            for index, _order_ in older:      # an earlier release wrote later than this place holds
-                rows[index]["earlier"] = entry["earlier"]
-            continue
-        dropped.update(index for index, _order_ in older)
-        key = f"herdr-recovery:{source.replace('/', ':')}"
-        added.append({"id": f"recovery-slot:{source}", "source": key, "status": "active",
-                      "store_updated": entry["updated"], "body": entry["body"], "exchange": entry["exchange"],
-                      "earlier": entry["earlier"]})
-    return [row for index, row in enumerate(rows) if index not in dropped] + added
+def rows(con) -> list[dict]:
+    """What `recovery-records` prints: per source the newest record, with the records of earlier boots."""
+    return [{"id": f"recovery-slot:{source}", "source": f"herdr-recovery:{source.replace('/', ':')}", "status": "active",
+             "store_updated": entry["updated"], "body": entry["body"], "exchange": entry["exchange"],
+             "earlier": entry["earlier"]} for source, entry in sorted(view(con).items())]

@@ -49,7 +49,6 @@ BUNDLE_SCHEMA = "hearting.herdr-recovery-bundle/v3"
 BUNDLE_SCHEMA_V2 = "hearting.herdr-recovery-bundle/v2"      # read only: a conversation is one file
 BUNDLE_SCHEMA_V1 = "hearting.herdr-recovery-bundle/v1"      # read only: ... and no dispatch state in it
 RECORD_SCHEMA = "hearting.herdr-recovery-record/v1"
-RECORD_TYPE = "herdr-recovery-record"
 STATE_VERSIONS = (3,)           # Herdr 0.6.6 `session.json` schema, proven by a real capture
 RUNTIMES = ("claude", "codex", "opencode")
 # Smaller of 64 KiB and the memory body limit (protocol_v2.MAX_STRING_BYTES, 512 KiB).
