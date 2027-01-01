@@ -148,6 +148,72 @@ class ChoiceTest(ReachCase):
         self.assertIn(rid, self.ok("recall", rid[-6:], "--no-touch").stdout)
 
 
+class WrittenRuleTimeTest(ReachCase):
+    """A rule a window writes by hand keeps the time it was written, with or without an origin."""
+
+    def write(self, body, *flags, rtype="preference", scope="project", tier="durable"):
+        out = self.ok("add", tier, rtype, body, "--scope", scope, *flags).stdout
+        return re.search(r"(?:→ |recurred; incremented strength: )(\S+)", out).group(1)
+
+    def rules(self, scope):
+        shared = scope == "global"
+        return [re.sub(r"^\[all projects\] | …_\w{6}$", "", line) for line in self.sections().get(RULES, [])
+                if line.startswith("[all projects]") == shared]
+
+    def said(self, rid):
+        (raw,), = self.sql("SELECT tags FROM records WHERE id=?", (rid,))
+        return [tag for tag in json.loads(raw or "[]") if tag.startswith("preference-said:")]
+
+    def test_the_two_rules_written_last_are_the_two_shown(self):
+        p, c = "preference", "user-correction"
+        written = [self.write(f"{scope} rule written as number {n}", rtype=rtype, scope=scope)
+                   for scope, kinds in (("global", (p, p, c, p)), ("project", (c, c, p, p)))
+                   for n, rtype in enumerate(kinds)]
+        for scope in ("global", "project"):
+            self.assertEqual(self.rules(scope), [f"{scope} rule written as number {n}" for n in (3, 2)])
+        self.assertEqual([len(self.said(rid)) for rid in written], [1] * 8)
+
+    def test_the_same_rule_written_again_keeps_one_new_time_and_goes_first(self):
+        cases = (("preference", (), ()), ("user-correction", (), ()),
+                 ("preference", ("--source", "dates"), ("--source", "dates")),
+                 ("user-correction", ("--source", "names"), ("--source", "names")),
+                 ("preference", ("--tags", "preference-origin:direct", "--links", "evidence:x"), ()))
+        for n, (rtype, first, again) in enumerate(cases):
+            body = f"the rule that is said again, number {n}"
+            rid = self.write(body, *first, rtype=rtype, scope="global")
+            before = self.said(rid)
+            self.write(f"another rule written in between, number {n}", scope="global")
+            self.assertEqual(self.write(body, *again, rtype=rtype, scope="global"), rid)
+            after = self.said(rid)
+            self.assertEqual((len(before), len(after)), (1, 1), body)
+            self.assertGreater(after, before)
+            self.assertEqual(self.rules("global")[0], body)
+        stale = "preference-said:2020-01-01T00:00:00.000Z"
+        rid = self.write("a caller cannot date its own rule", "--tags", stale, rtype="user-correction")
+        self.assertGreater(self.said(rid), [stale])
+
+    def test_supersede_activate_and_graduate_leave_one_time(self):
+        old, new, newer = (self.write(f"rule version {name}") for name in ("one", "two", "three"))
+        held = self.said(old)
+        self.ok("supersede", old, "--by", new)
+        self.ok("supersede", new, "--by", newer)
+        self.ok("activate", old)
+        self.assertEqual((self.said(old), len(self.said(new))), (held, 1))
+        working = self.write("a correction first kept for a while", rtype="user-correction", tier="working")
+        self.assertEqual(self.said(working), [])
+        self.ok("graduate", working)
+        self.assertEqual(self.said(working), [])
+        self.assertEqual(self.write("a correction first kept for a while", rtype="user-correction"), working)
+        self.assertEqual(len(self.said(working)), 1)
+
+    def test_a_record_with_no_time_comes_after_the_timed_ones_of_its_day_and_keeps_its_tags(self):
+        for name in ("zz-old-1", "zz-old-2"):       # ids that would win a tie of the same day
+            self.put(f"an old rule with no time, {name}", scope="global", id=name, canonical_id=name)
+        self.write("the rule written by hand today", scope="global")
+        self.assertEqual(self.rules("global"), ["the rule written by hand today", "an old rule with no time, zz-old-2"])
+        self.assertEqual(self.sql("SELECT tags FROM records WHERE id LIKE 'zz-old-%'"), [("[]",), ("[]",)])
+
+
 class FenceTest(ReachCase):
     def test_nothing_of_another_project_is_shown(self):
         repo = mem_base.repo_topic(ELSEWHERE)

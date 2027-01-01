@@ -568,7 +568,7 @@ write (`write_preference`). `--tags preference-origin:direct` needs `--links evi
 the user said it; a main session's own write adds `evidence:session:<harness>:<id>`), and
 `preference-origin:observed` needs `approval:<ref>` (where the user agreed to keep what was
 observed; it stays an observation). Without its ground the tag is dropped with one stderr line and
-the write is the earlier one. With it, `source` and ID come from scope, project, audience labels
+the write is unkeyed. With it, `source` and ID come from scope, project, audience labels
 (`field:`, `unit:`, `audience:`) and subject (`--source`, else the body): a retry finds the same
 record, another audience stays separate, and an observation never replaces a direct instruction.
 One key is one ID on every store (the subject is compared case-folded): a key keeps the ID any
@@ -593,8 +593,10 @@ fields it had when merged, never the kept record's later words, under the same f
 record (a flagged record, or one outside the project without `--all`, is not found, and a hidden
 record's ID is not named). A body the operation log cannot reproduce exactly as the merge recorded
 it is not shown; only the merge is. Reading writes, restores and consumes nothing. `preference-said:<UTC time>` records when the user said the kept words. A
-manual write is said now and replaces the body (`mem history <id>` keeps the old body, tags and
-links in the store that replaced it). Session tidy writes only words quoted from its own input,
+manual `mem add` of a durable `preference` or `user-correction` is said now, with or without an origin, and a
+changed rule replaces the body (`mem history <id>` keeps the old body, tags and links in the store that
+replaced it). Writing the same words again leaves one time, the new one, so the latest rules of a session
+start are in the order they were last said; a record with no time counts by the day it was made. Session tidy writes only words quoted from its own input,
 timed by the transcript row that holds them (the input's `said` list; an answer's `answered_at`;
 an OpenCode message's own `time_created`, never its `time_updated`, which moves on later edits). It changes a kept
 rule, same ID, only with direct words said later, through `add` with the rule's key or `supersede`

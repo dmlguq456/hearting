@@ -323,6 +323,14 @@ def _autostart_search_path(command: Path) -> str:
     return ":".join(dict.fromkeys([*map(str, installed), *system.split(":")]))
 
 
+# At boot this unit may come before a share mounted with `nofail`, and Herdr opens no conversation in a folder
+# that is not there yet. A mount that fails ends its job too, so a share that is gone does not hold the start.
+_AUTOSTART_WAIT = (
+    """ExecStartPre=-/bin/sh -c "n=0; while [ $$n -lt 120 ] && systemctl list-jobs --no-legend 2>/dev/null"""
+    """ | grep -q '[.]mount  *start'; do sleep 1; n=$$((n+1)); done"\n"""
+    "TimeoutStartSec=180\n")
+
+
 def _autostart_body(command: Path, env) -> bytes:
     """The unit that starts what a person's first `herdr` starts.
 
@@ -343,6 +351,7 @@ def _autostart_body(command: Path, env) -> bytes:
         + _AUTOSTART_MARK.decode()
         + "\n[Service]\n"
         + environment
+        + _AUTOSTART_WAIT
         + f"ExecStart={distribution._systemd_quote(command)} server\n"
         "KillMode=process\n"
         "OOMPolicy=continue\n"

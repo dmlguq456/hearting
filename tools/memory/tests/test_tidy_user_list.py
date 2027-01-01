@@ -304,6 +304,7 @@ class LaterWritesTest(ListCase):
 
     def test_undo_takes_back_the_batch_and_leaves_what_was_written_since(self):
         old, shared, _other = self.here_and_there()
+        seeded = json.loads(self.records()[old[0]]["tags"])                      # the time it was written
         got = self.choose("a", *self.full_list(old, shared))
         main, everyone, field, lookup = got["added"]
         self.mem("reinforce", old[0])                                                   # somebody met it again
@@ -318,7 +319,7 @@ class LaterWritesTest(ListCase):
         now = self.records()
         self.assertEqual((now[everyone]["status"], now[everyone]["body"]), ("active", LATER))   # the user's later words
         self.assertEqual({now[rid]["status"] for rid in (main, field, lookup)}, {"superseded"})
-        self.assertEqual((json.loads(now[old[0]]["tags"]), now[old[0]]["strength"]), ([], 2))
+        self.assertEqual((json.loads(now[old[0]]["tags"]), now[old[0]]["strength"]), (seeded, 2))
         self.assertEqual(json.loads(now[old[1]]["tags"]), [MARK + "gone"])                      # the other list's mark
         self.assertEqual(json.loads(now[shared[0]]["topics"]), ["windows", "field:plan"])
         self.mem("tidy-undo", "b")
