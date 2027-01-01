@@ -518,7 +518,9 @@ class CellTexts(Cell):
                 blocking, passing = lines["completed-review-blocking"], lines["completed-marker"]
                 if label == "cell":
                     self.assertEqual(passing, ["Next ready: nothing to start; the independent review has finished. "
-                                               "Act on its verdict as your task describes, then return your final handoff."])
+                                               "Act on its verdict as your task describes, then return your final handoff. "
+                                               "Remarks it left without blocking stay in that review's report: yours gives "
+                                               "only their number and its path, never as remaining work."])
                     self.assertEqual(len(blocking), 1)
                     self.assertIn("Follow the Review FAIL instruction above", blocking[0])
                     self.assertNotIn("then return your final handoff", blocking[0])

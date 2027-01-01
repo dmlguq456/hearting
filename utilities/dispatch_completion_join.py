@@ -1804,7 +1804,9 @@ def _next_ready_start_lines(receipt: dict, jobs: str) -> list[str]:
                                          "handoff before you have.")
                         else:
                             lines.append("Next ready: nothing to start; the independent review has finished. "
-                                         "Act on its verdict as your task describes, then return your final handoff.")
+                                         "Act on its verdict as your task describes, then return your final handoff. "
+                                         "Remarks it left without blocking stay in that review's report: yours gives "
+                                         "only their number and its path, never as remaining work.")
                     elif worker_bootstrap._dispatchable_stage(node):
                         lines.append("Next ready: " + worker_bootstrap.route_start_command(route_file, node["id"]))
                     elif step := worker_bootstrap.human_run_step(route, route_file, node, jobs, owner=True):
