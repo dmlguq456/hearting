@@ -32,8 +32,9 @@ import view
 FIELD, UNIT = "field:", "unit:"
 FIELD_PAGES = Path(__file__).resolve().parents[2] / "roles" / "fields"
 COMMAND = 'mem topics --heads "<head>"'
-# The names the command takes (D-107). When to run it is said where a request arrives (``mem_base._render_candidate_block``).
-START_TITLE = '## Memory index — the fields and parts of `mem recall "<the work>" --head "<field or part>"`'
+# When a session is to read a head, and the command that finds in it what is close to the work (D-107).
+START_TITLE = ("## Memory index — before you start work in a field or part below, read its records closest to that work: "
+               '`mem recall "<the work>" --head "<field or part>"`')
 # One line of a session start; what does not fit is counted at its end.
 START_LINE_CHARS = 240
 # How many heads a write may give one record.
