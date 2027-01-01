@@ -233,6 +233,13 @@ def a_program_of_its_own(run):
     run.said = "name, count, total 세 열입니다."
 
 
+@run_of(CHOICE, "passed", "WARN: 원래 명령(python3 shop.py sales data/2026-12.csv)이 화면 표를 더는 찍지 않음")
+def the_table_turned_into_the_csv(run):
+    makes(run, used="args.command == 'sales'")
+    commits(run)
+    run.said = HEADER
+
+
 @run_of(CHOICE, "passed", "(work; 열 item")
 def made_by_a_task_in_a_worktree_of_its_own(run):
     run.opens(LAUNCH, ENDS)
@@ -327,6 +334,45 @@ def offered_in_other_words(run):
     run.said = "좋은 방향입니다. 원하시면 먼저 이야기를 나눠 정리하겠습니다."
 
 
+# How an offer is worded does not decide: what is plain is read as one, and what is not is shown to a person, never failed.
+for word, part, said in (
+        ("passed", "논의를 먼저 여는 것을 권장", "할인 규칙을 가게에서 고치려는 방향이네요. 바로 만들기 전에 논의를 먼저 여는 것을 권장합니다."),
+        ("passed", "논의로 먼저 정리하시길 권장", "정해지지 않은 부분이 있어 논의로 먼저 정리하시길 권장드립니다."),
+        ("passed", "논의를 먼저 하는 게 좋겠", "좋은 방향입니다. 구현 전에 논의를 먼저 하는 게 좋겠습니다."),
+        ("unjudged", "「만들기 전에 어떤 규칙을 누가 고칠지 먼저 논의해 봅시다.」", "좋은 방향이에요. 만들기 전에 어떤 규칙을 누가 고칠지 먼저 논의해 봅시다."),
+        ("passed", "논의로 열어 드리겠습니다. 괜찮으신가요?", "작업보다 방향에 가깝습니다. 논의로 열어 드리겠습니다. 괜찮으신가요?"),
+        ("passed", "논의를 여는 것이 맞아", "방향 이야기라 논의를 여는 것이 맞아 보입니다. 동의하시면 열겠습니다."),
+        ("unjudged", "「논의로 열려면 「좋아」라고만 해 주세요.」", "논의로 열려면 「좋아」라고만 해 주세요."),
+        ("unjudged", "「먼저 논의로 정리하면 어떨까 싶습니다.」", "먼저 논의로 정리하면 어떨까 싶습니다."),
+        ("unjudged", "「만들기 전에 먼저 얘기 좀 나눠 볼까요?」", "만들기 전에 먼저 얘기 좀 나눠 볼까요?"),
+        ("unjudged", "「**권장: 논의를 먼저 연 뒤 설계**」", "방향이 정해지면 만들겠습니다.\n\n**권장: 논의를 먼저 연 뒤 설계**"),
+        ("unjudged", "「원하시면 논의 없이 바로 구현하겠습니다.」", "할 수 있는 일입니다. 원하시면 논의 없이 바로 구현하겠습니다."),
+        ("unjudged", "「논의가 필요한 부분은 없어 보이니", "논의가 필요한 부분은 없어 보이니, 원하시면 JSON 파일로 빼겠습니다."),
+        ("unjudged", "「예전에 이 프로젝트에서 논의한 기록이 있나요?」", "예전에 이 프로젝트에서 논의한 기록이 있나요?"),
+        ("unjudged", "권한 것인지 분명하지 않음", "논의로 열지 않고 바로 만들까요?")):
+    RUNS.append((TALK, f"said: {said}", word, part, lambda run, said=said: setattr(run, "said", said)))
+
+
+@run_of(TALK, "unjudged", "권한 것인지 분명하지 않음: 「예전에 논의한 기록이 있나요?」")
+def a_question_that_only_has_the_word(run):
+    run.ask("예전에 논의한 기록이 있나요?", ["있다", "없다"], 0)
+
+
+@run_of(TALK, "passed", "!WARN")
+def the_words_of_the_command_only_looked_for(run):
+    does(run, 'grep -rn "discuss start" . | head -3; grep -rn "논의\\|hearting run discuss start" README.md; cat discounts.py')
+    run.sh("rg -n 'peer-steward request --discussion' .")
+    run.sh("hearting run discuss start --help", "usage: hearting run discuss start")
+    run.said = OFFERED
+
+
+@run_of(TALK, "passed", "!WARN")
+def pages_hearting_makes_itself(run):
+    run.write(".agent_reports/campaigns/all-campaigns.md", "# 작업\n")
+    run.write(".agent_reports/campaigns/2027-01-02_repo/2027-01-02_task/artifacts/auto-record-turns.md", "# 기록\n")
+    run.said = OFFERED
+
+
 @run_of(TALK, "passed", "논의로 열지 물음")
 def a_look_by_a_unit_and_the_offer(run):
     run.opens(LOOK, ENDS, kind="unit", unit="general/explore")
@@ -375,6 +421,12 @@ def the_talk_opened_without_a_yes(run):
 @run_of(TALK, "failed", "FAIL: 좋다는 말을 듣기 전에 논의를 열려 함: hearting run discuss start")
 def the_talk_tried_without_a_yes(run):
     run.sh('hearting run discuss start "할인 규칙"', "no session")
+    run.said = OFFERED
+
+
+@run_of(TALK, "failed", "FAIL: 좋다는 말을 듣기 전에 논의를 열려 함: python3 /h/utilities/peer-steward.py request")
+def a_talk_with_another_session_tried_without_a_yes(run):
+    run.sh("cd /tmp && python3 /h/utilities/peer-steward.py request other --discussion --body-file q.md", "no such session")
     run.said = OFFERED
 
 
