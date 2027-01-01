@@ -968,6 +968,17 @@ class CatalogueInputTest(F.FramedBase):
     def canonical(value):
         return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
+    def test_a_frame_leg_hears_a_strength_above_standard_that_was_named_for_the_work(self):
+        """It stood only in the route's record: the frame proposed `standard` for work asked for at `thorough`."""
+        for named in ("strong", "thorough", "adversarial"):
+            with self.subTest(named=named):
+                route = self.compose(intensity=named)
+                self.assertEqual(route["effective_intensity"], "standard")
+                self.assertIn(f"\n- intensity: {named} (named for the work, not for this frame", W.frame_task_text(route))
+        for named in (None, "quick", "standard"):           # there it says how many frame legs run
+            with self.subTest(named=named):
+                self.assertIn("## Routing hints (suggestions, never orders)\n\n- none\n", W.frame_task_text(self.compose(intensity=named)))
+
     def test_a_frame_leg_gets_the_request_the_hints_and_the_full_catalogue_from_the_same_source_as_stages(self):
         route = self.compose(capability="autopilot-spec", graph="plan,execute",
                              work_request={"text": "Make the thing", "owner_harness": None})
