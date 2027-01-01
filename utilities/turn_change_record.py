@@ -366,8 +366,13 @@ def _git(top: Path, args, env, *, text=True, timeout=None):
 
 
 def _status(top: Path, env, untracked: str, timeout=None):
+    # ``snapshot`` drops a top-level artifact folder whole, so git does not walk a real one. Behind
+    # a link the name stands for another folder, which git lists under its own path: left to the filter.
+    skip = [f":(top,exclude){name}" for name in gate._ARTIFACT_DIRS
+            if (top / name).is_dir() and not (top / name).is_symlink()]
     return _git(top, ["status", "--porcelain=v1", "-z", f"--untracked-files={untracked}", "--no-renames",
-                      "--ignore-submodules=dirty"], env, text=False, timeout=timeout)
+                      "--ignore-submodules=dirty", *(["--", ".", *skip] if skip else [])],
+                env, text=False, timeout=timeout)
 
 
 def _slow_marker(env, top: Path) -> Path:

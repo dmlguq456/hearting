@@ -488,6 +488,47 @@ class BoundEvidenceTest(unittest.TestCase):
             summary = next(row for row in rows if row.get("unit") == "folder")
             self.assertFalse(summary["coverage"]["failed"])
 
+    def test_direct_document_listing_never_asks_git_for_untracked_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / "project"
+            root = project / ".agent_reports"
+            (project / "docs").mkdir(parents=True)
+            root.mkdir()
+            git = ["git", "-C", str(project), "-c", "user.name=Fixture", "-c", "user.email=f@example.test"]
+            subprocess.run([*git, "init", "-q"], check=True)
+            for name in ("moved.md", "renamed.md", "filed.md"):
+                (project / "docs" / name).write_text(f"{name}\n" * 30)
+            subprocess.run([*git, "add", "-A"], check=True)
+            subprocess.run([*git, "commit", "-qm", "initial"], check=True)
+            head = subprocess.check_output([*git, "rev-parse", "HEAD"]).decode().strip()
+            (root / "log.md").write_text("artifact")
+            (project / "draft.md").write_text("draft")
+            route = {"route_id": "rt-" + "a" * 16, "artifact_root": str(root), "cwd": str(project),
+                     "source_commit": head, "source_repository": {"git_common_dir": {"path": str(project / ".git")}},
+                     "repository_paths": {"checkout_top": str(project), "primary_top": str(project)}}
+            run, listed = subprocess.run, []
+
+            def watched(command, **options):
+                result = run(command, **options)
+                listed.append(result.stdout or b"")
+                return result
+            with mock.patch.object(d.subprocess, "run", side_effect=watched):
+                self.assertTrue(d.capture_start_files(route))
+                (root / "late.md").write_text("artifact")
+                (project / "late.md").write_text("late")
+                run([*git, "mv", "docs/renamed.md", "docs/named.md"], check=True)
+                run([*git, "mv", "docs/filed.md", ".agent_reports/filed.md"], check=True)
+                # Edited and staged, then moved among the artifacts: git still lists the staged edit.
+                with open(project / "docs/moved.md", "a") as stream:
+                    stream.write("edit\n")
+                run([*git, "add", "docs/moved.md"], check=True)
+                os.replace(project / "docs/moved.md", root / "moved.md")
+                run([*git, "add", "-N", ".agent_reports/moved.md"], check=True)
+                rows = d.finish_rows(route, {"write_scope": ["target-artifact"]}, head, str(project), {}, root=root)
+            self.assertNotRegex(b"".join(listed), rb"\.agent_reports/(log|late)\.md")
+            self.assertEqual({str(Path(row["path"]).relative_to(project)) for row in rows if row.get("role") == "candidate"},
+                             {"late.md", "docs/named.md", "docs/moved.md"}, rows)
+
     def test_stage_document_version_comes_from_bound_commit_not_checkout(self):
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp) / "project"

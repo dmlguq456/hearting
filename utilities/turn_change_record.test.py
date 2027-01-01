@@ -161,6 +161,38 @@ class TurnAttributionTest(Fixture):
         self.assertEqual(self.end()["state"], "unchanged")
         self.assertEqual(self.calls, [])
 
+    def test_git_is_not_asked_for_what_the_snapshot_drops(self):
+        """A real top-level artifact folder is left out of git's own listing; a link of that name,
+        artifacts kept elsewhere and the same name further down are judged as before."""
+        def put(name, text="x\n"):
+            (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / name).write_text(text)
+        put(".agent_reports/kept.md")
+        put("src/app.py")
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", "tracked artifact")
+        for name in (".agent_reports/kept.md", "greet.py", "src/app.py"):
+            put(name, "changed\n")
+        for name in (".agent_reports/run/log.md", ".claude_reports/old.md", "pkg/.agent_reports/mine.md",
+                     ".agent_reports.md", "store/note.md", "new.txt"):
+            put(name)
+        others = ["greet.py", "src/app.py", ".agent_reports.md", "new.txt", "pkg/.agent_reports/mine.md"]
+        listed = T._status(self.repo, self.env, "all").stdout.decode().split("\0")
+        self.assertEqual([row for row in listed if row[3:].startswith((".agent_reports/", ".claude_reports/"))], [])
+        snap = T.snapshot(self.repo, self.env)
+        self.assertEqual(set(snap["entries"]), {*others, "store/note.md"})
+        self.assertEqual((snap["entries_total"], snap["entries_truncated"]), (6, 0))
+        meta = os.lstat(self.repo / "new.txt")
+        self.assertEqual(snap["entries"]["new.txt"], ["??", meta.st_size, meta.st_mtime_ns])
+        folded = T.snapshot(self.repo, self.env, "normal")
+        self.assertEqual({name for name in folded["entries"] if name.endswith("/")}, {"pkg/", "store/"})
+        self.assertEqual(folded["untracked_folded"], 2)
+        elsewhere = {**self.env, "AGENT_ARTIFACT_ROOT": str(self.repo / "store")}
+        self.assertEqual(set(T.snapshot(self.repo, elsewhere)["entries"]), set(others))
+        shutil.rmtree(self.repo / ".claude_reports")
+        (self.repo / ".claude_reports").symlink_to("src")  # the name now stands for `src/`
+        self.assertEqual(set(T.snapshot(self.repo, self.env)["entries"]), {*others, "store/note.md"} - {"src/app.py"})
+
     def test_tracked_files_count_wherever_they_live(self):
         (self.repo / "node_modules" / "pkg").mkdir(parents=True)
         (self.repo / "node_modules" / "pkg" / "index.js").write_text("module.exports = 1\n")
