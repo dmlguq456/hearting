@@ -1275,7 +1275,9 @@ def op_link(ctx: Ctx, token: str, run_id: str, row_id: Optional[str] = None) -> 
 def _public_point(raw: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(raw, dict):
         return None
-    return {"epoch": raw.get("epoch"), "value": _num(raw.get("value")), "nonfinite": bool(raw.get("nonfinite"))}
+    value = raw.get("value")     # a live look has the NaN itself, a record its `nonfinite` mark
+    return {"epoch": raw.get("epoch"), "value": _num(value),
+            "nonfinite": bool(raw.get("nonfinite")) or isinstance(value, float) and not math.isfinite(value)}
 
 
 def _keyed_point(key: str, raw: Any) -> Optional[Dict[str, Any]]:
@@ -1489,7 +1491,7 @@ def _newest(row: Mapping[str, Any], metric: Mapping[str, Any], ranks: Mapping[Tu
         return {"key": value["metric"].get("key"), "epoch": value.get("epoch"), "value": _num(value["value"]),
                 "nonfinite": False, "metric": dict(value["metric"]), "measured_on": value.get("measured_on")}
     newest = max(results, key=rank)
-    if (run.get("nonfinite") or run.get("key") == newest["metric"].get("key")) and \
+    if (run.get("nonfinite") or any(run.get("key") == value["metric"].get("key") for value in results)) and \
             (_num(run.get("epoch")) or 0) > (_num(newest.get("epoch")) or 0):
         return run, row.get("best")
     alike = [value for value in results if _method(value) == _method(newest)]
@@ -2308,7 +2310,7 @@ def _table_values(row: Mapping[str, Any], metric: Mapping[str, Any]) -> List[Map
 
 def _data(row: Mapping[str, Any]) -> str:
     """What a value was measured on, or "" when that is, word for word, one whole item of its metric's
-    scoring (`segment ORC-WER, AMI Dev (4 meetings), 20,809 words`)."""
+    scoring (`utterance WER, Sample Set (3 files), 1,000 words`)."""
     data, scoring = row.get("measured_on") or "", (row.get("metric") or {}).get("scoring") or ""
     item = r"(?:^|[,·;])\s*" + re.escape(_fold(data).strip()) + r"\s*(?:[,·;]|$)"
     return "" if re.search(item, _fold(scoring)) else data

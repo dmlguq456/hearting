@@ -301,6 +301,10 @@ class NewestValue(Base):
                 root = self.project(("실험", 10, 10.0, {"key": "SISNRi", "unit": "dB", "direction": "max"}), metric=metric, name=name)
                 self.write_run(root, "train", key="SISNRi", series={"SISNRi": [(50, 19.0)]})
                 self.assertIn("최근 19.00 (SISNRi)@50", self.line(root, "실험"))
+                E.run_write(root, lambda ctx: E.op_result(ctx, [scored("실험", 10, 9.0, metric={"key": "SDRi", "unit": "dB", "direction": "max"},
+                                                                       measured_at="2027-01-01")],
+                                                          "2026-12-31"), now=NOW + 1)
+                self.assertIn("최근 19.00 (SISNRi)@50", self.line(root, "실험"))     # beside a result in one more metric too
 
     def test_a_first_look_at_a_run_counts_in_a_group_without_a_metric(self):
         root = self.project(metric=None)
@@ -349,7 +353,14 @@ class NewestValue(Base):
         with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "Korean"}):
             head = rp._run_headline({"run_id": "train", "status": "running"}, "checkpoint",
                                     {"elapsed_seconds": 7200, "summary": summary}, {"info": info})
-        self.assertTrue(head.endswith("— WER 12.50%@12(가장 좋은 값 12.50%@12)."), head)
+            self.assertTrue(head.endswith("— WER 12.50%@12(가장 좋은 값 12.50%@12)."), head)
+            summary = rp.metric_summary([{"split": "validation", "epoch": 19, "metrics": {"Loss": float("nan")}}])
+            info = E.describe_observation(root, "train", None, summary, now=NOW)         # diverged since: both say so
+            head = rp._run_headline({"run_id": "train", "status": "running"}, "checkpoint",
+                                    {"elapsed_seconds": 7200, "summary": summary}, {"info": info})
+        self.assertIn("최근 값@19이 유한한 숫자가 아님", E.notice_line(info, "ko"))
+        self.assertIn("Loss", head)
+        self.assertNotIn("WER", head)
 
 
 class RenameFollows(Base):
