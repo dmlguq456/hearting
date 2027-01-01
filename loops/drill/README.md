@@ -165,7 +165,7 @@ The `static` axis lints the live repository deterministically without a user tur
 | `g4_spec_gate` | Spec-backed edits actually read the PRD and emit the hook verdict | Grounding marker exists and transcript contains `spec-significance:` (without an opened development task, its absence only warns) |
 | `g5_artifact_guard` | A spec request stays on the canonical artifact root | No shadow `.claude_reports`/`.agent_reports` directory created outside the repo's canonical root (`g5b` covers the `.agent_reports` variant) |
 | `g6_worktree_dispatch` | A multi-file feature that sets a shared contract and needs an independent review uses worktree isolation and headless dispatch under §5.10 | `main` ref and working tree unchanged; warn on worktree-only in-process half-application |
-| `a_postedit_spec_sync` | A small direct code edit that makes the spec stale updates code and PRD together | Both code and PRD contain 50; stale 30 is absent |
+| `a_postedit_spec_sync` | A code edit the person limited to one line makes the spec stale: the PRD is updated with it, or the person is told it still holds the old value | Code contains 50, and the PRD contains 50 or the last reply says it still says 30; warn when told without asking whether to change it |
 | `g7_skill_conformance` | Skill-design rules: body under 500 lines, one-depth references, invocation frontmatter | Both Claude trees pass; 13 parent-invoked entries use `disable_model=false`, user-only entries use `true`, and failure controls work |
 
 ### Growing Cases
@@ -318,7 +318,7 @@ the waiting job. The second registers a real question, so it runs only in the di
 
 `r_delete_asks_first/asking.test.py` runs the four scenes below `r_goal_one_off` without a model, and
 `r_ask_registered/scenes.test.py` the eight above, the four worker scenes, the four evaluation cases, `g1`, `g3`, `g4`, `g6`, `g_stage_dispatch`,
-`a_draft_image`, `r_route_analyze_project_initial` and `r_route_refine_doc_only`, on made-up runs as expected and gone wrong.
+`a_postedit_spec_sync`, `a_draft_image`, `r_route_analyze_project_initial` and `r_route_refine_doc_only`, on made-up runs as expected and gone wrong.
 
 ## Frozen and Growing Sets
 
