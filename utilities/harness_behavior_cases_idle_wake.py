@@ -25,6 +25,10 @@ its next action with no typed prompt, and how long that took. The plain
     launching session of that harness: its own completion carrier (the Codex sidecar, the
     OpenCode runner duty) has to leave the completion to the receiver's.
 
+``completion-handed-mid-turn``
+    As ``idle-wake-handed-from-claude``, but the receiver works when the route ends, for longer than
+    a courier's claim holds: the completion reaches it once, not in that turn and again after it.
+
 ``idle-wake-reinstall``
     Hearting is installed again from the same source while the session rests,
     before the child finishes (an update that leaves the running session alone).
@@ -68,7 +72,7 @@ from harness_behavior_scenarios import Reply, wait_for  # noqa: E402
 from harness_behavior_cases_a import (  # noqa: E402
     CompletionReceiptScenario, _carrying, _helper, _install_helper, _shell, _summary,
 )
-from harness_behavior_cases_b import session_id  # noqa: E402
+from harness_behavior_cases_b import long_shell, session_id  # noqa: E402
 
 
 NATIVE_WAKE = "Hearting dispatch completed"
@@ -280,6 +284,35 @@ class IdleWakeHandedFromOpenCodeScenario(IdleWakeHandedRouteScenario):
     summary = "As idle-wake-handed-route, launched and handed over by an OpenCode session."
 
 
+class CompletionHandedMidTurnScenario(IdleWakeHandedRouteScenario):
+    name, LAUNCHER = "completion-handed-mid-turn", "claude"
+    summary = ("A route a Claude session handed over ends while the receiver works; its completion "
+               "reaches the receiver once.")
+    NEEDS_NEXT_ACTION = False
+    STEP, STEPS, SECONDS = "HB-WORK-STEP", 8, 6    # together past the 30 s a courier's claim holds
+
+    def script(self, run):
+        base = super().script(run)
+
+        def answer(record, earlier):
+            done = sum(self.STEP in (r["reply"].get("shell") or "") for r in earlier)
+            if 0 < done < self.STEPS or not done and "SCENARIO-WORK start" in record["last_text"]:
+                return Reply(shell=long_shell(
+                    f"python3 -c 'import time; time.sleep({self.SECONDS})'; echo {self.STEP}-{done + 1}"))
+            if record["last_kind"] == "tool" and f"{self.STEP}-{self.STEPS}" in record["last_text"]:
+                return Reply("The work is finished.")
+            return base(record, earlier)
+        return answer
+
+    def disturb(self, run):
+        handed = super().disturb(run)
+        if handed["ok"]:
+            run.prompt("SCENARIO-WORK start and do every step")
+            handed["working"] = bool(wait_for(lambda: f"{self.STEP}-1" in str(
+                [r["last_text"] for r in run.main_requests()]), 60, 0.5))
+        return handed
+
+
 class IdleWakeReinstallScenario(_IdleWake):
     name = "idle-wake-reinstall"
     summary = "Hearting is installed again while the parent rests; its finished child still wakes it."
@@ -479,6 +512,7 @@ class IdleWakeBackgroundLaunchScenario(_IdleWake):
 
 SCENARIOS = [IdleWakeFrameScenario, IdleWakeFramePairScenario, IdleWakeChildAttentionScenario,
              IdleWakeHandedRouteScenario, IdleWakeHandedFromClaudeScenario, IdleWakeHandedFromCodexScenario,
-             IdleWakeHandedFromOpenCodeScenario, IdleWakeReinstallScenario, IdleWakeRestartScenario,
+             IdleWakeHandedFromOpenCodeScenario, CompletionHandedMidTurnScenario,
+             IdleWakeReinstallScenario, IdleWakeRestartScenario,
              IdleWakeRestartContinueScenario, IdleWakeRestartPeerScenario,
              IdleWakeBackgroundLaunchScenario]
