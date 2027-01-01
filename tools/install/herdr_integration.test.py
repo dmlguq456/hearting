@@ -10,6 +10,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import socket
 import shutil
 import subprocess
@@ -1337,6 +1338,27 @@ class AutostartTests(unittest.TestCase):
                     "ManagedOOMPreference=omit", "WantedBy=default.target"):
             self.assertIn(row, rows)
         self.assertFalse([row for row in rows if row.startswith("Restart")])
+
+    def test_it_waits_at_boot_for_the_shares_still_being_mounted(self):
+        # 2027-01-01: on one server the user's services came up 6.6 seconds before its share did, and Herdr
+        # opens no conversation in a folder that is not there.
+        self.run_cli("enable")
+        row = next(row for row in self.unit.read_text().splitlines() if row.startswith("ExecStartPre=-"))
+        script = shlex.split(row.removeprefix("ExecStartPre=-"))      # quoted alike; systemd reads `$$` as `$`
+        self.assertEqual(script[:2], ["/bin/sh", "-c"])
+        self.command("sleep", f"#!/bin/sh\necho slept >> {self.state}/slept\n")
+        mounting = "  71 srv-share.mount start running\n"
+        for name, jobs, slept in (("mounting", [mounting, mounting, "  12 other.service start waiting\n"], 2),
+                                  ("nothing to wait for", [""], 0), ("never", [mounting] * 200, 120)):
+            with self.subTest(name):
+                for number, text in enumerate(jobs):
+                    (self.state / f"jobs-{number}").write_text(text)
+                (self.state / "asked").write_text("")
+                (self.state / "slept").write_text("")
+                self.command("systemctl", f'#!/bin/sh\n[ "$*" = "list-jobs --no-legend" ] || exit 1\n'
+                                          f'cat {self.state}/jobs-$(wc -l < {self.state}/asked)\necho >> {self.state}/asked\n')
+                self.assertEqual(subprocess.run([*script[:2], script[2].replace("$$", "$")], timeout=60).returncode, 0)
+                self.assertEqual(len((self.state / "slept").read_text().splitlines()), slept)
 
     def test_every_session_writes_the_same_unit_without_its_own_folders(self):
         workers = f"{self.root}/.local/state/hearting/dispatch/homes"
