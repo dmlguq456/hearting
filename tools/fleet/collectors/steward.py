@@ -223,12 +223,11 @@ class Lineage:
     """One pass's reads (a check, a panel list, a SAVE, a grant): each session's confirmed /clear predecessors, read from
     that session's own ledger (`before`: every edge writer appends the edge there, `session_tidy._append_ledger_entry`; no
     ledger-wide graph), which session-shell window each native registry session sits in now (`seated`, `sits`), each window
-    ledger's session summary, folded once, and, for `row_keys`' ends alone, the /clear lineage graph built at its first
-    use. ``fresh()``: read all again at the next use (a lock taken: X2 may be X3 now), keeping what was read before it
-    (``then``). Unreadable, an ID has no predecessor and ends at itself."""
+    ledger's session summary, folded once. ``fresh()``: read all again at the next use (a lock taken: X2 may be X3 now),
+    keeping what was read before it (``then``). Unreadable, an ID has no predecessor."""
 
     def __init__(self):
-        self.handover, self.graph, self.ends, self.summaries = _utility("dispatch_seat_handover"), None, {}, {}
+        self.handover, self.summaries = _utility("dispatch_seat_handover"), {}
         self.parents, self.then, self.befores, self.seats, self.windows = {}, {}, {}, {}, {}
         self.cross_graph = None
 
@@ -297,24 +296,9 @@ class Lineage:
             self.windows[(harness, sid, pid)] = _shell_window(harness, sid, pid)
         return self.windows[(harness, sid, pid)]
 
-    def end(self, harness, sid):
-        """``sid``'s lineage end on the /clear lineage graph (built once; `row_keys`' ends)."""
-        if (harness, sid) not in self.ends:
-            if self.graph is None:
-                try:
-                    self.graph = self.handover.lineage_graph()
-                except (OSError, ValueError, TypeError):
-                    self.graph = False
-            try:
-                self.ends[(harness, sid)] = self.handover._chain_end(self.graph, harness, sid)[0] if self.graph else sid
-            except (OSError, ValueError, TypeError):
-                self.ends[(harness, sid)] = sid
-        return self.ends[(harness, sid)]
-
     def fresh(self):
         self.then = {**self.then, **self.parents}
-        self.graph, self.ends, self.summaries, self.parents, self.befores, self.seats, self.windows = (
-            None, {}, {}, {}, {}, {}, {})
+        self.summaries, self.parents, self.befores, self.seats, self.windows = {}, {}, {}, {}, {}
         self.cross_graph = None
 
     def target(self, harness, sid, *, cross_harness_only=True):
@@ -366,13 +350,10 @@ def _shell_window(harness, sid, pid):
     return seat.key if seat is not None else None
 
 
-def row_keys(harness, rows, lineage=None):
-    """``{session_id: (the IDs its row joins, its lineage's end then)}`` for ``harness``'s rows, as `target_aim` and `entry_row` read them.
-    With ``lineage`` (a `Lineage`) each row carries its end, read as the rows are; without one
-    (the native registry's: each session by its current ID; the screen's for `target_aim`, which asks the lineage against
-    its target alone) none."""
-    return {row.session_id: ({sid for h, sid in _session_keys(row) if h == harness},
-                             lineage.end(harness, row.session_id) if lineage else None)
+def row_keys(harness, rows):
+    """``{session_id: the IDs its row joins}`` for ``harness``'s rows: `target_aim` reads the joins, `entry_row` which
+    IDs have a row."""
+    return {row.session_id: {sid for h, sid in _session_keys(row) if h == harness}
             for row in rows if row.harness == harness and row.session_id}
 
 
@@ -431,7 +412,7 @@ def target_aim(harness, sid, keys=None, lineage=None, whole=True, drawn=False, r
 
     def live(one, other):  # ``one`` has a row of its own (``other``: the other ID of the pair asked)
         screen = rows.cache_info().currsize or not locked
-        joins = (rows() if screen else registry()).get(one, (None,))[0]
+        joins = (rows() if screen else registry()).get(one)
         if joins is None or not (drawn and screen):
             return joins is not None
         return not any(later != one and lineage.related(harness, one, later) for later in joins) and (
