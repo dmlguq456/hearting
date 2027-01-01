@@ -1,7 +1,8 @@
 """Local-only verification contracts and their local execution intent.
 
-Sealed lab HTML verification and the approved `code-execute`/`code-test` stages
-share one meaning: localhost bind and connect with outbound network denied.
+The approved `code-execute`/`code-test` stages, and lab report verification on a
+route sealed before that stage declared `compute-hosts`, share one meaning:
+localhost bind and connect with outbound network denied.
 Standalone QA units on Linux can use loopback inside their own command
 namespace. Intent is derived from the sealed route and node.
 """
@@ -14,9 +15,9 @@ import re
 import sys
 
 
-def lab_browser_node(route: dict, node_id: str | None) -> dict | None:
-    node = next((n for n in route.get("nodes", ())
-                 if isinstance(n, dict) and n.get("id") == node_id), None)
+def _lab_verify_node(route: dict, node_id: str | None) -> dict | None:
+    """The lab stage that verifies the finished report, whatever access it runs with."""
+    node = _node(route, node_id)
     if (route.get("capability") != "autopilot-lab" or node is None
             or node.get("completion_gate") != "lab-independent-verify"
             or node.get("kind") != "review-worker" or node.get("unit") != "qa/test"
@@ -25,6 +26,17 @@ def lab_browser_node(route: dict, node_id: str | None) -> dict | None:
                 .issubset(node.get("inputs") or ())):
         return None
     return node
+
+
+def lab_browser_node(route: dict, node_id: str | None) -> dict | None:
+    """That stage on a route whose seal leaves it out of the compute nodes: source read-only, localhost only.
+
+    A compute node runs with the access `run-verify` has; only older sealed routes still come here."""
+    node = _lab_verify_node(route, node_id)
+    if node is None:
+        return None
+    from gpu_execution_sandbox import gpu_resource_nodes
+    return None if node_id in gpu_resource_nodes(route) else node
 
 
 # Stages whose approved verification runs tests. Derived from the sealed node's
@@ -234,19 +246,19 @@ def prepare_review_directories(scope):
         path.mkdir(parents=True, exist_ok=True)
 
 
+def _granted(path: Path, roots) -> bool:
+    return any(path == root or root in path.parents for root in roots)
+
+
 def scoped_write_roots(scope, supplied, environ=None):
     """Keep declared review parents and the caller's existing runtime grants."""
     env = os.environ if environ is None else environ
     available = [Path(root).resolve() for root in supplied]
     result = {Path(root) for root in scope["write_roots"]}
-    candidates = []
-    if env.get("AGENT_RUNTIME_DIR"):
-        candidates.append(Path(env["AGENT_RUNTIME_DIR"]).resolve())
+    candidates = [Path(env[key]).resolve() for key in ("AGENT_RUNTIME_DIR", "TMPDIR") if env.get(key)]
     if env.get("AGENT_DISPATCH_JOBS"):
         candidates.append(Path(env["AGENT_DISPATCH_JOBS"]).resolve().parent)
-    for candidate in candidates:
-        if any(candidate == root or root in candidate.parents for root in available):
-            result.add(candidate)
+    result.update(candidate for candidate in candidates if _granted(candidate, available))
     from harness_state_roots import spec_grounding_dir
     marker = (spec_grounding_dir(None, env).resolve()
               if any(env.get(key) for key in ("HARNESS_STATE_ROOT", "XDG_STATE_HOME", "HOME")) else None)
@@ -277,29 +289,39 @@ def headless_browser_executable(environ=None) -> str | None:
 
 
 def assignment_hint(route: dict, node_id: str) -> str:
-    if lab_browser_node(route, node_id) is None:
+    if _lab_verify_node(route, node_id) is None:
         return ""
+    narrow = lab_browser_node(route, node_id) is not None
     browser = headless_browser_executable()
     launch = (f"Use the existing Playwright headless shell at {browser} "
               "(launch executable_path/executablePath) with a temporary profile. "
               if browser else "Use the installed Playwright headless shell with a temporary profile. ")
-    return ("Local verification: source is read-only; the declared canonical review output is writable. "
-            "Save that verdict locally before any optional artifact sink. "
-            "loopback-listen permits localhost only, with outbound denied. "
-            "Keep the local server and browser in one verification command. "
+    return (("Local verification: source is read-only; the declared canonical review output is writable. "
+             if narrow else "Local verification: leave the source unchanged and write only the declared canonical "
+             "review output. ")
+            + "Save that verdict locally before any optional artifact sink. "
+            + ("loopback-listen permits localhost only, with outbound denied. " if narrow else "")
+            + "Keep the local server and browser in one verification command. "
             + launch + "Use the existing verification runner for local checks: python3 "
             + str(Path(__file__).with_name("verification-background-lease.py"))
-            + " --timeout <seconds> -- <command>. Keep broad Unix-socket access disabled.\n\n")
+            + " --timeout <seconds> -- <command>."
+            + (" Keep broad Unix-socket access disabled." if narrow else "") + "\n\n")
 
 
-def scratch_environment(environ=None):
-    """Use the already assigned runtime directory for browser scratch files."""
+def scratch_environment(environ=None, *, writable_roots=()):
+    """Keep browser scratch in the worker's own local temp folder when this launch may write it.
+
+    The runtime directory can lie on a network disk, where a file still open blocks removal."""
     env = dict(os.environ if environ is None else environ)
-    raw = env.get("AGENT_RUNTIME_DIR")
+    temp = env.get("TMPDIR")
+    own = bool(temp) and _granted(Path(temp).resolve(), [Path(root).resolve() for root in writable_roots])
+    raw = temp if own else env.get("AGENT_RUNTIME_DIR")
     if raw:
         root = Path(raw).resolve() / "local-verification"
         for key, leaf in (("TMPDIR", "tmp"), ("XDG_CACHE_HOME", "cache"),
                           ("XDG_CONFIG_HOME", "config"), ("XDG_RUNTIME_DIR", "run")):
+            if own and key == "TMPDIR":
+                continue
             path = root / leaf
             path.mkdir(parents=True, exist_ok=True, mode=0o700)
             env[key] = str(path)
@@ -383,7 +405,7 @@ def verification_command(command, environ=None):
             or scope.get("route_id") != bound["route"].get("route_id")
             or scope.get("route_hash") != bound["route"].get("route_hash")):
         raise ValueError("loopback-only-unsupported")
-    env = scratch_environment(env)
+    env = scratch_environment(env, writable_roots=grant.writable_roots)
     if (grant.runtime in {"codex-exec", "codex-app-server"}
             and scope.get("projection") == "native-profile"):
         return command, env  # Already inside that exact attempt's native profile.

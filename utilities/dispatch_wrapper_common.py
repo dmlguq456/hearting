@@ -216,8 +216,9 @@ def prepare_runtime_root(artifact_root: str, environ=None, *, repository_kind=No
 
 
 # Every temp variable a worker or its children read: POSIX tools and Bun/Python
-# (TMPDIR, TMP, TEMP) and Claude Code's per-uid folder (CLAUDE_CODE_TMPDIR).
-WORKER_TEMP_ENV_KEYS = ("TMPDIR", "TMP", "TEMP", "CLAUDE_CODE_TMPDIR")
+# (TMPDIR, TMP, TEMP) and Claude Code's per-uid folder (CLAUDE_CODE_TMPDIR). zsh writes
+# a here-document at a file name prefix instead (TMPPREFIX, default `/tmp/zsh`).
+WORKER_TEMP_ENV_KEYS = ("TMPDIR", "TMP", "TEMP", "CLAUDE_CODE_TMPDIR", "TMPPREFIX")
 
 
 # The base when no TMPDIR is inherited, or it lies inside the source or artifact boundary.
@@ -319,7 +320,7 @@ def recorded_worker_temp_dir(record, writable_roots, *, source_root, artifact_ro
 
 def worker_temp_environment(path: str) -> dict[str, str]:
     """Point every temp variable at the worker's temp folder; empty keeps the inherited ones."""
-    return {key: path for key in WORKER_TEMP_ENV_KEYS} if path else {}
+    return {key: path + "/zsh" if key == "TMPPREFIX" else path for key in WORKER_TEMP_ENV_KEYS} if path else {}
 
 
 def prepare_raw_data_root_with_source(

@@ -686,7 +686,6 @@ def main(argv: list[str] | None = None) -> int:
                 if reason is not None:
                     print(f"verification-scratch-preserved path={scratch_root} reason={reason}",
                           file=sys.stderr)
-                    status = SCOPE_CLEANUP_FAILED_EXIT
         except Exception as exc:
             print(f"verification-scope-cleanup-incomplete reason={type(exc).__name__}",
                   file=sys.stderr)

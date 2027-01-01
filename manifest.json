@@ -3,7 +3,7 @@
   "canonical_manifest": "harness-manifest.json",
   "topology_registry": {
     "source": "capabilities/topologies.json",
-    "digest": "sha256:edae37b2e97764d3093437b4a17a36bb1c62a7060ed63a423cc25d7432206835",
+    "digest": "sha256:d7c721e8da7c1c9e8cab97c71989639ad0ff8ec38480b33a728773122d958b0f",
     "capabilities": 14,
     "recipes": 29
   },

@@ -1339,7 +1339,7 @@ def run_one_turn(args: argparse.Namespace) -> int:
     result_code = 70
     try:
         from verification_runtime import scratch_environment
-        environment = scratch_environment() if args.verification_profile_active else dict(os.environ)
+        environment = scratch_environment(writable_roots=args.writable_root) if args.verification_profile_active else dict(os.environ)
         server = AppServer(command, args.worktree, environment)
         server.request(
             "initialize",

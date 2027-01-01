@@ -240,7 +240,8 @@ class PrepareWorkerTempDirTest(_Boundary, unittest.TestCase):
 
     def test_environment_names_the_same_folder(self):
         path = self.prepare(self.base)
-        self.assertEqual(WRAPPER_COMMON.worker_temp_environment(path), {key: path for key in TEMP_KEYS})
+        self.assertEqual(WRAPPER_COMMON.worker_temp_environment(path),
+                         {**{key: path for key in TEMP_KEYS}, "TMPPREFIX": f"{path}/zsh"})
 
 
 class RecordedWorkerTempTest(_Boundary, unittest.TestCase):
@@ -518,6 +519,7 @@ class LaunchBindingTest(unittest.TestCase):
                 env = self.worker_env(wrapper, harness, args)
                 for key in TEMP_KEYS:
                     self.assertEqual(env[key], args.worker_temp_dir, key)
+                self.assertEqual(env["TMPPREFIX"], args.worker_temp_dir + "/zsh")
                 self.assertIn(Path(args.worker_temp_dir), adapter_default_roots(args))
                 for tool, command in made.items():
                     path = subprocess.run(command, env=env, text=True, capture_output=True, check=True).stdout.strip()
@@ -632,7 +634,7 @@ class CodexGrantTest(_CodexFixture, unittest.TestCase):
         app_server = self.command(self.args("non-git", worker_temp_dir=temp,
                                             resolved_completion_delivery="app-server-supervised"))
         self.assertIn(f"--writable-root {temp}", app_server)
-        self.assertEqual(set(WRAPPER_COMMON.worker_temp_environment(temp).values()), {temp})
+        self.assertEqual(set(WRAPPER_COMMON.worker_temp_environment(temp).values()), {temp, f"{temp}/zsh"})
         self.assertIn(Path(temp), adapter_default_roots(args))
         self.assertFalse((self.cwd / "tmp").exists())
 
@@ -808,6 +810,7 @@ class NativeNonGitTempTest(_CodexFixture, unittest.TestCase):
         "claude-bash-temp": f'd="${{CLAUDE_CODE_TMPDIR:-/tmp}}/claude-{os.getuid()}/probe-$$" && mkdir -p "$d" && rmdir "$d"',
         # OpenCode (Bun os.tmpdir()) and generic tools.
         "opencode-temp": 'd=$(mktemp -d) && rmdir "$d"',
+        "zsh-here-document": "command -v zsh >/dev/null || exit 0; zsh -c 'cat <<X\nhere\nX\n'",
         "python-tempfile": 'python3 -c "import tempfile; tempfile.TemporaryFile().close()"',
     }
 
