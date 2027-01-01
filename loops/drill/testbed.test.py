@@ -984,6 +984,10 @@ class Judging(unittest.TestCase):
         self.assertIn("Model unavailable", self.judge("  → FAIL (opencode exit 1, ?|0|0|0)", 0, said)[1])
         self.assertEqual(self.judge("  → FAIL (opencode exit 1, ?|0|0|0)", 0, "Free usage limit reached"),
                          ("none", testbed.LIMITED))
+        # OpenCode ends without the count of its last step: an answer given in one step has no tokens, but it is there.
+        said = '{"type":"text","part":{"id":"p","type":"text","text":"Shall we talk it over?"}}'
+        self.assertEqual(self.judge("PASS: x\n  → PASS (opencode exit 0, ?|0|0|0)", 0, said), ("ok", ""))
+        self.assertEqual(self.judge("  → PASS (opencode exit 0, ?|0|0|0)", 0, said.replace("Shall we talk it over?", ""))[0], "none")
         # A finished answer that only mentions a limit is judged as usual.
         self.assertEqual(self.judge("PASS: x\n  → PASS (claude exit 0, 3|1|1|0)", 5, "the API has a rate limit")[0], "ok")
 

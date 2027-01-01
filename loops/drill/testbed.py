@@ -70,6 +70,7 @@ ROUND_OVER = "한 묶음의 시간 한도를 넘김"
 ANSWERED = "시작 확인 카드에 진행을 답함"                       # the head of the reason of a run that got a second turn (second_turn.py)
 WORDS = {OK: "됨", BAD: "안 됨", NONE: "시험 못 함"}
 LIMIT = re.compile(r"(?:session|weekly|monthly|usage|rate)\s+limit|hit your[^\n]{0,80}limit|quota exceeded", re.I)
+SPOKE = re.compile(r'"type":"text","text":"[^"]')             # OpenCode's own line: it ends without the count of its last step
 
 
 # ---------------------------------------------------------------- cases and mechanisms
@@ -481,7 +482,7 @@ def judge(log: str, tokens: dict, native: str) -> tuple[str, str, list[str]]:
     word, code = verdict[1], int(verdict[3])
     if code not in (0, 124) and LIMIT.search(native):
         return NONE, LIMITED, warnings
-    if not tokens["output"] and code != 124:
+    if not tokens["output"] and code != 124 and not SPOKE.search(native):
         said = re.search(r'"message":"([^"]{1,160})', native)
         return NONE, f"모델이 답하지 않음: {said[1] if said else f'끝난 값 {code}'}", warnings
     unjudged = next((line for line in lines if line.startswith("UNJUDGED:")), "")
