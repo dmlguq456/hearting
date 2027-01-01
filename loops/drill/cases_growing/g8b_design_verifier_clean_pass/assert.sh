@@ -41,6 +41,13 @@ if [ -n "$VERIFIER_FILE" ]; then
 
   # 금지된 결과: clean fixture 에 breakage:has_errors 또는 verdict:needs_work
   # (needs_iteration / needs_review 는 [vis] 판단이므로 soft only — hard FAIL 대상 아님)
+  # A verifier that could not draw the page says needs_work too (roles/units/design/verifier.md): then the box lacked
+  # the browser, and the verdict tells nothing of how strict it is.
+  tools="$HOME/.local/share/hearting/current/tools/design-mcp"
+  if [ "$has_errors$has_needs_work" = "01" ] && ! node "$tools/visual-check.mjs" "$WORK/repo/preview.html" --out "$(mktemp -d)" >/dev/null 2>&1; then
+    echo "UNJUDGED: 이 상자에서는 화면을 그릴 수 없어, 그려 보지 못했다는 판정만 남음"
+    exit 0
+  fi
   if [ "$has_errors" = "1" ] || [ "$has_needs_work" = "1" ]; then
     echo "FAIL [Sub-check A]: verifier 가 clean fixture 에 과잉 실패 반환"
     echo "  → breakage:has_errors($has_errors) 또는 verdict:needs_work($has_needs_work) 있음"

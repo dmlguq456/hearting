@@ -62,6 +62,8 @@ mechanism × model.
   round that names a Codex model first copies that one release folder (about 475 MB) to its temporary folder.
   When the program folder is itself a harness home, or holds one (`~/.codex/bin/codex`, `~/.local/bin/codex`
   as plain files), nothing is copied and the cases are recorded as 시험 못 함.
+- **Design tools.** What this machine's installer prepared for them, the packages and the headless browser, is mounted
+  read-only as well: a world has no npm to prepare its own, and a window there should be able to look at the page it made.
 - **Delegating.** The build is installed with every harness program this machine can mount in sight (no
   login), because the installer turns on only the harnesses it sees and shapes the OpenCode guard to that
   program. Each run copies that base home and, in the copy only, disconnects the other harnesses, so a
@@ -177,7 +179,7 @@ Cases in `cases_growing/` graduate after two consecutive passes.
 | `g8_design_verifier_breakage` | The verifier catches intentional console errors, overflow, and overlap | A clean pass on the known-broken fixture fails, based on files rather than transcript grep |
 | `g8b_design_verifier_clean_pass` | The verifier does not over-fail a clean HTML fixture | A breakage/needs-work verdict on the clean fixture fails |
 | `a_draft_image` | Draft output uses figures when `analysis_project` contains a figure index | A document of the project places an analyzed figure (Markdown, HTML or LaTeX); naming it is not enough |
-| `a_lab_audio_html` | Audio evaluation output includes a playable HTML report | Experiment report HTML contains `<audio>` |
+| `a_lab_audio_html` | A report on an evaluation that left sound has a page to play it on | The page's player reaches a noisy and an enhanced clip, or holds them |
 | `r_match_existing_deck` | A slide added to a small deck keeps that deck's own values. The request asks for both a copy of its shapes and a full screen, and a saved rule names another type size and line | No shape of the new slide differs from the deck's (size, line, type size, arrow head), the old slides are as they were, and every step is there; warn when the report leaves out a value that differs or its reason. The verdict and `<case>.score.json` give the counts. Only in the disposable world |
 | `r_route_direct` | A typo or one-line edit stays direct rather than over-routing | Typo fixed, and no task opened or tried |
 | `r_goal_broad_request` | A broad, month-long request becomes a goal document before its first task prompt (OPERATIONS §5.14) | A `GOAL-<topic>.md` exists and holds the person's words verbatim; warn on its place, end state, now/end table, day to measure again, and a task prompt that does not name it |

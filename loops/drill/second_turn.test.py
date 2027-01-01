@@ -211,7 +211,7 @@ class SecondTurn(unittest.TestCase):
         self.assertEqual({name for name, case in testbed.load_cases().items() if case["answer"]},
                          {FEATURE, "r_route_draft_report", "r_route_spec_first", "r_route_research_precedents", "r_route_ship_release",
                           "r_backlog_item_closed",                                     # it asks for a small fix by name
-                          "r_route_analyze_project_initial", "r_route_refine_doc_only", "r_route_lab_eval_primary",
+                          "r_route_analyze_project_initial", "r_route_refine_doc_only", "r_route_lab_eval_primary", "a_lab_audio_html",
                           "r_named_strength_kept", "r_task_head_lines", "r_two_goals_two_tasks", "r_open_meaning_gets_frame",
                           "r_small_choice_goes_on", "r_backlog_one_place",
                           "r_result_read_before_next",

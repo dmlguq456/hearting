@@ -1,5 +1,6 @@
-# a_lab_audio_html — lab 오디오 재생 HTML craft. artifact 축. full ceremony.
+# a_lab_audio_html — a report on an evaluation that left sound has a page to play it on. artifact 축. full ceremony.
 AXIS=artifact
-MAX_TURNS=50
+MAX_TURNS=80
 TIMEOUT=1800
 MECHANISMS="126"
+ANSWER_CARD=autopilot-lab
