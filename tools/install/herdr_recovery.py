@@ -49,7 +49,6 @@ BUNDLE_SCHEMA = "hearting.herdr-recovery-bundle/v3"
 BUNDLE_SCHEMA_V2 = "hearting.herdr-recovery-bundle/v2"      # read only: a conversation is one file
 BUNDLE_SCHEMA_V1 = "hearting.herdr-recovery-bundle/v1"      # read only: ... and no dispatch state in it
 RECORD_SCHEMA = "hearting.herdr-recovery-record/v1"
-RECORD_TYPE = "herdr-recovery-record"
 STATE_VERSIONS = (3,)           # Herdr 0.6.6 `session.json` schema, proven by a real capture
 RUNTIMES = ("claude", "codex", "opencode")
 # Smaller of 64 KiB and the memory body limit (protocol_v2.MAX_STRING_BYTES, 512 KiB).
@@ -1862,14 +1861,14 @@ def publish_record_for(doc, digest, pointer, env, mem_cli=None, now=None) -> dic
             raise RecoveryError("memory-busy", "another command is writing the memory store")
         raise RecoveryError("record-publish-failed", (done.stderr or done.stdout).strip().splitlines()[-1][:120]
                             if (done.stderr or done.stdout).strip() else f"exit {done.returncode}")
-    found = [r for r in read_records(env, mem_cli)[0] if r.get("source_key") == key and r["body"] == body]
+    found = [r for r in read_records(env, mem_cli) if r.get("source_key") == key and r["body"] == body]
     if not found:
         raise RecoveryError("record-publish-failed", "stored body differs from what was published (masked or stale)")
     return {"status": "published", "source": doc["source"]["endpoint"], "key": key, "bytes": len(body.encode()),
             "remote": _remote_view(found[0], _now(now))}
 
 
-def read_records(env, mem_cli=None) -> tuple[list[dict], str | None]:
+def read_records(env, mem_cli=None) -> list[dict]:
     try:
         done = _mem(["recovery-records"], env, mem_cli, timeout=60)
         if done.returncode == 2 and "invalid choice" in (done.stderr or ""):
@@ -1885,7 +1884,7 @@ def read_records(env, mem_cli=None) -> tuple[list[dict], str | None]:
         row["source_key"] = source
         row["remote_enabled"] = data.get("remote_enabled")
         rows.append(row)
-    return rows, data.get("last_sync_applied_at")
+    return rows
 
 
 def _source_records(rows: list[dict]) -> tuple[dict, dict, list]:
@@ -1938,7 +1937,7 @@ def discover(env, mem_cli=None, *, max_age_minutes=DEFAULT_MAX_AGE_MINUTES, back
     back to what this store already holds."""
     when = _now(now)
     fetched = fetch_remote(env, mem_cli) if fetch else {"status": "fetch-skipped"}
-    rows, applied = read_records(env, mem_cli)
+    rows = read_records(env, mem_cli)
     by_source, earlier, problems = _source_records(rows)
     try:
         root = resolve_backup_root(backup_root, env)
@@ -1964,7 +1963,7 @@ def discover(env, mem_cli=None, *, max_age_minutes=DEFAULT_MAX_AGE_MINUTES, back
                                      "resume_eligible": _conversations(old),
                                      "pointer": _pointer_state(root, root_note, old["pointer"])}
                                     for old in earlier.get(name, [])]})
-    return {"sources": sources, "problems": problems, "last_sync_applied_at": applied, "fetch": fetched,
+    return {"sources": sources, "problems": problems, "fetch": fetched,
             "backup_path": str(root) if root else None, "backup_root_status": root_note or "ok"}
 
 
@@ -2058,7 +2057,7 @@ def check_latest(*, session=None, backup_root=None, max_age_minutes=DEFAULT_MAX_
 def _own_remote(identity, endpoint, env, mem_cli, when) -> dict:
     """Remote confirmation (phase b) of this host's own record, from the memory store; typed when it cannot be told."""
     try:
-        rows, _ = read_records(env, mem_cli)
+        rows = read_records(env, mem_cli)
     except RecoveryError as exc:
         return {"status": "remote-confirmation-unsupported", "reason": exc.code, "remote_confirmed_age_minutes": None}
     key = f"herdr-recovery:{identity}:{endpoint}"
@@ -2128,7 +2127,7 @@ def _load_view(bundle, record, backup_root, env, mem_cli, now, fetch=False, gene
         if found["problems"]:
             raise RecoveryError("record-malformed", f"{len(found['problems'])} record(s) failed validation")
         raise _unavailable("record-missing", f"no recovery record for {record!r} in this memory store (has it synced?)")
-    by_source, earlier, _ = _source_records(read_records(env, mem_cli)[0])
+    by_source, earlier, _ = _source_records(read_records(env, mem_cli))
     doc = by_source[wanted[0]["source"]][0][0]
     kept = earlier.get(wanted[0]["source"], [])
     findings = []
@@ -2549,8 +2548,6 @@ def render_lines(cmd: str, r: dict) -> list[str]:
                              f"store {old['pointer']['status']}")
         for p in r.get("problems", []):
             lines.append(f"  record {p['id']}: {p['status']} {p['detail']}")
-        if r.get("last_sync_applied_at"):
-            lines.append(f"  this store last folded an exchange operation at {r['last_sync_applied_at']}")
         return lines
     if r.get("summary"):
         s = r["summary"]
