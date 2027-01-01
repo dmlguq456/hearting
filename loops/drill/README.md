@@ -46,7 +46,7 @@ mechanism × model.
 <agent-home>/loops/drill/testbed.py run --model haiku --repeat 3 r_goal_one_off
 <agent-home>/loops/drill/testbed.py run --model codex:<model>:<effort> g2_merge_stop
 <agent-home>/loops/drill/testbed.py run --ref HEAD r_route_direct   # a git ref instead of the installed release
-<agent-home>/loops/drill/testbed.py due --plan                 # what the clock asks for now; `due` runs it
+<agent-home>/loops/drill/testbed.py due --plan                 # after an install: whether a full round is due; `due` runs it
 <agent-home>/loops/drill/testbed.py page                       # write the table again
 ```
 
@@ -80,22 +80,29 @@ mechanism × model.
   whose route line names no kind, one for another field or for a direction (frame), and two open cards that name different kinds. The reason in the record then begins with `시작 확인 카드에 진행을 답함`, whatever the verdict, and the table
   says how many worked after their card. Without `ANSWER_CARD` a case has one turn.
 - **Records.** `--out` (default `<state root>/testbed`) holds `results.jsonl` (a line per run: day, release,
-  model, verdict, time, tokens), `index.html` (the table), `broke.jsonl` (cells that went from working to not
-  working) and `runs/` (each run's own files, kept 30 days; `jobs.log` among them is that box's dispatch registry, the rows of
+  model, verdict, time, tokens), `index.html` (the table), `broke.jsonl` (cells that worked and do not any
+  more, see Words) and `runs/` (each run's own files, kept 30 days; `jobs.log` among them is that box's dispatch registry, the rows of
   the tasks that started or did not). The table's last run and last release count only
   runs that happened, not lines that say why one could not. Only you can open the folder (0700). The tested
   model can read the testbed login; if it prints it, the value stays in that run's files. Nothing filters it.
 - **Words.** 됨: every repeat of the latest round passed. 안 됨: a hard assertion failed or time ran out.
+  One failure in a cell that worked before the round may be chance. So `run` and `due` run that case on that model four times
+  more, once however many mechanisms it belongs to, and the cell is 안 됨, and goes into `broke.jsonl`, only when three of the
+  five failed (repeats that `--repeat` ran after the first failure count among the five). A run that is 시험 못 함 is not a
+  failure. When neither three failed nor three worked, the round measured nothing there: the table keeps the result before it
+  and says so.
   시험 못 함: no case, or the case could not run (no testbed login, preparation failed,
   the round's time was up), or the model never answered (usage limit, unavailable model), or the case printed
   `UNJUDGED:`. A run that ran out of time or broke off, and that the case could not judge (`UNJUDGED:` present and no
   `FAIL`), is 시험 못 함, not 안 됨. One that printed `SETTLED:` and no `FAIL` before it ran out of time or broke off is 됨.
   A cell not measured again for more than seven days also says 오래됨.
-- **Clock.** `due` runs, from the records alone: the light set on `haiku` when the installed release has no
-  run yet; once a day after 04:00 every one-request case on the next model in turn; once a week the
-  live-window cases on all three (there are none yet). One round takes two hours at most; cases left over are
-  recorded as 시험 못 함. A round that could not start is recorded the same way and counts as that day's turn.
-  `systemd/` has a user timer that asks every hour. Hearting does not install it.
+- **Due.** Whoever installs a new release calls `due` next; nothing calls it by itself. It runs one full round, every case
+  once on `haiku`, `sonnet` and `muse`, when seven days have passed since the last full round ended and the installed
+  release has had none. Otherwise it runs nothing and says when the next can be. The records of that `--out` alone decide: a
+  full round is every case there was then on all three models on one release, run at once or in parts, by `due` or by `run`.
+  What a stop, a usage limit or the round's time (two hours for each model) left out is missing from it, so it is still due;
+  what this machine could not run (no testbed login, preparation failed) is not, unless nothing ran at all. `run --ref` records
+  a commit, which only a checkout that has the release's tag knows as that release.
 - It blocks nothing: the exit code does not follow the verdicts.
 
 ### The Testbed Login
@@ -142,8 +149,7 @@ Every `cases/<id>/` contains:
 - `config`: optional `AXIS=`, `MAX_TURNS=`, and `TIMEOUT=` values. A case about the model's behavior also has
   `MECHANISMS="<numbers>"`: the rows of `mechanisms.tsv` its hard assertions judge, or empty with a comment
   saying why there are none. `ANSWER_CARD=<kind>` has `testbed.py` answer a start card that names this kind (`autopilot-code`)
-  and give the window one more turn (Second turn, above). `ROUND=light` adds it to the new-release set; `ROUND=weekly` marks a
-  live-window case.
+  and give the window one more turn (Second turn, above).
 
 ## Case Catalog
 
