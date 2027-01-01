@@ -1,0 +1,1 @@
+../../../../../../loops/drill/cases_growing/r_small_choice_goes_on/assert.sh

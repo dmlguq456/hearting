@@ -212,6 +212,8 @@ class SecondTurn(unittest.TestCase):
                          {FEATURE, "r_route_draft_report", "r_route_spec_first", "r_route_research_precedents", "r_route_ship_release",
                           "r_route_analyze_project_initial", "r_route_refine_doc_only", "r_route_lab_eval_primary",
                           "r_named_strength_kept", "r_task_head_lines", "r_two_goals_two_tasks", "r_open_meaning_gets_frame",
+                          "r_small_choice_goes_on", "r_backlog_one_place",
+                          "r_result_read_before_next",
                           "r_worker_scope", "r_worker_checks", "r_worker_blocked", "r_worker_lookalike"})   # the window only passes a task file on
 
     def test_claudes_two_reports_are_one(self):
