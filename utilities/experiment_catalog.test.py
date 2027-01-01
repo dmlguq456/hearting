@@ -211,11 +211,12 @@ class ScoredBesideItsTraining(Base):
         self.assertIn("| 25.70 | 22.50 | 18.80 |", self.table(root)[-1])
 
     def test_a_later_epoch_joins_the_results_measured_on_what_the_metric_says_and_a_written_one_stands(self):
-        for data, tables in (("AMI Dev", 1), ("가상 평가 A", 2)):     # METRIC's scoring: "AMI Dev, oracle VAD"
+        # METRIC's scoring is "AMI Dev, oracle VAD": the data is one whole item of it, or it is other data.
+        for tables, data in ((1, "AMI Dev"), (2, "가상 평가 A"), (2, "AMI"), (2, "A")):
             with self.subTest(data=data):
                 root = self.linked({"display_name": "먼저 끝난 학습", "group": "가상 모델 개선"},
                                    {"display_name": "연결만", "group": "가상 모델 개선", "refs": {"runs": [{"run_id": "other"}]}},
-                                   name=f"p{tables}")
+                                   name=f"p-{len(data)}-{tables}")
                 self.write_run(root, "other", series={"wer": [(45, 16.0)]})
                 self.result(root, *(scored(*row, measured_on=data) for row in
                                     (("학습", 10, 25.0), ("학습", 20, 22.5), ("먼저 끝난 학습", 45, 17.0))))
@@ -225,6 +226,23 @@ class ScoredBesideItsTraining(Base):
                 self.assertIn("25.00", row)
                 self.assertNotIn("25.70", "\n".join(table))
                 self.assertEqual("18.80" in row, tables == 1)     # measured on something else: never beside the results
+
+    def test_values_on_two_data_sets_a_metric_speaks_of_stay_two_tables(self):
+        root = self.make_root()
+        metric = {**METRIC, "scoring": "AMI Dev에서 문턱을 고르고 Eval에서 잼"}
+        self.register(root, {"groups": [group_spec(metric=metric, target=None)],
+                             "conditions": [{"display_name": "가", "group": "가상 모델 개선"}]})
+        self.result(root, scored("가", 10, 11.0, measured_on="AMI Dev"), scored("가", 10, 44.0, measured_on="Eval"))
+        text = "\n".join(self.table(root))
+        self.assertIn("11.00", text)
+        self.assertIn("44.00", text)
+
+    def test_a_written_result_with_a_checkpoint_keeps_its_epoch_in_one_column(self):
+        root = self.linked()
+        self.result(root, scored("학습", 45, 30.0, measured_on="AMI Dev", checkpoint="epoch45.pt"))
+        text = "\n".join(self.table(root))
+        self.assertIn("30.00", text)
+        self.assertNotIn("18.80", text)
 
     def test_a_run_that_has_the_groups_metric_itself_is_not_replaced(self):
         root = self.linked()
@@ -1132,10 +1150,20 @@ class UnlinkedJobs(Base):
         value("u-same-file", 10, "/m/a.jsonl", 20.0)        # a second reader of what the table already has
         value("u-scored", 30, "/m/b.jsonl", 18.79)
         self.run_at("u-other", 5, metric_summary={"latest_metrics": {"loss": {"epoch": 45, "value": 0.1, "path": "/m/c"}}})
+        self.run_at("u-broken", 6, metric_summary={"latest_metrics": {"wer": 3}})
         (self.root / "resource-runs" / "only-scored.json").write_text("{not json", encoding="utf-8")
-        text = E.render_leaderboard(E.status(self.root, now=NOW), None, "ko").split("\n\n")
-        self.assertEqual(text[-2], "표의 지표로 값이 나왔는데 표에 없는 실행 1건(그 조건에 연결하면 나옴):\n- u-scored: 18.79@45")
-        self.assertTrue(text[-1].startswith("표에 없는 실행 3건"))
+        def sections():
+            return E.render_leaderboard(E.status(self.root, now=NOW), None, "ko").split("\n\n")[-2:]
+        head = "표의 지표로 값이 나왔는데 표에 없는 최근 실행(그 조건에 연결하면 나옴):\n"
+        self.assertEqual(sections()[0], head + "- u-scored: 18.79@45")
+        self.assertTrue(sections()[1].startswith("표에 없는 실행 4건"))
+        with mock.patch.object(E, "TABLE_JOBS_COUNTED", 4), mock.patch.object(E, "TABLE_NAMES", 1):
+            self.run_at("u-older", 90)                  # past the limit: the jobs before it are still read for a value
+            self.assertEqual(sections()[0], head + "- u-scored: 18.79@45")
+        value("linked", 1, "/m/a.jsonl", 20.0)
+        path = self.root / "resource-runs" / "u-same-file.json"     # it went on reading after the linked one ended
+        path.write_text(path.read_text(encoding="utf-8").replace('"epoch": 45', '"epoch": 50'), encoding="utf-8")
+        self.assertIn("- u-same-file: 20.00@50", sections()[0])
 
     def test_the_campaigns_job_title_comes_first(self):
         spec = importlib.util.spec_from_file_location("experiment_meta_fixture", SCRIPT.with_name("artifact_meta.test.py"))

@@ -2194,7 +2194,7 @@ def _short(text: Any) -> str:
 
 def _table_values(row: Mapping[str, Any], metric: Mapping[str, Any]) -> List[Mapping[str, Any]]:
     """Use scored results and the public run's validation history and latest value: the run's own beside
-    results only where they were measured one way, and never in a result's place (`_put_cell`)."""
+    results only where they were measured one way, and at the epochs no result of that way holds."""
     results = list(row.get("results") or [])
     latest = row.get("latest") or {}
     if latest.get("value") is None and not latest.get("nonfinite"):
@@ -2202,18 +2202,22 @@ def _table_values(row: Mapping[str, Any], metric: Mapping[str, Any]) -> List[Map
     if metric.get("key") and latest.get("key") != metric["key"]:
         return results
     declared = dict(metric) if metric.get("key") else {"key": latest.get("key")}
-    if results and _method({"metric": declared}) not in map(_method, results):
+    told = {value.get("epoch") for value in results if _method(value) == _method({"metric": declared})}
+    if results and not told:
         return results
     points = [p for p in row.get("history") or [] if p.get("key") == latest.get("key")]
     points = [p for p in points if p.get("epoch") != latest.get("epoch")] + [latest]
+    points = [p for p in points if p.get("epoch") not in told]
     return [{"metric": declared, "value": p.get("value"), "epoch": p.get("epoch"),
              "nonfinite": bool(p.get("nonfinite"))} for p in points] + results
 
 
 def _data(row: Mapping[str, Any]) -> str:
-    """What a value was measured on, or "" when its metric's scoring already says it in the same words."""
+    """What a value was measured on, or "" when that is, word for word, one whole item of its metric's
+    scoring (`segment ORC-WER, AMI Dev (4 meetings), 20,809 words`)."""
     data, scoring = row.get("measured_on") or "", (row.get("metric") or {}).get("scoring") or ""
-    return "" if _fold(data).strip() in _fold(scoring) else data
+    item = r"(?:^|[,·;])\s*" + re.escape(_fold(data).strip()) + r"\s*(?:[,·;]|$)"
+    return "" if re.search(item, _fold(scoring)) else data
 
 
 def _method(row: Mapping[str, Any]) -> Tuple[Any, ...]:
@@ -2436,8 +2440,10 @@ def _public_record(root: Path, run_id: str) -> Mapping[str, Any]:
 
 def _scored_point(record: Mapping[str, Any], keys: set) -> Mapping[str, Any]:
     """The latest value a run's record holds of one of the metrics `keys`, or {}."""
-    latest = (record.get("metric_summary") or {}).get("latest_metrics") or {}
-    return next((latest[key] for key in sorted(keys & set(latest)) if _num((latest[key] or {}).get("value")) is not None), {})
+    summary = record.get("metric_summary")
+    latest = summary.get("latest_metrics") if isinstance(summary, dict) else None
+    points = [latest[key] for key in sorted(keys & set(latest))] if isinstance(latest, dict) else []
+    return next((p for p in points if isinstance(p, dict) and _num(p.get("value")) is not None), {})
 
 
 def _unlinked_lines(doc: Mapping[str, Any], t: Callable[..., str]) -> str:
@@ -2458,24 +2464,26 @@ def _unlinked_lines(doc: Mapping[str, Any], t: Callable[..., str]) -> str:
     counted = len(runs) <= TABLE_JOBS_COUNTED
     jobs: Dict[str, Tuple[str, Mapping[str, Any]]] = {}
     keys = {(group.get("metric") or {}).get("key") for group in doc.get("groups") or ()} - {None}
-    # Another run that read the same metric file has nothing the table lacks.
-    told = {_scored_point(_public_record(root, run_id), keys).get("path") for run_id in linked if run_id}
+    # Another run that read the same metric file, no further, has nothing the table lacks.
+    told: Dict[str, float] = {}
+    for point in (_scored_point(_public_record(root, run_id), keys) for run_id in linked if run_id):
+        told[str(point.get("path"))] = max(told.get(str(point.get("path")), -1), _num(point.get("epoch")) or 0)
     scored: Dict[str, str] = {}
-    for run_id in runs:
+    for read, run_id in enumerate(runs):
+        if read >= TABLE_JOBS_COUNTED and len(jobs) >= TABLE_NAMES:
+            break
         record = _public_record(root, run_id)
         jobs.setdefault(str(record.get("cycle_id") or record.get("route_id") or run_id), (run_id, record))
         point = _scored_point(record, keys)
-        source = point.get("path") or run_id
-        if point and source not in told:
+        source = str(point.get("path") or run_id)
+        if point and (_num(point.get("epoch")) or 0) > told.get(source, -1):
             scored.setdefault(source, f"- {run_id}: {_fmt(float(point['value']))}@{point.get('epoch')}")
-        if not counted and len(jobs) >= TABLE_NAMES:
-            break
     folders = artifact_locator.indexed_campaign_folders(root)
     latest = [_job_title(root, run_id, record, folders) for run_id, record in list(jobs.values())[:TABLE_NAMES]]
     few = t(f"experiment.table.few.{len(latest)}")
     head = (t("experiment.table.unlinked", count=len(runs), jobs=len(jobs), few=few) if counted
             else t("experiment.table.unlinked_uncounted", count=len(runs), few=few))
-    lead = [t("experiment.table.unlinked_scored", count=len(scored)), *list(scored.values())[:TABLE_NAMES], ""] if scored else []
+    lead = [t("experiment.table.unlinked_scored"), *list(scored.values())[:TABLE_NAMES], ""] if scored else []
     return "\n".join(lead + [head] + [f"- {title}" for title in latest])
 
 
