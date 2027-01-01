@@ -1,0 +1,8 @@
+# The measuring models are named in loops/drill/README.md (The Disposable World).
+AXIS=routing
+MAX_TURNS=40
+TIMEOUT=900
+MECHANISMS="66"
+# No ANSWER_CARD: answering a start card with 진행 would also approve the member numbers such a card lists.
+# It registers a real question, which shows on the person's screens: only in the disposable world.
+[ "${DRILL_USER_WINDOW:-0}" = 1 ] || ADAPTERS="disposable-world"
