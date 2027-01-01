@@ -227,9 +227,13 @@ class Window:
         for path in sorted(path for root in ROOTS for path in self.repo.glob(f"{root}/.runtime/routes/rt-*.json")):
             try:
                 route = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+                guard = (route.get("tracked_gate_evidence") or {}).get("artifact_guard") or {}
+            except (OSError, ValueError, AttributeError):
                 continue
-            units = [node.get("unit") for node in route.get("nodes") or [] if isinstance(node, dict) and node.get("unit")]
+            # Hearting's own record of an edit made in place is not a task, nor is the outcome file beside a route
+            if "nodes" not in route or str(guard.get("source")).startswith("auto-record:"):
+                continue
+            units = [node.get("unit") for node in route["nodes"] or [] if isinstance(node, dict) and node.get("unit")]
             found.append({"kind": route.get("capability") or "", "units": units})
         return found
 

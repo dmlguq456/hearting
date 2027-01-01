@@ -419,6 +419,26 @@ class World(unittest.TestCase):
         _, child = self.open_world(None, 'ls /home; ls "$1" 2>/dev/null; echo "$HOME"', str(HERE))
         self.assertEqual(self.finish(child).split(), ["drill", testbed.HOME])
 
+    @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is not on this machine")
+    def test_the_box_finds_the_design_tools_of_this_machine_ready(self):
+        kept, browser = self.real / testbed.DESIGN / "k1", self.real / ".cache/ms-playwright/chrome/browser"
+        for file in (kept / "node_modules/playwright/cli.js", browser):
+            file.parent.mkdir(parents=True)
+            file.write_text("TOOL\n")
+        (kept / "ready.json").write_text(json.dumps({"key": "k1", "browser": str(browser)}))
+        link = self.real / ".local/share/hearting/node_modules"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(kept / "node_modules")
+        base, done = self.base / "round", subprocess.CompletedProcess([], 0, "", "")
+        with mock.patch.object(testbed, "release_assets", lambda ref, folder: "v1"), \
+                mock.patch.object(testbed.subprocess, "run", return_value=done):
+            testbed.install(base, None)
+        look = f'cd ~/{testbed.DESIGN}/k1 && cat node_modules/playwright/cli.js "$(sed \'s/.*: "//; s/".*//\' ready.json)"; ls /home; touch node_modules/x'
+        command = testbed.world(base / "home", base / "tmp", ["bash", "-c", look], testbed.world_env())
+        said = self.finish(subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True))
+        self.assertEqual(said.split()[:3], ["TOOL", "TOOL", "drill"], said)
+        self.assertIn("Read-only", said)
+
     def test_every_box_is_the_same_machine_and_not_this_one(self):
         ids = [self.finish(self.open_world(None, "cat /etc/machine-id")[1]) for _ in range(2)]
         self.assertRegex(ids[0], r"\A[0-9a-f]{32}\n\Z")

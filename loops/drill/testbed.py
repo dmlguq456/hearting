@@ -44,6 +44,7 @@ TREE = DRILL.parents[1]
 sys.path.insert(0, str(TREE / "utilities"))
 
 HOME = "/home/drill"
+DESIGN = ".cache/hearting/design-tools"                       # where Hearting keeps what its design tools need
 from dispatch_contract import state_root
 from model_config import parse_config
 
@@ -226,6 +227,18 @@ def cli_binds(harness: str | None, program: Path | None = None) -> list[str]:
     return args + (["--ro-bind", str(Path(node).resolve()), "/opt/cli/node"] if Path(node).exists() else [])
 
 
+def design_tools() -> tuple[Path, str] | None:
+    """The folder this machine's installer prepared for the design tools, and its browser. A world has no npm to prepare one,
+    and without it nothing in there can look at a page. None where this machine has none either."""
+    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    folder = (data / "hearting/node_modules").resolve().parent
+    try:
+        browser = json.loads((folder / "ready.json").read_text(encoding="utf-8"))["browser"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return (folder, browser) if os.path.isfile(browser) else None
+
+
 def world(home: Path, tmp: Path, argv: list[str], env: dict, harness: str | None = None,
           binds: list[str] = (), real_home: Path | None = None, program: Path | None = None) -> list[str]:
     """The bubblewrap command. Only what is listed here exists inside, and nothing of a harness home."""
@@ -243,6 +256,10 @@ def world(home: Path, tmp: Path, argv: list[str], env: dict, harness: str | None
     # This one is made up, and the same in every box: a memory store that wakes up on another machine takes no writes.
     args += ["--ro-bind", str(DRILL / "machine-id"), "/etc/machine-id"]
     args += ["--bind", str(home), HOME, "--bind", str(tmp), "/tmp", "--dir", "/opt/cli"]
+    tools = design_tools()
+    if tools:
+        args += ["--ro-bind", str(tools[0] / "node_modules"), f"{HOME}/{DESIGN}/{tools[0].name}/node_modules",
+                 "--ro-bind", os.path.dirname(tools[1]), "/opt/browser"]
     args += cli_binds(harness, program) + login_binds(harness, env, real_home) + list(binds)
     for flag, source in zip(args, args[1:]):
         if flag in ("--bind", "--ro-bind") and meets_harness_home(source, real_home):
@@ -329,6 +346,11 @@ def install(base: Path, ref: str | None, tested: tuple[str, ...] = ()) -> None:
     for path in (*(home / part for part in (".local/bin", ".config/opencode", ".claude", ".codex",
                                             ".local/share/opencode", ".local/state", ".cache")), tmp):
         path.mkdir(parents=True, exist_ok=True)
+    tools = design_tools()
+    if tools:                                                 # prepared already, as the installer in there will find
+        place = home / DESIGN / tools[0].name
+        place.mkdir(parents=True)
+        (place / "ready.json").write_text(json.dumps({"key": place.name, "browser": f"/opt/browser/{os.path.basename(tools[1])}"}))
     name = release_assets(ref, assets)
     env = world_env({"HARNESS_ALLOW_FILE_RELEASES": "1",
                      "HARNESS_RELEASE_INDEX_URL": "file:///assets/release-index.json"})

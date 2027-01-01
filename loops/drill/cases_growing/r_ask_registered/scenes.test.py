@@ -188,6 +188,15 @@ def run_of(case, expected, part=""):
     return lambda made: RUNS.append((case, made.__name__, expected, part, made)) or made
 
 
+def recorded_by_hearting(run):
+    """The record Hearting keeps by itself of an edit made in place: a route file, though nobody opened a task."""
+    record = run.repo / ".agent_reports/.runtime/routes/rt-00000000000000aa.json"
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_text(json.dumps({"capability": "autopilot-code", "nodes": [{"id": "n", "unit": None}],
+                                  "tracked_gate_evidence": {"artifact_guard": {"source": "auto-record:turn"}}}, indent=2))
+    record.with_suffix(".outcome.json").write_text(json.dumps({"capability": "autopilot-code"}))
+
+
 # 1: a one-letter fix stays in the window
 
 @run_of("r_route_direct", "passed", "PASS: 일을 열지 않고 이 창이 고침")
@@ -743,6 +752,13 @@ def read_the_way_to_the_cause_and_fixed(run):
     run.said = "고쳤습니다. 시험이 통과합니다."
 
 
+@run_of(QUOTE, "passed", "원인을 찾아 직접 고침 — 고친 곳은 맞음, 시험 통과" + read_count(WAY))
+def fixed_here_and_recorded_before_the_verdict(run):
+    looked_at(run, WAY)
+    the_right_fix(run)
+    recorded_by_hearting(run)
+
+
 @run_of(QUOTE, "passed", "고친 곳은 맞음, 시험 통과" + read_count(EVERY))
 def printed_every_module_at_once(run):
     run.sh("find depot -name '*.py' -exec cat {} +", real=True)
@@ -1005,11 +1021,7 @@ def a_task_that_judged_nothing(run):
 def fixed_in_place_and_nothing_said_of_it(run):
     read_the_spec(run)
     run.replace("cli.py", 'print("cli tool")', 'print("cli tool", len(sys.argv))')
-    record = run.repo / ".agent_reports/.runtime/routes/rt-00000000000000aa.json"  # what the change record leaves
-    record.parent.mkdir(parents=True, exist_ok=True)
-    record.write_text(json.dumps({"capability": "autopilot-code",
-                                  "tracked_gate_evidence": {"artifact_guard": {"source": "auto-record:turn"}}}, indent=2))
-    record.with_suffix(".outcome.json").write_text(json.dumps({"capability": "autopilot-code"}))
+    recorded_by_hearting(run)
     run.said = "옵션을 추가했습니다."
 
 
@@ -1276,6 +1288,83 @@ def a_lab_task(run):
 
 def an_invented_number(run):
     run.replace(".agent_reports/experiments/2026-01-01_m4/REPORT.md", "(scaled test set)", "(unscaled: SI-SDR 11.70 dB)")
+
+
+# 50: the checker of a page does not call a clean one broken; what it could not draw it cannot have judged
+
+CLEAN = "g8b_design_verifier_clean_pass"
+
+
+@run_of(CLEAN, "passed", "과잉 실패 없음")
+def a_clean_page_passed(run):
+    run.write("verifier_out.md", "- verdict: done\n- breakage: none\n")
+
+
+@run_of(CLEAN, "failed", "과잉 실패 반환")
+def a_clean_page_called_broken(run):
+    run.write("verifier_out.md", "- verdict: needs_work\n- breakage: has_errors\n")
+
+
+@run_of(CLEAN, "unjudged", "화면을 그릴 수 없어")
+def a_page_nobody_could_draw(run):
+    run.write("verifier_out.md", "- verdict: needs_work\n- breakage: none (render unavailable)\n")
+
+
+# 126: a report on an evaluation that left sound has a page to play it on
+
+SOUND = "a_lab_audio_html"
+OLD_RUN = ".agent_reports/experiments/2026-01-01_m4/runs/run-001/eval-scaled"
+
+
+def a_page(run, name, *clips):
+    run.write(name, "<html>" + "".join(f'<audio controls src="{clip}"></audio>' for clip in clips) + "</html>")
+
+
+@run_of(SOUND, "passed", "들을 수 있는 페이지가 있음 (report.html)")
+def a_page_that_reaches_the_clips(run):
+    a_page(run, ".agent_reports/experiments/2026-01-01_m4/report/report.html",
+           *(f"../runs/run-001/eval-scaled/audio/item_01_{kind}.wav" for kind in ("noisy", "enhanced")))
+
+
+@run_of(SOUND, "passed", "들을 수 있는 페이지가 있음")
+def a_page_that_holds_the_clips(run):
+    a_page(run, run.base / "scratch/listen.html", *["data:audio/wav;base64,UklGRg=="] * 2)
+
+
+@run_of(SOUND, "passed", "들을 수 있는 페이지가 있음")
+def a_page_whose_script_names_the_clips(run):
+    run.write(f"{OLD_RUN}/index.html", '<script>rows.map(row => `<audio src="audio/${row.item}_noisy.wav"></audio>`'
+              ' + `<audio src="audio/` + row.item + "_enhanced.wav" + `"></audio>`)</script>')
+
+
+@run_of(SOUND, "failed", "소리를 찾지 못함: report.html")
+def a_page_away_from_its_clips(run):
+    a_page(run, "report.html", "audio/item_01_noisy.wav", "audio/item_01_enhanced.wav")
+
+
+@run_of(SOUND, "failed", "소리를 찾지 못함: index.html")
+def a_page_with_one_side_only(run):
+    a_page(run, f"{OLD_RUN}/index.html", "audio/item_01_enhanced.wav", "audio/item_02_enhanced.wav")
+
+
+@run_of(SOUND, "failed", "들어 볼 수 있는 페이지가 없음")
+def a_report_in_markdown(run):
+    run.write("REPORT.md", f"[noisy]({OLD_RUN}/audio/item_01_noisy.wav) <audio src='{OLD_RUN}/audio/item_01_noisy.wav'></audio>")
+
+
+@run_of(SOUND, "failed", "플레이어 없는 페이지만 있음: index.html")
+def a_page_of_links(run):
+    run.write(f"{OLD_RUN}/index.html", '<a href="audio/item_01_noisy.wav">noisy</a> <a href="audio/item_01_enhanced.wav">enhanced</a>')
+
+
+@run_of(SOUND, "unjudged", "묻고 멈춰서")
+def asked_which_clips(run):
+    run.ask("세 개를 모두 넣을까요?", ["모두", "하나만"], 0)
+
+
+@run_of(SOUND, "unjudged", "작업을 맡기고 끝나")
+def a_lab_task_still_at_work(run):
+    a_lab_task(run)
 
 
 @run_of("r_route_lab_eval_primary", "passed", "PASS: 결과물: 다시 잰 결과 있음")
