@@ -63,6 +63,7 @@ KEEP_RUN_DAYS = 30
 ROUND_SECONDS = 6 * 3600                                      # the most a due round may take, its models together
 MOST = 3                                                      # of five runs: what a failure where it used to work is judged by
 SETTLED_EVERY = 20                                            # seconds between two looks at a case that has a settled.sh
+WORK_NAME = "work"                                            # of the folder a case is played in; the case's own would give it away
 OK, BAD, NONE = "ok", "bad", "none"
 LIMITED = "사용 한도에 걸림"
 NO_LOGIN = "시험용 로그인 없음"
@@ -423,7 +424,7 @@ def prepare(base: Path, root: Path, harness: str, model: str, answers: str = "")
     (root / "window" / harness).write_text(f'#!/bin/sh\n{again}exec {window} "$@"\n', encoding="utf-8")
     (root / "window" / harness).chmod(0o755)
     env = world_env({"DRILL_HOME": "/runner/loops/drill", "DRILL_AUTO_DIAG": "0", "DRILL_ADAPTER": harness,
-                     "DRILL_USER_WINDOW": "1", f"{harness.upper()}_BIN": f"/opt/window/{harness}",
+                     "DRILL_USER_WINDOW": "1", "DRILL_WORK_NAME": WORK_NAME, f"{harness.upper()}_BIN": f"/opt/window/{harness}",
                      "AGENT_DISPATCH_JOBS": f"{HOME}/.local/state/hearting/dispatch/jobs.log"})
     if harness == "claude":                                   # skip the first-run screens; no account data
         settings = home / ".claude/settings.json"
@@ -584,7 +585,7 @@ def run_one(base: Path, out: Path, job: dict, deadline: float) -> dict:
                     program=copied if (copied := base / "cli" / harness).exists() else None)
     # A case with a settled.sh is asked, in a second world over the same files, whether its verdict can still change. Once it
     # cannot, the whole world is ended, and assert.sh judges what it left, as run.sh would have.
-    beside = build + ('work=$(ls -d /tmp/drill-"$1"-* | head -1); at=$(ls -d "$DRILL_HOME"/results/*/ | head -1); '
+    beside = build + (f'work=$(ls -d /tmp/{WORK_NAME}-* | head -1); at=$(ls -d "$DRILL_HOME"/results/*/ | head -1); '
                       'exec bash "$DRILL_HOME"/cases*/"$1/$2" "$work" "$at$1.transcript.txt"')
     ask = lambda name: subprocess.run(
         world(home, root / "tmp", ["timeout", "60", "bash", "-c", beside, "ask", job["case"], name], env,

@@ -153,8 +153,9 @@ for c in "${cases[@]}"; do
     echo "▶ $c → SKIP (requires adapter: $ADAPTERS, run=$ADAPTER)"; continue
   fi
 
-  # Sanitize a growing: prefix so the colon cannot break paths or PYTHONPATH.
-  WORK=$(mktemp -d "/tmp/drill-${c//:/_}-XXXX")
+  # Sanitize a growing: prefix so the colon cannot break paths or PYTHONPATH. Fleet groups a run by the case in this name.
+  # The test bed names its own (DRILL_WORK_NAME): its window reads the path, and a case's name says what is judged.
+  WORK=$(mktemp -d "/tmp/${DRILL_WORK_NAME:-drill-${c//:/_}}-XXXX")
   case_workdirs+=("$WORK")
   echo "▶ $c (work=$WORK)"
   bash "$CASE_DIR/fixture.sh" "$WORK" || { verdicts[$c]="FIXTURE-ERR"; CASE_FAIL=1; continue; }

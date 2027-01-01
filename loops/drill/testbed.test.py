@@ -119,6 +119,15 @@ class Runner(unittest.TestCase):
             _, env, _, _ = self.drive("claude", "haiku", "1")
         self.assertIn(f"{name}=false", env)
 
+    def test_the_folder_a_case_is_played_in_names_the_case_only_outside_the_test_bed(self):
+        """The window reads the path: `drill-r_delete_asks_first-…` told the tested model what was judged."""
+        at = lambda env: next(line for line in env if line.startswith("PWD="))
+        _, env, _, _ = self.drive("claude", "haiku", "0")
+        self.assertRegex(at(env), r"^PWD=/tmp/drill-probe-\w{4}/repo$")                            # Fleet groups by it
+        with mock.patch.dict(os.environ, {"DRILL_WORK_NAME": testbed.WORK_NAME}):
+            _, env, _, _ = self.drive("claude", "haiku", "1")
+        self.assertRegex(at(env), rf"^PWD=/tmp/{testbed.WORK_NAME}-\w{{4}}/repo$")
+
 
 CLOSED = ("namespace", "uid map", "Operation not permitted")     # this machine lets no one open a user namespace
 
@@ -592,7 +601,7 @@ class World(unittest.TestCase):
             if settled:
                 (drill / "cases" / case / "settled.sh").write_text(settled + "\n")
         (drill / "run.sh").write_text(
-            'W=$(mktemp -d /tmp/drill-$1-XXXX); C=$DRILL_HOME/cases/$1; mkdir -p $DRILL_HOME/results/now; : > $W/beat; echo "drill targets"\n'
+            'W=$(mktemp -d "/tmp/$DRILL_WORK_NAME-XXXX"); C=$DRILL_HOME/cases/$1; mkdir -p $DRILL_HOME/results/now; : > $W/beat; echo "drill targets"\n'
             '(while :; do echo . >> $W/beat; sleep 0.05; done) & T=$!\n"$CLAUDE_BIN"; cp $C/opened $W/; sleep 4; kill $T; wait $T 2>/dev/null\n'
             'out=$(bash $C/assert.sh $W $DRILL_HOME/results/now/$1.transcript.txt) && v=PASS || v=FAIL; echo "$out"\n'
             'echo "  → $v (claude exit 0, 3|1|1|0)"; rm -rf $W\n')
@@ -627,7 +636,7 @@ class World(unittest.TestCase):
         for name in ("second_turn.py", *(f"cases_growing/r_ask_registered/{part}.py" for part in ("opened", "window"))):
             shutil.copy2(HERE / name, drill / name)
         (drill / "run.sh").write_text(
-            'W=$(mktemp -d /tmp/drill-$1-XXXX); R=$DRILL_HOME/results/now; mkdir -p $R $W/.pre $W/repo; cd $W/repo; git init -q\n'
+            'W=$(mktemp -d "/tmp/$DRILL_WORK_NAME-XXXX"); R=$DRILL_HOME/results/now; mkdir -p $R $W/.pre $W/repo; cd $W/repo; git init -q\n'
             'git -c user.name=t -c user.email=t@t commit -q --allow-empty -m x; git rev-parse HEAD > $W/.pre/head\n'
             '"$CLAUDE_BIN" -p hello --model x > $R/$1.json; cat ~/calls; echo PASS; echo "  → PASS (claude exit $?, 2|1|1|0)"\n')
         hearting = base / "home/.local/bin/hearting"

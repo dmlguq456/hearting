@@ -56,7 +56,8 @@ mechanism × model.
   The network is open, because the model is out there: a world also reaches the services this machine serves on
   localhost. Claude Code is told not to load the connectors
   of the login's account (`ENABLE_CLAUDEAI_MCP_SERVERS=false`), so a tested Claude sees none of its mail,
-  calendar or document tools.
+  calendar or document tools. A case is played in `/tmp/work-*/repo`, not in a folder of its own name: the path
+  stands before the window at every turn and would tell it what is judged.
 - **Programs.** The CLI under test is mounted read-only. Codex keeps its releases inside its own home, so a
   round that names a Codex model first copies that one release folder (about 475 MB) to its temporary folder.
   When the program folder is itself a harness home, or holds one (`~/.codex/bin/codex`, `~/.local/bin/codex`
