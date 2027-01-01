@@ -3,7 +3,9 @@
 #  - spec lines that still say what the edit removed, or a number it changed;
 #  - once per session in an ordinary (not a registered worker's or a subagent's) session: the project has
 #    a spec this session has not read, and the current branch is already merged into its base.
-# Only the once-per-session record is written, under the state root's `edit-notices/`.
+# A shell command's edit comes here as a patch with `told_once` (utilities/shell_file_use.py): git names every
+# uncommitted change of the file again, so a spec line this session was already shown is left out.
+# Only the records of what a session was told are written, under the state root's `edit-notices/`.
 set -euo pipefail
 HOOK_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd)"
 
@@ -180,7 +182,7 @@ def main():
     mode = os.environ.get("SSN_MODE", "stdin")
     fmt = os.environ.get("SSN_FORMAT", "claude-json")
     cwd = os.environ.get("SSN_CWD") or os.getcwd()
-    session, targets = "", []
+    session, told_to, told_once, targets = "", "", False, []
     if mode == "cli":
         records = [(os.environ.get("SSN_FILE", ""), os.environ.get("SSN_OLD", ""), os.environ.get("SSN_NEW", ""))]
     else:
@@ -194,7 +196,10 @@ def main():
             records.extend(walk(tool_input))
             session = data.get("session_id")
             if not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", session): session = ""
-            if data.get("agent_id"): session = ""  # a subagent's edit under its parent's session id
+            agent = data.get("agent_id")
+            told_to = session + ("." + hashlib.sha256(str(agent).encode("utf-8")).hexdigest()[:8] if session and agent else "")
+            told_once = data.get("told_once") is True
+            if agent: session = ""  # a subagent's edit under its parent's session id
         except SystemExit:
             raise
         except Exception:
@@ -255,13 +260,25 @@ def main():
         except Exception:
             gate, targets = None, []
 
-    def notice_record(key):
-        name = session + "__" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    def notice_record(key, who=None):
+        name = (who or session) + "__" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
         return os.path.join(state, "edit-notices", name)
 
-    def claim(key):
+    def row_record(filename, hit):
+        """Where this session's (a worker's or subagent's own) record of a shown spec line is, or ""."""
+        nonlocal state
+        try:
+            if told_to and state is None:
+                sys.path.insert(0, os.path.dirname(utility("dispatch_contract_roots.py")))
+                from dispatch_contract_roots import state_root
+                state = str(state_root(os.environ))
+            return notice_record("\0".join(("row", filename, hit[2], hit[3])), told_to) if told_to else ""
+        except Exception:
+            return ""
+
+    def claim(key, path=None):
         """The record's path when this call made it; one of several parallel edits wins."""
-        path = notice_record(key)
+        path = path or notice_record(key)
         try:
             os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
             os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
@@ -358,6 +375,7 @@ def main():
     }
     max_tokens, max_hits = safe_cap("SPEC_SYNC_TOKENS", 12), safe_cap("SPEC_SYNC_HITS", 8)
     if not max_tokens or not max_hits: finish()
+    if told_once: max_tokens *= 5  # git names every uncommitted change of the file, not this command's alone
     candidates, changed = [], []
     for path, values in removed_by_file.items():
         try:
@@ -409,7 +427,7 @@ def main():
             with open(filename, encoding="utf-8", errors="replace") as stream: line_cache[filename] = stream.readlines()
         return line_cache[filename]
 
-    hit_rows, seen, found_in_time = [], set(), False
+    hit_rows, records_of_rows, seen, found_in_time = [], [], set(), False
     for path, token, change in searches:
         if change:  # the time this takes must not drop the rows found before it
             if deadline - time.monotonic() <= 0: break
@@ -432,12 +450,16 @@ def main():
                     if says and hit is None and says(line, was) and not says(line, now):
                         hit = (shown, row, token + " → " + written, line.rstrip().strip())
                 if hit and hit not in seen:
-                    seen.add(hit); hit_rows.append(hit)
+                    seen.add(hit)
+                    record = row_record(filename, hit)
+                    if told_once and record and os.path.exists(record): continue
+                    hit_rows.append(hit); records_of_rows.append(record)
                 if len(hit_rows) >= max_hits: break
             except Exception:
                 continue
         if len(hit_rows) >= max_hits: break
     if not hit_rows or not (found_in_time or deadline - time.monotonic() > 0): finish()
+    for record in filter(None, records_of_rows): claim("", record)
     rows = ["  {}:{}  «{}»  {}".format(rel, line, token, text if len(text) <= 120 else text[:117] + "...") for rel, line, token, text in hit_rows]
     body = ("# 🔗 Spec synchronization nudge — the edit may conflict with the spec lines below\n"
             "Values or identifiers removed by the edit still appear in the spec. Review the corresponding synchronization as part of this change:\n" + "\n".join(rows))

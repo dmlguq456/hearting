@@ -140,6 +140,7 @@ let contextPolicyRuntimeVersion = null
 let contextPolicyRequestedWindow = null
 const nativeQuestionRedirect = path.join(root, "utilities", "native_question_redirect.py")
 const startReceipt = path.join(root, "utilities", "start_receipt.py")
+const shellFileUse = path.join(root, "utilities", "shell_file_use.py")
 // V2 names its shell tool `shell` (V1: `bash`); both reach the gate's one shell branch.
 const routeGateTools = new Set(["write", "edit", "multiedit", "patch", "apply_patch", "bash", "shell"])
 const stageDispatchReminderHook = path.join(root, "hooks", "stage-dispatch-reminder.sh")
@@ -468,13 +469,54 @@ function targetFiles(ctx, tool, args) {
   return []
 }
 
+// utilities/shell_file_use.py decides what a shell command read or edited; these two only keep Python
+// from starting for a command that can have done neither. WRITES is that file's own pattern.
+const WRITES = /(?<![-=])>(?![&=]|>?\s*\/dev\/null)|\bsed\b[^|;\n]*\s(?:-\w*i|--in-place)|--(?:write|fix)\b|\bgit\b[^|;\n]*\s(?:apply|am|checkout|restore)\b|\b(?:tee|patch|cp|mv|install|rsync|dd|truncate|sponge|python[\d.]*|perl|ruby|node|deno|bun|php|black|ruff|prettier|gofmt|rustfmt)\b/
+const shellStarted = new Map() // session + command -> when it started, until its result is looked at
+
+function mayPrintSpec(cwd, command, printed) {
+  if (!printed.trim()) return false
+  if (/prd|spec\//i.test(`${command} ${cwd}/`)) return true
+  for (let at = cwd; ; at = path.dirname(at)) {
+    let top = at
+    try { // a linked worktree's spec is its primary checkout's
+      const git = readFileSync(path.join(at, ".git"), "utf8").match(/^gitdir: (.+)[/\\]\.git[/\\]worktrees[/\\]/)
+      if (git) top = git[1]
+    } catch { /* a folder, or none */ }
+    for (const root of [".agent_reports", ".claude_reports"].map((name) => path.join(top, name, "spec"))) {
+      let parts
+      try { parts = readdirSync(root) } catch { continue }
+      for (const file of [path.join(root, "prd.md"), ...parts.map((part) => path.join(root, part, "prd.md"))]) {
+        let rows
+        try { rows = readFileSync(file, "utf8").split("\n").map((row) => row.trim()).filter(Boolean) } catch { continue }
+        let left = Math.min(5, rows.length)
+        if (left && rows.some((row) => printed.includes(row) && --left === 0)) return true
+      }
+    }
+    if (existsSync(path.join(at, ".git")) || at === path.dirname(at)) return false
+  }
+}
+
+function shellFileUseCall(ctx, input, output, args) {
+  const started = shellStarted.get(`${input.sessionID}\0${args.command}`)
+  shellStarted.delete(`${input.sessionID}\0${args.command}`)
+  const cwd = typeof args.workdir === "string" ? path.resolve(baseDir(ctx), args.workdir) : baseDir(ctx)
+  if (typeof args.command !== "string" || typeof output?.output !== "string" || input.completed === false
+      || !(WRITES.test(args.command) || mayPrintSpec(cwd, args.command, output.output))) return null
+  return { command: args.command, output: output.output, cwd, session: input.sessionID || "",
+    agent: isWorkerSession() ? "worker" : "", ...(started ? { duration_ms: Date.now() - started } : {}) }
+}
+
 function specSyncNudgeText(ctx, input, output, harnessRoot) {
   const args = input.args || output.args || {}
   const toolName = typeof input.tool === "string" ? input.tool : input.tool?.name || ""
+  const shell = toolName === "bash" || toolName === "shell"
+  const shellCall = shell ? shellFileUseCall(ctx, input, output, args) : null
+  if (shell && !shellCall) return Promise.resolve("")
   // `write` replaces a file whole and names no old text: only a main session's once-per-session
   // notes (the project's spec, a finished branch) can come from it. A failed call carries no text.
   const session = isWorkerSession() || input.completed === false ? "" : input.sessionID || ""
-  if (!["edit", "apply_patch", ...(session ? ["write"] : [])].includes(toolName) || typeof output?.output !== "string") return Promise.resolve("")
+  if (!shell && !["edit", "apply_patch", ...(session ? ["write"] : [])].includes(toolName) || typeof output?.output !== "string") return Promise.resolve("")
   return new Promise((resolve) => {
     let settled = false
     let stdout = ""
@@ -488,7 +530,8 @@ function specSyncNudgeText(ctx, input, output, harnessRoot) {
     }
     const cwd = typeof args.workdir === "string" ? path.resolve(baseDir(ctx), args.workdir) : baseDir(ctx)
     try {
-      child = spawn("bash", [path.join(harnessRoot, "hooks", "spec-sync-nudge.sh"), "--format", "text"], {
+      child = spawn(...(shell ? [process.env.HEARTING_PYTHON || "python3", [shellFileUse]]
+        : ["bash", [path.join(harnessRoot, "hooks", "spec-sync-nudge.sh"), "--format", "text"]]), {
         cwd, env: { ...process.env, AGENT_HOME: harnessRoot }, stdio: ["pipe", "pipe", "ignore"],
       })
       child.stdout?.setEncoding("utf8")
@@ -499,7 +542,8 @@ function specSyncNudgeText(ctx, input, output, harnessRoot) {
         try { child.kill("SIGKILL") } catch { /* fail-open timeout */ }
         finish(null)
       }, 8000)
-      child.stdin.end(JSON.stringify({ hook_event_name: "PostToolUse", session_id: session, cwd, tool_name: toolName, tool_input: args }))
+      child.stdin.end(JSON.stringify(shellCall
+        || { hook_event_name: "PostToolUse", session_id: session, cwd, tool_name: toolName, tool_input: args }))
     } catch {
       finish(null)
     }
@@ -1504,7 +1548,8 @@ async function setupOpenCodeV2(ctx) {
           const readFile = normalizeFile(ctx, args.filePath || args.path || args.file)
           if (readFile) collectPreflight("read", [readFile, event.sessionID || "opencode-plugin"])
         }
-        await appendSpecSyncNudge(ctx, { tool: event.tool, sessionID: event.sessionID, args: event.input || {} }, output, root)
+        await appendSpecSyncNudge(ctx, { tool: event.tool, sessionID: event.sessionID, args: event.input || {},
+          completed: event.status === "completed" }, output, root)
         afterSkillTool({ tool: event.tool, sessionID: event.sessionID, args: event.input || {},
           completed: event.status === "completed" }, output, baseDir(ctx))
       } else {
@@ -4460,6 +4505,10 @@ export const AgentHarnessGuards = async (ctx, options = {}) => {
     // The route presence gate (utilities/route_presence_gate.py): a session's first source
     // edit, commit or long run in a folder needs a route there. Anything else passes.
     const toolName = typeof input.tool === "string" ? input.tool : input.tool?.name || ""
+    if ((toolName === "bash" || toolName === "shell") && typeof output.args?.command === "string") {
+      if (shellStarted.size > 200) shellStarted.clear() // results that never came; those left count as untimed
+      shellStarted.set(`${input.sessionID}\0${output.args.command}`, Date.now())
+    }
     if (routeGateTools.has(toolName)) {
       const result = spawnSync(process.env.HEARTING_PYTHON || "python3", [routePresenceGate, "--opencode"], {
         input: JSON.stringify({ tool: toolName, args: output.args || {}, sessionID: input.sessionID || "", cwd: baseDir(ctx) }),

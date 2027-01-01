@@ -2001,18 +2001,18 @@ if printf '{"tool_name":"Read","tool_input":{"file_path":"%s"},"session_id":"tes
 else
   bad "codex native hook projection should record spec read markers"
 fi
-if printf '{"tool_name":"Bash","tool_input":{"command":"cat .agent_reports/spec/prd.md"},"session_id":"shellreadsid","cwd":"%s"}\n' "$TMP/repo" \
+if printf '{"tool_name":"Bash","tool_input":{"command":"cat .agent_reports/spec/prd.md"},"tool_response":"prd\\n","session_id":"shellreadsid","cwd":"%s"}\n' "$TMP/repo" \
   | AGENT_HOME="$TMP/codex_marker_home" HARNESS_STATE_ROOT="$codex_marker_state" HOME="$TMP/codex_hook_home" python3 "$TMP/codex_hook_home/.codex/hearting/adapters/codex/hooks/posttooluse-read-marker.py" >"$TMP/codex_shell_read_hook.out" 2>"$TMP/codex_shell_read_hook.err" \
   && find "$codex_marker_state/spec-grounding" -type f -name 'shellreadsid__*' -print -quit | grep -q .; then
-  ok "codex native read hook marks obvious shell spec reads"
+  ok "codex native read hook marks a shell command that printed the spec"
 else
-  bad "codex native read hook should mark obvious shell spec reads"
+  bad "codex native read hook should mark a shell command that printed the spec"
 fi
 shared_repo="$TMP/sharedrepo"
 shared_prd="$shared_repo/.agent_reports/shared/spec/ref_fixture/revisions/rrev_fixture/stage-dispatch/prd.md"
 mkdir -p "$(dirname "$shared_prd")"
 printf 'shared prd\n' > "$shared_prd"
-if printf '{"tool_name":"functions.exec_command","tool_input":{"cmd":"sed -n 1,120p %s"},"session_id":"shellsharedreadsid","cwd":"%s"}\n' "$shared_prd" "$shared_repo" \
+if printf '{"tool_name":"functions.exec_command","tool_input":{"cmd":"sed -n 1,120p %s"},"tool_response":"shared prd\\n","session_id":"shellsharedreadsid","cwd":"%s"}\n' "$shared_prd" "$shared_repo" \
   | AGENT_HOME="$TMP/codex_marker_home" HARNESS_STATE_ROOT="$codex_marker_state" HOME="$TMP/codex_hook_home" python3 "$TMP/codex_hook_home/.codex/hearting/adapters/codex/hooks/posttooluse-read-marker.py" >"$TMP/codex_shared_read_hook.out" 2>"$TMP/codex_shared_read_hook.err" \
   && find "$codex_marker_state/spec-grounding" -type f -name 'shellsharedreadsid__*' -print -quit | grep -q .; then
   ok "codex native read hook marks shell reads of canonical shared spec revisions"

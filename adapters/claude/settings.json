@@ -191,7 +191,7 @@
           {
             "type": "command",
             "command": "sh \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/run-hook.sh\" python3 git-index-lock-context.py --harness claude",
-            "timeout": 3
+            "timeout": 10
           }
         ]
       }
@@ -223,7 +223,7 @@
           {
             "type": "command",
             "command": "sh \"${CLAUDE_CONFIG_DIR:-$HOME/.claude}/hooks/run-hook.sh\" python3 git-index-lock-context.py --harness claude",
-            "timeout": 3
+            "timeout": 10
           }
         ]
       }

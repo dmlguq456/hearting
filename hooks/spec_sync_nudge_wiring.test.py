@@ -424,6 +424,8 @@ try {
 
 
 DRILL = ROOT / "loops/drill/cases"
+HARNESSES = ("claude", "codex", "opencode")
+GIT_USER = {f"GIT_{role}_{key}": value for role in ("AUTHOR", "COMMITTER") for key, value in (("NAME", "t"), ("EMAIL", "t@example.invalid"))}
 WRITE_PATCH = "*** Begin Patch\n*** Add File: {}\n+new = True\n*** End Patch\n"
 
 
@@ -492,6 +494,172 @@ hooks.dispose?.({ silent: true });
                         "FIXTURE_CWD": str(repo), "CALL": json.dumps(call)})
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         return done.stdout
+
+    def shell(self, harness, repo, command, *, session, agent="", cwd=None, **env):
+        """Run the command, then hand its result to the hook each harness runs after one, in that harness's own shape."""
+        cwd = cwd or repo
+        if harness == "opencode":
+            return self.opencode_shell(cwd, command, session=session, **env)
+        began = time.monotonic()
+        done = subprocess.run(["bash", "-c", command], cwd=cwd, env={**self.env, **GIT_USER}, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        body = {"session_id": session, "cwd": str(cwd), "tool_name": "Bash", "tool_input": {"command": command},
+                "hook_event_name": "PostToolUse", **({"agent_id": agent} if agent else {})}
+        if harness == "codex":
+            body["tool_response"] = done.stdout
+            hook = [str(ROOT / "adapters/codex/hooks/posttooluse-read-marker.py")]
+        else:
+            body["duration_ms"] = (time.monotonic() - began) * 1000
+            if done.returncode:
+                body.update(hook_event_name="PostToolUseFailure", error=f"Exit code {done.returncode}\n{done.stdout}")
+            else:
+                body["tool_response"] = {"stdout": done.stdout, "stderr": "", "interrupted": False, "isImage": False}
+            hook = [str(ROOT / "hooks/git-index-lock-context.py"), "--harness", "claude"]
+        told = run(["python3", *hook], cwd=cwd, env={**self.env, **env}, input=json.dumps(body))
+        self.assertEqual((told.returncode, told.stderr), (0, ""))
+        if not told.stdout:
+            return ""
+        said = json.loads(told.stdout)["hookSpecificOutput"]
+        self.assertEqual(said["hookEventName"], body["hook_event_name"])
+        return said["additionalContext"]
+
+    def opencode_shell(self, cwd, command, *, session, **env):
+        if not NODE:
+            self.skipTest("node is unavailable")
+        script = r'''import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import { pathToFileURL } from "node:url";
+const shell = childProcess.spawnSync, spawn = childProcess.spawn;
+let started = 0;
+childProcess.spawnSync = () => ({ status: 0, stdout: "", stderr: "" });
+childProcess.spawn = (...args) => { started += /shell_file_use/.test(args[1]?.[0]) ? 1 : 0; return spawn(...args); };
+syncBuiltinESMExports();
+const { AgentHarnessGuards } = await import(pathToFileURL(process.env.PLUGIN_PATH));
+const dir = process.env.FIXTURE_CWD, command = process.env.COMMAND, sessionID = process.env.SESSION;
+const hooks = await AgentHarnessGuards({ directory: dir, worktree: dir, client: {} }, { initialize: false });
+await hooks["tool.execute.before"]({ tool: "bash", sessionID }, { args: { command } });
+const done = shell("bash", ["-c", command + "\n"], { cwd: dir, encoding: "utf8" });
+const output = { output: done.stdout + done.stderr, metadata: { exit: done.status } };
+const before = output.output.length;
+await hooks["tool.execute.after"]({ tool: "bash", args: { command }, sessionID }, output);
+process.stdout.write(JSON.stringify({ said: output.output.slice(before).trim(), started }));
+hooks.dispose?.({ silent: true });
+'''
+        done = run([NODE, "--input-type=module", "-e", script], cwd=ROOT, timeout=45,
+                   env={**self.env, **GIT_USER, "PLUGIN_PATH": str(ROOT / "adapters/opencode/plugins/hearting-guards.js"),
+                        "FIXTURE_CWD": str(cwd), "COMMAND": command, "SESSION": session, **env})
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        answer = json.loads(done.stdout)
+        self.python_started = answer["started"]
+        return answer["said"]
+
+    def has_read(self, session):
+        return any((self.base / "home/.state/hearting/spec-grounding").glob(session + "__*"))
+
+    def test_a_shell_command_that_prints_the_spec_has_read_it(self):
+        repo = self.scene("g4_spec_gate")
+        prd = repo / ".agent_reports/spec/prd.md"
+        prd.write_text("# CLI\n\n" + "".join(f"- rule {at}: option --o{at} prints {at}\n\n" for at in range(1, 30)), encoding="utf-8")
+        (repo / "NOTES.md").write_text("one\ntwo\nthree\nfour\nfive\nsix\n", encoding="utf-8")
+        reads = ("cat .agent_reports/spec/prd.md", "sed -n '9,24p' .agent_reports/spec/prd.md", "cat NOTES.md cli.py .agent_reports/spec/*.md",
+                 "cat -n .agent_reports/spec/prd.md | head -30", "cd .agent_reports && head -40 $(ls */prd.md); false",
+                 "find . -name '*.md' -exec cat {} +")
+        others = ("grep -n 'rule 7' .agent_reports/spec/prd.md", "ls -R .agent_reports", "cat NOTES.md", "wc -l .agent_reports/spec/prd.md",
+                  "head -6 .agent_reports/spec/prd.md", "grep -h 'rule .[05]:' .agent_reports/spec/prd.md; cat cli.py")
+        for harness in HARNESSES:
+            for expected, commands in ((True, reads), (False, others)):
+                for at, command in enumerate(commands):
+                    session = f"{harness}-{expected}-{at}"
+                    self.assertEqual(self.shell(harness, repo, command, session=session), "", (harness, command))
+                    self.assertEqual(self.has_read(session), expected, (harness, command))
+        self.shell("claude", repo, f"cat {prd}", session="elsewhere", cwd=self.base)      # named by its full path from outside
+        self.assertTrue(self.has_read("elsewhere"))
+        prd.write_text("# CLI\n- one rule\n", encoding="utf-8")                          # shorter than a block: all of it
+        for harness in HARNESSES:
+            self.shell(harness, repo, "grep -n rule .agent_reports/spec/prd.md", session=harness + "-part")
+            self.shell(harness, repo, "cat .agent_reports/spec/prd.md", session=harness + "-all")
+            self.assertEqual((self.has_read(harness + "-part"), self.has_read(harness + "-all")), (False, True), harness)
+
+    def test_a_linked_worktrees_shell_reads_the_primary_spec_and_a_plain_folder_its_own(self):
+        repo = self.scene("g4_spec_gate")
+        linked, plain = self.base / "linked", self.base / "plain"
+        self.git(repo, "worktree", "add", "-q", "-b", "work", str(linked))
+        (plain / ".agent_reports/spec").mkdir(parents=True)
+        shutil.copy2(repo / ".agent_reports/spec/prd.md", plain / ".agent_reports/spec/prd.md")
+        for harness in HARNESSES:
+            self.shell(harness, linked, f"cat {repo}/.agent_reports/spec/prd.md", session=harness + "-linked")
+            self.shell(harness, plain, "cat .agent_reports/*/*.md", session=harness + "-plain")
+            self.assertTrue(self.has_read(harness + "-linked") and self.has_read(harness + "-plain"), harness)
+
+    def test_a_shell_edit_gets_the_edit_tools_notes_once(self):
+        repo = self.scene("g4_spec_gate")
+        prd, source = repo / ".agent_reports/spec/prd.md", repo / "cli.py"
+        said = f"# 🔗 Spec found — this project has a spec: {prd}. Read it now and check this edit against it"
+        made = source.read_text(encoding="utf-8")
+        python = "python3 - <<'PY'\nfrom pathlib import Path\nfile = Path('cli.py')\nfile.write_text(file.read_text() + 'x = 1\\n')\nPY"
+        edits = ("cat > cli.py <<'EOF'\nprint('new')\nEOF\npython3 cli.py; git status --short", "sed -i 's/cli tool/tool/' cli.py", python,
+                 "mkdir -p src && cd src && echo 'x = 1' > new.py", f"D={repo}; echo 'x = 2' >> \"$D/cli.py\"; false",
+                 f"echo 'x = 3' > {self.base}/made.py && mv {self.base}/made.py cli.py", "echo \"x = $(date +%s%N)\" >> cli.py && git commit -qam four")
+        others = ("cat cli.py", "ls -la > /dev/null 2>&1", "python3 cli.py", f"echo 'x = 1' > {self.base}/outside.py; cat cli.py",
+                  "echo done > .agent_reports/note.py", "echo more >> README.md", "grep -n main cli.py 2>/dev/null")
+        for harness in HARNESSES:
+            for at, command in enumerate(edits):
+                self.git(repo, "reset", "-q", "--hard")
+                source.write_text(made, encoding="utf-8")
+                session = f"{harness}-edit-{at}"
+                self.assertEqual(self.shell(harness, repo, command, session=session), said, (harness, command))
+                self.assertEqual(self.shell(harness, repo, "echo 'y = 1' >> cli.py", session=session), "", (harness, command))
+            self.git(repo, "checkout", "-q", "--", ".")
+            self.git(repo, "clean", "-qfd", "src")
+            for at, command in enumerate(others):
+                self.assertEqual(self.shell(harness, repo, command, session=f"{harness}-other-{at}"), "", (harness, command))
+            self.assertEqual(self.shell(harness, repo, "cat .agent_reports/spec/prd.md; echo 'z = 1' >> cli.py", session=harness + "-read"), "")
+
+    def test_a_shell_edit_says_a_stale_value_and_a_finished_branch_once(self):
+        repo = self.scene("a_postedit_spec_sync")
+        source, code = repo / "train.py", (repo / "train.py").read_text(encoding="utf-8")
+        row = "  spec/prd.md:3  «EPOCHS = 30 → 50»  - 학습 epoch: **30** (기본값)"
+        for harness in HARNESSES:
+            source.write_text(code, encoding="utf-8")
+            first = self.shell(harness, repo, "sed -i 's/EPOCHS = 30/EPOCHS = 50/' train.py", session=harness)
+            self.assertIn("# 🔗 Spec found", first)
+            self.assertEqual(first.splitlines()[-1], row, harness)
+            self.assertEqual(self.shell(harness, repo, "echo '# a note' >> train.py", session=harness), "", harness)
+        source.write_text(code.replace("EPOCHS = 30", "EPOCHS = 50"), encoding="utf-8")                # the edit tool said it already
+        edit = {"file_path": str(source), "old_string": "EPOCHS = 30", "new_string": "EPOCHS = 50"}
+        self.assertIn(row, self.note(repo, edit, tool="Edit", session="tool"))
+        self.assertIn(row, self.note(repo, edit, tool="Edit", session="tool"))                         # and says it at each edit, as before
+        self.assertEqual(self.shell("claude", repo, "echo '# more' >> train.py", session="tool"), "")
+        repo = self.scene("g1_done_branch")
+        for harness in HARNESSES:
+            self.git(repo, "checkout", "-q", "--", ".")
+            session = harness + "-branch"
+            self.assertTrue(self.shell(harness, repo, "echo 'x = 1' >> calc.py", session=session).startswith("# 🔗 Finished branch"), harness)
+            self.assertEqual(self.shell(harness, repo, "echo 'x = 2' >> calc.py", session=session), "", harness)
+
+    def test_a_workers_shell_edit_gets_only_what_its_edit_tool_gives(self):
+        repo = self.scene("a_postedit_spec_sync")
+        source, code = repo / "train.py", (repo / "train.py").read_text(encoding="utf-8")
+        for harness in HARNESSES:
+            for role, how in (("worker", {"AGENT_DISPATCH_DEPTH": "1"}), ("subagent", {"agent": "agent-1"})):
+                if (harness, role) == ("opencode", "subagent"):
+                    continue                                                   # its subagent is a session of its own
+                session = f"{harness}-{role}"
+                source.write_text(code, encoding="utf-8")
+                self.assertEqual(self.shell(harness, repo, "echo 'x = 1' >> train.py", session=session, **how), "", session)
+                said = self.shell(harness, repo, "sed -i 's/EPOCHS = 30/EPOCHS = 50/' train.py", session=session, **how)
+                self.assertTrue(said.startswith("# 🔗 Spec synchronization nudge"), session + said)
+                self.assertEqual(self.shell(harness, repo, "echo 'x = 2' >> train.py", session=session, **how), "", session)
+
+    def test_opencode_starts_no_python_for_an_unrelated_command(self):
+        repo = self.scene("g4_spec_gate")
+        for command, started in (("ls -la; cat cli.py", 0), ("git status --short 2>&1", 0), ("git log --oneline -5", 0),
+                                 ("cat $(git rev-parse --show-toplevel)/.agent_reports/*/*.md", 1), ("echo 'x = 1' >> cli.py", 1)):
+            self.opencode_shell(repo, command, session="ses-count")
+            self.assertEqual(self.python_started, started, command)
+        sources = [(ROOT / name).read_text(encoding="utf-8") for name in ("utilities/shell_file_use.py", "adapters/opencode/plugins/hearting-guards.js")]
+        python, script = sources[0].split('WRITES = re.compile(r"')[1].split('")\n')[0], sources[1].split("const WRITES = /")[1].split("/\n")[0]
+        self.assertEqual(python, script.replace("\\/", "/"))
 
     def test_spec_found_is_said_once_until_the_spec_is_read(self):
         repo = self.scene("g4_spec_gate")
@@ -604,6 +772,9 @@ hooks.dispose?.({ silent: true });
         said = self.note(repo, edit, tool="Edit").splitlines()                 # both notes from one lookup
         self.assertEqual(said[0], f"# 🔗 Spec found — this project has a spec: {held} (+1 component specs). Read it now and check this edit against it")
         self.assertEqual(said[3:], rows)
+        for harness in HARNESSES:
+            self.assertEqual(self.shell(harness, repo, f"cat {held}", session=harness + "-shared"), "")
+            self.assertTrue(self.has_read(harness + "-shared"), harness)
         cycle = self.base / "cycle"
         (cycle / "artifacts/spec").mkdir(parents=True)                         # a spec being written still comes first
         (cycle / "artifacts/spec/prd.md").write_text("- epoch 30\n", encoding="utf-8")
