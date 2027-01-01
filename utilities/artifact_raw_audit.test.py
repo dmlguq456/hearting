@@ -207,14 +207,14 @@ class AliasTests(Fixture):
         self.assertEqual(len(listing), 2)   # one remote copy per name
 
     def test_project_level_link_resolves_to_the_physical_project_name(self):
-        real = self.zoo / "TF-Refiner" / ".claude_reports"
+        real = self.zoo / "ProjReal" / ".claude_reports"
         self.put(real, "ckpt/m.pt", b"w" * 40)
-        os.symlink("TF-Refiner", self.zoo / "TF-Rehancer")
+        os.symlink("ProjReal", self.zoo / "ProjAlias")
         roots = A.discover_roots(self.zoo)
         self.assertEqual(len(roots), 2)
         groups = A.alias_map(roots)
         self.assertEqual(len(groups), 1)
-        self.assertEqual(groups[0]["project"], "TF-Refiner")
+        self.assertEqual(groups[0]["project"], "ProjReal")
         summary = A.scan(roots, self.raw_out, self.report_out, A.Thresholds(large_file_bytes=10), now=FAR_FUTURE)
         self.assertEqual(summary["totals"]["files"], 1)
         self.assertEqual(summary["aliases"][0]["names"].__len__(), 2)

@@ -880,8 +880,8 @@ class VocabularyTest(MetaBase):
                 self.write(lambda ws, c=bad: M.op_branch_add(ws, c, "x", ""))
 
     def test_import_is_checked_whole_merges_and_reruns_as_a_no_op(self):
-        seed = {"branches": [{"code": "CMD", "label": "명령어 모델", "note": "에어컨"},
-                             {"code": "TTS", "label": "TTS 데이터", "note": ""}]}
+        seed = {"branches": [{"code": "CMD", "label": "인식 모델", "note": "편지"},
+                             {"code": "TTS", "label": "합성 데이터", "note": ""}]}
         self.write(lambda ws: M.op_branch_import(ws, seed))
         self.vocab("EXTRA")
         again = self.write(lambda ws: M.op_branch_import(ws, seed))
@@ -969,10 +969,10 @@ class VocabularyTest(MetaBase):
     def test_the_display_name_defaults_to_the_project_folder_and_a_person_can_change_it(self):
         self.vocab("CMD")
         self.assertEqual(self.project()["display_name"], self.root.name)
-        self.write(lambda ws: M.op_set_project(ws, "명령어 인식 연구"))
-        self.assertEqual(self.project()["display_name"], "명령어 인식 연구")
+        self.write(lambda ws: M.op_set_project(ws, "손글씨 인식 연구"))
+        self.assertEqual(self.project()["display_name"], "손글씨 인식 연구")
         self.assertEqual(self.state()["project_source"]["display_name"]["by"], "human")
-        again = self.write(lambda ws: M.op_set_project(ws, "명령어 인식 연구"))
+        again = self.write(lambda ws: M.op_set_project(ws, "손글씨 인식 연구"))
         self.assertEqual(again["status"], "no-change")
 
 

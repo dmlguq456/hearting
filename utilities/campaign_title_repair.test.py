@@ -353,20 +353,20 @@ class AutoBase(fixture.ProducerTestBase):
 
 class AutoSelectionAndWriteTest(AutoBase):
     def test_untitled_campaign_seal_writes_the_title_to_meta_json_in_one_call(self):  # A1
-        begun = self.seal(key="ax-train", slug="train")
+        begun = self.seal(key="hw-train", slug="train")
         cdir = self.cdir(begun)
         campaign_before = (cdir / "campaign.json").read_bytes()
         manifests_before = {path: path.read_bytes() for path in cdir.rglob("manifest.json")}
-        invoke = unified("AX 명령어 모델 학습")
+        invoke = unified("손글씨 모델 학습")
         result = self.auto(begun, invoke)
         self.assertEqual(result["status"], "ok")
         self.assertEqual([row["status"] for row in result["targets"]], ["written"])
-        self.assertEqual(result["targets"][0]["display_title"], "AX 명령어 모델 학습")
+        self.assertEqual(result["targets"][0]["display_title"], "손글씨 모델 학습")
         self.assertEqual(len(invoke.calls), 1)  # one judgement decides groups, titles, summaries, and tags
         doc = self.meta(begun)
-        self.assertEqual((doc["campaign"]["title"], doc["campaign"]["source"]["title"]["by"]), ("AX 명령어 모델 학습", "model"))
+        self.assertEqual((doc["campaign"]["title"], doc["campaign"]["source"]["title"]["by"]), ("손글씨 모델 학습", "model"))
         self.assertEqual((doc["campaign"]["short_id"], doc["campaign"]["branches"]), ("GEN-01", ["GEN"]))
-        self.assertEqual(doc["cycles"][begun["cycle_id"]]["title"], "AX 명령어 모델 학습 사이클")
+        self.assertEqual(doc["cycles"][begun["cycle_id"]]["title"], "손글씨 모델 학습 사이클")
         self.assertFalse(self.declaration_path.exists())  # the old declaration is never written
         self.assertEqual((cdir / "campaign.json").read_bytes(), campaign_before)
         self.assertEqual({path: path.read_bytes() for path in cdir.rglob("manifest.json")}, manifests_before)

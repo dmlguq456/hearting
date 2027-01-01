@@ -22,11 +22,11 @@ identically for Claude, Codex, and OpenCode.
   "artifact_root_id": "root_11111111111111111111111111111111",
   "campaign_id": "camp_22222222222222222222222222222222",
   "campaign": {
-    "short_id": "CMD-03",
+    "short_id": "HWR-03",
     "aliases": ["OPS-02"],
-    "title": "명령어 인식 모델 TTS 화자 추가 (V8)",
-    "summary": "네 조건 중 집 적응 모델이 가장 균형 잡힌 결과를 보임",
-    "branches": ["CMD", "TTS"],
+    "title": "손글씨 인식 모델 합성 필체 추가 (V2)",
+    "summary": "네 조건 중 편지 적응 모델이 가장 고른 결과를 보임",
+    "branches": ["HWR", "SYN"],
     "kinds": ["학습"],
     "source": {
       "short_id": {"by": "rule", "at": "2026-10-01T09:00:00Z"},
@@ -38,11 +38,11 @@ identically for Claude, Codex, and OpenCode.
   },
   "cycles": {
     "cyc_33333333333333333333333333333333": {
-      "short_id": "CMD-03.4",
+      "short_id": "HWR-03.4",
       "aliases": [],
-      "title": "집 적응 모델 비교",
-      "summary": "집 환경에서 네 조건의 오류를 비교함",
-      "branches": ["CMD"],
+      "title": "편지 적응 모델 비교",
+      "summary": "편지 자료에서 네 조건의 오류를 비교함",
+      "branches": ["HWR"],
       "kinds": ["평가"],
       "source": {
         "short_id": {"by": "rule", "at": "2026-10-01T09:00:00Z"},
@@ -97,9 +97,9 @@ of an entry is optional; the writer adds fields as they become known.
   "repository_id": "repo_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "campaign_id": "camp_22222222222222222222222222222222",
   "campaign": {
-    "short_id": "CMD-03",
+    "short_id": "HWR-03",
     "presentation_kind": "archive_bundle",
-    "title": "명령어 인식 모델 TTS 화자 추가 (V8)"
+    "title": "손글씨 인식 모델 합성 필체 추가 (V2)"
   },
   "cycles": {}
 }
@@ -119,10 +119,10 @@ of an entry is optional; the writer adds fields as they become known.
   "schema_version": 1,
   "contract": "artifact-project-meta/v1",
   "artifact_root_id": "root_11111111111111111111111111111111",
-  "display_name": "명령어 인식 연구",
+  "display_name": "손글씨 인식 연구",
   "branches": [
-    {"code": "CMD", "label": "명령어 모델", "note": "에어컨 명령어 인식"},
-    {"code": "TTS", "label": "TTS 데이터", "note": "합성 화자 데이터"},
+    {"code": "HWR", "label": "인식 모델", "note": "편지 손글씨 인식"},
+    {"code": "SYN", "label": "합성 데이터", "note": "합성 필체 데이터"},
     {"code": "ETC", "label": "기타", "note": "기존 갈래에 맞지 않는 작업"}
   ]
 }
@@ -1238,7 +1238,7 @@ recorded bytes. Removing an artifact root by hand needs `chmod -R u+w` first.
   intent per write, plus staging for history lines (see *Write path*).
 
 ```json
-{"schema_version":1,"contract":"artifact-meta-state/v1","artifact_root_id":"root_11111111111111111111111111111111","branch_high_water":{"CMD":3,"OPS":2},"cycle_high_water":{"camp_22222222222222222222222222222222":4},"project_source":{"display_name":{"by":"human","at":"2026-10-01T09:00:00Z"},"branches.CMD":{"by":"agent","at":"2026-10-01T09:00:00Z"}},"issued":{"CMD-03":{"kind":"campaign","id":"camp_22222222222222222222222222222222"},"OPS-02":{"kind":"campaign","id":"camp_22222222222222222222222222222222"},"CMD-03.4":{"kind":"cycle","id":"cyc_33333333333333333333333333333333"}}}
+{"schema_version":1,"contract":"artifact-meta-state/v1","artifact_root_id":"root_11111111111111111111111111111111","branch_high_water":{"HWR":3,"OPS":2},"cycle_high_water":{"camp_22222222222222222222222222222222":4},"project_source":{"display_name":{"by":"human","at":"2026-10-01T09:00:00Z"},"branches.HWR":{"by":"agent","at":"2026-10-01T09:00:00Z"}},"issued":{"HWR-03":{"kind":"campaign","id":"camp_22222222222222222222222222222222"},"OPS-02":{"kind":"campaign","id":"camp_22222222222222222222222222222222"},"HWR-03.4":{"kind":"cycle","id":"cyc_33333333333333333333333333333333"}}}
 ```
 
 ## Short IDs
@@ -1341,7 +1341,7 @@ Keys, in this order: `schema_version`, `contract`, `event_id`, `transaction_id`,
   marker (`<name>.retired.json`) is one line for the whole folder: `delete`, or `move` with the new place
   below the raw data root in `after.value.moved_to`.
 - `operation` = `add` | `update` | `move` | `delete`. `field` is a field path
-  (`campaign.title`, `cycles.<cycle_id>.summary`, `branches.CMD`, `groups.<group_id>`) or,
+  (`campaign.title`, `cycles.<cycle_id>.summary`, `branches.HWR`, `groups.<group_id>`) or,
   for a file, its root-relative path.
 - `before` / `after` = `{"value": <JSON>}` when the canonical JSON (sorted keys, compact)
   is at most 512 bytes, otherwise `{"digest": "sha256:…", "bytes": n}`; file bytes are
@@ -1350,7 +1350,7 @@ Keys, in this order: `schema_version`, `contract`, `event_id`, `transaction_id`,
   `hevt_…`. `reason` is the caller's sentence, otherwise the command or trigger name.
 
 ```json
-{"schema_version":1,"contract":"artifact-history/v1","event_id":"hevt_44444444444444444444444444444444","transaction_id":"htxn_55555555555555555555555555555555","at":"2026-10-01T09:00:00Z","actor":{"by":"agent","session":"att-3521eef711234e77a156c5d972e7f628","harness":null,"route":null,"attempt":null},"kind":"meta","target":{"type":"campaign","id":"camp_22222222222222222222222222222222","path":"campaigns/2026-10-01_example/meta.json"},"operation":"update","field":"campaign.title","before":{"value":"명령어 모델 실험"},"after":{"value":"명령어 모델 집 적응 비교"},"reason":"사용자 요청에 따른 제목 수정"}
+{"schema_version":1,"contract":"artifact-history/v1","event_id":"hevt_44444444444444444444444444444444","transaction_id":"htxn_55555555555555555555555555555555","at":"2026-10-01T09:00:00Z","actor":{"by":"agent","session":"att-3521eef711234e77a156c5d972e7f628","harness":null,"route":null,"attempt":null},"kind":"meta","target":{"type":"campaign","id":"camp_22222222222222222222222222222222","path":"campaigns/2026-10-01_example/meta.json"},"operation":"update","field":"campaign.title","before":{"value":"손글씨 모델 실험"},"after":{"value":"손글씨 모델 편지 적응 비교"},"reason":"사용자 요청에 따른 제목 수정"}
 ```
 
 A cycle close:
