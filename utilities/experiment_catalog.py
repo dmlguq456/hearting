@@ -1428,10 +1428,15 @@ def _condition_status(root: Path, group: Optional[Mapping[str, Any]], cond: Mapp
                     and anomaly not in out["anomalies"]:
                 out["anomalies"].append(anomaly)
     out["unknown"] = dict(current["unknown"])
-    for name in ("progress", "latest", "best", "history", "expected_at", "observed_at", "observed_age_seconds",
-                 "since_last_progress_seconds"):
-        if name in current:
-            out[name] = current[name]
+    # A scoring run linked beside the training holds the metric the group compares: its values are the condition's.
+    measured = current
+    if key and (current.get("latest") or {}).get("key") != key:
+        measured = max((v for v in readable if (v.get("latest") or {}).get("key") == key),
+                       key=lambda v: v.get("started_at") or 0.0, default=current)
+    for source, names in ((measured, ("latest", "best", "history")),
+                          (current, ("progress", "expected_at", "observed_at", "observed_age_seconds",
+                                     "since_last_progress_seconds"))):
+        out.update((name, source[name]) for name in names if name in source)
     out["run_status"] = current.get("status")
     return out
 
@@ -2188,25 +2193,38 @@ def _short(text: Any) -> str:
 
 
 def _table_values(row: Mapping[str, Any], metric: Mapping[str, Any]) -> List[Mapping[str, Any]]:
-    """Use scored results, or the public run's validation history and latest value when none exist."""
-    if row.get("results"):
-        return list(row["results"])
+    """Use scored results and the public run's validation history and latest value: the run's own beside
+    results only where they were measured one way, and at the epochs no result of that way holds."""
+    results = list(row.get("results") or [])
     latest = row.get("latest") or {}
     if latest.get("value") is None and not latest.get("nonfinite"):
-        return []
+        return results
     if metric.get("key") and latest.get("key") != metric["key"]:
-        return []
+        return results
     declared = dict(metric) if metric.get("key") else {"key": latest.get("key")}
+    told = {value.get("epoch") for value in results if _method(value) == _method({"metric": declared})}
+    if results and not told:
+        return results
     points = [p for p in row.get("history") or [] if p.get("key") == latest.get("key")]
     points = [p for p in points if p.get("epoch") != latest.get("epoch")] + [latest]
+    points = [p for p in points if p.get("epoch") not in told]
     return [{"metric": declared, "value": p.get("value"), "epoch": p.get("epoch"),
-             "nonfinite": bool(p.get("nonfinite"))} for p in points]
+             "nonfinite": bool(p.get("nonfinite"))} for p in points] + results
+
+
+def _data(row: Mapping[str, Any]) -> str:
+    """What a value was measured on, or "" when that is, word for word, one whole item of its metric's
+    scoring (`segment ORC-WER, AMI Dev (4 meetings), 20,809 words`)."""
+    data, scoring = row.get("measured_on") or "", (row.get("metric") or {}).get("scoring") or ""
+    item = r"(?:^|[,·;])\s*" + re.escape(_fold(data).strip()) + r"\s*(?:[,·;]|$)"
+    return "" if re.search(item, _fold(scoring)) else data
 
 
 def _method(row: Mapping[str, Any]) -> Tuple[Any, ...]:
     """How a value was measured, one table each: metric, split, scoring, data, unit, direction."""
     metric = row.get("metric") or {}
-    return (*_result_slot(row)[:4], _fold(metric.get("unit") or "").strip(), metric.get("direction") or "")
+    return (*_result_slot({**row, "measured_on": _data(row)})[:4], _fold(metric.get("unit") or "").strip(),
+            metric.get("direction") or "")
 
 
 def _column(row: Mapping[str, Any]) -> Tuple[int, float, str]:
@@ -2291,7 +2309,7 @@ def _method_line(sample: Mapping[str, Any], with_split: bool, group: Mapping[str
     parts = [head]
     if with_split and metric.get("split"):
         parts.append(str(metric["split"]))
-    parts += [str(text) for text in (sample.get("measured_on"), metric.get("scoring")) if text]
+    parts += [str(text) for text in (_data(sample), metric.get("scoring")) if text]
     declared = group.get("metric") or {}
     target = group.get("target") or {}
     if (metric.get("key") == declared.get("key")
@@ -2413,8 +2431,24 @@ def _job_title(root: Path, run_id: str, record: Mapping[str, Any], folders: Mapp
     return run_id
 
 
+def _public_record(root: Path, run_id: str) -> Mapping[str, Any]:
+    try:
+        return rp.read_public_run_record(root, run_id) or {}
+    except Exception:  # noqa: BLE001 -- one broken record never hides the others
+        return {}
+
+
+def _scored_point(record: Mapping[str, Any], keys: set) -> Mapping[str, Any]:
+    """The latest value a run's record holds of one of the metrics `keys`, or {}."""
+    summary = record.get("metric_summary")
+    latest = summary.get("latest_metrics") if isinstance(summary, dict) else None
+    points = [latest[key] for key in sorted(keys & set(latest))] if isinstance(latest, dict) else []
+    return next((p for p in points if isinstance(p, dict) and _num(p.get("value")) is not None), {})
+
+
 def _unlinked_lines(doc: Mapping[str, Any], t: Callable[..., str]) -> str:
-    """The runs no condition claims (by a link or a scored value): how many, and the latest jobs."""
+    """The runs no condition claims (by a link or a scored value): those with a value of a metric some
+    group compares, then how many there are and the latest jobs."""
     if not doc.get("artifact_root"):
         return ""
     root = Path(doc["artifact_root"])
@@ -2429,20 +2463,28 @@ def _unlinked_lines(doc: Mapping[str, Any], t: Callable[..., str]) -> str:
         return ""
     counted = len(runs) <= TABLE_JOBS_COUNTED
     jobs: Dict[str, Tuple[str, Mapping[str, Any]]] = {}
-    for run_id in runs:
-        try:
-            record = rp.read_public_run_record(root, run_id) or {}
-        except Exception:  # noqa: BLE001 -- one broken record never hides the others
-            record = {}
-        jobs.setdefault(str(record.get("cycle_id") or record.get("route_id") or run_id), (run_id, record))
-        if not counted and len(jobs) >= TABLE_NAMES:
+    keys = {(group.get("metric") or {}).get("key") for group in doc.get("groups") or ()} - {None}
+    # Another run that read the same metric file, no further, has nothing the table lacks.
+    told: Dict[str, float] = {}
+    for point in (_scored_point(_public_record(root, run_id), keys) for run_id in linked if run_id):
+        told[str(point.get("path"))] = max(told.get(str(point.get("path")), -1), _num(point.get("epoch")) or 0)
+    scored: Dict[str, str] = {}
+    for read, run_id in enumerate(runs):
+        if read >= TABLE_JOBS_COUNTED and len(jobs) >= TABLE_NAMES:
             break
+        record = _public_record(root, run_id)
+        jobs.setdefault(str(record.get("cycle_id") or record.get("route_id") or run_id), (run_id, record))
+        point = _scored_point(record, keys)
+        source = str(point.get("path") or run_id)
+        if point and (_num(point.get("epoch")) or 0) > told.get(source, -1):
+            scored.setdefault(source, f"- {run_id}: {_fmt(float(point['value']))}@{point.get('epoch')}")
     folders = artifact_locator.indexed_campaign_folders(root)
     latest = [_job_title(root, run_id, record, folders) for run_id, record in list(jobs.values())[:TABLE_NAMES]]
     few = t(f"experiment.table.few.{len(latest)}")
     head = (t("experiment.table.unlinked", count=len(runs), jobs=len(jobs), few=few) if counted
             else t("experiment.table.unlinked_uncounted", count=len(runs), few=few))
-    return "\n".join([head] + [f"- {title}" for title in latest])
+    lead = [t("experiment.table.unlinked_scored"), *list(scored.values())[:TABLE_NAMES], ""] if scored else []
+    return "\n".join(lead + [head] + [f"- {title}" for title in latest])
 
 
 def render_leaderboard(doc: Mapping[str, Any], group: Optional[str] = None, lang: Optional[str] = None) -> str:
