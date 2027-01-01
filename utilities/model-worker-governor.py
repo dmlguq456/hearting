@@ -1330,6 +1330,11 @@ def _validate_batch_peers(
         raise ValueError("parallel batch recovery peer membership mismatch")
     proofs = []
     for peer in peers:
+        finished = (_finished_leg_peer(peer, manifest, manifest_digest)
+                    if source_replacement is None else None)
+        if finished is not None:
+            proofs.append(finished)
+            continue
         try:
             proof = _validate_batch_peer(
                 peer,
@@ -1364,6 +1369,53 @@ def _validate_batch_peers(
     if int(manifest.get("schema_version", 1)) == 1 and len(proofs) == 1:
         result.update(proofs[0])
     return result
+
+
+def _finished_leg_peer(
+    peer: dict[str, object], manifest: dict[str, object], manifest_digest: str,
+) -> dict[str, object] | None:
+    """Prove a member that finished outside this batch; None when that is not what it is.
+
+    Its row stays bound to the batch that started it. What finished the leg is its completion of the current content:
+    the member's own PASS, or the one its owner wrote after the leg was bound by its verdict-less rounds.
+    Either way the member's process must have ended, as for any other peer."""
+    from dispatch_contract import (
+        attempt_process_quiescence, completion_attempt_readiness, parse_registry_metadata, verdict_pass,
+    )
+    from review_round_cap import current_completion
+    try:
+        paths = {key: Path(str(peer[key])).resolve(strict=False) for key in ("agent_home", "jobs", "route")}
+        route = json.loads(paths["route"].read_text(encoding="utf-8"))
+        with Path(f"{paths['jobs']}.lock").open("a", encoding="utf-8") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            lines = paths["jobs"].read_text(encoding="utf-8", errors="replace").splitlines()
+        member = next(row for row in manifest["members"] if row["attempt_id"] == peer["attempt_id"])
+        node = next(row for row in route["nodes"] if row["id"] == member["route_node"])
+        (fields, metadata), = [
+            (fields, metadata) for fields in (line.split("\t") for line in lines) if len(fields) == 6
+            for metadata in (parse_registry_metadata(fields[5]),) if metadata.get("attempt_id") == peer["attempt_id"]]
+    except (OSError, ValueError, KeyError, TypeError, StopIteration):
+        return None  # the ordinary peer proof names what is wrong
+    passed = verdict_pass(metadata)
+    if (fields[1] != "done" or passed and metadata.get("batch_manifest_sha256") == manifest_digest
+            or route.get("route_id") != manifest["route_id"]
+            or any(metadata.get(key) != value for key, value in (
+                ("route_id", route["route_id"]), ("route_hash", route.get("route_hash")), ("route_node", node["id"]),
+                ("batch_group", manifest.get("parallel_group") or manifest.get("replica_group")),
+                ("harness", member["harness"])))):
+        return None
+    marker = current_completion(route, node, paths["jobs"], owner=not passed)
+    if marker is None or (passed and marker.get("attempt_id") != peer["attempt_id"]):
+        return None
+    ended = (completion_attempt_readiness(route, node, marker, paths["jobs"], registry_lines=lines) if passed
+             else attempt_process_quiescence(metadata, terminal_receipt=True))
+    if ended.state not in {"ready", "quiescent"}:
+        raise ValueError(f"parallel batch peer completion not ready: {ended.reason}")
+    proof = {**{key: str(path) for key, path in paths.items()}, "attempt_id": peer["attempt_id"],
+             "manifest_sha256": manifest_digest, "reason": ended.reason, "state": "completed"}
+    verify_peer_proof(proof, parallel_group=str(
+        manifest.get("parallel_group") or manifest.get("replica_group") or ""))
+    return {"batch_peer_proof": proof}
 
 
 def _validate_legacy_visual_closure_peer(

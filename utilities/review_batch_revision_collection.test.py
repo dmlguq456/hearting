@@ -27,6 +27,10 @@ EXPECTED = Counter({
     "test_death_partial_replacement_then_revision_and_cap_replay": 1,
     "test_revision_while_a_gap_waits_opens_both_legs_on_the_new_input": 1,
     "test_review_group_continues_once_then_stops_at_the_verdictless_bound": 1,
+    "test_an_owner_completed_leg_leaves_the_same_start_only_its_blocking_peer": 3,
+    "test_an_owner_completed_leg_beside_a_passed_peer_ends_the_group": 2,
+    "test_a_solo_group_restarts_only_the_leg_without_a_verdict": 1,
+    "test_an_owner_completed_leg_resumes_the_peer_its_own_batch_never_started": 1,
     "test_r2_unknown_deferred_and_verdictless_bound_are_atomic": 1,
     "test_mixed_pass_fail_revision_through_public_batch": 1,
     "test_mixed_one_sided_supersession_through_public_batch": 1,
@@ -67,12 +71,15 @@ class ReviewBatchRevisionCollectionTest(unittest.TestCase):
         self.assertEqual(observed, EXPECTED)
         from review_batch_revision_fixture import (RevisionBatchFixture, AdmissionSelectionFixture,
                                                    CurrentDesignPeerSelectionTest, DocumentReviewBatchFixture,
-                                                   ResearchReviewBatchFixture)
+                                                   ResearchReviewBatchFixture, SoloReviewBatchFixture,
+                                                   DesignReviewBatchFixture)
         self.assertEqual(unittest.defaultTestLoader.getTestCaseNames(RevisionBatchFixture), [])
         self.assertEqual(unittest.defaultTestLoader.getTestCaseNames(AdmissionSelectionFixture), [])
         self.assertEqual(unittest.defaultTestLoader.getTestCaseNames(CurrentDesignPeerSelectionTest), [])
         self.assertEqual(unittest.defaultTestLoader.getTestCaseNames(DocumentReviewBatchFixture), [])
         self.assertEqual(unittest.defaultTestLoader.getTestCaseNames(ResearchReviewBatchFixture), [])
+        self.assertEqual(unittest.defaultTestLoader.getTestCaseNames(SoloReviewBatchFixture), [])
+        self.assertEqual(unittest.defaultTestLoader.getTestCaseNames(DesignReviewBatchFixture), [])
 
 
 if __name__ == "__main__":
