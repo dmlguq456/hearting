@@ -219,7 +219,7 @@ class EveryWindowReadsWhatHappened(Base):
                   "reset: state running, owner att-1", action="report-to-user"), "다시 이어짐", "goes on again"),
             (dict(key="capacity-resume:rt-1:8", subject="capacity resume", text="route rt-1 x: state odd"), "이어지지 못함", "needs a look"),
             (dict(key="compute-run:gpu-a-20261230-120000-x", subject="compute run", text="ended", exit_code=3, host="gpu-a"),
-             "실행 실패: gpu-a-20261230-120000-x — 종료 코드 3", "Run failed: gpu-a-20261230-120000-x — exit code 3"),
+             "실행 끝: gpu-a-20261230-120000-x", "Run ended: gpu-a-20261230-120000-x"),
             (dict(key="compute-run-claim:r7:1:codex:s", subject="compute run recipient"), "다른 창이 받음: r7", "another window: r7"),
             (dict(key="experiment:r7:final:a:1:codex:s", subject="experiment final (1/1)"), "실행 끝: r7", "Run ended: r7"),
             (dict(key="frame-answer:q", subject="Frame question answered"), "답이 옴", "was answered"),

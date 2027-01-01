@@ -3972,7 +3972,7 @@ def _record_quiet_run(run_dir, last_activity, now):
             temporary.unlink()
 
 
-def _observe_compute_experiment(meta, run_dir, now, *, final=False):
+def _observe_compute_experiment(meta, run_dir, now, *, final=False, code=None):
     provenance = meta.get("provenance") if isinstance(meta.get("provenance"), dict) else {}
     route = provenance.get("route") if isinstance(provenance.get("route"), dict) else {}
     resource = provenance.get("resource") if isinstance(provenance.get("resource"), dict) else {}
@@ -4051,7 +4051,10 @@ def _observe_compute_experiment(meta, run_dir, now, *, final=False):
         # The run's own record first: it is the one `total-epochs` corrects.
         "total_epochs": meta.get("total_epochs") or resource.get("total_epochs"),
         "observation": observation_meta or None,
-        "status": "finished" if final else "running",
+        # How it ended, for every reader of the public record: a stop or a failure is not a finish.
+        "status": ("running" if not final else "stopped" if _read_stop_reason(run_dir) == STOP_REASON_DEFAULT
+                   else "failed" if code else "finished"),
+        "exit_code": code,
     }
     if not artifact_root:
         return None
@@ -4371,7 +4374,7 @@ def _report_run_end(run_dir, code, last_observation, now, curves=None):
         with contextlib.suppress(OSError, ValueError, TypeError):
             _record_compute_outputs(run_dir, meta)
     final_observation = _observe_compute_experiment({**meta, "output_dir": meta.get("output_dir") or curves},
-                                                    run_dir, now(), final=True) \
+                                                    run_dir, now(), final=True, code=code) \
         or last_observation
     provenance = meta.get("provenance") or {}
     route = provenance.get("route") or {}
@@ -4409,6 +4412,12 @@ def _report_run_end(run_dir, code, last_observation, now, curves=None):
     experiment = _catalog_identity(_meta_artifact_root(meta), run_id, _meta_row_id(meta))
     text = _run_end_text(experiment, run_id, meta.get("host", "-"), code, stop,
                          provenance, route, final_observation)
+    headline = None
+    with contextlib.suppress(Exception):       # the notice goes without it
+        headline = resource_progress._run_headline(
+            {"run_id": run_id, "exit_code": code, "cancel_requested": stop == STOP_REASON_DEFAULT,
+             "route": route.get("route_file")},
+            "final", {"elapsed_seconds": _run_seconds(meta, now())}, {"info": experiment})
     here = str(Path(__file__).resolve().parent)
     if here not in sys.path:
         sys.path.insert(0, here)
@@ -4429,7 +4438,8 @@ def _report_run_end(run_dir, code, last_observation, now, curves=None):
             kept = notify(harness, session_id,
                           key=_run_end_key(run_id, harness, session_id),
                           subject=subject, text=text, route_id=route.get("route_id") or "route-free",
-                          required_action="report-to-user", lineage=lineage, exit_code=code, host=host)
+                          required_action="report-to-user", lineage=lineage, exit_code=code, host=host,
+                          headline=headline)
             line = _told_line(harness, session_id)
             if kept and line:
                 with contextlib.suppress(OSError), (run_dir / END_TOLD).open("a", encoding="utf-8") as told:

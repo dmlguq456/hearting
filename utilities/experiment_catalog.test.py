@@ -363,6 +363,20 @@ class NewestValue(Base):
         self.assertNotIn("WER", head)
 
 
+class EndedRun(Base):
+    def test_a_run_that_did_not_reach_its_last_epoch_says_so(self):
+        # 2027-01-01: a training stopped at 14 of 50 read "progress 14/50 epoch" and nothing else, like one still on.
+        root = self.make_root()
+        self.two_conditions(root)
+        for status, code, words in (("stopped", 143, "멈춤 · 진행 12/40 epoch"), ("finished", None, "끝까지 돌지 않고 끝남 · 진행 12/40 epoch"),
+                                    ("finished", 0, "— 진행 12/40 epoch"), ("running", None, "진행 중 · 진행 12/40 epoch")):
+            with self.subTest(status=status, code=code):
+                self.write_run(root, "run-a", status=status, ended=None if status == "running" else NOW - 60)
+                path = root / "resource-runs" / "run-a.json"
+                path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "exit_code": code}), encoding="utf-8")
+                self.assertIn(words, E.render_status(E.status(root, now=NOW), "ko"))
+
+
 class RenameFollows(Base):
     def test_t1_rename_reaches_status_describe_and_resolve_without_touching_run_records(self):
         root = self.make_root()

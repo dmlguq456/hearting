@@ -1316,6 +1316,7 @@ def _record_view(root: Path, ref: Mapping[str, Any], now: float, key: Optional[s
     # A local resource run's observer publishes its live process as `working`; the board's word
     # for a live run is `running` (and only a running record can read as observation-stale).
     view["status"] = ("running" if status == "working" else status) if isinstance(status, str) else None
+    view["exit_code"] = record.get("exit_code")
     view["started_at"] = _ts(record.get("started_at"))
     source: Mapping[str, Any] = record
     if row_id is not None and row_id != "run":
@@ -1429,7 +1430,8 @@ def _condition_status(root: Path, group: Optional[Mapping[str, Any]], cond: Mapp
         out["unknown"]["run"] = "no-run-linked"
         return out
     out["current_run"] = {"run_id": current["run_id"], "row_id": current["row_id"],
-                          "status": current.get("status"), "started_at": current.get("started_at")}
+                          "status": current.get("status"), "exit_code": current.get("exit_code"),
+                          "started_at": current.get("started_at")}
     out["anomalies"] = list(current["anomalies"])
     for other in views_for:  # a broken link on another attempt is not hidden by a healthy one
         for anomaly in other["anomalies"]:
@@ -2215,7 +2217,12 @@ def _condition_line(row: Mapping[str, Any], group: Mapping[str, Any], t: Callabl
         parts.append(t("experiment.run_state.running"))
     elif (row.get("unknown") or {}).get("run_status") == "row-ended":
         parts.append(t("experiment.run_state.row-ended"))
-    progress = row.get("progress")
+    elif row.get("run_status") == "stopped":
+        parts.append(t("experiment.run_state.stopped"))
+    progress = row.get("progress") or {}
+    if row.get("run_status") in ("finished", "exited") and (row.get("current_run") or {}).get("exit_code") != 0 \
+            and progress.get("reached") is not None and progress["reached"] < (progress.get("total") or 0):
+        parts.append(t("experiment.run_state.short"))      # a record of before its end was written in it
     if progress and progress.get("reached") is not None:
         parts.append(t("experiment.progress", reached=progress["reached"],
                        total=progress.get("total") if progress.get("total") is not None else "?",

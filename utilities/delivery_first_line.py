@@ -66,9 +66,6 @@ WORDS = {
     "room_needs-interview": "Work that waited for room now waits for the person's answer",
     "room_waiting-capacity": "Work that waited for room waits again",
     "room_look": "Work that waited for room did not go on: it needs a look",
-    "run_ok": "Run done: {name}",
-    "run_failed": "Run failed: {name} — exit code {code}",
-    "run_ended": "Run ended: {name} — its exit code could not be read",
     "run_moved": "News of a run now goes to another window: {name}",
     "run_news": "News of a run: {name}",
     "run_over": "Run ended: {name}",
@@ -270,14 +267,10 @@ def _notice(record: dict, receipt: dict, lang: str) -> tuple[int, str]:
         state = re.search(r": state ([a-z-]+)", receipt["text"])
         name = "room_" + state[1] if state else ""
         return rank, say(name if name in WORDS else "room_look", lang)
-    if family == "compute-run":
-        name, code = _short(sweep._notice_run(record)[1]), session_notice.compute_run_exit(receipt)
-        return rank, (say("run_ended", lang, name=name) if code is None else say("run_ok", lang, name=name) if code == 0
-                      else say("run_failed", lang, name=name, code=code))
-    if family in ("compute-run-claim", "experiment") or "resource_run_id" in receipt:
+    if family in ("compute-run", "compute-run-claim", "experiment") or "resource_run_id" in receipt:
         name = _short(receipt.get("resource_run_id") or key.split(":")[1])
         return rank, say("run_moved" if family == "compute-run-claim" else
-                         "run_over" if session_notice.EXPERIMENT_FINAL_KEY.match(key) else
+                         "run_over" if family == "compute-run" or session_notice.EXPERIMENT_FINAL_KEY.match(key) else
                          "run_look" if session_notice.EXPERIMENT_ATTENTION_KEY.match(key) else "run_news", lang, name=name)
     if key.startswith("parent-deploy-"):
         return LOOK, say("deploy", lang)

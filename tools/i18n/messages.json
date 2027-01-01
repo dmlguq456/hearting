@@ -2698,6 +2698,14 @@
    "en": "running",
    "ko": "진행 중"
   },
+  "experiment.run_state.short": {
+   "en": "ended before its last epoch",
+   "ko": "끝까지 돌지 않고 끝남"
+  },
+  "experiment.run_state.stopped": {
+   "en": "stopped",
+   "ko": "멈춤"
+  },
   "experiment.show_aliases": {
    "en": "aliases: {items}",
    "ko": "별칭: {items}"
@@ -6438,14 +6446,6 @@
    "en": "Supervision check: it is time to look over the sessions looked after",
    "ko": "감독 점검: 돌보는 창을 살펴볼 때가 됨"
   },
-  "notice.first.run_ended": {
-   "en": "Run ended: {name} — its exit code could not be read",
-   "ko": "실행 끝: {name} — 종료 코드를 읽지 못함"
-  },
-  "notice.first.run_failed": {
-   "en": "Run failed: {name} — exit code {code}",
-   "ko": "실행 실패: {name} — 종료 코드 {code}"
-  },
   "notice.first.run_look": {
    "en": "A run needs a look: {name}",
    "ko": "실행에 확인할 것이 있음: {name}"
@@ -6457,10 +6457,6 @@
   "notice.first.run_news": {
    "en": "News of a run: {name}",
    "ko": "실행 소식: {name}"
-  },
-  "notice.first.run_ok": {
-   "en": "Run done: {name}",
-   "ko": "실행 끝: {name}"
   },
   "notice.first.run_over": {
    "en": "Run ended: {name}",

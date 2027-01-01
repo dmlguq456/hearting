@@ -4780,7 +4780,7 @@ class CompletionWatchTest(unittest.TestCase):
                 with self.subTest(harness=harness, code=code):
                     stored = self._end_of_a_worker_run(harness, carrier, token=f"fields-{code}", code=code,
                                                        attempt_status="done", receipt=True)
-                    self.assertEqual(set(stored), session_notice.KEYS | session_notice.RUN_FIELDS)
+                    self.assertEqual(set(stored), session_notice.KEYS | session_notice.RUN_FIELDS | {session_notice.HEADLINE})
                     self.assertEqual((stored["exit_code"], stored["host"]), (code, "here"))
                     self.assertEqual(session_notice.classify(stored), kind)
                     # The readers judge by the fields alone: rewording the text changes nothing.
@@ -4790,6 +4790,35 @@ class CompletionWatchTest(unittest.TestCase):
                                               text="run here-20260101-000000 on mars ended with exit 999"),
                               "recipient_kind": carrier}
                     self.assertEqual(sweep._compute_run_notice(record)["exit"], code)
+
+    def test_a_stopped_or_failed_run_is_not_finished_in_its_record_nor_in_the_first_line(self):
+        # 2027-01-01: four trainings a person had stopped were "finished" in the record the status, the panel
+        # and Cairn read, and "Run failed: <run id>" in the line the person saw.
+        module = load_module()
+        import resource_progress
+        started = datetime.datetime.fromtimestamp(1000.0).isoformat(timespec="seconds")
+        session = {"harness": "claude", "id": "sid-a"}
+        for code, stop, status, line in (
+                (0, None, "finished", "‘wide’ finished in 2 h 0 min without an error."),
+                (143, "stopped", "stopped", "‘wide’ was cancelled after 2 h 0 min."),
+                (3, None, "failed", "‘wide’ failed after 2 h 0 min (exit code 3)."),
+                (125, "launch-failed", "failed", "‘wide’ failed after 2 h 0 min (exit code 125).")):
+            with self.subTest(code=code, stop=stop):
+                run_dir = self.root / f"ended-{code}"
+                run_dir.mkdir()
+                (run_dir / "meta.json").write_text(json.dumps({
+                    "run_id": f"here-{code}", "host": "here", "started_at": started,
+                    "artifact_root": str(self.root / "artifacts"), "provenance": {"session": session}}))
+                if stop:
+                    (run_dir / "stop_reason").write_text(stop + "\n")
+                with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "en"}), \
+                        mock.patch.object(module, "_catalog_identity", return_value={"name": "wide"}), \
+                        mock.patch.object(resource_progress, "observe_experiment", return_value=None) as observe, \
+                        mock.patch("session_notice.notify", return_value=None) as notify:
+                    module._report_run_end(run_dir, code, None, lambda: 1000.0 + 7200)
+                record = observe.call_args.args[0]
+                self.assertEqual((record["status"], record["exit_code"], observe.call_args.kwargs["status"]), (status, code, status))
+                self.assertEqual(notify.call_args.kwargs["headline"], "Hearting notice — " + line)
 
     def test_run_end_text_comes_from_the_catalog_in_both_languages(self):
         # English stays byte-identical to the pre-catalog assembly (an older reader parses the
