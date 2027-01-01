@@ -358,7 +358,7 @@ class CairnReplay(Base):
         self.assertFalse(third.budget.cause_check)
         prompt = NODE.round_protocol_block(third.budget,
             [(["t", status, "", "", "review"], meta) for status, meta in leg.rows], "review", leg.leg)
-        self.assertIn("The stance's `when` and `then` decide both", prompt)
+        self.assertIn("The stance says what closes a prior 🔴 and what makes a new one.", prompt)
         self.assertIn(leg.qid("one", "F2"), prompt)
         leg.passed("three", "C")
         self.assertEqual(decide(route, leg.leg, leg.rows, "D").budget.round_kind, "delta-check")

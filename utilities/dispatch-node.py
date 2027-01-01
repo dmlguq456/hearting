@@ -623,7 +623,7 @@ def round_protocol_block(budget, rows, worker_type, node_id, *, jobs=None, curre
        "- This is a correction round, not a fresh pass. One batched correction must close the whole prior 🔴 list at once; the next check is admitted by what the findings did (closed, still open, came back, new), never by a count alone.\n")
  if worker_type=="review":
   body=("- Apply your unit's Round Protocol for round >= 2: read the prior blocking review first (named below when the runtime recorded it; otherwise the owner assignment names it, or locate the latest `round_{N-1}.md` / `*_fix{M}.md` under the cycle's `_internal/`).\n"
-        "- Decide the verdict by exactly two questions: is every prior 🔴 closed, and did the delta since that review bring in a 🔴? The stance's `when` and `then` decide both. Report each prior 🔴 as closed/open/regressed with evidence, and in Markdown put the same statuses in the review-ledger `prior`. "
+        "- Decide the verdict by exactly two questions: is every prior 🔴 closed, and did the delta since that review bring in a 🔴? The stance says what closes a prior 🔴 and what makes a new one. Report each prior 🔴 as closed/open/regressed with evidence, and in Markdown put the same statuses in the review-ledger `prior`. "
         "A changed source subject is that delta, not a new audit.\n"
         "- A finding that is neither a prior 🔴 nor brought in by the delta is `late`: defer it and unconfirmed edge cases as 🟡 `deferred`, which cannot flip the verdict, unless `when` and `then` make it a 🔴. Do not re-audit unchanged material, even if the assignment above asks for a fresh independent review.\n")
   body+=convergence
