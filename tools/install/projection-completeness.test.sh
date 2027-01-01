@@ -93,6 +93,9 @@ skills = len([s for s in manifest["capabilities"].values()
 # OpenCode has no explicit-only switch, so entry routers also leave its skill projection.
 oc_skills = skills - len([s for s in manifest["capabilities"].values()
                           if s["invocation"]["class"] == "entry-router"])
+# The model calls a model-entry Skill itself, so it has no OpenCode command.
+oc_commands = capabilities - len([s for s in manifest["capabilities"].values()
+                                  if s["invocation"]["class"] == "model-entry"])
 modes = len([m for m in manifest["modes"] if not m.split("/")[-1].startswith("_")])
 
 
@@ -120,10 +123,10 @@ opencode = rows("opencode")
 off = {name for name, profile in catalogs["opencode"].items()
        if opencode.get("CFG_MODEL_PROFILE_" + profile.upper().replace("-", "_")) == "off"}
 oc_agents = len(set(manifest["kernel"]["agents"]) | (set(catalogs["opencode"]) - off))
-print(f"{capabilities} {agents} {modes} {skills} {oc_skills} {oc_agents}")
+print(f"{oc_commands} {agents} {modes} {skills} {oc_skills} {oc_agents}")
 PY
 )
-EXPECTED_CAPABILITIES=$(echo "$EXPECT" | cut -d' ' -f1)
+EXPECTED_OC_COMMANDS=$(echo "$EXPECT" | cut -d' ' -f1)
 EXPECTED_AGENTS=$(echo "$EXPECT" | cut -d' ' -f2)
 EXPECTED_MODES=$(echo "$EXPECT" | cut -d' ' -f3)
 EXPECTED_SKILLS=$(echo "$EXPECT" | cut -d' ' -f4)
@@ -200,7 +203,7 @@ PY
   test "$(count_dirs "$HOME/.codex/skills")" = "$EXPECTED_SKILLS" || fail "$mode Codex skill count"
   test "$(count_dirs "$HOME/.claude/skills")" = "$EXPECTED_SKILLS" || fail "$mode Claude skill count"
   test "$(count_dirs "$HOME/.config/opencode/skills")" = "$EXPECTED_OC_SKILLS" || fail "$mode OpenCode skill count"
-  test "$(count_dirs "$HOME/.config/opencode/commands")" = "$EXPECTED_CAPABILITIES" || fail "$mode OpenCode command count"
+  test "$(count_dirs "$HOME/.config/opencode/commands")" = "$EXPECTED_OC_COMMANDS" || fail "$mode OpenCode command count"
 
   # The native subagent type catalog (no kernel helper ships);
   # runtime team agents retired 2026-07-22 (재홈) and stay unprojected.

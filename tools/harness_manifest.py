@@ -143,6 +143,7 @@ ENTRY_DIRECT_ROUTE = ("Compile it even for direct intensity: direct is a compile
 
 def skill_capabilities(manifest: dict) -> dict:
     """The capabilities that project as Skills and native commands: every class except compiler-internal.
+    (A `model-entry` Skill alone gets no native command: the model calls it, not the person.)
 
     A compiler-internal capability keeps its portable contract and its manifest row, but no Skill,
     no native command and no persona is generated for it. Generators filter by this class, never by name.

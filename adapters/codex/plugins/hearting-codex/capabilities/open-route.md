@@ -15,7 +15,7 @@ This is the portable capability contract for `open-route`: the Skill the opening
 
 ## Invocation Semantics
 
-The model calls it; the person does not. Its one-line description stays in the model's Skill list in every runtime, because start text alone did not make a session open an analysis, report or evaluation request as a route, and this line in the list did. It opens a route and chooses its form; it is never a route's own capability, so it has no recipe, owner or artifact.
+The model calls it; the person does not. It stays in the model's Skill list in every runtime, because start text alone did not make a session open an analysis, report or evaluation request as a route, and this one line in the list did. It opens a route and chooses its form; it is never a route's own capability, so it has no recipe, owner or artifact.
 
 `## Portable Procedure` below is the whole Skill body in every runtime, word for word: `tools/generate.py` puts nothing before or after it. Its wording and the description were measured as they stand, so measure again before changing either.
 
@@ -68,5 +68,5 @@ It adds no gate, required input or approval step. A question one or two files an
 | Adapter | Realization |
 |---|---|
 | Claude Code | `adapters/claude/skills/open-route/SKILL.md` with `user-invocable: false`: in the model's list, not in the `/` menu. `skills/open-route/SKILL.md` is the generated, byte-identical compatibility copy. |
-| Codex | Read this spec and run `adapters/codex/bin/preflight.sh capability-info open-route`. Use `adapters/codex/skills/open-route/SKILL.md` as the native Codex Skill projection, without an `agents/openai.yaml` policy so the model may pick it. Codex has no switch that keeps a Skill out of the person's `$` list. |
+| Codex | Read this spec and run `adapters/codex/bin/preflight.sh capability-info open-route`. Use `adapters/codex/skills/open-route/SKILL.md` as the native Codex Skill projection, without an `agents/openai.yaml` policy so the model may pick it. Codex 0.177 lists a Skill by name and path only (`features.omit_skill_descriptions`, on by default); its description is read with the file. Codex has no switch that keeps a Skill out of the person's `$` list. |
 | OpenCode | Read this spec and run `adapters/opencode/bin/preflight.sh capability-info open-route`. Use `adapters/opencode/skills/open-route/SKILL.md` as the native OpenCode projection; no native command is generated, so it is not in the `/` list. OpenCode has no switch that keeps a Skill out of the person's `@` list. |
