@@ -1114,7 +1114,7 @@ FOLD_SUMMARY = {
     "n-art": ".agent_reports/ &mdash; one root per project, one owning capability per artifact.",
     "n-mem": "SQLite + full-text search across every session, project, and runtime.",
     "n-fleetrail": "Sessions, requests, workers, questions, and GPUs on one screen.",
-    "n-loops": "{loop_total} maintainer loops that test, corroborate, and propose &mdash; none "
+    "n-loops": "{loop_total} maintainer loops that test, report, and propose &mdash; none "
                "edits Hearting's own instructions.",
 }
 

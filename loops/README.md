@@ -22,7 +22,7 @@ The same action → verification → adjustment pattern runs at four timescales:
 Common rules:
 
 - **Loop autonomy (Cluster F D-25, redefined 2026-06-22):** a loop may handle *reversible and unambiguous* work unattended, but must report every action. The two guards are: (1) recovery must be guaranteed through a graveyard, git, or an equivalent path; and (2) every unattended action must appear in the morning briefing. Escalate only work that is difficult to reverse or requires judgment to the morning desk under D-26. This replaces prior approval with reversibility plus retrospective disclosure. The earlier rule that loops could only report or propose is retired; the curator already pruned unattended, and per-item approval was inefficient. Branch merges remain selected by the main agent under `core/OPERATIONS.md §5.10`.
-- **Harness-policy exception:** D-25 never authorizes a loop to edit active instructions, portable/adapter source, generated projections, plugins, or runtime-owned config. Harness improvement follows the proposal and version-bound realization contract in `loops/improvement.md`; adoption remains a separate spec/code/release cycle.
+- **Harness-policy exception:** D-25 never authorizes a loop to edit active instructions, portable/adapter source, generated projections, plugins, or runtime-owned config. Harness improvement follows `core/ADAPTATION.md` §2.3; adoption remains a separate spec/code/release cycle.
 - Execution traces live in `loops/*.log`, rotate themselves, and are gitignored. They consume subscription usage rather than a separate billing channel.
 - Triggers have three forms: time-based through cron, event-based on demand, and state-based monitoring of an external signal.
 
@@ -32,7 +32,7 @@ Filenames stay ASCII. Display names may pair a human-readable name with the iden
 
 | Loop | Type | Trigger | Scope | Work | Output | User touchpoint |
 |---|---|---|---|---|---|---|
-| **On-call** (`oncall`) | Time | Cron at 05:37 | Workspaces: repos, artifacts, experiments, recent memory mutations, loop health, and missing drills | Overnight patrol; corroborate at most two memory-backed harness incidents and exact-deduplicate evidence into the proposal inbox, then report | `notes/oncall/<date>.md` plus offline proposal evidence | Review proposal IDs in the morning report; adoption remains separate |
+| **On-call** (`oncall`) | Time | Cron at 05:37 | Workspaces: repos, artifacts, experiments, loop health, and missing drills | Overnight patrol; detect and report anomalies only | `notes/oncall/<date>.md` | Morning request to process the on-call report |
 | **Note** (`note`) | Time | Cron at 05:03 | Previous day's artifacts | Idempotent worklog-board Layer 2 note creation and routing | `notes/_layer2/notes/` plus digest | Worklog-board `/triage` |
 | **Drill** (`drill/`) | Event | `drill/run.sh` after behavioral instruction changes; periodic `--sample 2`; related cases or full run only after major guard/routing changes; `drill/testbed.py due` for the lower-cost models when a person enables its timer | Main-agent compliance with instructions | Headless fixture tests and scoring; on failure, automatically draft diagnosis and a proposed fix without applying it | `drill/results/<timestamp>/` plus `<case>.diagnosis.md` | Approve a proposed fix after failure |
 | **Study** (`study`) | Time | Sunday cron at 06:17 | External developments against the current settings | Survey recent agent-engineering work and adapter changes, compare with the harness, and produce proposals only; critical items may include an automatic draft | `notes/study/<date>.md` | Sign off on a proposal, apply it, then run a drill |
@@ -66,14 +66,6 @@ its output says. `OPERATIONS §5.12` owns the supervisor mechanics.
 | Three worklog-board operations panels: expanded approvals, an operations status strip, and a manual tab at `notes/manual/` | — | A spec update in a separate worklog-board repository session. All data already exists in `notes/oncall`, `notes/study`, `drill/results`, and `.dispatch/jobs.log`; the board only reads and displays it |
 
 The automatic drill-failure diagnosis has graduated from the backlog: `run.sh` writes a diagnosis and fix draft but never applies it. Study can similarly include a critical-item draft. Both stop at the draft until the user signs off.
-
-## Improvement Promotion
-
-On-call, study, runtime-watch, drill diagnosis, and future incident collectors may write
-bounded evidence to the offline proposal inbox. They do not gain an apply
-command by doing so. Portable proposal state and runtime realization state are
-separate, and official runtime/plugin updates require a new realization check.
-See `loops/improvement.md` and `tools/improvement/README.md`.
 
 ## Core/Adapter Split for Loop Runners
 

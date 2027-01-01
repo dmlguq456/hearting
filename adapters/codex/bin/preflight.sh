@@ -898,11 +898,11 @@ source=loops/oncall.md
 status=manual-contract
 runtime_surface=codex-loop-guidance
 trigger=external-scheduler-or-manual
-action=corroborated-offline-proposal-evidence-and-report
-output=notes/oncall/<date>.md plus offline proposal evidence
+action=read-only-report
+output=notes/oncall/<date>.md
 executable_projection=unsupported-runtime-script
 fallback=read-source-and-report-in-main-session
-note=Codex may follow the portable oncall guide manually and use only its guarded offline proposal CLI path; do not run the Claude-coupled loop script as a Codex-native executable.
+note=Codex may follow the portable oncall guide manually; do not run the Claude-coupled loop script as a Codex-native executable.
 EOF
         ;;
       study)
