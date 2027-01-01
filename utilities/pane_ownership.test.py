@@ -675,21 +675,7 @@ class PaneOwnershipTest(unittest.TestCase):
                                        return_value={actual}):
                     self.assertEqual(hp._codex_tui_endpoint(actual)[0], "wB:p3N")
 
-    def test_recovery_default_does_not_use_an_inherited_pane(self):
-        foreground, unrelated = self.runtime(), self.runtime()
-        self.foreground(foreground)
-        spec = importlib.util.spec_from_file_location("pane_test_recovery", ROOT / "utilities/interactive-main-recovery.py")
-        recovery = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(recovery)
-        with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "wB:p3N"}), \
-                mock.patch.object(st, "session_from_env", return_value=("claude", "home-app-sid")), \
-                mock.patch.object(po.shutil, "which", return_value=str(self.herdr)), \
-                mock.patch.object(po.os, "getpid", return_value=unrelated.pid), \
-                contextlib.redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(recovery.main(["--check"]), recovery.EXIT_INVALID)
-            self.assertEqual(json.loads(output.getvalue())["reason"], "pane-id-required")
-
-    def test_recovery_socket_override_cannot_borrow_another_servers_proof(self):
+    def test_a_named_socket_cannot_borrow_another_servers_proof(self):
         foreground, unrelated = self.runtime(), self.runtime()
         self.foreground(unrelated)
         foreign_info = self.info.read_text()
@@ -697,18 +683,11 @@ class PaneOwnershipTest(unittest.TestCase):
         self.herdr.write_text("#!/usr/bin/env python3\nimport os\nfrom pathlib import Path\n"
                               f"print({foreign_info!r} if os.getenv('HERDR_SOCKET_PATH') == '/other.sock' "
                               f"else Path({str(self.info)!r}).read_text())\n")
-        spec = importlib.util.spec_from_file_location("pane_test_recovery_socket", ROOT / "utilities/interactive-main-recovery.py")
-        recovery = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(recovery)
         with mock.patch.dict(os.environ, {"HERDR_PANE_ID": "wB:p3N", "HERDR_SOCKET_PATH": "/own.sock"}), \
-                mock.patch.object(st, "session_from_env", return_value=("claude", "own-sid")), \
                 mock.patch.object(po.shutil, "which", return_value=str(self.herdr)), \
-                mock.patch.object(po.os, "getpid", return_value=foreground.pid), \
-                mock.patch.object(recovery, "checked_pane") as checked, \
-                contextlib.redirect_stdout(io.StringIO()):
+                mock.patch.object(po.os, "getpid", return_value=foreground.pid):
             self.assertEqual(po.verified_pane("wB:p3N", "claude"), "wB:p3N")
-            self.assertEqual(recovery.main(["--check", "--socket", "/other.sock"]), recovery.EXIT_INVALID)
-            checked.assert_not_called()
+            self.assertEqual(po.verified_pane("wB:p3N", "claude", socket_path="/other.sock"), "")
 
 
 class NativeCurrentSelectionTest(unittest.TestCase):

@@ -114,7 +114,7 @@ from mem_base import (  # noqa: F401
     _seed_folder_label, _seed_marker, _seen_names, _seen_session, _snap_label, _source_history_max_bytes,
     _state_namespace, _SUBTOKEN_RE, _sync_envelopes, _sync_environment, _sync_settings,
     _sync_settings_path, _SyncLockBusy, _tokenize_query, _unexpired_sql, _user_text,
-    RECOVERY_RECORD_TYPE, _recovery_fence_sql,
+    _recovery_fence_sql,
     _utf8_prefix, _v2_restore_candidate, _validate_apid_state,
     _validate_repository_apply_group, _validate_repository_undo_group,
     _visible_conflict_projects, _with_lineage_access, _write_actor, _WRITE_EVENT_CWD_UNSET,
@@ -8650,10 +8650,8 @@ def put_recovery_record(body, boot):
 
 
 def fetch_recovery_records():
-    """``mem recovery-records --fetch``: exchange the recovery files (D-120) now, and nothing else. The records an
-    earlier release still writes as memory arrive with the operations, whose exchange is only started."""
+    """``mem recovery-records --fetch``: exchange the recovery files (D-120) now, and nothing else."""
     outcome = _exchange_run_recovery()
-    _exchange_read_trigger()
     print(json.dumps({"status": outcome}))
     return 0 if outcome in ("ok", "not-configured") else 1
 
@@ -8663,67 +8661,27 @@ def recovery_records():
 
     The one reader of these records: routine recall never shows them. Nothing is changed;
     the caller (tools/install/herdr_recovery.py) validates each body against its own
-    allowlisted schema. Per source the newer of the recovery place (D-120) and the memory
-    record an earlier release writes is given, with the records kept from earlier boots.
-    ``last_sync_applied_at`` is this store's newest folded operation, so a record that just
-    arrived is not read as freshly captured. A record of this store still waiting for the
-    remote asks for another send."""
+    allowlisted schema. Per source the newest record of the recovery place (D-120) is given,
+    with the records kept from earlier boots. A record of this store still waiting for the remote
+    asks for another send."""
     import recovery_slot
 
-    records, applied, exchange, remote = [], None, {}, None
+    records, remote = [], None
     if DB.exists():
         con = get_con()
         try:
-            rows = con.execute(
-                "SELECT id,source,status,updated,body FROM records WHERE type=? AND scope='global' "
-                "AND status='active' ORDER BY id", (RECOVERY_RECORD_TYPE,)).fetchall()
-            try:
-                applied = con.execute("SELECT MAX(applied_at) FROM sync_applied").fetchone()[0]
-            except sqlite3.Error:
-                applied = None
             try:
                 remote = bool(sync_v2.remote_policy(_sync_environment()).get("enabled"))
             except Exception:
                 remote = None
-            for r in rows:
-                exchange[r[0]] = _recovery_exchange_state(con, r[0])
-            records = recovery_slot.merge_rows(con, [
-                {"id": r[0], "source": r[1], "status": r[2], "store_updated": r[3], "body": r[4],
-                 "exchange": exchange.get(r[0])} for r in rows])
+            records = recovery_slot.rows(con)
         finally:
             con.close()
     print(json.dumps({
         "records": records,
-        "remote_enabled": remote,
-        "last_sync_applied_at": applied}, sort_keys=True, ensure_ascii=False))
-    waiting = [record for record in records
-               if (record.get("exchange") or {}).get("outbox_state") not in (None, "confirmed")]
-    if any(record["id"].startswith("recovery-slot:") for record in waiting):
+        "remote_enabled": remote}, sort_keys=True, ensure_ascii=False))
+    if any(record["exchange"].get("outbox_state") not in (None, "confirmed") for record in records):
         _exchange_retry_recovery()
-    if any(not record["id"].startswith("recovery-slot:") for record in waiting):
-        _exchange_read_trigger()
-
-
-def _recovery_exchange_state(con, record_id):
-    """Where the newest operation of one record stands in the exchange (read-only; no bodies).
-
-    ``origin: local`` rows carry the outbox state and, once the protected ref was fetched and the
-    operation found on it, ``confirmed_at``. ``origin: remote`` rows arrived from another host:
-    only the time this store folded them is known. ``None`` when the store keeps no such row."""
-    try:
-        row = con.execute(
-            "SELECT f.op_id,ob.state,ob.confirmation_fetched_at,ob.queued_at,ap.applied_at "
-            "FROM sync_frontier f LEFT JOIN sync_outbox ob ON ob.op_id=f.op_id "
-            "LEFT JOIN sync_applied ap ON ap.op_id=f.op_id "
-            "WHERE f.record_id=? ORDER BY f.updated_at DESC,f.op_id DESC LIMIT 1", (record_id,)).fetchone()
-    except sqlite3.Error:
-        return None
-    if row is None:
-        return None
-    if row[1] is not None:
-        return {"origin": "local", "outbox_state": row[1], "confirmed_at": row[2] if row[1] == "confirmed" else None,
-                "queued_at": row[3]}
-    return {"origin": "remote", "applied_at": row[4]}
 
 
 def conflicts(json_output=False):

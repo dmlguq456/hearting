@@ -105,7 +105,6 @@ _SCRUB = {
     # Each falls back under the fixture's XDG_STATE_HOME/XDG_DATA_HOME or
     # the rebound MEM_STORE/AGENT_DISPATCH_JOBS when absent.
     "HARNESS_DATA_ROOT",
-    "HARNESS_IMPROVEMENT_HOME",
     "MEM_SYNC_DIR",
     "MEM_EMBEDDING_MODEL_DIR",
     "FLEET_USAGE_STATE_DIR",

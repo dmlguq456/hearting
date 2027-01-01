@@ -1585,10 +1585,11 @@ class MemoryExchangeTests(ExchangeFixture):
         self.assertEqual(listing["_code"], 3)                                   # no memory store configured for this host env
         result = self.publish()
         # A record with the right type but a malformed body is a typed problem, not a crash.
-        self.mem("a", "add", "durable", rec.RECORD_TYPE, "this is not json at all, but long enough", "--scope", "global",
-                 "--source", "herdr-recovery:junk:default")
         self.sync("a", "b")
-        found = rec.discover(env_b)
+        rows = rec.read_records(env_b)
+        junk = {**rows[0], "id": "junk", "source_key": "herdr-recovery:junk:default", "body": "this is not json at all"}
+        with mock.patch.object(rec, "read_records", return_value=[junk, *rows]):
+            found = rec.discover(env_b)
         self.assertEqual([p["status"] for p in found["problems"]], ["record-malformed"])
         self.assertEqual([s["source"] for s in found["sources"]], ["host-a/default"])
         later = rec.discover(env_b, max_age_minutes=30, now=dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=45))
@@ -1646,8 +1647,8 @@ class MemoryExchangeTests(ExchangeFixture):
         # Re-publishing the older body (a late retry) must not bring it back.
         doc, digest = rec.verify_bundle(Path(first["backup_path"]), full=True)
         older = rec.build_record(doc, digest, f"host-a/default/{doc['generation']}").decode()
-        self.mem("a", "add", "durable", rec.RECORD_TYPE, older, "--scope", "global", "--source", "herdr-recovery:host-a:default",
-                 ok=False)
+        with self.assertRaises(rec.RecoveryError):
+            rec.publish_record_for(doc, digest, f"host-a/default/{doc['generation']}", env_a)
         self.sync("a", "b")
         for env in (env_a, env_b):
             self.assertEqual(rec.discover(env)["sources"][0]["generation"], second["generation"])
@@ -1657,7 +1658,7 @@ class MemoryExchangeTests(ExchangeFixture):
                  "body": rec.build_record(*rec.verify_bundle(Path(second["backup_path"]), full=True)[:1],
                                           rec.verify_bundle(Path(second["backup_path"]))[1],
                                           f"host-a/default/{second['generation']}").decode()}]
-        with mock.patch.object(rec, "read_records", return_value=(rows, None)):
+        with mock.patch.object(rec, "read_records", return_value=rows):
             entry = rec.discover(env_b)["sources"][0]
         self.assertTrue(entry["conflict"])
         self.assertEqual(entry["generation"], second["generation"])
@@ -1668,12 +1669,12 @@ class MemoryExchangeTests(ExchangeFixture):
         for name in ("a", "b"):
             prompt = "herdr recovery host-a default session layout"
             out = self.mem(name, "candidates", prompt).stdout
-            self.assertNotIn(rec.RECORD_TYPE, out)
+            self.assertNotIn("herdr-recovery-record", out)
             self.assertNotIn("host-a", out)
             for query in ("host-a", "herdr recovery", "w-alpha"):
                 for extra in ([], ["--all"], ["--full"]):
                     shown = self.mem(name, "recall", query, *extra).stdout.split("\n", 1)[1]    # past the echoed query
-                    self.assertNotIn(rec.RECORD_TYPE, shown)
+                    self.assertNotIn("herdr-recovery-record", shown)
                     self.assertNotIn("w-alpha", shown)
             boot = self.mem(name, "bootstrap-context", "--query", "herdr recovery host-a", "--cwd", str(self.project)).stdout
             self.assertNotIn("w-alpha", boot)
@@ -2323,7 +2324,7 @@ class RecoveryPlaceTests(ExchangeFixture):
                     earlier = next(row["earlier"] for row in held if row["source"].endswith(":default"))
                     self.assertEqual(json.loads(earlier[0])["state"]["workspaces"][0]["custom_name"], "b-last")
 
-    def test_the_newer_of_the_two_places_is_given_and_one_in_each_is_no_conflict(self):
+    def test_records_come_from_this_place_alone_and_a_late_retry_changes_nothing(self):
         self.without_opencode()
         env = self.with_store(self.host, "a")
         snap = rec.snapshot(backup_root=str(self.backup), env=env)
@@ -2335,33 +2336,26 @@ class RecoveryPlaceTests(ExchangeFixture):
             made["source"]["endpoint"], made["captured_at"] = endpoint, captured
             return made, f"host-a/{endpoint}/{made['generation']}"
 
-        def earlier_release(endpoint, captured):
-            made, pointer = version(endpoint, captured)
-            self.mem("a", "add", "durable", rec.RECORD_TYPE, rec.build_record(made, digest, pointer).decode(), "--scope",
-                     "global", "--source", f"herdr-recovery:host-a:{endpoint}")
-
-        def this_release(endpoint, captured):
+        def publish(endpoint, captured):
             made, pointer = version(endpoint, captured)
             ops = self.ops()
             done = rec.publish_record_for(made, digest, pointer, env)
             self.assertEqual((done["status"], self.ops()), ("published", ops))
 
-        earlier_release("memory-only", early)
-        this_release("place-only", early)
-        earlier_release("place-newer", early)
-        this_release("place-newer", late)
-        this_release("memory-newer", early)
-        earlier_release("memory-newer", late)
-        want = {"host-a/memory-only": early, "host-a/place-only": early, "host-a/place-newer": late,
-                "host-a/memory-newer": late}
+        # What a release before this place wrote as a memory record stays in the store and is not read.
+        made, pointer = version("default", late)
+        self.mem("a", "add", "durable", "herdr-recovery-record", rec.build_record(made, digest, pointer).decode(), "--scope",
+                 "global", "--source", "herdr-recovery:host-a:default")
+        publish("default", early)
+        publish("other", early)
+        want = {"host-a/default": early, "host-a/other": early}
         self.sync("a", "b")
         for reading in (env, self.reader()):
             found = rec.discover(reading)
-            self.assertEqual({s["source"]: s["captured_at"] for s in found["sources"]}, want)
-            self.assertEqual(({s["conflict"] for s in found["sources"]}, found["problems"]), ({False}, []))
+            self.assertEqual(({s["source"]: s["captured_at"] for s in found["sources"]}, found["problems"]), (want, []))
         # A late retry of an older record changes nothing.
         with self.assertRaises(rec.RecoveryError) as ctx:
-            this_release("place-only", rec._iso(self.t0 - dt.timedelta(days=1)))
+            publish("other", rec._iso(self.t0 - dt.timedelta(days=1)))
         self.assertEqual(ctx.exception.code, "record-publish-failed")
         self.assertEqual({s["source"]: s["captured_at"] for s in rec.discover(env)["sources"]}, want)
         # The exchange branch of the operations holds operations only; this place is outside it.
@@ -2481,14 +2475,6 @@ class RecoveryPlaceTests(ExchangeFixture):
             ratio("right again")
             self.assertEqual(self.tick(60)["record"]["status"], "published")
         now_is_listed(60)
-        # An earlier release's memory record dated ahead does not outrank it either.
-        record = json.loads(self.mem("a", "recovery-records").stdout)["records"][0]["body"]
-        self.mem("a", "add", "durable", rec.RECORD_TYPE, record.replace(taken(60), taken(day)), "--scope", "global",
-                 "--source", "herdr-recovery:host-a:default")
-        with self.boot("boot-b"):
-            ratio("beside an old one")
-            self.assertEqual(self.tick(120)["record"]["status"], "published")
-        now_is_listed(120)
 
     COUNT_FOLDS = """
 import protocol_v2
@@ -2633,7 +2619,7 @@ print(__import__("json").dumps({"calls": calls}))
         self.assertEqual((busy["fetch"]["reason"], busy["fetch"]["fallback"], len(busy["sources"])),
                          ("another-memory-exchange-is-running", "local-state", 1))
         self.assertEqual(self.inline("b", "def held(): raise mem._SyncLockBusy('held')\nmem._sync_process_lock = held\n"
-                                          "mem._exchange_read_trigger = lambda: None\nmem.fetch_recovery_records()"),
+                                          "mem.fetch_recovery_records()"),
                          {"status": "busy"})
 
     def test_another_devices_record_dated_ahead_does_not_win(self):

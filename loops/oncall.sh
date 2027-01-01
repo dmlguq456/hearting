@@ -1,7 +1,7 @@
 #!/bin/bash
 # Nightly reconnaissance loop, invoked from crontab.
-# Produces one notes/oncall report and may ingest bounded proposal evidence;
-# it never edits or commits source, runtime config, plugins, or memory.
+# Produces one notes/oncall report; it never edits or commits source, runtime
+# config, plugins, or memory.
 set -u
 AGENT_HOME="${AGENT_HOME:-$(sh "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/../utilities/agent-home.sh" 2>/dev/null || printf '%s\n' "${XDG_DATA_HOME:-$HOME/.local/share}/hearting/current")}"
 LOOP_DIR="$AGENT_HOME/loops"

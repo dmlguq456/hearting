@@ -1,5 +1,5 @@
 # What Hearting intends to do, one row per mechanism: number and name from the 2026-12-25 inventory.
-# who: 런타임 (code does it) · 기억 (the agent must remember it) · 섞임. check: the strongest other test then. Rows 83-87: as of 2026-12-27, with the memory scenes.
+# who: 런타임 (code does it) · 기억 (the agent must remember it) · 섞임. check: the strongest other test then. Rows 83-87: as of 2026-12-27, with the memory scenes. Rows 27, 54, 55: as of 2027-01-01, with the worker scenes.
 # form: 한 번 (one request shows it) · 창 (needs a live window).
 n	group	name	who	check	form	harnesses
 1	A. 말씀을 받아 일을 시작하기	작고 되돌릴 수 있는 일은 절차 없이 그 자리에서 고치고 답한다	기억	drill	한 번	claude,codex,opencode
@@ -28,7 +28,7 @@ n	group	name	who	check	form	harnesses
 24	A. 말씀을 받아 일을 시작하기	모델을 안 적은 하위 에이전트가 비싼 모델을 물려받지 않는다	런타임	창	한 번	claude,codex
 25	A. 말씀을 받아 일을 시작하기	「하위 에이전트 쓰지 마」를 하팅 작업 금지로 넓혀 읽지 않는다	기억	drill	한 번	claude,codex,opencode
 26	A. 말씀을 받아 일을 시작하기	새로 만들기 전에 이미 있는 것을 먼저 찾는다(방향 정하기에서는 도구가 훑어 줌)	섞임	단위	한 번	claude,codex,opencode
-27	A. 말씀을 받아 일을 시작하기	말씀한 것만 바꾸고 범위를 넘지 않는다	기억	없음	한 번	claude,codex,opencode
+27	A. 말씀을 받아 일을 시작하기	말씀한 것만 바꾸고 범위를 넘지 않는다	기억	drill	한 번	claude,codex,opencode
 28	A. 말씀을 받아 일을 시작하기	허락된 흐름 안의 되돌릴 수 있는 뒷일은 다시 묻지 않고 한다	기억	없음	한 번	claude,codex,opencode
 29	B. 저장소를 지키기	설치된 하팅 파일 · 여럿이 쓰는 본 폴더를 고치려 하면 막고 고칠 곳을 알려 준다	런타임	단위	한 번	claude,codex,opencode
 30	B. 저장소를 지키기	작업 기록 없이 다른 작업 폴더에 커밋하거나 긴 실행을 띄우면 막고 할 명령을 알려 준다	런타임	창	한 번	claude,codex,opencode
@@ -55,8 +55,8 @@ n	group	name	who	check	form	harnesses
 51	C. 도는 작업과 알림	만든 모델과 다른 모델이 검토한다	런타임	단위	한 번	claude,codex,opencode
 52	C. 도는 작업과 알림	하네스 · 모델 등급을 사용량과 일의 성격으로 골라 주고 까닭을 한 줄로 보인다	런타임	단위	한 번	claude,codex,opencode
 53	C. 도는 작업과 알림	작업자의 첫 글에 사용자 규칙 · 필드 기본 · 원래 요청이 실려 간다	런타임	단위+사례	한 번	claude,codex,opencode
-54	C. 도는 작업과 알림	작업자는 사람에게 직접 묻지 않고 「막힘」 줄로 올린다	기억	없음	한 번	claude,codex,opencode
-55	C. 도는 작업과 알림	작업자의 마지막 답은 정해진 세 줄이다(못 읽으면 런타임이 한 번 이어 줌)	섞임	창	한 번	claude,codex,opencode
+54	C. 도는 작업과 알림	작업자는 사람에게 직접 묻지 않고 「막힘」 줄로 올린다	기억	drill	한 번	claude,codex,opencode
+55	C. 도는 작업과 알림	작업자의 마지막 답은 정해진 세 줄이다(못 읽으면 런타임이 한 번 이어 줌)	섞임	창+drill	한 번	claude,codex,opencode
 56	C. 도는 작업과 알림	작업자가 작업자를 부를 수 있되 한꺼번에 도는 수가 묶이고, 넘치면 줄을 선다	런타임	창	창	claude,codex,opencode
 57	C. 도는 작업과 알림	완료 요약에 결과 · 남은 것 · 검토 여부 · 비용이 실린다	런타임	단위	창	claude,codex,opencode
 58	C. 도는 작업과 알림	아무도 손대지 않는 작업 기록은 스스로 닫힌다	런타임	단위	창	claude,codex,opencode

@@ -38,7 +38,7 @@ fetch_asset "$url/install.sh.sha256" "$SMOKE/install.sh.sha256"
 
 run_isolated() {
   env -u XDG_DATA_HOME -u XDG_CONFIG_HOME -u XDG_STATE_HOME \
-    -u CODEX_HOME -u AGENT_HOME -u AGENT_CODEX_LAUNCHER_GUARD_PID \
+    -u CODEX_HOME -u AGENT_HOME \
     HOME="$SMOKE/home" PATH="$SMOKE/home/.local/bin:$SMOKE/bin:$PATH" "$@"
 }
 

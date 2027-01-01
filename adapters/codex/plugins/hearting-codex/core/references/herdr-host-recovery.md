@@ -28,9 +28,6 @@ source (generation name, when it was captured, panes and conversations, whether 
 one holds more resumable conversations, a finding names it and the command. An earlier generation is kept only as
 long as the retention settings below keep it.
 
-A server still on a release that writes the record as a memory record (type `herdr-recovery-record`) is read along:
-for each source the newer of the two (`captured_at`) is used, and one in each place is not a conflict.
-
 Commands (all accept `--json`; `backup_path` is the restricted store, `runtime_path` the Herdr state, native homes
 and cwd):
 

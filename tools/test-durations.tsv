@@ -376,8 +376,6 @@ tools/fleet/tests/test_wrapped_codex_identity.py	1.95
 tools/fleet/tests/test_zen_go_usage.py	4.33
 tools/generated-projections.test.sh	76.41
 tools/i18n/ui_text.test.py	0.66
-tools/improvement/proposals.test.sh	0.96
-tools/improvement/test_proposals.py	0.89
 tools/install/carrier_release_prune.test.py	4.14
 tools/install/claude_managed_settings.test.py	1.84
 tools/install/codex_driver.test.py	2.67
@@ -619,7 +617,7 @@ utilities/codex_dispatch_model_eligibility.test.py	2.67
 utilities/codex_dispatch_terminal.test.py	4.48
 utilities/codex_hook_definition_age.test.py	0.83
 utilities/codex_jsonl_writer.test.py	0.58
-utilities/codex_launcher.test.py	1.56
+utilities/codex_command.test.py	1.56
 utilities/codex_managed_completion.test.py	115.89
 utilities/codex_managed_dispatch.test.py	12.61
 utilities/codex_parent_id_format.test.py	0.28
@@ -798,7 +796,6 @@ utilities/inline_finish.test.py	66.06
 utilities/inline_legacy_root.test.py	18.07
 utilities/inline_location.test.py	23.99
 utilities/inline_result_selection.test.py	25.26
-utilities/interactive-main-recovery.test.py	1.89
 utilities/kind_harness_lean.test.py	7.79
 utilities/launch_fence.test.py	4.17
 utilities/launch_receipt.test.py	0.51

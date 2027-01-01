@@ -102,7 +102,6 @@ shared-utility-deferred	herdr_observation.py
 shared-utility-deferred	hook_perf_fixture.py
 shared-utility-deferred	human_gate_observation.py
 shared-utility-deferred	human_wait_state.py
-shared-utility-deferred	interactive-main-recovery.py
 shared-utility-deferred	memory-store.sh
 shared-utility-deferred	merge-line.py
 shared-utility-deferred	memory_work_labels.py
@@ -232,9 +231,9 @@ utility-deferred	claude_project_dir.py
 utility-deferred	claude_session_supervisor.test.py
 utility-deferred	codex-app-server-supervisor.py
 utility-deferred	codex-jsonl-writer.py
-utility-deferred	codex-launcher.py
 utility-deferred	codex-managed-completion.py
 utility-deferred	codex_app_server_supervisor.test.py
+utility-deferred	codex_command.py
 utility-deferred	codex_capacity_resume.py
 utility-deferred	codex_dispatch_terminal.py
 utility-deferred	codex_dispatch_terminal.test.py
@@ -490,7 +489,6 @@ tool-deferred	generated-projections.test.sh
 tool-deferred	git-hooks
 tool-deferred	harness_manifest.py
 tool-deferred	i18n
-tool-deferred	improvement
 tool-deferred	install
 tool-deferred	installed-layout-triggers.tsv
 tool-deferred	lab-config-provenance.py
