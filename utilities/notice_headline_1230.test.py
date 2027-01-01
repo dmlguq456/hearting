@@ -154,6 +154,9 @@ class HeadlineDelivery(unittest.TestCase):
                 self.assertTrue(head.endswith(ending), head)
             self.assertTrue(progress._run_headline({"run_id": "r1", "status": "running"}, "checkpoint", said)
                             .endswith("has been running for 14 h 1 min."))      # no total: nothing about an end
+            stopped = {**observation, "stagnation": {"state": "stagnant", "seconds_since_anchor": 9000}}
+            self.assertTrue(progress._run_headline({"run_id": "r1", "status": "running"}, "attention", stopped)
+                            .endswith("has not moved on for 2 h 30 min (running for 14 h 1 min)."))      # nor of one that stopped
 
     def test_a_run_that_ended_is_not_also_said_to_be_running(self):
         """Its last checkpoint and its end reached one turn: the first line and the window's line are its end's."""
