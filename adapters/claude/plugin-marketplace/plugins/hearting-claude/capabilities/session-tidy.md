@@ -17,7 +17,7 @@ This is the portable capability contract for `session-tidy`. It defines runtime-
 
 Whenever a seat card is injected, its fixed header instructs the receiving session to
 start its first reply, before any tool call, with one summary in the user's language,
-about five lines beginning with `원래 목표`, then `진행 중 · 기다리는 결정 · 다음 할 일 · 관련 세션`. The user's own words stand verbatim under the goal line, put there by the tool (Card Format below). Preserve `요구사항·PRD 위치` verbatim; read its card-history source when the bounded card refers to it.
+about five lines under three headings: what was being done, what remains, what comes next (`하던 일 · 남은 일 · 다음 할 일`). On the card the user's own words stand verbatim under the goal line, put there by the tool (Card Format below). Preserve `요구사항·PRD 위치` verbatim; read its card-history source when the bounded card refers to it.
 If the user first gives a different instruction instead of continuing, skip the summary
 and follow only that instruction. This guidance survives body truncation within the
 2,400-byte injection limit, including bundled memory references; it is absent from
