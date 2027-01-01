@@ -118,6 +118,27 @@ class VerificationRuntimeTest(unittest.TestCase):
         self.save()
         self.assertIs(compute_scope(), True)
 
+    def test_unsealed_older_route_keeps_the_localhost_scope_and_a_new_seal_opens_it(self):
+        # `report,independent-verify` with Claude and OpenCode owners sealed no sandbox choice before.
+        import gpu_execution_sandbox as G
+        spec = importlib.util.spec_from_file_location(
+            "lab_codex_wrapper", Path(__file__).resolve().parents[1] / "adapters/codex/bin/dispatch-headless.py")
+        wrapper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(wrapper)
+        del self.route["codex_execution_sandbox"]
+        self.route["dispatch_evidence"] = {"tuples": [{"parent_harness": "claude"}, {"parent_harness": "opencode"}]}
+        sealed = {**self.route, "codex_execution_sandbox": G.select_fresh(self.route)}
+        for route, narrow, sandbox in ((self.route, True, "workspace-write"), (sealed, False, "danger-full-access")):
+            with self.subTest(narrow=narrow):
+                self.path.write_text(json.dumps(route), encoding="utf-8")
+                self.assertEqual(V.bound_lab_context(self.args, {}) is not None, narrow)
+                self.assertEqual(V.runtime_requirements(route, "independent-verify"),
+                                 {"loopback-listen"} if narrow else set())
+                args = SimpleNamespace(**vars(self.args), dispatch_depth=2, worker_type="review",
+                                       sandbox="workspace-write", replacement_input_argv=[])
+                wrapper.apply_gpu_execution_sandbox(args)
+                self.assertEqual(args.sandbox, sandbox)
+
     def test_scratch_stays_in_the_workers_own_temp_folder_when_it_is_granted(self):
         temp = self.base / "worker-temp"
         temp.mkdir()

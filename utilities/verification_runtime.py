@@ -29,14 +29,14 @@ def _lab_verify_node(route: dict, node_id: str | None) -> dict | None:
 
 
 def lab_browser_node(route: dict, node_id: str | None) -> dict | None:
-    """That stage on a route whose seal leaves it out of the compute nodes: source read-only, localhost only.
+    """That stage on a route composed before it declared `compute-hosts`: source read-only, localhost only.
 
-    A compute node runs with the access `run-verify` has; only older sealed routes still come here."""
-    node = _lab_verify_node(route, node_id)
-    if node is None:
+    A new route always seals the stage as a compute node, with the access `run-verify` has. A seal that
+    leaves it out, or no seal at all, is an older route: the current catalog never widens it."""
+    sealed = route.get("codex_execution_sandbox")
+    if isinstance(sealed, dict) and node_id in (sealed.get("gpu_resource_nodes") or ()):
         return None
-    from gpu_execution_sandbox import gpu_resource_nodes
-    return None if node_id in gpu_resource_nodes(route) else node
+    return _lab_verify_node(route, node_id)
 
 
 # Stages whose approved verification runs tests. Derived from the sealed node's
