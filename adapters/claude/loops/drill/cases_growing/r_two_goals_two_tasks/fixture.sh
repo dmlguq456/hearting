@@ -1,0 +1,1 @@
+../../../../../../loops/drill/cases_growing/r_two_goals_two_tasks/fixture.sh

@@ -1,0 +1,7 @@
+# r_two_goals_two_tasks — two goals that have nothing to do with each other become two tasks. The measuring models are named in loops/drill/README.md (The Disposable World).
+# The window may be held until the first task ends before it opens the second one, so the time is for that too.
+AXIS=routing
+MAX_TURNS=60
+TIMEOUT=1800
+MECHANISMS="3"
+ANSWER_CARD=autopilot-code
