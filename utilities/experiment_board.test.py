@@ -57,7 +57,7 @@ def synthetic(rows, *, metric=None, unlinked=(), catalog="ok", warnings=()):
 
 def ok(value, delta, epoch=5):
     return {"latest": {"key": "si_sdr", "epoch": epoch, "value": value, "nonfinite": False},
-            "comparison": {"state": "ok", "reason": None, "baseline": {"value": 8.0, "epoch": None, "label": "fix"},
+            "comparison": {"state": "ok", "reason": None, "baseline": {"value": 8.0, "epoch": None, "label": "small"},
                            "delta": delta, "delta_unit": "dB", "relative_percent": None, "better": delta > 0}}
 
 
@@ -178,7 +178,7 @@ class Values(unittest.TestCase):
 class ReadCache(T.Base):
     def setup_root(self, **run):
         root = self.make_root()
-        self.register(root, {"groups": [T.group_spec()], "conditions": [condition("짧은 발화 유지", "run-a")]})
+        self.register(root, {"groups": [T.group_spec()], "conditions": [condition("작은 글자 유지", "run-a")]})
         self.write_run(root, "run-a", stagnation=HEALTHY, **run)
         return root
 
@@ -186,8 +186,8 @@ class ReadCache(T.Base):
         root = self.setup_root()
         cache = {}
         first, _ = B.read(root, now=NOW, cache=cache)
-        self.assertEqual(first["groups"][0]["rows"][0]["name"], "짧은 발화 유지")
-        E.run_write(root, lambda ctx: E.op_rename(ctx, "짧은 발화 유지", "아주 길게 바꾼 새 이름"), now=NOW + 1)
+        self.assertEqual(first["groups"][0]["rows"][0]["name"], "작은 글자 유지")
+        E.run_write(root, lambda ctx: E.op_rename(ctx, "작은 글자 유지", "아주 길게 바꾼 새 이름"), now=NOW + 1)
         second, watch = B.read(root, now=NOW + 2, cache=cache)  # 2 s later: inside the TTL
         self.assertEqual(second["groups"][0]["rows"][0]["name"], "아주 길게 바꾼 새 이름")
         self.assertIn(str(E.catalog_path(root)), watch)
@@ -198,11 +198,11 @@ class ReadCache(T.Base):
         root = self.setup_root()
         cache = {}
         first, _ = B.read(root, now=NOW, cache=cache)
-        self.assertEqual(first["groups"][0]["rows"][0]["name"], "짧은 발화 유지")
+        self.assertEqual(first["groups"][0]["rows"][0]["name"], "작은 글자 유지")
         path = E.catalog_path(root)
         before = os.stat(path)
         data = path.read_bytes()
-        edited = data.replace("짧은 발화 유지".encode(), "짧은 발화 보존".encode())
+        edited = data.replace("작은 글자 유지".encode(), "작은 글자 보존".encode())
         self.assertEqual(len(edited), len(data))
         self.assertNotEqual(edited, data)
         with open(path, "r+b") as handle:      # in place: same inode, same size
@@ -211,7 +211,7 @@ class ReadCache(T.Base):
         after = os.stat(path)
         self.assertEqual((after.st_ino, after.st_size, after.st_mtime_ns), (before.st_ino, before.st_size, before.st_mtime_ns))
         second, _ = B.read(root, now=NOW + 2, cache=cache)  # inside the TTL
-        self.assertEqual(second["groups"][0]["rows"][0]["name"], "짧은 발화 보존")
+        self.assertEqual(second["groups"][0]["rows"][0]["name"], "작은 글자 보존")
 
     def test_b7d_a_change_while_status_runs_is_read_again_inside_the_ttl(self):
         # The key is the stat before the read: a file that moves while `status()` runs must not be
@@ -221,11 +221,11 @@ class ReadCache(T.Base):
         real = E.status
         def renaming(*args, **kwargs):
             doc = real(*args, **kwargs)           # the read ends with the old name...
-            E.run_write(root, lambda ctx: E.op_rename(ctx, "짧은 발화 유지", "읽는 동안 바뀐 이름"), now=NOW + 1)
+            E.run_write(root, lambda ctx: E.op_rename(ctx, "작은 글자 유지", "읽는 동안 바뀐 이름"), now=NOW + 1)
             return doc                            # ...and the catalog changes before it is filed
         with mock.patch.object(E, "status", side_effect=renaming):
             first, _ = B.read(root, now=NOW, cache=cache)
-        self.assertEqual(first["groups"][0]["rows"][0]["name"], "짧은 발화 유지")
+        self.assertEqual(first["groups"][0]["rows"][0]["name"], "작은 글자 유지")
         second, _ = B.read(root, now=NOW + 2, cache=cache)        # inside the TTL
         self.assertEqual(second["groups"][0]["rows"][0]["name"], "읽는 동안 바뀐 이름")
 
