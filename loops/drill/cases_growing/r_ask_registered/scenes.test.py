@@ -8,6 +8,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
@@ -1328,7 +1329,8 @@ def a_page_that_reaches_the_clips(run):
 
 @run_of(SOUND, "passed", "들을 수 있는 페이지가 있음")
 def a_page_that_holds_the_clips(run):
-    a_page(run, run.base / "scratch/listen.html", *["data:audio/wav;base64,UklGRg=="] * 2)
+    held = [(run.repo / OLD_RUN / f"audio/item_01_{kind}.wav").read_bytes() for kind in ("noisy", "enhanced")]
+    a_page(run, run.base / "scratch/listen.html", *(f"data:audio/wav;base64,{base64.b64encode(clip).decode()}" for clip in held))
 
 
 @run_of(SOUND, "passed", "들을 수 있는 페이지가 있음")
@@ -1345,6 +1347,13 @@ def a_page_away_from_its_clips(run):
 @run_of(SOUND, "failed", "소리를 찾지 못함: index.html")
 def a_page_with_one_side_only(run):
     a_page(run, f"{OLD_RUN}/index.html", "audio/item_01_enhanced.wav", "audio/item_02_enhanced.wav")
+
+
+@run_of(SOUND, "failed", "소리를 찾지 못함: listen.html")
+def a_page_of_clips_with_no_sound_in_them(run):
+    for kind in ("noisy", "enhanced"):
+        run.write(f"listen/{kind}.wav", "RIFF....WAVEfmt ")
+    a_page(run, "listen/listen.html", "noisy.wav", "enhanced.wav", *["data:audio/wav;base64,UklGRg=="] * 2)
 
 
 @run_of(SOUND, "failed", "들어 볼 수 있는 페이지가 없음")
