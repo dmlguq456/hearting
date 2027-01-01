@@ -238,6 +238,27 @@ class HeadlineDelivery(unittest.TestCase):
                 self.assertNotIn("잘 끝" if language == "Korean" else "without an error",
                                  progress._run_headline({"run_id": "r1", "status": "failed", "exit_code": 0}, "final", {"elapsed_seconds": 54}))
 
+    def test_an_end_says_how_far_the_training_came(self):
+        # 2027-01-01: a training of four days wrote its last checkpoint, then failed while it read the GPU's state.
+        # Its first line said "failed" and nothing else, as if the four days were lost.
+        def line(code, reached=None, total=20, unit="epoch", **run):
+            return progress._run_headline({"run_id": "r1", "status": "failed", "exit_code": code, **run}, "final",
+                                          {"elapsed_seconds": 7200, "reached": reached, "total": total, "unit": unit})
+        for language, all_of_it, midway, cancelled, unknown in (
+                ("Korean", "2시간 0분 만에 20/20 에폭까지 다 돈 뒤 오류로 끝났습니다(종료 코드 1).",
+                 "2시간 0분 만에 7/20 에폭에서 실패로 끝났습니다(종료 코드 1).", "2시간 0분 만에 7/20 에폭에서 취소됐습니다.",
+                 "2시간 0분 만에 실패로 끝났습니다(종료 코드 1)."),
+                ("English", "ran to epoch 20 of 20 in 2 h 0 min, then ended with an error (exit code 1).",
+                 "failed at epoch 7 of 20, after 2 h 0 min (exit code 1).", "was cancelled at epoch 7 of 20, after 2 h 0 min.",
+                 "failed after 2 h 0 min (exit code 1).")):
+            with self.subTest(language), mock.patch.dict(os.environ, {"FLEET_NOW_LANG": language}):
+                self.assertTrue(line(1, 20).endswith(all_of_it), line(1, 20))
+                self.assertTrue(line(1, 7).endswith(midway), line(1, 7))
+                self.assertTrue(line(143, 7, cancel_requested=True).endswith(cancelled), line(143, 7, cancel_requested=True))
+                for how in (dict(), dict(reached=7, total=None), dict(reached=7, unit="step")):      # no epoch is guessed
+                    self.assertTrue(line(1, **how).endswith(unknown), line(1, **how))
+                self.assertEqual(line(0, 20, status="succeeded"), line(0, status="succeeded"))
+
     def test_a_window_knows_its_own_delivery_by_the_first_words(self):
         """What a window was given is told from a prompt a person typed by its fixed opening (`_delivery_heads`)."""
         with tempfile.TemporaryDirectory() as temporary, \

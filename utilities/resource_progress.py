@@ -1891,6 +1891,15 @@ def _run_headline(run, event_kind, observation, context=None):
     said = {"name": name, "duration": duration(observation.get("elapsed_seconds"))}
     if event_kind == "final":
         code, status = run.get("exit_code"), run.get("status")
+        reached, total = number(observation.get("reached")), number(observation.get("total"))
+        if observation.get("unit") == "epoch" and reached is not None and total:
+            # An error after the last epoch is not the loss of the training: how far it came is said first.
+            far = {**said, "reached": reached, "total": total}
+            if run.get("cancel_requested") is True:
+                return t("resource.head.cancelled_at", **far)
+            if type(code) is int and code:
+                return t("resource.head.failed_after_all", code=code, **far) if reached >= total else \
+                    t("resource.head.failed_at", code=code, **far)
         if run.get("cancel_requested") is True:     # whatever code it left on its way out
             return t("resource.head.cancelled", **said)
         if code == 0 and status != "failed" or code is None and status == "succeeded":

@@ -7234,6 +7234,10 @@
    "en": "Hearting notice — ‘{name}’ was cancelled after {duration}.",
    "ko": "Hearting 알림 — 「{name}」 실행이 {duration} 만에 취소됐습니다."
   },
+  "resource.head.cancelled_at": {
+   "en": "Hearting notice — ‘{name}’ was cancelled at epoch {reached} of {total}, after {duration}.",
+   "ko": "Hearting 알림 — 「{name}」 실행이 {duration} 만에 {reached}/{total} 에폭에서 취소됐습니다."
+  },
   "resource.head.ended": {
    "en": "Hearting notice — ‘{name}’ ended after {duration}. Its exit code could not be read.",
    "ko": "Hearting 알림 — 「{name}」 실행이 {duration} 만에 끝났습니다. 종료 코드를 읽지 못했습니다."
@@ -7249,6 +7253,14 @@
   "resource.head.failed": {
    "en": "Hearting notice — ‘{name}’ failed after {duration} (exit code {code}).",
    "ko": "Hearting 알림 — 「{name}」 실행이 {duration} 만에 실패로 끝났습니다(종료 코드 {code})."
+  },
+  "resource.head.failed_after_all": {
+   "en": "Hearting notice — ‘{name}’ ran to epoch {reached} of {total} in {duration}, then ended with an error (exit code {code}).",
+   "ko": "Hearting 알림 — 「{name}」 실행이 {duration} 만에 {reached}/{total} 에폭까지 다 돈 뒤 오류로 끝났습니다(종료 코드 {code})."
+  },
+  "resource.head.failed_at": {
+   "en": "Hearting notice — ‘{name}’ failed at epoch {reached} of {total}, after {duration} (exit code {code}).",
+   "ko": "Hearting 알림 — 「{name}」 실행이 {duration} 만에 {reached}/{total} 에폭에서 실패로 끝났습니다(종료 코드 {code})."
   },
   "resource.head.hours": {
    "en": "{hours} h {minutes} min",

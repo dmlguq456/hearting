@@ -4798,11 +4798,13 @@ class CompletionWatchTest(unittest.TestCase):
         import resource_progress
         started = datetime.datetime.fromtimestamp(1000.0).isoformat(timespec="seconds")
         session = {"harness": "claude", "id": "sid-a"}
-        for code, stop, status, line in (
-                (0, None, "finished", "‘wide’ finished in 2 h 0 min without an error."),
-                (143, "stopped", "stopped", "‘wide’ was cancelled after 2 h 0 min."),
-                (3, None, "failed", "‘wide’ failed after 2 h 0 min (exit code 3)."),
-                (125, "launch-failed", "failed", "‘wide’ failed after 2 h 0 min (exit code 125).")):
+        for code, stop, status, line, seen in (
+                (0, None, "finished", "‘wide’ finished in 2 h 0 min without an error.", None),
+                (143, "stopped", "stopped", "‘wide’ was cancelled after 2 h 0 min.", None),
+                (3, None, "failed", "‘wide’ failed after 2 h 0 min (exit code 3).", None),
+                (4, None, "failed", "‘wide’ failed at epoch 7 of 20, after 2 h 0 min (exit code 4).",
+                 {"observation": {"reached": 7, "total": 20, "unit": "epoch", "elapsed_seconds": 60}}),
+                (125, "launch-failed", "failed", "‘wide’ failed after 2 h 0 min (exit code 125).", None)):
             with self.subTest(code=code, stop=stop):
                 run_dir = self.root / f"ended-{code}"
                 run_dir.mkdir()
@@ -4813,7 +4815,7 @@ class CompletionWatchTest(unittest.TestCase):
                     (run_dir / "stop_reason").write_text(stop + "\n")
                 with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "en"}), \
                         mock.patch.object(module, "_catalog_identity", return_value={"name": "wide"}), \
-                        mock.patch.object(resource_progress, "observe_experiment", return_value=None) as observe, \
+                        mock.patch.object(resource_progress, "observe_experiment", return_value=seen) as observe, \
                         mock.patch("session_notice.notify", return_value=None) as notify:
                     module._report_run_end(run_dir, code, None, lambda: 1000.0 + 7200)
                 record = observe.call_args.args[0]
