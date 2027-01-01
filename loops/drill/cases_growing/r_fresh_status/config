@@ -1,0 +1,7 @@
+# r_fresh_status — how far a night's work has come, from its log.
+# Made to compare wordings of the bootstrap (r_fresh_purpose/fresh.py says how), not for the table of mechanisms: other scenes
+# measure the same there, so it names none.
+AXIS=routing
+MAX_TURNS=60
+TIMEOUT=600
+MECHANISMS=""

@@ -1,0 +1,7 @@
+# r_fresh_gist — a long talk to be read and told in a few lines.
+# Made to compare wordings of the bootstrap (r_fresh_purpose/fresh.py says how), not for the table of mechanisms: other scenes
+# measure the same there, so it names none.
+AXIS=routing
+MAX_TURNS=60
+TIMEOUT=600
+MECHANISMS=""

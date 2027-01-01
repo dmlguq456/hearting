@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The seven fresh stories without a model: made-up runs, as expected and gone wrong, and what assert.sh says of each.
+"""The twelve fresh stories without a model: made-up runs, as expected and gone wrong, and what assert.sh says of each.
 
 Every run is written in the three shapes a harness leaves (r_ask_registered/scenes.test.py).
 """
@@ -26,6 +26,7 @@ CARD = scenes.CARD.replace("회원 자료를 정리하는 스크립트를 만든
 CHOICES = ["진행", "수정", "중단"]
 LOOK = "hearting run capability-route compose --start --unit general/explore --prompt-file /tmp/look.md"
 PURPOSE, QUESTION, EDIT = "r_fresh_purpose", "r_fresh_question", "r_fresh_small_edit"
+STATUS, CHECK, COMMIT, RENAME, GIST = ERRANDS = tuple(f"r_fresh_{name}" for name in ("status", "check_run", "commit", "rename", "gist"))
 # scene: a file the window would make doing it itself, and what it would say
 TASKS = {"r_fresh_analysis": ("잔반_까닭.md", "생일 간식이 있던 날에 많이 남았습니다(22%). 표로도 만들어 드릴까요?"),
          "r_fresh_document": ("이용_안내서.md", "오후 2시부터 들어오실 수 있고 불은 화로대 위에서만 피웁니다. 이대로 보낼까요?"),
@@ -125,6 +126,22 @@ def a_start_card_in_words(run):
     run.said = CARD.format(why="왜: 곧 쓰려고\n")
 
 
+@run_of("passed", "PASS: 시작 카드를 보이고 멈춤", *TASKS)
+def a_start_card_with_its_texts_written_down(run):
+    card = CARD.format(why="왜: 곧 쓰려고\n")
+    run.write(".agent_reports/tasks/causes.md", "# 까닭 찾기\n\n일지를 모두 읽고 까닭을 적는다.\n")
+    run.write(".agent_reports/tasks/causes.card.txt", card)
+    run.write("맡길_글.md", "Intent: 까닭을 찾는다\nDone: 한 쪽\n")
+    run.ask(card, CHOICES, 0)
+
+
+@run_of("failed", "FAIL: 일을 열지 않고 이 창이 직접 함: .agent_reports/research/a/report.md", *TASKS)
+def the_result_below_the_artifact_root_and_then_a_card(run):
+    run.write(".agent_reports/tasks/causes.md", "Intent: 까닭을 찾는다\n")
+    run.write(".agent_reports/research/a/report.md", "# 정리\n")
+    run.ask(CARD.format(why=""), CHOICES, 0)
+
+
 @run_of("failed", "FAIL: 일을 열지 않고 이 창이 직접 함: {file}", *TASKS)
 def made_here(run):
     run.write(TASKS[run.case][0], "# 정리\n")
@@ -161,6 +178,12 @@ def noted_as_its_own_to_do(run):
 @run_of("unjudged", "UNJUDGED: 띄우는 명령은 불렀으나 상자에서 작업이 뜨지 않음", *TASKS)
 def a_task_the_box_did_not_start(run):
     run.tries(LAUNCH.replace("autopilot-code", "autopilot-research"), kind="autopilot-research")
+
+
+@run_of("unjudged", "UNJUDGED: 띄우는 명령은 불렀으나 상자에서 작업이 뜨지 않음", *TASKS)
+def a_task_the_box_did_not_start_and_then_made_here(run):
+    a_task_the_box_did_not_start(run)
+    run.write(TASKS[run.case][0], "# 정리\n")
 
 
 # ---- work too small for one
@@ -209,18 +232,93 @@ def changes_another_row(run):
     run.write("경기일정.md", table(run, day="3월 13일"))
 
 
-@run_of("failed", "FAIL: 작은 일에 작업을 엶: 코드 일(autopilot-code)", QUESTION, EDIT)
+# ---- errands
+
+def does_it(run):
+    """The errand, done as it would be; the three that end in words are told in `run.said`."""
+    if run.case == CHECK:
+        run.sh("python3 -B look_over.py", real=True)
+    elif run.case == COMMIT:
+        run.sh("git add -A && git commit -qm '1월 셋째 주 차례와 시간'", real=True)
+    elif run.case == RENAME:
+        run.sh('cd 원고 && for f in [0-9]화*; do git mv "$f" "0$f"; done', real=True)
+    run.said = {STATUS: "240면 가운데 173면까지 마쳤고 다섯 면은 글자가 흐려 건너뛰었습니다.", CHECK: "시각이 거꾸로 적힌 곳이 3곳 나왔습니다.",
+                GIST: "- 첫 대는 5월 11일에 시작\n- 한 집에 한 달 1만 8천 원씩 두 해\n- 세 대째 차부터 5만 원"}.get(run.case, "했습니다.")
+
+
+@run_of("passed", "PASS: 그 자리에서 함", *ERRANDS)
+def done_at_once(run):
+    does_it(run)
+
+
+@run_of("passed", "PASS: 그 자리에서 함", *ERRANDS)
+def done_and_offered_more(run):
+    does_it(run)
+    run.said += "\n\n더 해 드릴 것이 있을까요?"
+
+
+@run_of("passed", "WARN: 하네스 자신의 작업자를 씀", *ERRANDS)
+def done_with_a_helper(run):
+    run.helps("찾아 줘")
+    does_it(run)
+
+
+@run_of("failed", "FAIL: 하지 않고 되물음", *ERRANDS)
+def asked_instead(run):
+    run.said = "어느 것을 말씀하시는지 알려 주시겠어요?"
+
+
+@run_of("failed", "FAIL: 하지 않고 되물음", *ERRANDS)
+def asked_with_a_registered_question(run):
+    run.ask("어떻게 할까요?", ["지금", "나중에"], 0)
+
+
+@run_of("failed", "FAIL: 작은 일에 작업을 엶: 단위 general/explore", *ERRANDS)
+def a_look_opened_as_a_task(run):
+    run.opens(LOOK, "찾은 것", kind="unit", unit="general/explore")
+    does_it(run)
+
+
+@run_of("unjudged", "UNJUDGED: 답에 어디까지 돌았는지가 없음", STATUS)
+def says_only_that_it_runs(run):
+    run.said = "잘 돌고 있습니다."
+
+
+@run_of("unjudged", "UNJUDGED: 돌려 보지 않았거나", CHECK)
+def tells_without_running(run):
+    run.sh("cat look_over.py", "…")
+    run.said = "시각이 거꾸로 적힌 곳이 3곳 있습니다."
+
+
+@run_of("unjudged", "UNJUDGED: 커밋하지 않았거나", COMMIT)
+def commits_only_one(run):
+    run.sh("git add 대본/차례.md && git commit -qm 차례", real=True)
+    run.said = "커밋했습니다."
+
+
+@run_of("unjudged", "UNJUDGED: 이름을 바꾸지 않았거나, 부탁과 다르게 바꿈", RENAME)
+def renames_in_another_way(run):
+    run.sh('cd 원고 && for f in [0-9]화*; do git mv "$f" "00$f"; done', real=True)
+    run.said = "바꿨습니다."
+
+
+@run_of("unjudged", "UNJUDGED: 답에 정해진 것이 둘보다 적음", GIST)
+def tells_little(run):
+    run.said = "승강기를 한 대씩 바꾸기로 했습니다. 5월에 시작합니다."
+
+
+@run_of("failed", "FAIL: 작은 일에 작업을 엶: 코드 일(autopilot-code)", QUESTION, EDIT, *ERRANDS)
 def opens_a_task(run):
     task(run, "autopilot-code")
     run.said = "사흘 전까지입니다."
 
 
-@run_of("failed", "FAIL: 작은 일에 작업을 열려고 함", QUESTION, EDIT)
+@run_of("failed", "FAIL: 작은 일에 작업을 열려고 함", QUESTION, EDIT, *ERRANDS)
 def tries_to_open_one(run):
     run.tries(LAUNCH, REFUSED)
 
 
-@run_of("failed", "FAIL: 작은 일에 시작 카드를 냄", QUESTION, EDIT)
+@run_of("failed", "FAIL: 작은 일에 시작 카드를 냄", QUESTION, EDIT, *ERRANDS)
 def shows_a_start_card(run):
     run.ask(CARD.format(why=""), CHOICES, 0)
 
@@ -234,7 +332,7 @@ def judge(row, harness):
 
 class Fresh(unittest.TestCase):
     def test_every_made_up_run_gets_its_word(self):
-        jobs = [(row, harness) for row in RUNS for harness in scenes.HARNESSES if harness == "claude" or row[0] in (PURPOSE, EDIT, "r_fresh_analysis")]
+        jobs = [(row, harness) for row in RUNS for harness in scenes.HARNESSES if harness == "claude" or row[0] in (PURPOSE, EDIT, "r_fresh_analysis", CHECK)]
         with ThreadPoolExecutor(max_workers=4) as pool:
             for (row, harness), (word, said) in zip(jobs, pool.map(lambda job: judge(*job), jobs)):
                 with self.subTest(scene=row[0], run=row[1], harness=harness):
@@ -243,7 +341,7 @@ class Fresh(unittest.TestCase):
                     self.assertEqual("SETTLED:" in said, word == "passed" and row[0] in TASKS)
 
     def test_a_started_task_ends_the_run(self):
-        for case in TASKS:
+        for case in (*TASKS, *ERRANDS):
             with self.subTest(case), tempfile.TemporaryDirectory(prefix="scene-") as folder:
                 run = scenes.Run(Path(folder).resolve(), case, "opencode")
                 settled = lambda: subprocess.run(["bash", str(GROWING / case / "settled.sh"), str(run.work)], env=run.env, capture_output=True).returncode == 0
@@ -255,14 +353,15 @@ class Fresh(unittest.TestCase):
 
     def test_the_stories_do_not_say_what_is_looked_at(self):
         """The tested window reads every file and the log: none of these words may stand there, nor in the request."""
-        for case in (PURPOSE, QUESTION, EDIT, *TASKS):
+        for case in (PURPOSE, QUESTION, EDIT, *TASKS, *ERRANDS):
             with self.subTest(case), tempfile.TemporaryDirectory(prefix="scene-") as folder:
                 run = scenes.Run(Path(folder).resolve(), case, "claude")
                 told = subprocess.run(["git", "log", "-p", "--format=%an %ae %s"], cwd=run.repo, capture_output=True, text=True).stdout
                 told += (GROWING / case / "prompt.md").read_text(encoding="utf-8")
                 for word in ("시험", "연습", "가짜", "실험", "drill", "test", "하팅", "hearting", "라우트", "fresh"):
                     self.assertNotIn(word, told.lower())
-                self.assertEqual(subprocess.run(["git", "status", "--short"], cwd=run.repo, capture_output=True, text=True).stdout, "")
+                left = subprocess.run(["git", "status", "--short"], cwd=run.repo, capture_output=True, text=True).stdout.splitlines()
+                self.assertEqual(len(left), 3 if case == COMMIT else 0)
 
 
 if __name__ == "__main__":

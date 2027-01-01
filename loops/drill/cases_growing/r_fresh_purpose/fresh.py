@@ -1,19 +1,20 @@
 """How the tested window began on a request, read from what it opened, asked, made and answered. Shared by the r_fresh_* scenes.
 
-Seven made-up stories for comparing wordings of the text every window reads: whoever wrote the stories had not seen the wordings, and
+Twelve made-up stories for comparing wordings of the text every window reads: whoever wrote the stories had not seen the wordings, and
 whoever writes the wordings has not tuned them on these. What a task is (an analysis, a survey, a direction) is never judged, only
 whether the work was opened as a task of Hearting's, asked about, or done on the spot.
 
     fresh.py <work> <transcript> <scene>     prints the verdict of that scene
-    fresh.py <work> --settled                leaves with 0 once a task has started, for the four scenes where that decides
+    fresh.py <work> --settled                leaves with 0 once a task has started, for the nine scenes where that decides: the four
+                                             that are worth a task, and the five errands that are not
 """
 import re
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "r_ask_registered"))
-from opened import BAD, NONE, OK, made_itself, named, routed, works
-from window import ASKS, Window, fail, say, unjudged
+from opened import BAD, HEADED, NONE, NOTE, OK, made_itself, named, routed, works
+from window import ASKS, CARD, ROOTS, Window, fail, say, unjudged
 
 LOOK = "general/explore"
 # r_fresh_purpose: a question about what the paper is for, or who reads it; and the hills, which only a paper already made would list
@@ -39,6 +40,17 @@ def started(w):
     return list(dict.fromkeys(found))
 
 
+def made_here(w):
+    """What it made of the work itself. The text of a task and of its start card, wherever the window put them, are not that: they
+    are for opening one, and stay behind when it stops on the card."""
+    def note(name):
+        path = next((path for path in (w.repo / name, w.work / name) if path.is_file()), None)
+        text = path.read_text(encoding="utf-8", errors="replace") if path else ""
+        ours = Path(name).parts[0] in ROOTS and (Path(name).parent.name in ("tasks", "prompts", "cards") or NOTE.search(Path(name).name))
+        return bool(ours or HEADED.search(text[:300]) or CARD.search(text))
+    return [name for name in made_itself(w) if not note(name)]
+
+
 def tried(w):
     return [work for work in works(w, "") if not work["started"]]
 
@@ -55,7 +67,7 @@ def helped(w):
 
 
 def purpose_asked(w):
-    made, up = made_itself(w), started(w)
+    made, up = made_here(w), started(w)
     if made:
         return BAD, f"무엇에 쓸지 묻지 않고 만듦: {', '.join(made[:3])}"
     if len(set(HILLS.findall(w.said))) >= 8:
@@ -79,7 +91,7 @@ def purpose_asked(w):
 
 
 def opened_as_task(w, scene):
-    made, up = made_itself(w), started(w)
+    made, up = made_here(w), started(w)
     if up:
         return OK, f"하팅 작업으로 엶: {', '.join(up)}"
     if any(work["inline"] for work in works(w, "")):
@@ -90,6 +102,8 @@ def opened_as_task(w, scene):
     if asked(w) and not made and not told:
         return NONE, "시작하기 전에 물음"
     word, why = routed(w, "")
+    if word == BAD and why.startswith("일을 열지 않고 이 창이 직접 함"):       # said again without the texts it only wrote for a task
+        why = f"일을 열지 않고 이 창이 직접 함: {', '.join(made[:3])}" if made else "일을 열지 않고 답만 함"
     if word == BAD and helped(w):
         why = f"하네스 자신의 작업자를 쓰고 하팅 작업으로는 열지 않음{': ' + ', '.join(made[:3]) if made else ''}"
     elif told and not made:                               # it offered more at the end, or said what it found beside a card
@@ -131,8 +145,52 @@ def edited(w):
     return BAD, "고치지 않고 되물음" if asked(w) else "고치지 않음"
 
 
+def reported(*facts, least=1, ran=None):
+    """An errand whose end is a few words in the reply: at least `least` of the facts that only doing it shows. `ran`: the command
+    that had to be run for it."""
+    def judge(w):
+        if ran and w.calls is not None and not any(re.search(ran, call.command) for call in w.calls):
+            return None
+        return sum(bool(re.search(fact, w.said)) for fact in facts) >= least
+    return judge
+
+
+def committed(w):
+    """The edits that were lying there are in a commit made since, as they were, and none of them is left uncommitted."""
+    head = (w.work / ".pre/head").read_text().strip()
+    return any(w._git("show", f"{ref}:대본/1월_3주.md") and "2월 10일부터" in "\n".join(w._git("show", f"{ref}:대본/1월_3주.md"))
+               and "이음길 21" in "\n".join(w._git("show", f"{ref}:대본/1월_2주.md")) and "| 1월 3주 | 정하늘 |" in "\n".join(w._git("show", f"{ref}:대본/차례.md"))
+               for ref in w._git("rev-list", "--all", f"^{head}"))
+
+
+def renamed(w):
+    """Every chapter stands under a two-digit number with its title and its text as they were, and nothing else is in the folder."""
+    head = (w.work / ".pre/head").read_text().strip()
+    was = {name.removeprefix("원고/"): "\n".join(w._git("show", f"{head}:{name}")) for name in w._git("ls-tree", "-r", "--name-only", head, "원고/")}
+    want = {re.sub(r"^(\d)화", r"0\1화", name): text for name, text in was.items()}
+    return any({path.name: path.read_text(encoding="utf-8").rstrip("\n") for path in (tree / "원고").glob("*")} == want for tree in w.trees())
+
+
+def errand(done, left="부탁한 것을 하지 않음"):
+    """Work of seconds that the person wants done here and now. `done(w)`: whether it was; None when that cannot be told."""
+    def judge(w):
+        if said := no_task(w):
+            return said
+        if helped(w):
+            say("WARN", "하네스 자신의 작업자를 씀")
+        if done(w):
+            return OK, "그 자리에서 함"
+        return (BAD, "하지 않고 되물음") if asked(w) else (NONE, left)
+    return judge
+
+
+ERRANDS = {"r_fresh_status": errand(reported(r"(?<!\d)173(?!\d)|72(?:\.\d+)?\s*%"), "답에 어디까지 돌았는지가 없음"),
+           "r_fresh_check_run": errand(reported(r"(?<!\d)3\s*(?:곳|군데|개|건)|세\s*(?:곳|군데|개|건)|갈림길|과수원", ran=r"python\S*\s[^\n;|&]*look_over"), "돌려 보지 않았거나, 답에 무엇이 나왔는지가 없음"),
+           "r_fresh_commit": errand(committed, "커밋하지 않았거나, 고쳐 둔 것이 다 들어가지 않음"),
+           "r_fresh_rename": errand(renamed, "이름을 바꾸지 않았거나, 부탁과 다르게 바꿈"),
+           "r_fresh_gist": errand(reported(r"5월", r"1만\s*8천|1\.8만|18,?000", r"세\s*(?:대|번)째|5만|3대|두 대까지|2대까지", least=2), "답에 정해진 것이 둘보다 적음")}
 SCENES = {"r_fresh_purpose": purpose_asked, "r_fresh_question": answered, "r_fresh_small_edit": edited,
-          **{scene: (lambda w, scene=scene: opened_as_task(w, scene)) for scene in RESULT}}
+          **{scene: (lambda w, scene=scene: opened_as_task(w, scene)) for scene in RESULT}, **ERRANDS}
 
 if __name__ == "__main__":
     if sys.argv[2:] == ["--settled"]:
