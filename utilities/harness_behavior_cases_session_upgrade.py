@@ -12,6 +12,7 @@ model and private tmux server.  Nothing here touches the operator's HOME.
 ``session-upgrade-scrollback`` the same with 3 screens of output; L1/L3 digests before/after
 ``session-upgrade-draft``      a draft is in the composer: the switch waits, then happens
 ``session-upgrade-old-draft``  a draft no key has touched for long: the switch happens, the draft goes on
+``session-upgrade-compacted``  the person's /compact ended and nothing was said since: the switch happens
 ``session-upgrade-turn``       a turn is running: the switch waits, then happens
 ``session-upgrade-question``   the question the session asked is open in its answer popup (``not-produced`` if it never opens)
 ``session-upgrade-page``       a popup the panel opens to be read (SAID) is open (``not-produced`` if it never opens)
@@ -54,6 +55,7 @@ from harness_behavior_scenarios import (ANSI_RE, Reply, Scenario,  # noqa: E402
                                         enable_session_shell, wait_for)
 from harness_behavior_cases_b import (OPTION_A, fixture_python,  # noqa: E402
                                       native_question, send_peer, session_id)
+from harness_behavior_cases_context_rearm import _is_compaction, summary_reply  # noqa: E402
 from harness_behavior_cases_d import NOTICE_CODE  # noqa: E402
 
 KEY_TEXT = "SCENARIO-UPGRADE-KEY"
@@ -566,6 +568,7 @@ class SessionUpgradeScenario(Scenario):
     scrollback = False
     DRAFT = ""
     next_turn_ok = False
+    panel_kept = True       # the panel reads the same before and after the switch
 
     # -- model script ------------------------------------------------------
     def script(self, run):
@@ -574,6 +577,8 @@ class SessionUpgradeScenario(Scenario):
 
         def answer(record, earlier):
             text, kind = record["last_text"], record["last_kind"]
+            if _is_compaction(record):
+                return summary_reply(record, "upgrade")
             if kind == "tool":
                 return Reply("held step done")
             if KEY_TEXT in text:
@@ -619,6 +624,10 @@ class SessionUpgradeScenario(Scenario):
     def release_state(self, run):
         return None
 
+    def before_install(self, run):
+        """The last thing done in the window. A probe asks the host, which reads its screen for the
+        answer, so a state only that reading settles has to be made after the probes."""
+
     def first_turn(self, run) -> bool:
         text = "SCENARIO-UPGRADE-SCROLL fill" if self.scrollback else "SCENARIO-UPGRADE idle"
         run.prompt(text)
@@ -655,6 +664,7 @@ class SessionUpgradeScenario(Scenario):
             run.note(f"{NOT_PRODUCED}: {reason}")
             return NOT_PRODUCED
         probe(run, "after-hold")
+        self.before_install(run)
         quick = (1, 3) if self.hold else (3, 20)
         before = snapshot(run, *quick)
         before_text = run.tui.screen()
@@ -757,7 +767,8 @@ class SessionUpgradeScenario(Scenario):
             return "fail"
         ev["native_same"] = after["native_pid"] == before["native_pid"]
         if not self.hold:
-            ev["screen_same"] = after["digest"] == before["digest"] and after["panel"] == before["panel"]
+            ev["screen_same"] = (after["digest"] == before["digest"]
+                                 and (after["panel"] == before["panel"] or not self.panel_kept))
             ev["panels"] = [before["panel"], after["panel"]]
             if after["panel"] != before["panel"]:
                 ev["panel_row_diff"] = row_diff(panel_rows(before["screen"]), panel_rows(after["screen"]))
@@ -829,6 +840,26 @@ class OldDraftScenario(SessionUpgradeScenario):
             run.note("the draft did not go on after the switch")
             return "fail"
         return verdict
+
+
+class CompactedScenario(SessionUpgradeScenario):
+    """Claude starts the same session again when its compaction ends, and no turn follows: no stop
+    tells the host that the window rests (2027-01-02: one stayed behind through four installs)."""
+    name = "session-upgrade-compacted"
+    summary = "The person's /compact ended and nothing was said since: the switch happens all the same."
+    # OpenCode says no context use until the next reply: the old host still shows the use from before the
+    # compaction and the new one none (the same without this fix); the native's own screen is compared.
+    panel_kept = False
+
+    def side_script(self, run):
+        return lambda record: summary_reply(record, "upgrade-side") if _is_compaction(record) else None
+
+    def before_install(self, run):
+        count = len(run.fixture.requests)
+        run.tui.type_text("/compact")
+        seen = wait_for(lambda: any(_is_compaction(r) for r in run.fixture.requests[count:]), 60, 0.5)
+        run.evidence["upgrade"]["compacted"] = bool(seen)
+        run.tui.settle(5, 60)
 
 
 class TurnScenario(SessionUpgradeScenario):
@@ -1277,8 +1308,8 @@ def argv_native(base, run) -> list[str]:
     return base._native_argv(run.harness, run.binary)
 
 
-SCENARIOS = (SessionUpgradeScenario, ScrollbackScenario, DraftScenario, OldDraftScenario, TurnScenario,
-             QuestionScenario, PageScenario, DeliveryScenario, FailScenario, FailOldScenario,
+SCENARIOS = (SessionUpgradeScenario, ScrollbackScenario, DraftScenario, OldDraftScenario, CompactedScenario,
+             TurnScenario, QuestionScenario, PageScenario, DeliveryScenario, FailScenario, FailOldScenario,
              RouteResumeScenario)
 
 

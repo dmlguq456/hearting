@@ -3819,7 +3819,9 @@ function draftRest() {return DRAFT_REST_MS-(performance.now()-keyAt);}
 // explains it to display readers without granting any additional authority.
 function successionRefusal(skipEmpty=false) {
   if(relay||!activated||ended||!running||succeeding)return 'host-transition';
-  if(state!=='idle')return state==='working'||state==='submitting'?'native-busy':'state-unconfirmed';
+  // A session its own compaction started again (or a resume) has no stop to come: the same reading settles its
+  // state with its composer, unless the native's record says a turn goes on, which would be read at every paint.
+  if(state!=='idle'&&!(skipEmpty&&state==='unknown'&&sid&&nativeTurn!=='working'))return state==='working'||state==='submitting'?'native-busy':'state-unconfirmed';
   if(paste||keyTail)return 'input-unsettled';
   if(block.focused||settings||fleetView)return 'popup-open';
   if(currentDelivery||releasing||heldBytes!==0)return 'delivery-in-flight';

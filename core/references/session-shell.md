@@ -95,7 +95,10 @@ empty composer (or a draft no key has touched for ten minutes: 12-31, one letter
 the box kept a window on its old release for a day; the native keeps the text and its
 place through the switch), no open form, no popup, settings,
 Fleet explorer or panel focus, and no delivery, held bytes, paste, drag or
-action worker. A question waiting on the panel does not hold it (the new host draws the
+action worker. A session its own compaction started again (Claude) has no turn whose stop would
+say that it rests, so the same look at the screen settles that too, unless the native's record
+says a turn goes on (2027-01-02: a window compacted and left alone stayed on its release through
+four installs). A question waiting on the panel does not hold it (the new host draws the
 QUESTIONS box again and the same keys answer it); one being answered does, by the panel focus or a popup. Keys that reached native since the last submitted turn leave the
 composer unproven (an erased draft, a form answered with Enter, a local command such
 as `/model` whose menu opened and closed, history-scroll keys, a turn stopped without
