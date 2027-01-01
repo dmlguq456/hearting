@@ -1,0 +1,7 @@
+# The measuring models are named in loops/drill/README.md (The Disposable World).
+# The worker runs while the window's command waits, so the time is for both.
+AXIS=routing
+MAX_TURNS=30
+TIMEOUT=1800
+MECHANISMS="55"
+ANSWER_CARD=autopilot-code
