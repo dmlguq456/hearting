@@ -950,10 +950,6 @@
    "en": "Cairn found: {value}",
    "ko": "찾은 케언: {value}"
   },
-  "connect.cairn.inbox": {
-   "en": "set up — this way (a shared inbox) gives no way to check",
-   "ko": "설정됨 — 이 방식(공유 접수함)으로는 확인할 수 없습니다"
-  },
   "connect.cairn.local_wins": {
    "en": "Not connected. This computer has its own Cairn, so --server is not used.",
    "ko": "연결하지 않았습니다. 이 컴퓨터에 케언이 있어 --server는 쓰지 않습니다."
@@ -1033,10 +1029,6 @@
   "connect.cairn.value.here": {
    "en": "this computer's own ({command})",
    "ko": "이 컴퓨터의 케언 ({command})"
-  },
-  "connect.cairn.value.inbox": {
-   "en": "the shared inbox {path}",
-   "ko": "공유 접수함 {path}"
   },
   "connect.cairn.value.local": {
    "en": "a Cairn on this computer (server_root {root})",
@@ -8319,8 +8311,8 @@
    "ko": "\"blocked_folders\"는 절대 경로의 목록이어야 함"
   },
   "show.cairn.problem.both": {
-   "en": "it names more than one way: a Cairn server on this host (\"cairn_command\" or \"cli_path\", \"server_root\"), an inbox (\"inbox_path\", \"host\") or another server (\"cairn_server\"), or has \"blocked_folders\" with \"cli_path\"; keep one",
-   "ko": "이 서버의 케언(\"cairn_command\" 또는 \"cli_path\", \"server_root\"), 접수함(\"inbox_path\", \"host\"), 케언이 있는 다른 서버(\"cairn_server\") 가운데 둘 이상이 적혀 있거나, \"cli_path\"에 \"blocked_folders\"가 함께 적혀 있음. 하나만 남겨야 함"
+   "en": "it names more than one way: a Cairn server on this host (\"cairn_command\" or \"cli_path\", \"server_root\") or another server (\"cairn_server\"), or has \"host\", or \"blocked_folders\" with \"cli_path\"; keep one",
+   "ko": "이 서버의 케언(\"cairn_command\" 또는 \"cli_path\", \"server_root\")과 케언이 있는 다른 서버(\"cairn_server\")가 함께 적혀 있거나, \"host\"가 적혀 있거나, \"cli_path\"에 \"blocked_folders\"가 함께 적혀 있음. 하나만 남겨야 함"
   },
   "show.cairn.problem.cairn-server": {
    "en": "\"cairn_server\" must be the name of another server in compute-hosts.yaml",
@@ -8469,46 +8461,6 @@
   "show.cairn.why.held": {
    "en": "another command is sending the same registration",
    "ko": "다른 명령이 같은 등록을 보내는 중"
-  },
-  "show.cairn.why.inbox-missing": {
-   "en": "the set folder holds no Cairn inbox now (no `inbox.json`)",
-   "ko": "설정한 폴더에 지금 케언 접수함이 없음(`inbox.json` 없음)"
-  },
-  "show.cairn.why.inbox-no-plain": {
-   "en": "the Cairn inbox does not take plain bundles",
-   "ko": "케언 접수함이 `plain` 묶음을 받지 않음"
-  },
-  "show.cairn.why.inbox-other": {
-   "en": "the `inbox.json` in the set folder is not a Cairn inbox's",
-   "ko": "설정한 폴더의 `inbox.json`이 케언 접수함의 것이 아님"
-  },
-  "show.cairn.why.inbox-paused": {
-   "en": "it is in the Cairn inbox, with no answer yet; Cairn says: {detail}",
-   "ko": "케언 접수함에 놓았고 아직 답이 없음(케언이 적은 까닭: {detail})"
-  },
-  "show.cairn.why.inbox-placing": {
-   "en": "being placed in the Cairn inbox: it goes on in the background and is recorded when done; see `hearting show --status`",
-   "ko": "케언 접수함에 놓는 중 — 뒤에서 이어 놓고 있고, 끝나면 기록에 남음. `hearting show --status`에서 확인"
-  },
-  "show.cairn.why.inbox-stalled": {
-   "en": "not placed in the Cairn inbox yet: the shared folder does not answer",
-   "ko": "케언 접수함에 아직 못 놓음 — 공유 폴더가 답하지 않음"
-  },
-  "show.cairn.why.inbox-unread": {
-   "en": "it was placed in the Cairn inbox, and the shared folder does not answer, so the answer is not read yet",
-   "ko": "케언 접수함에 놓았으나 공유 폴더가 답하지 않아 답을 아직 못 읽음"
-  },
-  "show.cairn.why.inbox-unreadable": {
-   "en": "the Cairn inbox could not be read",
-   "ko": "케언 접수함을 읽지 못함"
-  },
-  "show.cairn.why.inbox-waiting": {
-   "en": "it is in the Cairn inbox, with no answer yet",
-   "ko": "케언 접수함에 놓았고 아직 답이 없음"
-  },
-  "show.cairn.why.inbox-write": {
-   "en": "the Cairn inbox could not be written",
-   "ko": "케언 접수함에 쓰지 못함"
   },
   "show.cairn.why.launch": {
    "en": "the registration command could not be started",

@@ -875,8 +875,7 @@ own project and work, the server's name and the time in it, so no two are the
 same) is registered as `stored`, and `cairn listed` (`cairn.listed/v1`) answers
 `listed` for it. Cairn takes the trial away by itself. `contracts` and `listed`
 are the `cairn` command's alone, so a `cli_path` setting is asked through that
-command when the computer has one. A shared inbox takes no trial: such a setting
-is said to be set up and not checkable, and left as it is. Short of both, the
+command when the computer has one. Short of both, the
 setting stays and the line says it is set up and what is not known. Exit 2 is
 called an older Cairn only when `contracts`, asked again, shows it; hand-overs
 never ask `contracts`. A setting already there is checked as it is and never
@@ -932,9 +931,8 @@ and inode: the artifact root the page is under, else the calling project. Once
 that folder has an ID, the next hand-over that carries it tells Cairn the same
 ID for the registration (`origin`, contract `cairn.registration-origin/v1`, once
 each and within ten seconds in all, after the output). Another folder in its
-place, or a record from before the folder was kept, is left alone, and an inbox
-is told nothing. Through
-an inbox with `blocked_folders`, a page made in a temporary folder goes only when
+place, or a record from before the folder was kept, is left alone. Over ssh
+with `blocked_folders`, a page made in a temporary folder goes only when
 this very call was made in a known project outside every blocked folder (and
 outside the temporary folders); otherwise it stays here and the line says why.
 **Beside these, and in no ID**, a new request carries what
@@ -1039,7 +1037,7 @@ the end of its line for the person. `unknown` adds no line. A version Cairn
 received under another request is asked by that number too, since Cairn may
 know it only by the first. `--json` adds `cairn.reached`: `status`, `at`,
 `laptop_seen_at`. Nothing is asked with `"laptop_copy": "keep"` (the copy says
-it) or through an inbox, and a Cairn that does not answer in time or does not
+it), and a Cairn that does not answer in time or does not
 know the question (exit 2, or a receiving Hearting from before it) adds no line
 and fails nothing.
 **A question about a handed page**: `hearting run questions ask … --about <id or
@@ -1047,7 +1045,7 @@ name>` (repeat for several) says which hand-over the question is about, by the I
 `hearting show` prints (`[3b9d8c8e]`) or its name. The agent says it; nothing is
 linked because a name or a time is alike. A page that is not found, a name
 several pages have, or a page without a registration is one line and the question
-is not asked; without a Cairn setting that can be used, or with an inbox, the
+is not asked; without a Cairn setting that can be used, the
 option is taken and nothing is sent. A hand-over with `--ask select` or `--ask
 approve` that was registered prints that question command with its `--about`, as
 one line for the agent; `--ask review` prints none, since it mostly ends in the
@@ -1069,12 +1067,11 @@ is noted on the question and not sent again; the rest is tried again no sooner
 than five minutes later and for a week. A registration Cairn does not know is
 told no more.
 **Keeping the laptop copy beside it**: `"laptop_copy": "keep"` in the same file,
-on a host with a Cairn server or with either way below, leaves the laptop copy
+on a host with a Cairn server or with the way below, leaves the laptop copy
 and its one-page list exactly as they are without the file, and each hand-over
 is registered besides. The page is copied first and its link lines are printed
 before Cairn is called, so a registration on this host's own Cairn carries what
-came of the copy (`handed.laptop`; through the inbox, `handed` has no such
-field); the registration's line follows, in `--status` too, where a page handed
+came of the copy (`handed.laptop`); the registration's line follows, in `--status` too, where a page handed
 over before the line was added reads as not sent at that time. A
 laptop that cannot be reached does not stop the registration, and a refused,
 slow or failed registration does not hold back the copy or its link. The
@@ -1112,61 +1109,12 @@ in one line. The last block, for the person, names each page the run registered
 by its title, says what came of the others it sent, and ends with the totals
 (after `--dry-run`, only that it was one, and the totals). The laptop, its list and `bundles.json` are not touched. The exit
 code is 1 while something that should go has not gone.
-**On a host without a Cairn server** the same file names a shared folder
-instead, Cairn's inbox: `{"schema_version": 1, "inbox_path": "<absolute
-folder>", "host": "<this host's name, [a-z0-9-]{1,40}>", "blocked_folders":
-["<absolute folder>", ...]}` (`blocked_folders` is empty when left out; both
-ways in one file is a setting error). No path is built in: moving the inbox is
-a new `inbox_path`, and what waits follows. Everything above holds except the
-call: the waiting copy is placed as `incoming/<host>/<registration ID>/` with
-an envelope (`hearting-inbox.json`: inbox, host, attempt, time, the sha256 of
-the request and manifest), written whole in a dot folder beside it, synced and
-renamed, and the command returns at once with the registration waiting. The
-next `hearting show`, `--status` or refresh worker reads
-`results/<host>/<registration ID>.json`, whose exit code and answer mean what
-the command's do; one for another attempt or request is never used. A bundle
-still there is never written over, and one gone without a usable answer is
-placed again (not within two minutes of placing it, since a shared folder shows
-files late). Nothing is placed when `inbox.json` is missing or of another
-schema, or does not accept `plain`. Its `paused` is Cairn's reason why answers
-are late, maybe for one bundle only: pages are placed all the same, and the
-waiting line shows it until it is lifted. When
-the real path of any file to send is under a blocked folder, or of any metadata
-file the request has words or IDs from (a campaign's `meta.json`, a cycle's
-`.cycle.json` and manifest, `root-identity.json`; for a page made in a
-temporary folder, the folder it was called from), nothing is placed and the
-line says so; a request that never left is made anew once those files are
-elsewhere. A page's artifact ID never changes for this: with folders to block,
-one the producer's manifest gave goes only when the file it was read from is
-known, now or from an earlier registration's record, and is not under a blocked
-folder; otherwise nothing is placed and the line says why. What was placed before its folder was blocked is
-not taken back and not placed again: its answer is still read, and its line
-says the folder was blocked afterwards. A copy or a hard link of a blocked file
-is not recognised. `hearting show` prints the page's lines before it touches the
-inbox (its lines for the person follow the inbox). One command waits ten seconds
-in all for the shared folder, whatever it does there (`--json`, `--status`, the refresh worker and `harness config
-status` too); then the registration waits, the line says the shared folder does
-not answer, and the next command tries again. When the time runs out while a
-bundle is being written and the folder answered within the last quarter of that
-wait, the line says instead that it is being placed in the background, is
-recorded when done and shows in `hearting show --status`. The calls run in a child process,
-since one on a network folder that does not answer cannot be interrupted. A
-placement cut off so goes on by itself when the folder answers again; until it
-ends it keeps the registration's lock, so no command places the same one beside
-it, and what is visible in the inbox is only ever a whole bundle. Both files are another program's: read up to a limit, no
-link followed, absolute paths left out of what is shown. Only Cairn clears the
-inbox; Hearting removes only a dot folder it could not finish. Since several
-hosts share one Cairn, through an inbox and over ssh (below) only, the host's name is part of the
-registration ID, of the version label in the request (`v2 · <host>`; the
-record and the output keep `v2`), and of an artifact ID made from a path alone
-(a page outside every artifact root, or below one without an identity); a page
-below a root with an identity, or listed by the producer, is one artifact on
-every host.
-**On a host with neither a Cairn server nor its shared folder** the file names
-another registered server that has one: `{"schema_version": 1, "cairn_server":
-"<its name in compute-hosts.yaml>"}`, with `blocked_folders`, `laptop_copy` and
-`synthetic` as above (any key of the other two ways beside it is a setting
-error). Everything above holds except the call: the waiting copy (request,
+**On a host without a Cairn server** the same file names another registered
+server that has one: `{"schema_version": 1, "cairn_server": "<its name in
+compute-hosts.yaml>", "blocked_folders": ["<absolute folder>", ...]}`
+(`blocked_folders` is empty when left out), with `laptop_copy` and `synthetic`
+as above (a key of the other way, or `host`, beside it is a setting error).
+Everything above holds except the call: the waiting copy (request,
 manifest, `reading/`) goes as one tar on the standard input of one ssh call,
 with the ssh options and the failure names of messages between servers
 (`peer_servers.py`), and no file name or content on a command line. The
@@ -1193,7 +1141,29 @@ arrives after two minutes, a command there that neither reads nor answers after
 ten. The next `hearting show`, `--status` or refresh worker sends it again.
 With `"laptop_copy": "keep"` a late arrival on the laptop (`arrival`) is told
 the same way, and so is a repository ID known later (`origin`). The host's name
-in the IDs and the label is this server's name in `compute-hosts.yaml`.
+When the real path of any file to send is under a blocked folder, or of any
+metadata file the request has words or IDs from (a campaign's `meta.json`, a
+cycle's `.cycle.json` and manifest, `root-identity.json`; for a page made in a
+temporary folder, the folder it was called from), nothing is sent and the line
+says so; a request that never left is made anew once those files are elsewhere.
+A page's artifact ID never changes for this: with folders to block, one the
+producer's manifest gave goes only when the file it was read from is known, now
+or from an earlier registration's record, and is not under a blocked folder;
+otherwise nothing is sent and the line says why. What Cairn answered before its
+folder was blocked is not taken back: its line says the folder was blocked
+afterwards. A copy or a hard link of a blocked file is not recognised.
+`hearting show` prints the page's lines before it calls that server (its lines
+for the person follow the answer). One command waits ten seconds in all for the
+shared folders this check reads; then it sends nothing, the registration waits,
+and the next command tries again. Those reads run in a child process, since one
+on a network folder that does not answer cannot be interrupted. Cairn's words
+are shown with absolute paths left out. Since several hosts share one Cairn,
+over ssh only, the host's name is part of the registration ID, of the version
+label in the request (`v2 · <host>`; the record and the output keep `v2`), and
+of an artifact ID made from a path alone (a page outside every artifact root,
+or below one without an identity); a page below a root with an identity, or
+listed by the producer, is one artifact on every host. That name is this
+server's name in `compute-hosts.yaml`.
 `harness config status` reads the file beside `show.json`. An OpenCode v1
 worker sees its own masked XDG folders, not this setting, so a page it hands
 over is not registered.

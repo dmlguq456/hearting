@@ -42,9 +42,9 @@ command, in a process of its own that ends with the last of them or once the
 laptop stops answering (``_send_after``); a next hand-over goes on from there.
 One command at a time sends earlier pages (``_late_turn``). With
 ``~/.config/hearting/cairn-register.json`` the hand-over registers the version
-on this host's Cairn server, or on a host without one hands it to Cairn's
-shared inbox or over ssh to the server that has it, instead of copying it to
-the laptop, or after copying it there when that file says ``"laptop_copy": "keep"`` (``cairn_register.py``); without
+on this host's Cairn server, or on a host without one hands it over ssh to the
+server that has it, instead of copying it to the laptop, or after copying it
+there when that file says ``"laptop_copy": "keep"`` (``cairn_register.py``); without
 that file Cairn has no part here. ``hearting show --earlier`` registers the pages
 handed over before that file was there and sends the laptop what it did not get
 (``--dry-run``: only says what would go).
@@ -2744,7 +2744,7 @@ def cmd_show(target: str, name: str | None, as_json: bool, asked: dict | None = 
         bundle.pop('laptop', None)
     # A Cairn that is not on this host can stall: the page's lines are said before it is touched. So are a kept
     # laptop copy's, whichever way it registers: a slow or stopped registration never holds its link back.
-    links_first = not as_json and (cairn.elsewhere is not None or cairn.store is not None and not _cairn_alone(cairn))
+    links_first = not as_json and (cairn.server is not None or cairn.store is not None and not _cairn_alone(cairn))
     if links_first:
         report = describe(bundle, server['port'], read_log(state), t, check=check, index=index, cairn=cairn,
                           registered=False)
@@ -2816,12 +2816,12 @@ def _handed(state: Path, ref: str | None) -> list[dict]:
 def registrations_of(refs: list[str]) -> list[dict]:
     """The Cairn registration of each handed page named by id, name or path (`questions ask --about`).
 
-    None on a host with nowhere to tell of a question: no setting that can be used, or an inbox. Nothing is guessed: a
+    None on a host with nowhere to tell of a question: no setting that can be used. Nothing is guessed: a
     page not handed over, a name several have and a page without a registration are a `ShowError`.
     """
     state = state_dir()
     cairn = cairn_register.Turn(state, dry=True)
-    if cairn.store is None or cairn.inbox is not None:
+    if cairn.store is None:
         return []
     out = {}
     for ref in (given.strip().strip('[]') for given in refs):
@@ -3052,7 +3052,7 @@ def _earlier(ref: str | None, as_json: bool, dry: bool, state: Path, cairn, off:
             row['laptop'] = came
         waits = came == 'failed'
         if send and not dry:
-            if cairn.elsewhere is not None and cairn.elsewhere.stalled:     # as for what waits: the next command goes on
+            if cairn.server is not None and cairn.server.stalled:     # as for what waits: the next command goes on
                 left += 1
                 continue
             send()
@@ -3061,8 +3061,7 @@ def _earlier(ref: str | None, as_json: bool, dry: bool, state: Path, cairn, off:
                 person.append(cairn_register.received_line(info, t, None))
             elif info:
                 person.append(f"{_called(bundle)}: {cairn_register.came_of(info, t) or '?'}")
-            placed = cairn.inbox is not None and info.get('reason') in ('inbox-waiting', 'inbox-paused')
-            waits = waits or info.get('state') != 'accepted' and not placed
+            waits = waits or info.get('state') != 'accepted'
         told = cairn.arrive(bundle, sys.modules[__name__])      # it says the laptop lacks what is there now
         if told == 'due' and not came:
             row['laptop'] = 'tell'
