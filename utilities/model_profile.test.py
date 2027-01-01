@@ -255,7 +255,7 @@ class ModelProfileTest(unittest.TestCase):
             "claude": (("fable", "xhigh"), ("opus", "xhigh"), ("opus", "high"),
                        ("sonnet", "high"), ("claude-haiku-5-5", "xhigh"), ("claude-haiku-5-5", "high")),
             "codex": (("gpt-6.3-astra", "xhigh"), ("gpt-6.2-sol", "max"), ("gpt-6.2-sol", "xhigh"),
-                      ("gpt-6.1-terra", "xhigh"), ("gpt-6.1-terra", "high"), ("gpt-6-luna", "high")),
+                      ("gpt-6.2-sol", "high"), ("gpt-6.1-terra", "high"), ("gpt-6-luna", "high")),
             "opencode": (None, None, ("opencode-go/muse-ember-1.1", "max"),
                          ("opencode-go/muse-ember-1.1", "max"), ("opencode-go/deepseek-v4.1-flash", "max"),
                          ("opencode-go/deepseek-v4.1-flash", "high")),
@@ -928,16 +928,14 @@ class ReviewModelChoiceTest(unittest.TestCase):
         self.assertIn(choice["profile"], ("balanced", "light"))
 
     def test_without_another_model_the_next_harness_takes_it(self):
-        # Codex balanced and light share one model in the shipped config: a codex light review of a
-        # codex balanced producer has no other codex model below it.
-        producer = self.model("codex", "balanced")
-        self.assertEqual(self.model("codex", "light"), producer)
+        # A codex light review of a codex light producer has no other codex model below it.
+        producer = self.model("codex", "light")
         choice = self.choose(["codex", "claude"], "light", [producer])
         self.assertEqual((choice["harness"], choice["status"], choice["profile"]), ("claude", "moved", None))
         self.assertNotEqual(choice["model"], producer)
 
     def test_with_no_other_model_anywhere_it_runs_the_same_model_and_says_so(self):
-        producer = self.model("codex", "balanced")
+        producer = self.model("codex", "light")
         for order, movable in ((["codex"], None), (["codex", "claude"], lambda name: False)):
             with self.subTest(order=order):
                 choice = self.choose(order, "light", [producer], movable=movable)

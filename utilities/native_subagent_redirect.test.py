@@ -305,9 +305,10 @@ class ModelCallTest(Homes):
                 ("claude", claude(model="opus"), "deep"),                                  # no name
                 ("claude", claude(subagent_type="general-purpose", model="claude-opus-4-1"), "deep"),
                 ("claude", claude(subagent_type="general-purpose", model=""), "balanced"),  # empty: as no model
-                ("codex", codex(agent_type="default", model="gpt-6.2-sol"), "deep"),
+                ("codex", codex(agent_type="light", model="gpt-6.2-sol"), "deep"),
+                ("codex", codex(agent_type="default", model="gpt-6.2-sol"), "balanced"),                # its grade runs sol
                 ("codex", codex(agent_type="light", model="gpt-6-luna", reasoning_effort="high"), "light"),
-                ("codex", codex(agent_type="default", model="gpt-6.1-terra", reasoning_effort="low"), "balanced"),
+                ("codex", codex(agent_type="default", model="gpt-6.1-terra", reasoning_effort="low"), "light"),
                 ("codex", codex(model=""), "balanced")):
             with self.subTest(harness=harness, payload=payload["tool_input"]):
                 self.assertEqual(self.depth(harness, payload), depth)
