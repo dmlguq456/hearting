@@ -2,7 +2,7 @@
 """Run drill cases on the lower-cost models in a disposable world, and keep one table of what works.
 
   testbed.py run [--model haiku,sonnet,muse] [--repeat N] [--ref GIT_REF] [case ...]
-  testbed.py due [--plan]     what the clock asks for now: a new release, the day's round, the week's
+  testbed.py due [--plan]     after an install: one full round, at most one a week and one a release
   testbed.py page             write the table again from the records
 
 Every run gets a new HOME with one Hearting build installed in it and a new made-up project, inside
@@ -12,7 +12,7 @@ use a login a person made once for the testbed alone (README, "The Testbed Login
 are recorded as not tested.
 
 --out DIR (default <state root>/testbed) holds results.jsonl (one line per run), index.html (the
-table), broke.jsonl (cells that went from working to not working) and runs/ (each run's own files).
+table), broke.jsonl (cells that worked, and failed in three runs of five) and runs/ (each run's own files).
 A result blocks nothing: these commands exit 0 whatever the cases say.
 """
 from __future__ import annotations
@@ -44,6 +44,7 @@ TREE = DRILL.parents[1]
 sys.path.insert(0, str(TREE / "utilities"))
 
 HOME = "/home/drill"
+from dispatch_contract import state_root
 from model_config import parse_config
 
 _codex_profiles = parse_config(TREE / "adapters/codex/config/models.conf")
@@ -56,10 +57,11 @@ MODELS = {
     "muse": ("opencode", "opencode-go/muse-ember-1.1", "OpenCode muse-ember-1.1"),
     **{f"codex:{model}": ("codex", f"{model}:{effort}", model) for model, effort in _codex_models},
 }
-DAILY_HOUR = 4
+DUE_MODELS = ("haiku", "sonnet", "muse")                      # a full round is every case on each of these
 STALE_DAYS = 7
 KEEP_RUN_DAYS = 30
-ROUND_SECONDS = 2 * 3600                                      # the most one scheduled round may take
+ROUND_SECONDS = 6 * 3600                                      # the most a due round may take, its models together
+MOST = 3                                                      # of five runs: what a failure where it used to work is judged by
 SETTLED_EVERY = 20                                            # seconds between two looks at a case that has a settled.sh
 OK, BAD, NONE = "ok", "bad", "none"
 LIMITED = "사용 한도에 걸림"
@@ -82,7 +84,6 @@ def load_cases(drill: Path = DRILL) -> dict[str, dict]:
         values = dict(re.findall(r'^([A-Z_]+)="?([^"\n#]*)"?', config.read_text(encoding="utf-8"), re.M))
         if "MECHANISMS" in values:
             cases[folder.name] = {"mechanisms": [int(n) for n in values["MECHANISMS"].split()],
-                                  "round": values.get("ROUND", "").strip(),
                                   "adapters": values.get("ADAPTERS", "").split(),
                                   "answer": values.get("ANSWER_CARD", "").strip(),
                                   "timeout": int(values.get("TIMEOUT") or 1800)}
@@ -122,7 +123,6 @@ def world_env(extra: dict | None = None) -> dict[str, str]:
 
 def testbed_login(harness: str) -> Path:
     """The folder that holds the testbed's own login of one harness, and nothing the person uses."""
-    from dispatch_contract import state_root
     return state_root(os.environ) / "testbed-login" / harness
 
 
@@ -361,7 +361,7 @@ def ready(base: Path, name: str) -> str:
 
 
 def reason(exc: BaseException) -> str:
-    """One line for the record; the whole text goes to the terminal or the service's log."""
+    """One line for the record; the whole text goes to the terminal."""
     print(exc, file=sys.stderr, flush=True)
     said = "제한 시간을 넘김" if isinstance(exc, subprocess.TimeoutExpired) else str(exc).strip().partition("\n")[0][:160]
     return f"준비하지 못함: {said or type(exc).__name__}"
@@ -556,7 +556,7 @@ def not_run(job: dict, why: str) -> dict:
     return {"run": job["run"], "batch": job["batch"], "round": job["round"], "case": job["case"], "n": job["n"],
             "at": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "release": job["release"],
             "model": job["model"], "harness": harness, "asked": model, "used": [], "result": NONE, "why": why,
-            "warnings": [], "seconds": 0, "turns": "?",
+            "warnings": [], "seconds": 0, "turns": "?", "worked": job.get("worked", False),
             "tokens": {"input": 0, "cache_write": 0, "cache_read": 0, "output": 0}, "raw": ""}
 
 
@@ -642,15 +642,22 @@ def append_rows(path: Path, rows: list[dict]) -> None:
 
 
 def case_cell(rows: list[dict], case: str, model: str) -> dict:
-    """The latest measured round of one case on one model, and the latest try if it measured nothing."""
+    """The latest measured round of one case on one model, and the latest try if it measured nothing.
+    Every repeat has to pass; where the cell worked before the round, MOST of its first failure and the four runs after have to fail."""
     own = [row for row in rows if row["case"] == case and row["model"] == model]
     measured = [row for row in own if row["result"] != NONE]
     missed = own[-1]["why"] if own and own[-1]["result"] == NONE else ""
     if not measured:
-        return {"state": NONE, "why": missed, "missed": missed, "case": case}
+        return {"state": NONE, "why": missed, "missed": missed, "case": case, "good": 0, "of": 0, "carded": 0}
     last = [row for row in measured if row["batch"] == measured[-1]["batch"]]
+    first = min((row["n"] for row in last if row.get("worked") and row["result"] == BAD), default=None)
+    last = [row for row in last if not first or first <= row["n"] < first + 5]
     good = sum(row["result"] == OK for row in last)
-    return {"state": OK if good == len(last) else BAD, "good": good, "of": len(last),
+    bad, fails = len(last) - good, MOST if first else 1
+    if 0 < bad < fails and good < MOST:                       # broken off before five runs: this round measured nothing
+        nothing = {"result": NONE, "why": "되던 것이 안 된 뒤 다섯 번을 채우지 못함"}
+        return case_cell([{**row, **nothing} if row["batch"] == last[-1]["batch"] else row for row in own], case, model)
+    return {"state": BAD if bad >= fails else OK, "good": good, "of": len(last),
             "carded": sum(row["result"] == OK and row["why"].startswith(ANSWERED) for row in last), "at": last[-1]["at"],
             "release": last[-1]["release"], "case": case, "missed": missed, "raw": [row["raw"] for row in last],
             "why": next((row["why"] for row in last if row["result"] == BAD), ""),
@@ -687,25 +694,21 @@ def broke(before: dict, after: dict, names: dict[int, str]) -> list[dict]:
             if cell["state"] == BAD and before.get(key, {}).get("state") == OK]
 
 
-# ---------------------------------------------------------------- what the clock asks for
+# ---------------------------------------------------------------- what is due
 
-def due_rounds(rows: list[dict], release: str, cases: dict[str, dict], now: dt.datetime) -> list[tuple[str, list[str], list[str]]]:
-    """(round, models, cases) to run now. Only the records decide, so a missed hour is caught up later."""
-    day = lambda row: dt.datetime.fromisoformat(row["at"]).astimezone(now.tzinfo).date()
-    once = [name for name, case in cases.items() if case["round"] != "weekly"]
-    window = [name for name, case in cases.items() if case["round"] == "weekly"]
-    rounds = []
-    if release not in {row["release"] for row in rows}:
-        rounds.append(("light", ["haiku"], [name for name in once if cases[name]["round"] == "light"]))
-    daily = [row for row in rows if row["round"] == "daily"]
-    if now.hour >= DAILY_HOUR and now.date() not in {day(row) for row in daily}:
-        order = list(MODELS)
-        last = daily[-1]["model"] if daily else order[-1]
-        rounds.append(("daily", [order[(order.index(last) + 1) % len(order)] if last in order else order[0]], once))
-    weekly = [row for row in rows if row["round"] == "weekly"]
-    if window and (not weekly or now.date() - day(weekly[-1]) >= dt.timedelta(days=7)):
-        rounds.append(("weekly", list(MODELS), window))
-    return [item for item in rounds if item[2]]
+def not_due(out: Path, now: dt.datetime | None = None) -> str:
+    """Why `due` runs nothing now and when it can, or "" when a round is due: a week after its last full one, on another release.
+    A round that was stopped, or had no usage or time left for a case, is not full; nor is one in which nothing could run."""
+    rows = [row for row in read_rows(out / "results.jsonl") if row["round"] == "due" and not row["why"].endswith((ROUND_OVER, LIMITED))]
+    for batch in reversed(dict.fromkeys(row["batch"] for row in rows)):
+        lines = [row for row in rows if row["batch"] == batch]
+        if any(row["raw"] for row in lines) and len({(row["model"], row["case"]) for row in lines}) == lines[0]["full"]:
+            last, release = max(dt.datetime.fromisoformat(row["end"]) for row in lines), lines[0]["release"]
+            week = last + dt.timedelta(days=STALE_DAYS)
+            if (now or dt.datetime.now().astimezone()) >= week and release != release_name(installed_release()):
+                break
+            return f"not due: the last full round ended {last:%F %T} on {release}; the next can run from {week:%F %T}, on another release"
+    return ""
 
 
 @contextlib.contextmanager
@@ -723,7 +726,7 @@ def opencode_turn(deadline: float = float("inf")):
 
 def run_round(out: Path, kind: str, models: list[str], names: list[str], repeat: int, jobs: int, ref: str | None,
               seconds: float = float("inf")) -> None:
-    """Run one round. Whatever keeps a case from running, its line is written, so the next round moves on."""
+    """Run one round. What keeps a case from running is written as its line; one that fails where it used to work runs four times more."""
     cases = load_cases()
     unknown = [name for name in names if not any((DRILL / folder / name).is_dir() for folder in ("cases", "cases_growing"))]
     if unknown:
@@ -732,21 +735,22 @@ def run_round(out: Path, kind: str, models: list[str], names: list[str], repeat:
     deadline = time.monotonic() + seconds
     release = build_name(ref)
     batch = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    blocked = {model: why for model in models if (why := login_problem(model_of(model)[0]))}
+    was = cells(before := read_rows(results), cases, models)
     plan = [{"run": f"{batch}-{model.replace('/', '_').replace(':', '-')}-{name}-{n}", "batch": batch, "round": kind,
              "case": name, "n": n, "model": model, "release": release,
+             "worked": any(was[number, model]["state"] == OK for number in cases.get(name, {}).get("mechanisms", ())),
              "timeout": cases.get(name, {}).get("timeout", 1800), "answer": cases.get(name, {}).get("answer", "")}
             for n in range(1, repeat + 1) for name in names for model in models
             if not cases.get(name, {}).get("adapters") or model_of(model)[0] in cases[name]["adapters"]]
     print(f"{kind}: {len(plan)} runs on Hearting {release} ({', '.join(models)})", flush=True)
-    before = read_rows(results)
     limited: set[str] = set()
-    writing, one_codex = threading.Lock(), threading.Lock()
     # Codex: one login file per serial stream. OpenCode: one login database at a time (opencode_turn).
-    blocked = {model: why for model in models if (why := login_problem(model_of(model)[0]))}
+    writing, one_codex = threading.Lock(), threading.Lock()
 
     def write(record: dict) -> dict:
         with writing:                                         # each run is kept as it ends
-            append_rows(results, [record])
+            append_rows(results, [{**record, "full": len(plan), "end": dt.datetime.now().astimezone().isoformat(timespec="seconds")}])
         print(f"  {record['model']} {record['case']} #{record['n']}: {WORDS[record['result']]} "
               f"{record['seconds']}s {record['why']}", flush=True)
         return record
@@ -791,15 +795,20 @@ def run_round(out: Path, kind: str, models: list[str], names: list[str], repeat:
                 limited.add(job["model"])
             return write(record)
 
-        with ThreadPoolExecutor(max_workers=jobs) as pool:
-            fresh = [record for record in pool.map(go, plan) if record]
-    names_of = {row["n"]: row["name"] for row in load_mechanisms()}
-    models_seen = sorted({row["model"] for row in before + fresh})
-    turned = broke(cells(before, cases, models_seen), cells(before + fresh, cases, models_seen), names_of)
-    append_rows(out / "broke.jsonl", turned)
+        try:
+            with ThreadPoolExecutor(max_workers=jobs) as pool:
+                failed = {(job["case"], job["model"]): job for job, record in reversed([*zip(plan, pool.map(go, plan))])
+                          if record and job["worked"] and record["result"] == BAD}         # the first failure of each
+                list(pool.map(go, [{**job, "n": n, "run": f"{job['run'].rpartition('-')[0]}-{n}"}
+                                   for job in failed.values() for n in range(repeat + 1, job["n"] + 5)]))
+        finally:                                              # a stopped round too: what it settled is in the table
+            after = read_rows(results)
+            append_rows(out / "broke.jsonl", turned := broke(was, cells(after, cases, models),
+                                                             {row["n"]: row["name"] for row in load_mechanisms()}))
+            write_page(out)
     if limited:
         print(f"stopped early on a usage limit: {', '.join(sorted(limited))}")
-    print(f"{len(fresh)} runs recorded, {len(turned)} cells stopped working")
+    print(f"{len(after) - len(before)} runs recorded, {len(turned)} cells stopped working")
 
 
 def prune(out: Path, now: float) -> None:
@@ -824,10 +833,8 @@ def usage_rows(rows: list[dict], cases: dict[str, dict], models: list[str]) -> s
     """Average time and tokens of one run, per model and case."""
     lines = []
     for model in models:
-        for name in sorted({row["case"] for row in rows if row["model"] == model}):
+        for name in sorted({row["case"] for row in rows if row["model"] == model and row["result"] != NONE}):
             own = [row for row in rows if row["model"] == model and row["case"] == name and row["result"] != NONE]
-            if not own:
-                continue
             mean = lambda key: sum(row["tokens"][key] for row in own) / len(own)
             cell = case_cell(rows, name, model)
             lines.append(
@@ -841,12 +848,9 @@ def usage_rows(rows: list[dict], cases: dict[str, dict], models: list[str]) -> s
 
 
 def cell_html(cell: dict | None, applies: bool, now: dt.datetime) -> str:
-    if not applies:
-        return f"<td class=none>{WORDS[NONE]}<small>이 하네스에는 없는 장치</small></td>"
-    if cell is None:
-        return f"<td class=none>{WORDS[NONE]}<small>장면 없음</small></td>"
-    if cell["state"] == NONE:
-        return f"<td class=none>{WORDS[NONE]}<small>{html.escape(cell['why'] or '아직 돌리지 않음')}</small></td>"
+    if not applies or cell is None or cell["state"] == NONE:
+        why = "이 하네스에는 없는 장치" if not applies else "장면 없음" if cell is None else cell["why"] or "아직 돌리지 않음"
+        return f"<td class=none>{WORDS[NONE]}<small>{html.escape(why)}</small></td>"
     good = sum(part.get("good", 0) for part in cell["parts"])
     of = sum(part.get("of", 0) for part in cell["parts"])
     notes = [f"{cell['at'][5:10]} · {cell['release']}"]
@@ -855,8 +859,7 @@ def cell_html(cell: dict | None, applies: bool, now: dt.datetime) -> str:
     warnings = [] if cell["state"] == BAD else sorted({line for part in cell["parts"] for line in part.get("warnings", [])})
     if warnings:
         notes.append(f"경고 {len(warnings)}개: {plain(warnings[0])}")
-    if any(part["missed"] for part in cell["parts"]):
-        notes.append("마지막 시도는 재지 못함: " + next(part["missed"] for part in cell["parts"] if part["missed"]))
+    notes += [f"마지막 시도는 재지 못함: {part['missed']}" for part in cell["parts"] if part["missed"]][:1]
     old = stale(cell["at"], now)
     return (f"<td class='{cell['state']}{' stale' if old else ''}' data-at='{cell['at']}'><b>{WORDS[cell['state']]}</b> {good}/{of}"
             f"<i class=old>오래됨</i>" + "".join(f"<small>{html.escape(note)}</small>" for note in notes) + "</td>")
@@ -908,7 +911,6 @@ def write_page(out: Path, now: dt.datetime | None = None) -> Path:
 # ---------------------------------------------------------------- commands
 
 def default_out() -> Path:
-    from dispatch_contract import state_root
     return state_root(os.environ) / "testbed"
 
 
@@ -926,9 +928,7 @@ def main(argv: list[str] | None = None) -> int:
     os.environ.pop("DISPATCH_DEFAULTS_CONFIG", None)
     out = (args.out or default_out()).resolve()
     if args.action == "due" and args.plan:
-        for kind, models, names in due_rounds(read_rows(out / "results.jsonl"), release_name(installed_release()),
-                                              load_cases(), dt.datetime.now().astimezone()):
-            print(f"{kind}: {', '.join(models)} · {len(names)} cases: {' '.join(names)}")
+        print(not_due(out) or f"due: {', '.join(DUE_MODELS)} · {len(load_cases())} cases: {' '.join(load_cases())}")
         return 0
     for folder in (out, out / "runs"):                        # whole conversations are kept here
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -946,16 +946,14 @@ def main(argv: list[str] | None = None) -> int:
                 print("another round is running")
                 return 0
             if args.action == "run":
-                for model in args.model.split(","):
-                    model_of(model)
-                names = args.cases or [name for name, case in load_cases().items() if case["round"] != "weekly"]
-                run_round(out, "run", args.model.split(","), names, args.repeat, args.jobs, args.ref)
+                run_round(out, "run", args.model.split(","), args.cases or list(load_cases()), args.repeat, args.jobs, args.ref)
             else:
-                for kind, models, names in due_rounds(read_rows(out / "results.jsonl"), release_name(installed_release()),
-                                                      load_cases(), dt.datetime.now().astimezone()):
-                    run_round(out, kind, models, names, 1, args.jobs, None, ROUND_SECONDS)
+                if wait := not_due(out):
+                    print(wait)
+                    write_page(out)
+                else:
+                    run_round(out, "due", list(DUE_MODELS), list(load_cases()), 1, args.jobs, None, ROUND_SECONDS)
                 prune(out, time.time())
-            write_page(out)
     print(write_page(out) if args.action == "page" else out / "index.html")
     return 0
 
