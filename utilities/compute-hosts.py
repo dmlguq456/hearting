@@ -4417,7 +4417,8 @@ def _report_run_end(run_dir, code, last_observation, now, curves=None):
         headline = resource_progress._run_headline(
             {"run_id": run_id, "exit_code": code, "cancel_requested": stop == STOP_REASON_DEFAULT,
              "route": route.get("route_file")},
-            "final", {"elapsed_seconds": _run_seconds(meta, now())}, {"info": experiment})
+            "final", {**((final_observation or {}).get("observation") or {}), "elapsed_seconds": _run_seconds(meta, now())},
+            {"info": experiment})
     here = str(Path(__file__).resolve().parent)
     if here not in sys.path:
         sys.path.insert(0, here)
