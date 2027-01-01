@@ -3866,6 +3866,8 @@ class NativeAgentRenderTest(unittest.TestCase):
         self.assertTrue(deep.is_file() and not deep.is_symlink())  # Codex agents are files
         if how == "shipped-link":
             self.assertEqual(deep.read_bytes(), (REPO_ROOT / "adapters/codex/agents/deep.toml").read_bytes())
+        others = {name: self.model_of(self.agent("codex", name)) for name in ("light", "balanced", "general-purpose")}
+        self.assertNotEqual(others["light"], withheld)
         mine = self.agent("codex", "mine")
         mine.write_text('name = "mine"\n', encoding="utf-8")
         outside = self.root / "outside"
@@ -3876,8 +3878,8 @@ class NativeAgentRenderTest(unittest.TestCase):
         report = activation.refresh("codex")
         self.assertFalse(deep.exists() or deep.is_symlink(), deep)
         self.assertIn("native agent deep withheld", self.lines(report))
-        for name in ("light", "balanced", "general-purpose"):
-            self.assertTrue(self.agent("codex", name).exists(), name)
+        for name, model in others.items():  # another agent goes only where it runs the withheld model too
+            self.assertEqual(self.agent("codex", name).exists(), model != withheld, name)
         self.assertEqual(mine.read_text(encoding="utf-8"), 'name = "mine"\n')
         self.assertTrue(theirs.is_symlink() and Path(os.readlink(theirs)) == outside)
         activation.deactivate("codex")

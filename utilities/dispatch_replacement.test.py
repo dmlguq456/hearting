@@ -520,7 +520,8 @@ class ReplacementTest(unittest.TestCase):
             'launch-cleanup-unverified': {**legacy, 'launch_outcome': 'launch-cleanup-unverified'},
             'launch-started': {**legacy, 'launch_started': '1'},
             'claimed': {**legacy, 'launch_claimed': '1'},
-            'pid-recorded': {**legacy, 'pid': '4242', 'pid_start': '77'},
+            # above the kernel's largest process number: one that exists reads as reused, which is an answer
+            'pid-recorded': {**legacy, 'pid': str(2 ** 22 + 1), 'pid_start': '77'},
             'other-note': {**legacy, 'note': 'completed'},
         }
         for name, row in lookalikes.items():
