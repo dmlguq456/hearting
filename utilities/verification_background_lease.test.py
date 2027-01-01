@@ -380,11 +380,31 @@ raise SystemExit(lease.main(["--timeout","5","--",sys.executable,"-c",code,marke
             "scratch.symlink_to(sys.argv[2],target_is_directory=True)\n"
         )
         done = self.run_lease(command, marker, external)
-        self.assertEqual(done.returncode, L.SCOPE_CLEANUP_FAILED_EXIT, done.stderr)
+        self.assertEqual(done.returncode, 0, done.stderr)
         scratch = Path(marker.read_text(encoding="utf-8"))
         self.assertTrue(scratch.is_symlink())
         self.assertEqual(target.read_text(encoding="utf-8"), "external")
         self.assertIn("reason=root-replaced", done.stderr)
+
+    def test_a_scratch_folder_that_cannot_be_removed_keeps_the_commands_own_exit_code(self):
+        marker = self.root / "scratch.path"
+        driver = r'''import errno,importlib.util,pathlib,sys
+lease_path,marker,code=sys.argv[1:]
+sys.path.insert(0,str(pathlib.Path(lease_path).parent))
+spec=importlib.util.spec_from_file_location("scratch_busy_lease",lease_path)
+lease=importlib.util.module_from_spec(spec);spec.loader.exec_module(lease)
+def busy(_root): raise OSError(errno.EBUSY,"Device or resource busy")
+lease.shutil.rmtree=busy
+command="import os,pathlib,sys; pathlib.Path(sys.argv[1]).write_text(os.environ['TMPDIR']); raise SystemExit(int(sys.argv[2]))"
+raise SystemExit(lease.main(["--timeout","5","--",sys.executable,"-c",command,marker,code]))
+'''
+        for code in (0, 3):
+            with self.subTest(code=code):
+                done = self.run_driver(driver, marker, code)
+                self.assertEqual(done.returncode, code, done.stderr)
+                scratch = marker.read_text(encoding="utf-8")
+                self.assertIn(f"verification-scratch-preserved path={scratch} "
+                              "reason=remove-failed:Device_or_resource_busy", done.stderr)
 
     def test_spawn_and_lease_publication_failures_finalize_private_scratch(self):
         marker = self.root / "scratch.path"

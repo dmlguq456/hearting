@@ -37,7 +37,10 @@ class VerificationRuntimeTest(unittest.TestCase):
                 "write_scope": ["reviews/eval/**"]}
         self.route = {"capability": "autopilot-lab", "cwd": str(self.wt),
                       "artifact_root": str(self.artifact), "route_id": "rt-fixture",
-                      "route_hash": "sha256:" + "1" * 64, "nodes": [node]}
+                      "route_hash": "sha256:" + "1" * 64, "nodes": [node],
+                      # Sealed before this stage declared `compute-hosts`: the seal leaves it out.
+                      "codex_execution_sandbox": {"sandbox": "danger-full-access", "gpu_scope": True,
+                                                  "gpu_resource_nodes": ["eval-run"]}}
         self.path = self.base / "route.json"
         sibling = copy.deepcopy(node)
         sibling.update(id="independent-verify-alternative", outputs=["reviews-alternative/eval-verdict.json"],
@@ -72,6 +75,83 @@ class VerificationRuntimeTest(unittest.TestCase):
         self.assertEqual(V.runtime_requirements(self.route, "independent-verify"), {"loopback-listen"})
         self.assertEqual(self.route, original)
         self.assertNotIn("runtime_requirements", self.route["nodes"][0])
+
+    def test_new_route_runs_the_stage_with_run_verify_access_on_every_harness(self):
+        import gpu_execution_sandbox as G
+        legs = ("independent-verify", "independent-verify-alternative")
+        self.route["nodes"][1]["parallel_anchor"] = "independent-verify"
+        self.route["codex_execution_sandbox"] = G.select_fresh(self.route)
+        self.save()
+        self.assertEqual(G.gpu_resource_nodes(self.route), list(legs))
+        for leg in legs:
+            self.assertEqual(G.select(self.route, owner=False, node=leg)["sandbox"], "danger-full-access")
+            self.assertEqual(V.runtime_requirements(self.route, leg), set())
+            hint = V.assignment_hint(self.route, leg)
+            self.assertIn("leave the source unchanged", hint)
+            self.assertNotIn("outbound denied", hint)
+            for harness in ("codex", "claude", "opencode"):
+                self.assertIsNone(V.local_network_projection(self.route, leg, harness))
+        env = {**self.env, "AGENT_ROUTE_FILE": str(self.path), "AGENT_ROUTE_NODE": "independent-verify"}
+        self.assertIsNone(V.bound_lab_context(self.args, {}))
+        self.assertEqual(V.verification_command(["check"], env), (["check"], env))
+        self.assertIsNone(P.verification_profile_config(
+            str(self.wt), [str(self.artifact)], str(self.path), "independent-verify", environ=self.env))
+
+    def test_older_seal_takes_no_compute_network_from_its_owner(self):
+        import execution_access as E
+        import route_authority as RA
+        request = self.base / "request.json"
+        request.write_text("{}")
+        args = SimpleNamespace(**vars(self.args), dispatch_depth=2, execution_access_file=str(request),
+                               owner_route_binding=None, agent_home=str(self.base),
+                               jobs_path=self.base / "jobs.log",
+                               parent_binding=SimpleNamespace(attempt_id="att-owner"))
+        def compute_scope():
+            with mock.patch.object(RA, "_launch_access_context"), \
+                 mock.patch.object(RA, "contract_read_roots", return_value=()), \
+                 mock.patch.object(E, "load_parent_effective_grant"), \
+                 mock.patch.object(E, "bind_request") as bind:
+                RA.bind_launch_access(args, runtime="codex-exec", default_roots=())
+            return bind.call_args.kwargs["compute_execution_scope"]
+        self.assertIs(compute_scope(), False)
+        self.route["codex_execution_sandbox"]["gpu_resource_nodes"].append("independent-verify")
+        self.save()
+        self.assertIs(compute_scope(), True)
+
+    def test_unsealed_older_route_keeps_the_localhost_scope_and_a_new_seal_opens_it(self):
+        # `report,independent-verify` with Claude and OpenCode owners sealed no sandbox choice before.
+        import gpu_execution_sandbox as G
+        spec = importlib.util.spec_from_file_location(
+            "lab_codex_wrapper", Path(__file__).resolve().parents[1] / "adapters/codex/bin/dispatch-headless.py")
+        wrapper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(wrapper)
+        del self.route["codex_execution_sandbox"]
+        self.route["dispatch_evidence"] = {"tuples": [{"parent_harness": "claude"}, {"parent_harness": "opencode"}]}
+        sealed = {**self.route, "codex_execution_sandbox": G.select_fresh(self.route)}
+        for route, narrow, sandbox in ((self.route, True, "workspace-write"), (sealed, False, "danger-full-access")):
+            with self.subTest(narrow=narrow):
+                self.path.write_text(json.dumps(route), encoding="utf-8")
+                self.assertEqual(V.bound_lab_context(self.args, {}) is not None, narrow)
+                self.assertEqual(V.runtime_requirements(route, "independent-verify"),
+                                 {"loopback-listen"} if narrow else set())
+                args = SimpleNamespace(**vars(self.args), dispatch_depth=2, worker_type="review",
+                                       sandbox="workspace-write", replacement_input_argv=[])
+                wrapper.apply_gpu_execution_sandbox(args)
+                self.assertEqual(args.sandbox, sandbox)
+
+    def test_scratch_stays_in_the_workers_own_temp_folder_when_it_is_granted(self):
+        temp = self.base / "worker-temp"
+        temp.mkdir()
+        env = {**self.env, "TMPDIR": str(temp)}
+        first = V.scratch_environment(env, writable_roots=[str(temp), str(self.runtime)])
+        self.assertEqual(first["TMPDIR"], str(temp))
+        for key in ("XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR"):
+            self.assertEqual(Path(first[key]).parent, temp / "local-verification")
+        self.assertEqual(V.scratch_environment(first, writable_roots=[temp]), first)
+        self.assertIn(str(self.runtime), V.scratch_environment(env, writable_roots=[self.runtime])["TMPDIR"])
+        scope = V.review_scope(self.route, "independent-verify", self.path, self.env)
+        self.assertIn(str(temp), V.scoped_write_roots(scope, [str(temp)], env))
+        self.assertNotIn(str(temp), V.scoped_write_roots(scope, [str(self.runtime)], env))
 
     def test_other_tests_receive_no_browser_permission(self):
         for field, value in (("unit", "qa/code-review"), ("commit_expected", True),

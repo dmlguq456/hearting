@@ -211,17 +211,14 @@ def _historical_gpu_card(route, card, case):
         for notice in R.compose_decision_lines(route):
             case.assertEqual(lines.count(notice), 1)
             lines.remove(notice)
-    typed_gpu_nodes = [n["id"] for n in route["nodes"] if n.get("resource_class") == "gpu"]
-    if route["capability"] == "autopilot-lab" and typed_gpu_nodes:
-        case.assertEqual(typed_gpu_nodes, ["eval-run"])
-        case.assertEqual(lines.count(GPU_EVAL_ADVISORY), 1)
-        lines.remove(GPU_EVAL_ADVISORY)
-    elif route["capability"] == "autopilot-lab":
+    if route["capability"] == "autopilot-lab":
         # This pre-catalog snapshot also predates signal-free lab execution
         # sandboxing. Its graph bytes stay pinned; GPU policy is tested separately.
+        typed_gpu_nodes = [n["id"] for n in route["nodes"] if n.get("resource_class") == "gpu"]
+        case.assertIn(typed_gpu_nodes, ([], ["eval-run"]))
         execution_nodes = [n["id"] for n in route["nodes"]
-                           if (n.get("parallel_anchor") or n["id"])
-                           in {"smoke", "full-run", "run-verify"}]
+                           if n["id"] in typed_gpu_nodes or (n.get("parallel_anchor") or n["id"])
+                           in {"smoke", "full-run", "run-verify", "independent-verify"}]
         if execution_nodes:
             advisory = GPU_EVAL_ADVISORY.replace("eval-run", ", ".join(execution_nodes))
             case.assertEqual(lines.count(advisory), 1)
@@ -1096,7 +1093,8 @@ class StagesTest(unittest.TestCase):
         registry = TOPO.load_registry()
         parts = registry["part_catalog"]["parts"]
         expected = {f"autopilot-lab:{stage}" for stage in (
-            "smoke", "full-run", "run-verify", "eval-run", "eval-smoke", "resume-run")}
+            "smoke", "full-run", "run-verify", "eval-run", "eval-smoke", "resume-run",
+            "independent-verify")}
         actual = {part for part, row in parts.items() if "compute-hosts" in (row.get("execution_needs") or [])}
         self.assertEqual(actual, expected)
         self.assertEqual({part for part, row in parts.items() if row.get("execution_needs")},

@@ -5147,7 +5147,10 @@
         "summary": "Assemble the experiment report, index page and manifest."
       },
       "autopilot-lab:independent-verify": {
-        "summary": "Independently verify the report against its evidence."
+        "summary": "Independently verify the report against its evidence.",
+        "execution_needs": [
+          "compute-hosts"
+        ]
       },
       "autopilot-lab:publish": {
         "summary": "Owner publishes the verified report bundle."

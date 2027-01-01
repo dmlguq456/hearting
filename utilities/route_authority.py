@@ -3930,6 +3930,10 @@ def bind_launch_access(args, *, runtime: str, default_roots, network_available: 
         from execution_access import compute_execution_scope
         compute_scope = compute_execution_scope(
             route, node=getattr(args, "route_node", None), owner=args.dispatch_depth == 1)
+        if compute_scope and args.dispatch_depth >= 2:
+            # A lab check whose older seal keeps it on localhost takes no compute network from its owner.
+            from verification_runtime import lab_browser_node
+            compute_scope = lab_browser_node(route, getattr(args, "route_node", None)) is None
     if args.dispatch_depth >= 2 and access_path is not None:
         if args.parent_binding is None:
             # Prospective probes without an access request need no live owner.

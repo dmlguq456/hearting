@@ -575,7 +575,8 @@ def apply_gpu_execution_sandbox(args: argparse.Namespace) -> None:
     selection = GPU_SANDBOX.select(
         route, owner=owner, node=getattr(args, "route_node", None),
         requested=args.sandbox if cli_explicit else None)
-    if not selection["gpu_scope"]:
+    from verification_runtime import lab_browser_node
+    if not selection["gpu_scope"] or (not owner and lab_browser_node(route, args.route_node) is not None):
         return
     if owner:
         rows = [row for row in (route.get("dispatch_evidence") or {}).get("tuples", [])

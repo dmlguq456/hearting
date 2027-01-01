@@ -140,7 +140,8 @@ independently issued identical text undelivered.
 
 When a catalog part declares `execution_needs: compute-hosts`, the Codex owner and
 that compute part use the existing `danger-full-access`. This covers not only
-the lab's smoke, full-run and run-verify but also eval/resume and the compute
+the lab's smoke, full-run and run-verify but also eval/resume, the final
+independent-verify of a report, and the compute
 parts, extra stages and parallel legs that a code route borrows. The catalog
 declaration is the basis for the compute decision. An existing explicit
 `resource_class=gpu` and the resource-runner's `gpu` promotion signal are kept as
