@@ -69,7 +69,8 @@ class ExampleMeasureTest(ReadingCase):
                                        owner_route_binding=None, route_node='one-shot', capability='unit',
                                        dispatch_depth=1, parent_attempt_id=None, continues_attempt_id=None,
                                        jobs=str(self.iso.root / 'not-created-jobs'))
-                task = request if want_titles else 'unrelated mountain trail'
+                # Its own purpose line: a stage task without one is matched by the request's, which names the example.
+                task = request if want_titles else 'Why: unrelated mountain trail'
                 with mock.patch.object(worker, '_work_style_labels', return_value=('field:code',)):
                     material = worker.unit_bootstrap_prompt(args, task, self.iso.env(), root=ROOT)
                 if new_format:

@@ -2653,6 +2653,65 @@ class UnitBootstrapDeclarationTest(unittest.TestCase):
             cmds, section = self._cmds(self._args(unit=None, worker_type="owner", route_file=route_file))
             self.assertEqual((len(cmds), self._labels(cmds[0]), section), (1, [], ""))
 
+    def _reads(self, args, task, *, ahead=False):
+        """``(command, standard input)`` of each memory read one prompt assembly runs."""
+        root = _fake_unit_root(self.tmp, "bootstrap:\n  memory: [report-format]\n")
+        seen = []
+
+        def fake_run(cmd, **kw):
+            seen.append((cmd, kw["input"]))
+            return SimpleNamespace(returncode=0, stdout="")
+
+        with mock.patch.object(sys, "path", [str(ROOT / "tools" / "memory"), *sys.path]):
+            import reach  # noqa: F401 -- from this tree, before the runtime root below becomes the fake one
+        with mock.patch("subprocess.run", side_effect=fake_run), \
+                mock.patch.object(W, "_REPO_ROOT", root), mock.patch.dict(W._MEMORY_AHEAD, clear=True):
+            if ahead:       # the launch's early read resolves the same text, so its answer is the one used
+                args.prompt_file, args.prompt_text = None, task
+                W.read_memory_ahead(args, {})
+            W.unit_bootstrap_prompt(args, task, {}, root=root)
+        return seen
+
+    def _expected(self, route_file, task, labels):
+        mem = self.tmp / "tools" / "memory" / "mem.py"
+        cmd = [sys.executable, str(mem), "bootstrap-context", "--cwd", str(self.tmp)]
+        for label in labels:
+            cmd += ["--topic", label]
+        if route_file:
+            cmd.append(f"--turn={Path(route_file).stem}")
+        cmd += ["--query", W.BOOTSTRAP_MEMORY_TOPICS["report-format"], "--query", W._query_tokens(task, str(self.tmp))]
+        return cmd + ["--max-bytes", "6144", "--examples-stdin"]
+
+    def test_a_stage_task_without_purpose_lines_is_chosen_by_those_of_its_works_request(self):
+        request = "Intent-like prose\nAssignment: Intent: tidy the slides\nScope: plots\nWhy: too long\n"
+        route = self._route(work_request={"text": request})
+        task, labels = "Run the requested portable harness work.\n" + "x " * 700, ["unit:editorial/report", "field:code"]
+        chosen = ("Assignment: Intent: tidy the slides\nWhy: too long\n" + task)[:1200]
+        for ahead in (False, True):
+            self.assertEqual(self._reads(self._args(route_file=route), task, ahead=ahead),
+                             [(self._expected(route, task, labels), chosen)], ahead)
+
+    def test_every_other_worker_sends_the_same_command_and_input_as_before(self):
+        said = {"text": "Intent: tidy the slides\nWhy: too long"}
+        full = self._route(work_request=said)
+        task, labels = "do the work", ["unit:editorial/report", "field:code"]
+        own = "Why: the task says so itself\ndo the work"
+        broken = self.tmp / "route-broken.json"
+        broken.write_text("{", encoding="utf-8")
+        for name, route, given, want in (
+                ("the task has such a line", full, own, labels),
+                ("the request has none", self._route(work_request={"text": "Fix it"}), task, labels),
+                ("no request", self._route(), task, labels),
+                ("a request that is not a record", self._route(work_request="Intent: x"), task, labels),
+                ("an unreadable record", str(broken), task, labels[:1])):
+            self.assertEqual(self._reads(self._args(route_file=route), given),
+                             [(self._expected(route, given, want), given)], name)
+        one_shot = self._route(work_request=said, nodes=[{"id": "one-shot", "dispatch_depth": 1}])
+        for args, want in ((self._args(worker_type="frame", route_file=full), labels),
+                           (self._args(worker_type="owner", route_file=one_shot), labels[1:])):
+            cmd, sent = self._reads(args, task)[0]
+            self.assertEqual((self._labels(cmd), sent), (want, task), args.worker_type)
+
     def test_declared_and_labelled_records_share_one_call(self):
         root = _fake_unit_root(self.tmp, "bootstrap:\n  memory: [report-format]\n")
         cmds, section = self._cmds(self._args(route_file=self._route()), "## [durable/preference] i (global)\nb\n",

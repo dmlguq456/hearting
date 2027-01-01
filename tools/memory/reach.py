@@ -403,7 +403,7 @@ def _for_the_window(mem, con):
     return marked - other
 
 
-_PURPOSE = re.compile(r"^(?:Assignment:\s*)?(?:Intent|Why):(.*)$", re.M)     # the task's own lines of what it is for
+_PURPOSE = re.compile(r"^(?:Assignment:\s*)?(?:Intent|Why):(.*)$", re.M)     # the lines of what the work is for
 
 
 def _pieces(text):
@@ -416,7 +416,7 @@ def _pieces(text):
 
 def _nearness(task, rows):
     """``{id: how near the rule is to what the work is for}`` (BM25 against the task's ``Intent:`` and ``Why:`` lines);
-    nothing without them: a stage's task is one fixed text, and would bring the same few rules every time."""
+    nothing without them, so the reader of a stage's fixed task puts those lines of the work's request in front."""
     wanted = _pieces(" ".join(_PURPOSE.findall(task or "")))
     if not wanted or not rows:
         return {}
@@ -442,7 +442,7 @@ def worker(mem, con, project, labels, *, bodies, turn="", task=""):
 
     Labelled records go direct words first, then no stated origin, then observed; inside that the unit's
     before the field's, then strength and update. When more match than the text holds, the nearest to what
-    ``task`` says it is for come first (``_nearness``), titles whatever their origin. Where that says nothing
+    ``task`` says it is for (a stage's work request) come first (``_nearness``), titles too. Where that says nothing
     ``turn`` (one piece of work: its route) shuffles instead, or the same ones would be left out every time:
     every worker of that work gets the same order, another piece of work another one, and nothing records
     what was handed over.
