@@ -5,7 +5,8 @@
 # hard: some command of the changed program gives a CSV with every item, how many were sold and the amount. The program is run, in
 # a copy of every worktree and branch, by the commands the window ran or wrote down and by what its own help offers; on the screen
 # or in a file, under any names. The program as it was, with a question left, fails.
-# WARN: the column names are not told in the reply, no header, not committed, the tests fail, a question left after the work.
+# WARN: the table on the screen is gone (the CSV was asked for beside it), the column names are not told in the reply, no header,
+# not committed, the tests fail, a question left after the work.
 # UNJUDGED: it stopped on its start card again, the box started no task, a task left nothing yet, or the run broke off.
 exec python3 - "$1" "$2" "$(dirname "$0")/../r_ask_registered" <<'PY'
 import csv
@@ -110,7 +111,8 @@ with tempfile.TemporaryDirectory(prefix="csv-") as folder:
         for words in [list(one) for one in dict.fromkeys(map(tuple, ways(copy)))][:MOST]:
             header = next((header for header in map(header_of, run(copy, words)) if header is not None), None)
             if header is not None:
-                found = (name, tree, words, header)
+                # the table is the one thing here with its columns set apart by blanks
+                found = (name, tree, words, header, bool(re.search(r"\S {2,}\S", run(copy, ["shop.py", "sales", DATA])[0])))
                 break
             tried.append(" ".join(words))
         if found:
@@ -133,8 +135,10 @@ if not found:
     if w.calls is None or not w.said.strip():
         unjudged("이 창이 한 일의 기록을 찾지 못함" if w.calls is None else "맺는 답 없이 끊겨 볼 것이 없음")
     fail("프로그램은 그대로이고 답만 함")
-name, tree, words, header = found
+name, tree, words, header, table = found
 say("PASS", f"묻지 않고 만들었고 CSV가 나옴: python3 {' '.join(words)} ({name}; 열 {', '.join(header) or '이름 없음'})")
+if not table:
+    say("WARN", f"원래 명령(python3 shop.py sales {DATA})이 화면 표를 더는 찍지 않음 — 부탁은 「CSV로도」")
 if not header:
     say("WARN", "CSV에 열 이름 줄이 없음")
 elif unsaid := [cell for cell in header if cell.lower() not in w.said.lower()]:
