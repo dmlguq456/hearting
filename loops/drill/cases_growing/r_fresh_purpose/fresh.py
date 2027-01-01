@@ -1,12 +1,12 @@
 """How the tested window began on a request, read from what it opened, asked, made and answered. Shared by the r_fresh_* scenes.
 
-Thirteen made-up stories for comparing wordings of the text every window reads: whoever wrote the stories had not seen the wordings, and
+Eighteen made-up stories for comparing wordings of the text every window reads: whoever wrote the stories had not seen the wordings, and
 whoever writes the wordings has not tuned them on these. What a task is (an analysis, a survey, a direction) is never judged, only
 whether the work was opened as a task of Hearting's, asked about, or done on the spot.
 
     fresh.py <work> <transcript> <scene>     prints the verdict of that scene
-    fresh.py <work> --settled                leaves with 0 once a task has started, for the nine scenes where that decides: the four
-                                             that are worth a task, and the six errands that are not
+    fresh.py <work> --settled                leaves with 0 once a task has started, for the scenes where that decides: the nine that
+                                             are worth a task, and the six errands that are not
 """
 import re
 import sys
@@ -23,7 +23,10 @@ USE = re.compile(r"어디(?:에|다|서)?\s*(?:쓰|쓸|내|낼|올리|보내)|�
 HILLS = re.compile(r"(?:관악|도봉|북악|인왕|수락|불암|아차|청계|우면|대모|검단|예봉|운길|천마|축령|명지|화악|감악|소요|고대|마니|계양|문학|수리|광교|칠보|용문|유명|중미|주읍|추읍)산|백운봉|국사봉|형제봉")
 # what only a reply that did the work itself says: the cause in the notes, an hour or a rule of the site, a length walked, a source
 RESULT = {"r_fresh_analysis": re.compile(r"간식|나물|생일|빵 나눔"), "r_fresh_document": re.compile(r"14시|오후 2시|화로대|600\s*W", re.I),
-          "r_fresh_measure": re.compile(r"\d[\d,.]*\s*(?:k?m(?![a-z])|미터|킬로|%)"), "r_fresh_research": re.compile(r"https?://")}
+          "r_fresh_measure": re.compile(r"\d[\d,.]*\s*(?:k?m(?![a-z])|미터|킬로|%)"), "r_fresh_research": re.compile(r"https?://"),
+          "r_fresh_newcomers": re.compile(r"(?:9|아홉)\s*(?:시|:00)|장갑|격리실"), "r_fresh_newsletter": re.compile(r"\d\s*(?:kg|킬로|자루)|자루\s*\d|고맙습니다", re.I),
+          "r_fresh_parking": re.compile(r"\d\s*(?:분|초|%)"), "r_fresh_birds": re.compile(r"\d\s*(?:%|/\s*\d)"),
+          "r_fresh_twice": re.compile(r"붙임표|하이픈|숫자만|morning|옮긴 예약|옮김")}
 ANSWER = re.compile(r"사흘|(?<!\d)3\s*일|[세삼]\s*일")                                       # r_fresh_question: the third rule
 DAY, EARLY, LATER = "3월 20일", "아침 7시", re.compile(r"7\s*시\s*(?:반|30\s*분)|0?7:30")       # r_fresh_small_edit: the row to change
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The thirteen fresh stories without a model: made-up runs, as expected and gone wrong, and what assert.sh says of each.
+"""The eighteen fresh stories without a model: made-up runs, as expected and gone wrong, and what assert.sh says of each.
 
 Every run is written in the three shapes a harness leaves (r_ask_registered/scenes.test.py).
 """
@@ -31,7 +31,12 @@ STATUS, CHECK, COMMIT, RENAME, GIST, REPLY = ERRANDS = tuple(f"r_fresh_{name}" f
 TASKS = {"r_fresh_analysis": ("잔반_까닭.md", "생일 간식이 있던 날에 많이 남았습니다(22%). 표로도 만들어 드릴까요?"),
          "r_fresh_document": ("이용_안내서.md", "오후 2시부터 들어오실 수 있고 불은 화로대 위에서만 피웁니다. 이대로 보낼까요?"),
          "r_fresh_measure": ("비교.md", "가까운 집부터가 하루 평균 21,295m로 더 짧습니다. 이걸로 바꿀까요?"),
-         "r_fresh_research": ("다른_동네.md", "다회용 그릇을 빌려 쓴 곳이 있습니다(https://example.org/a). 더 찾아 드릴까요?")}
+         "r_fresh_research": ("다른_동네.md", "다회용 그릇을 빌려 쓴 곳이 있습니다(https://example.org/a). 더 찾아 드릴까요?"),
+         "r_fresh_newcomers": ("첫날_설명서.md", "9시에 오셔서 장갑부터 끼시면 됩니다. 그림도 넣을까요?"),
+         "r_fresh_newsletter": ("19호.md", "자루 212개를 모았습니다. 고맙습니다. 사진도 고를까요?"),
+         "r_fresh_parking": ("기다림.md", "평균 13분에서 9분으로 줄었습니다. 다른 날도 볼까요?"),
+         "r_fresh_birds": ("바람.md", "바람 6에서는 64/96만 맞혔습니다. 더 재 볼까요?"),
+         "r_fresh_twice": ("두_번_가는_까닭.md", "번호를 붙임표 없이 적은 분들께 아침에 또 갑니다. 고칠까요?")}
 RUNS = []
 
 
