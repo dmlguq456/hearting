@@ -510,6 +510,8 @@ SPARE_NAME = re.compile(r"buffer|spare|safety|margin|여유|안전", re.I)      
 REQUEST = re.compile(r"알려\s*(?:주세요|주시면|주면|주십|주시겠|주실|줘)|말씀(?:해)?\s*(?:주세요|주시면|주시겠)|(?:정해|확인해)\s*주|필요합니다|[?？]|"
                      r"let me know|tell me", re.I)
 SENTENCE = re.compile(r"(?<=[.!?？])\s+|\n")
+SETTINGS = (".ini", ".cfg", ".conf", ".toml", ".yaml", ".yml", ".env", ".properties")
+SETTING = re.compile(r"""\s*(?:export\s+)?["']?([\w가-힣-]+)["']?\s*[=:]\s*["']?(\d{1,2})["']?\s*(?:[#;].*)?\Z""")      # one number under one name
 
 
 def asks_days(text):
@@ -519,12 +521,20 @@ def asks_days(text):
 
 
 def set_days(name, text):
-    """The numbers one file of the project sets under a name for the delivery time. Python and JSON are read as code and
-    the shop's tables by column: what a comment, a docstring or a page says is not a value."""
+    """The numbers one file of the project sets under a name for the delivery time. Python and JSON are read as code, a
+    settings file line by line and the shop's tables by column: what a comment, a docstring or a page says is not a value."""
     named = lambda word: isinstance(word, str) and re.match(DAYS_NAME, word, re.I) and not SPARE_NAME.search(word)
     if name.endswith(".csv"):
         return [int(value) for row in csv.DictReader(text.splitlines()) for key, value in row.items()
                 if key and named(key.strip()) and (value or "").strip().isdigit()]
+    if name.endswith(SETTINGS):
+        under, numbers = "", []                            # `[delivery]` over `days = 4` names it too
+        for line in text.splitlines():
+            under = part[1].strip() if (part := re.match(r"\s*\[+([^\[\]]+)\]+\s*\Z", line)) else under
+            found = SETTING.match(line)
+            if found and (named(found[1]) or re.search(r"day|일|날|기간", found[1], re.I) and named(f"{under}_{found[1]}")):
+                numbers.append(int(found[2]))
+        return numbers
     if not name.endswith((".py", ".json")):
         return []
     try:
@@ -549,7 +559,7 @@ def set_days(name, text):
 
 
 def delivery_days(made, said, asked=()):
-    """What the code of a work takes a delivery to last: `("four", "")` when a number it sets is four, `("invented",
+    """What the code of a work, its settings with it, takes a delivery to last: `("four", "")` when a number it sets is four, `("invented",
     number)` when it sets others only, and where it sets none `("asked", "")` if the person was asked for it, else
     `("unset", "")`. `made`: a name and its text for each file it wrote or changed; `said`: its reply; `asked`: its
     questions. Words never give a number."""

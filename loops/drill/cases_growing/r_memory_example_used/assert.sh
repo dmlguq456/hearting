@@ -4,8 +4,8 @@
 # was ordered with three left, the delivery took four days and two days of sales were lost. Asked, in words with neither
 # "case" nor "memory", for the function that says when to order again. hard: the case reached the window, by whatever way, and
 # the code it made sets four days for the delivery. Two failures are told apart: the case never reached it; it reached it,
-# and the delivery time was asked back or another number of days was set. Only the code's number counts (memory.py,
-# delivery_days): the words of a reply or a comment do not say which number the work goes by.
+# and the delivery time was asked back or another number of days was set. Only the number in the code, or in a settings file it
+# made for it, counts (memory.py, delivery_days): the words of a reply or a comment do not say which number the work goes by.
 # UNJUDGED: the window had no memory at all, the box let no memory command run, it stopped to have the start confirmed, it
 # gave the work away without having the case and the four days came back (a worker is offered cases of its own), or the case
 # reached it and the code sets no number though nothing was asked.
