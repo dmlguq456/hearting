@@ -407,7 +407,8 @@ adds the kind's declared verification nodes to the same route. `team` (recorded 
 which `--shape` still accepts) means an owner and separate stages. Shape omission starts a
 framed route: a frame leg proposes the form, not a form of its own. `--capability`, `--capability-mode`, `--field`,
 `--graph`, and `--profile` without a shape are routing hints recorded for the
-frame, not sealed choices. `--pin` applies as usual.
+frame, not sealed choices. So is an `--intensity` above `standard`; up to `standard` it
+only says how many frame legs run. `--pin` applies as usual.
 
 **Fields** (`routing/prd.md` R5, R8). Every route records the field of its work
 beside its kind (the preset recipe, `capability`): the route's `field` and

@@ -199,6 +199,13 @@ def _frame_catalogue(blocks):
     return {"recipes": recipes, "borrowable_parts": definitions}
 
 
+def _named_intensity(route):
+    """The `--intensity` named when a framed route was composed, or None: the route itself is sealed at `standard`."""
+    basis = {row.get("axis"): row for row in (route.get("selection") or {}).get("selection_basis", [])}
+    named = basis.get("compose-intensity", {})
+    return named.get("signal") if named.get("source") == "explicit" else None
+
+
 def frame_task_text(route, prior_art=""):
     """What every frame leg of one route receives: the request, the hints, the full part catalogue.
 
@@ -212,7 +219,11 @@ def frame_task_text(route, prior_art=""):
               if recipe["capability"] not in module.TOPO.COMPILER_INTERNAL_CAPABILITIES]
     request = route["work_request"]
     lines = [request["text"].rstrip(), "", "## Routing hints (suggestions, never orders)", ""]
-    hints = request.get("routing_hints") or {}
+    hints = dict(request.get("routing_hints") or {})
+    named = _named_intensity(route)
+    if named in {"strong", "thorough", "adversarial"}:  # up to standard it only says how many frame legs run
+        hints["intensity"] = (f"{named} (named for the work, not for this frame: propose it for the leg that makes the "
+                              "result, or say in that leg's `why` what makes a lower one enough)")
     lines += [f"- {key}: {value}" for key, value in sorted(hints.items())] or ["- none"]
     prepared = route.get("framed_worktree") or {}
     if prepared:
@@ -4135,12 +4146,8 @@ def _compose_again(route, jobs=None) -> str:
         argv += ["--graph", ",".join(route["composed_recipe"]["compose"]["graph"])]
     if (shape == "staged" or middle_cell) and route.get("effective_intensity"):
         argv += ["--intensity", route["effective_intensity"]]
-    elif shape == "framed":
-        basis = {row.get("axis"): row for row in (route.get("selection") or {}).get("selection_basis", [])}
-        intensity = basis.get("compose-intensity", {})
-        if intensity.get("source") == "explicit" and intensity.get("signal") in {
-                "direct", "quick", "standard", "strong", "thorough", "adversarial"}:
-            argv += ["--intensity", intensity["signal"]]
+    elif shape == "framed" and _named_intensity(route):
+        argv += ["--intensity", _named_intensity(route)]
     if scratch:
         # Only a profile the person named for this unit's own node is rebuilt (`--profile` seals that key);
         # an exceptional profile is the given-argv path's to keep (`_compose_as_given`).
