@@ -12,6 +12,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import datetime
 import json
 import re
 from pathlib import Path
@@ -451,6 +452,15 @@ class CommonChangeTest(CommonRuleCase):
     def test_older_words_never_replace_a_common_correction(self):
         old = self.seed("user-correction", "표의 첫 열에는 이름을 쓴다")
         path, sid, _doc = self.assemble([claude(SAID, "2020-01-01T09:00:00Z")])
+        got = self.apply(path, "a", [{**self.rule(sid), "kind": "supersede", "old_id": old}])
+        self.assertEqual([r["reason"] for r in got["skipped"]], ["preference-stale"])
+        self.assertEqual(list(self.common()), [old])
+
+    def test_words_said_before_a_hand_written_rule_the_same_day_never_replace_it(self):
+        old = self.seed("user-correction", "표의 첫 열에는 이름을 쓴다")       # keeps the time it was written
+        midnight = datetime.datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
+        earlier = midnight.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        path, sid, _doc = self.assemble([claude(SAID, earlier)])
         got = self.apply(path, "a", [{**self.rule(sid), "kind": "supersede", "old_id": old}])
         self.assertEqual([r["reason"] for r in got["skipped"]], ["preference-stale"])
         self.assertEqual(list(self.common()), [old])

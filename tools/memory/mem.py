@@ -2079,6 +2079,11 @@ def write_record(tier, scope, rtype, body, cwd_origin=None, tags=None, links=Non
                     " delivery_state=CASE WHEN delivery_state='pending' OR ?='pending' "
                     "THEN 'pending' ELSE delivery_state END WHERE id=?",
                     (today(), requested_delivery, dup))
+            said = [t for t in tags or () if str(t).startswith(SAID_TAG)]
+            if said:    # said again: this time replaces the old one, and stays the only one
+                held = json.loads(con.execute("SELECT tags FROM records WHERE id=?", (dup,)).fetchone()[0] or "[]")
+                held = [t for t in held if not str(t).startswith(SAID_TAG)]
+                con.execute("UPDATE records SET tags=? WHERE id=?", (json.dumps(held + said, ensure_ascii=False), dup))
             if (any(value is not None for value in (headline, aliases, entities, topics, artifact_refs))
                     or _extracted or auto_topics or labels):
                 refresh_capsule(dup)
@@ -2240,14 +2245,14 @@ def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_to
     A ``preference-origin:direct|observed`` tag stays only with its ground in ``links``
     (``evidence:``, or ``approval:`` for observed); the record is then keyed: a retry finds it and an
     observation never replaces a direct instruction. ``said`` (``said_time``) is when the user said
-    it, kept as ``preference-said:``; a manual write is said now. An ``ordered`` write (tidy) never
-    touches a rule with unresolved sync variants or a pending or flagged one, changes a kept rule only
-    with a direct instruction said later, and checks inside the write that the rule is still the
+    it, kept as ``preference-said:``; a manual write is said now, with or without an origin. An
+    ``ordered`` write (tidy) never touches a rule with unresolved sync variants or a pending or flagged
+    one, changes a kept rule only with a direct instruction said later, and checks inside the write that the rule is still the
     ``prior`` ``[body, tags, links]`` its caller read (``False``: still absent), and never brings back
     a rule a person retired. ``on_plan(planned)`` hears the exact ``body``/``tags``/``links`` the
     ordered write will store before it runs. A key keeps the id any store already gave it, so an
     older build's id stays its address; ``key`` is an existing ``(source, id)``; ``trace["written"]``
-    receives what was written. With no origin the write is the earlier one (README "Where a
+    receives what was written. With no origin the write is unkeyed (README "Where a
     preference came from").
     """
     tags = [t for t in tags or [] if isinstance(t, str) and t]
@@ -2260,13 +2265,15 @@ def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_to
     if origin and not any(item.startswith("evidence:" if origin == "direct" else "approval:") for item in links + own):
         origin = None
     links += own if origin == "direct" else []
+    said = (said_time(said) if said else None) if ordered else said_time()
+    stamp = [SAID_TAG + said] if said else []
     if origin is None:
         if stated != len(tags) and not quiet:
             sys.stderr.write("[preference] origin not kept: give one preference-origin:direct|observed tag "
                              "and its ground as a link (direct: evidence:<ref>, observed: approval:<ref>)\n")
-        rid = write_record("durable", scope, "preference", body, cwd_origin=cwd_origin, tags=tags,
-                           links=links, source=subject, topics=topics, auto_topics=auto_topics,
-                           quiet=quiet, labels=labels, **kwargs)
+        rid = write_record("durable", scope, "preference", body, cwd_origin=cwd_origin,
+                           tags=tags if ordered else tags + stamp, links=links, source=subject, topics=topics,
+                           auto_topics=auto_topics, quiet=quiet, labels=labels, **kwargs)
         return rid, ("unkeyed" if rid else "quality")
     if cwd_origin is None:
         cwd_origin = project_key(Path.cwd(), seed=quality_ok(body)[0]) if scope == "project" else "global"
@@ -2275,8 +2282,7 @@ def write_preference(scope, body, *, tags=None, links=None, topics=None, auto_to
     if any(item.startswith("route:") for item in links):
         topics = _merge_auto_topics([*(topics or ()), *(labels or ())], auto_topics)
         auto_topics = None
-    said = (said_time(said) if said else None) if ordered else said_time()
-    tags += [ORIGIN_TAG + origin] + ([SAID_TAG + said] if said else [])
+    tags += [ORIGIN_TAG + origin] + stamp
     con = get_con()
     try:
         if key:
@@ -13701,6 +13707,8 @@ def _cli_main():
                                              session_evidence=main_evidence,
                                              **common)
         else:
+            if args.tier == "durable" and args.type == "user-correction":  # said now, like a preference
+                common["tags"] = [t for t in tags if not t.startswith(SAID_TAG)] + [SAID_TAG + said_time()]
             try:
                 rid = write_record(args.tier, args.scope, args.type, args.body, source=args.source,
                                    maker=_current_maker(), preserve_duplicate=example, quiet=example, **common)
