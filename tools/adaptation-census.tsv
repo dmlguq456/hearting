@@ -146,6 +146,7 @@ shared-utility-deferred	turn_change_record.py
 shared-utility-deferred	native_question_redirect.py
 shared-utility-deferred	native_subagent_redirect.py
 shared-utility-deferred	git_index_lock.py
+shared-utility-deferred	shell_file_use.py
 shared-utility-deferred	codex_tui_exit.py
 shared-utility-deferred	spec_merge.py
 shared-utility-deferred	ship-parent-deploy.py

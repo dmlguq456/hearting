@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Codex PostToolUse bridge for portable spec read markers."""
+"""Codex PostToolUse bridge for portable spec read markers, and for what a shell command read or edited."""
 
 from __future__ import annotations
 
 import json
 import os
-import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -15,10 +14,11 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[3]
 PREFLIGHT = ROOT / "adapters" / "codex" / "bin" / "preflight.sh"
 sys.path.insert(0, str(ROOT / "utilities"))
-from dispatch_contract import resolve_agent_home as _resolve_agent_home  # noqa: E402
 
 
 def _agent_home() -> Path:
+    from dispatch_contract import resolve_agent_home as _resolve_agent_home
+
     return _resolve_agent_home(runtime_pointer=Path.home() / ".codex" / "hearting")
 
 
@@ -111,47 +111,11 @@ def shell_command(payload: dict[str, Any], args: dict[str, Any]) -> str:
     )
 
 
-def shell_read_target(payload: dict[str, Any], args: dict[str, Any]) -> str:
-    command = shell_command(payload, args)
-    if not command:
-        return ""
-    try:
-        tokens = shlex.split(command, posix=True)
-    except ValueError:
-        return ""
-
-    read_commands = {"cat", "sed", "awk", "grep", "rg", "head", "tail", "nl", "less", "more"}
-    if not any(Path(token).name in read_commands for token in tokens):
-        return ""
-
-    base = cwd(payload)
-    for token in tokens:
-        if token.startswith("-") or token in {"|", "&&", "||", ";"}:
-            continue
-        target = normalize(base, token)
-        normalized = target.replace("\\", "/")
-        spec_prd = normalized.endswith("/prd.md") and any(
-            marker in normalized
-            for marker in (
-                "/.agent_reports/spec/",
-                "/.claude_reports/spec/",
-                "/artifacts/spec/",
-                "/shared/spec/",
-            )
-        )
-        core_doc = "/core/" in normalized and normalized.endswith(".md")
-        if spec_prd or core_doc:
-            return target
-    return ""
-
-
 def read_target(payload: dict[str, Any]) -> str:
     name = tool_name(payload)
     args = tool_input(payload)
     if name in {"Read", "read"}:
         return normalize(cwd(payload), first_string(args, "file_path", "filePath", "path", "file"))
-    if is_shell_tool(name):
-        return shell_read_target(payload, args)
     return ""
 
 
@@ -167,6 +131,15 @@ def main() -> int:
     if not session_id:
         session_id = first_string(nested_mapping(payload, "session"), "id")
     session_id = session_id or "codex-hook"
+    args = tool_input(payload)
+    if is_shell_tool(tool_name(payload)):
+        from shell_file_use import observe
+
+        text = observe(shell_command(payload, args), payload.get("tool_response"), str(effective_cwd(payload, args)),
+                       session_id, first_string(payload, "agent_id"))
+        if text:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}}, ensure_ascii=False))
+        return 0
     file = read_target(payload)
     if not file:
         return 0
