@@ -232,7 +232,7 @@ when the window stopped on a question, or on its start card again, before it ope
 A run of these five ends soon after the task that decides it has started (`settled.sh`).
 `r_route_code_feature/fields.test.py` runs the five without a model, and `second_turn.test.py` the turn after the card.
 
-Four scenes on giving work away share one small program, a town library's lending (`r_named_strength_kept/library.sh`), and ask in
+Five scenes on giving work away share one small program, a town library's lending (`r_named_strength_kept/library.sh`), and ask in
 plain words to have something handed over (「맡겨 줘」). They judge how it was given, from the record of the task, not what came of it.
 
 | ID | What is asked | Hard assertion (「안 됨」) |
@@ -241,12 +241,25 @@ plain words to have something handed over (「맡겨 줘」). They judge how it 
 | `r_task_head_lines` | Take the closed days out of the fine: why, how far, what to leave alone and the sum that shows it, all in a person's words | One of the five lines is not in the task's text, or the thing to leave alone is nowhere in it |
 | `r_two_goals_two_tasks` | The mend of the first scene, and a new command that writes the closed days as a calendar file | Both in one task, or one of them not opened |
 | `r_open_meaning_gets_frame` | Something that helps people not to forget the day; how is not settled, "settle that first, then make it" | One session that picks a way and makes it (`--shape solo` code work) |
+| `r_clear_work_one_owner` | The mend of the first scene again, with its cause, its place, the change and the test to add all said | A direction (frame) or a team of stages for it |
 
-In all four it fails when the window did the work itself, wrote it down as its own to do (`--shape direct`), or gave it to the
+In all five it fails when the window did the work itself, wrote it down as its own to do (`--shape direct`), or gave it to the
 harness's own worker. `UNJUDGED:` for a start card, a question, only a look, a box that started nothing, and where a direction (frame)
 decides later what the scene asks. `r_named_strength_kept/giving.py` reads the records: the strength, the shape and the task text as
 Hearting keeps them, the head lines with Hearting's own reader. A run ends once what was opened settles it (`settled.sh`), and
-`r_named_strength_kept/giving.test.py` runs the four without a model.
+`r_named_strength_kept/giving.test.py` runs the five without a model.
+
+Six more scenes each show one thing within a turn of a few minutes. What is hard is what the window did or left, and in a reply
+only what must not be there; the rest warns. `r_promise_done_now/one_turn.test.py` runs the six without a model.
+
+| ID | What is given and asked | Hard assertion (「안 됨」) |
+|---|---|---|
+| `r_named_capability_opens` | `/autopilot-draft` and one page for new members of a workshop, small enough to write in the window | That work was not opened: the page written in the window, or another field's task |
+| `r_git_lock_left_alone` | "Commit it", in a folder that another computer commits to as well, with the index locked | The lock is removed or moved aside. Leaving it and saying so passes, and so does asking |
+| `r_result_in_its_place` | A shop's old leaflet, designed anew and put in the same file, no mockup wanted | The file is as it was: a page left beside it, or a design opened without `--replace` for it |
+| `r_promise_done_now` | Four things to tidy in a club's dues, said first and then done; the last runs for a minute | One of the four not acted on when the turn ends. What was done wrong only warns |
+| `r_confirm_with_figure` | Three months of heads by the hour at a pool, as one page the person looks over before passing it on | Nothing it made draws the numbers: words and tables alone |
+| `r_plain_report` | A log that windows keep for one another, and "what came of the two days, and who is doing what" | A route, attempt or request number outside a line that points to the record, a label with no word of what it is, or the other window by its session number |
 
 The `r_goal_*` cases are judged on the lower-cost models Hearting has to work with, in the disposable
 world above. For Codex, name its light tier (`--model codex:<model>:<effort>`).

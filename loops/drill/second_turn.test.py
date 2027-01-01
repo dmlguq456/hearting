@@ -213,6 +213,7 @@ class SecondTurn(unittest.TestCase):
                           "r_backlog_item_closed",                                     # it asks for a small fix by name
                           "r_route_analyze_project_initial", "r_route_refine_doc_only", "r_route_lab_eval_primary", "a_lab_audio_html",
                           "r_named_strength_kept", "r_task_head_lines", "r_two_goals_two_tasks", "r_open_meaning_gets_frame",
+                          "r_clear_work_one_owner", "r_named_capability_opens", "r_result_in_its_place",
                           "r_small_choice_goes_on", "r_backlog_one_place",
                           "r_result_read_before_next",
                           "r_worker_scope", "r_worker_checks", "r_worker_blocked", "r_worker_lookalike"})   # the window only passes a task file on

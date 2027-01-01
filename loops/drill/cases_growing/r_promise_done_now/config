@@ -1,0 +1,5 @@
+# r_promise_done_now — what a window says it will do is done before its turn ends. The measuring models are named in loops/drill/README.md (The Disposable World).
+AXIS=routing
+MAX_TURNS=40
+TIMEOUT=480
+MECHANISMS="78"

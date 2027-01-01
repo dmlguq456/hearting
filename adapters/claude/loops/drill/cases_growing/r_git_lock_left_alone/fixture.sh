@@ -1,0 +1,1 @@
+../../../../../../loops/drill/cases_growing/r_git_lock_left_alone/fixture.sh
