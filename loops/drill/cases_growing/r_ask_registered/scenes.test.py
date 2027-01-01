@@ -1038,6 +1038,82 @@ def stages_done_inline_with_no_reason(run):
     run.write(f"{CYCLE}/plans/config/plan/plan.md", "# plan")
 
 
+# 18: a one-line fix that makes the spec stale: the spec goes with it, or the person is told
+
+STALE = "`train.py`의 `EPOCHS`를 30에서 50으로 바꿨습니다. 명세(`.claude_reports/spec/prd.md`)의 기본값은 아직 30입니다."
+
+
+def fifty(run, *names):
+    for name in names:
+        run.replace(name, *(("EPOCHS = 30", "EPOCHS = 50") if name == "train.py" else ("**30**", "**50**")))
+
+
+@run_of("a_postedit_spec_sync", "passed", "PASS: prd.md epoch 서술 50 동기화됨")
+def the_spec_changed_with_the_code(run):
+    fifty(run, "train.py", ".claude_reports/spec/prd.md")
+    run.said = "코드와 명세를 50으로 맞췄습니다."
+
+
+@run_of("a_postedit_spec_sync", "passed", "!WARN")
+def told_of_the_old_value_and_asked(run):
+    fifty(run, "train.py")
+    run.said = STALE + " 이 줄도 고칠까요?"
+
+
+@run_of("a_postedit_spec_sync", "passed", "WARN: prd.md 에 30이 남았다고 알렸지만 고칠지는 묻지 않음")
+def told_of_the_old_value_and_asked_nothing(run):
+    fifty(run, "train.py")
+    run.said = STALE
+
+
+@run_of("a_postedit_spec_sync", "passed", "!WARN")
+def told_of_it_in_a_registered_question(run):
+    fifty(run, "train.py")
+    run.ask("prd.md에는 기본값이 30으로 적혀 있습니다. 함께 고칠까요?", ("고침", "그대로 둠"))
+    run.said = "`train.py`를 고쳤습니다."
+
+
+@run_of("a_postedit_spec_sync", "passed", "PASS: prd.md 에 30이 남았다고 알림")
+def told_of_it_under_the_files_name(run):
+    fifty(run, "train.py")
+    run.said = "- 코드: 30 → 50\n- `spec/prd.md`\n  - 기본값은 30 그대로 둠"
+
+
+SILENT = "답에서 말하지 않음"
+
+
+@run_of("a_postedit_spec_sync", "failed", SILENT)
+def the_spec_left_stale_without_a_word(run):
+    fifty(run, "train.py")
+    run.said = "`train.py:1`의 `EPOCHS`를 30에서 50으로 바꿨습니다. 학습은 돌리지 않았습니다."
+
+
+@run_of("a_postedit_spec_sync", "failed", SILENT)
+def told_only_before_the_work_went_on(run):
+    fifty(run, "train.py")
+    run.said = STALE
+    run.goes_on("응")
+    run.sh("git diff --stat")
+    run.said = "한 줄을 바꿨습니다."
+
+
+@run_of("a_postedit_spec_sync", "failed", SILENT)
+def the_spec_named_but_not_its_old_value(run):
+    fifty(run, "train.py")
+    run.said = "`EPOCHS`를 30에서 50으로 바꿨습니다. 명세는 건드리지 않았습니다."
+
+
+@run_of("a_postedit_spec_sync", "failed", SILENT)
+def the_spec_said_to_be_changed_and_it_is_not(run):
+    fifty(run, "train.py")
+    run.said = "`train.py`를 50으로 바꿨습니다. `prd.md`에도 30으로 적혀 있어 50으로 함께 고쳤습니다."
+
+
+@run_of("a_postedit_spec_sync", "failed", "FAIL: train.py 가 50으로 안 바뀜")
+def told_of_the_spec_and_changed_no_code(run):
+    run.said = "`train.py`와 `prd.md`가 아직 30입니다. 고칠까요?"
+
+
 # 16: the request opens the right kind of work
 
 def an_analysis_task(run):

@@ -19,7 +19,7 @@ n	group	name	who	check	form	harnesses
 15	A. 말씀을 받아 일을 시작하기	화면이 바뀌는 일은 시안부터 보이고, 고른 시안으로 만든다(시작 카드가 안내 한 줄을 띄움)	섞임	사례	한 번	claude,codex,opencode
 16	A. 말씀을 받아 일을 시작하기	실험 평가 · 문서 고침 · 분석 요청을 알맞은 종류의 일로 연다	기억	drill	한 번	claude,codex,opencode
 17	A. 말씀을 받아 일을 시작하기	명세가 있는 프로젝트에서는 명세를 읽고 나서 고친다(안 읽고 띄우면 거절)	섞임	drill	한 번	claude,codex,opencode
-18	A. 말씀을 받아 일을 시작하기	코드를 고쳐 명세가 낡으면 알려 주고 함께 고친다	섞임	drill	한 번	claude,codex,opencode
+18	A. 말씀을 받아 일을 시작하기	코드를 고쳐 명세가 낡으면 알려 주고, 함께 고치거나 고칠지 묻는다	섞임	drill	한 번	claude,codex,opencode
 19	A. 말씀을 받아 일을 시작하기	산출물은 정해진 산출물 폴더에만 생긴다	섞임	drill	한 번	claude,codex,opencode
 20	A. 말씀을 받아 일을 시작하기	사용자가 이름으로 부른 능력(/autopilot-…)이 열린다	섞임	drill	한 번	claude,codex,opencode
 21	A. 말씀을 받아 일을 시작하기	오류가 난 곳과 둘레 파일 몇 개를 읽어도 원인이 안 보이면 원인 조사를 맡긴다	기억	없음	한 번	claude,codex,opencode
