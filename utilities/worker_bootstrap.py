@@ -2153,6 +2153,14 @@ def _resource_start_line(route, route_file, node, output_dir, run_id, proof) -> 
             failed + "replace only `<approved command>` with the approved payload command")
 
 
+def owner_prepares(node) -> str:
+    """What an evaluation's owner has ready before its smoke: no stage of that graph writes it, and the smoke's
+    worker only runs and checks. "" for any other stage (a setup smoke follows the scaffold that writes it)."""
+    if node.get("completion_gate") != "hash-bound-smoke" or "eval-spec" not in (node.get("inputs") or ()):
+        return ""
+    return "the evaluation runner, its input list, the config snapshot and any record eval-spec.md asks of you"
+
+
 def file_wait_step(route, route_file, node) -> str:
     """One line before the stage that needs files another run may still be making; "" for any other stage."""
     from resource_file_wait import offered
@@ -2162,7 +2170,10 @@ def file_wait_step(route, route_file, node) -> str:
                           "--route", str(route_file), "--node", str(node["id"])])
     hold = (f"do not start {node['id']} or any worker for it" if _dispatchable_stage(node)
             else "do not end the work or watch for it yourself")
-    return (f"Before {node['id']}: if a file it needs (a checkpoint, its `.sha256`) is not out yet, {hold}. Run `{command} --producer <run id> <file>` once and end the turn "
+    ready = owner_prepares(node)
+    first = (f"its worker only runs and checks; {ready} are yours to write first, starting before any wait. If"
+             if ready else "if")
+    return (f"Before {node['id']}: {first} a file it needs (a checkpoint, its `.sha256`) is not out yet, {hold}. Run `{command} --producer <run id> <file>` once and end the turn "
             "with `runtime_wait: registered-children`; the runtime wakes you when they are out. Replace `<file>` with "
             "every file needed together and `<run id>` with the run that makes them; leave `--producer` out when "
             "you do not know it.")

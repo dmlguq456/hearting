@@ -649,6 +649,18 @@ class FileWaitRecordTest(OwnerLoop):
         self.assertIn("do not start eval-smoke or any worker for it", lines[at[0]])
         self.assertTrue(lines[at[0] + 1].startswith("2. eval-smoke "), lines[at[0] + 1])
 
+    def test_an_evaluation_owner_has_the_runner_ready_before_it_waits_and_before_it_starts_the_smoke(self):
+        """No stage of an eval graph writes the runner. An owner told only to wait, then only to start, sent a
+        smoke worker that found no runner and ended BLOCKED within a minute."""
+        smoke = next(n for n in self.route["nodes"] if n["id"] == "eval-smoke")
+        line = WB.file_wait_step(self.route, self.path, smoke)
+        self.assertLess(line.index("the evaluation runner"), line.index("await-files"))
+        said = FILE_WAIT.next_step(self.route, self.path, "eval-smoke")
+        self.assertLess(said.index("the evaluation runner"), said.index("start eval-smoke with"))
+        # A setup smoke follows the scaffold stage that writes its runner: its words stay as they were.
+        setup = {**smoke, "id": "smoke", "inputs": ["experiment-scaffold", "config"]}
+        self.assertTrue(WB.file_wait_step(self.route, self.path, setup).startswith("Before smoke: if a file it needs"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
