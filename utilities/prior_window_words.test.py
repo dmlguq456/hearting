@@ -28,9 +28,16 @@ from fleet import titles  # noqa: E402
 HEAD = "이 프로젝트의 앞선 창(닫힘)에서 사용자가 한 말씀입니다 (원문):"
 END = "(앞선 창의 말씀 끝)"
 START = 1_798_000_000.0
-# A process of a harness: it makes the hook calls it is given, or starts the server that makes them.
+# A process of a harness: it makes the hook calls it is given, or starts the server that makes them. With a terminal
+# named it takes that one as its own and leaves its input and output as they are; a program of that terminal runs it.
 PROCESS = """import json, os, subprocess, sys
 job = json.loads(os.environ["PRIOR_JOB"])
+if job.get("screen"):
+    os.setsid()
+    os.close(os.open(job.pop("screen"), os.O_RDWR))
+    os.environ["PRIOR_JOB"] = json.dumps(job)
+    if job["program"]:
+        sys.exit(subprocess.run([job["harness"], *sys.argv], executable=job["python"]).returncode)
 if job.get("server") and "serve" not in sys.argv:
     sys.exit(subprocess.run(["opencode", sys.argv[0], "serve", *job["server"]], executable=job["python"]).returncode)   # (its own name hides the interpreter)
 sys.path.insert(0, job["utilities"])
@@ -72,16 +79,23 @@ class Base(unittest.TestCase):
             more["now"] = self.now
         return made
 
-    def process(self, harness, words, calls, *, terminal=True, server=None, env=None, cwd=None):
-        """What the calls gave, made from a ``harness`` process with this command line."""
+    def process(self, harness, words, calls, *, terminal=True, server=None, env=None, cwd=None, given=None, program=False):
+        """What the calls gave, made from a ``harness`` process with this command line: a window, or with ``given`` (its
+        input) a command of a terminal, which a ``program`` of that terminal runs, or one without any terminal."""
         out = self.tmp / "out.json"
         job = {"utilities": str(HERE), "cwd": str(cwd or self.repo), "calls": calls, "out": str(out), "server": server,
-               "python": sys.executable}
-        argv, given = [harness, str(self.script), *words], {**os.environ, **(env or {}), "PRIOR_JOB": json.dumps(job)}
-        if terminal:
+               "python": sys.executable, "harness": harness, "program": program}
+        keeper = screen = None
+        if terminal and given is not None:
+            keeper, screen = pty.openpty()
+            job["screen"] = os.ttyname(screen)
+        argv, own = [harness, str(self.script), *words], {**os.environ, **(env or {}), "PRIOR_JOB": json.dumps(job)}
+        if program:
+            argv[0] = "a-program"
+        if terminal and given is None:
             pid, screen = pty.fork()
             if not pid:
-                os.execve(sys.executable, argv, given)
+                os.execve(sys.executable, argv, own)
             shown = b""
             try:
                 while part := os.read(screen, 4096):
@@ -91,7 +105,10 @@ class Base(unittest.TestCase):
             os.close(screen)
             self.assertEqual(os.waitpid(pid, 0)[1], 0, shown.decode())
         else:
-            subprocess.run(argv, executable=sys.executable, env=given, check=True, timeout=60, start_new_session=True)
+            subprocess.run(argv, executable=sys.executable, env=own, check=True, timeout=60, start_new_session=not terminal,
+                           **({"stdin": given} if hasattr(given, "fileno") else {"input": given or b""}))
+            for end in filter(None, (keeper, screen)):
+                os.close(end)
         return json.loads(out.read_text(encoding="utf-8"))
 
     def window(self, harness, *texts, sid=None, words=(), end=True, **more):
@@ -132,16 +149,24 @@ class WindowProcessTest(Base):
         agents = {"CLAUDE_CODE_SESSION_ID": "x", "CODEX_THREAD_ID": "y", "OPENCODE_SESSION_ID": "z"}
         once = {"claude": ["-p"], "codex": ["exec"], "opencode": ["run", "--standalone"]}
         self.window("claude", "앞 창의 말")
+        (self.tmp / "note").write_text(typed, encoding="utf-8")
+        note = open(self.tmp / "note", "rb")
+        self.addCleanup(note.close)
         for harness, number in zip(st.HARNESSES, agents.items()):
             server = ["--stdio"] if harness == "opencode" else None
             carried = ["--prompt", brief] if harness == "opencode" else ["--model", "m", brief]
             for name, words, text, more, own in (
                     ("a window another session opened with it", carried, brief, {}, False),
                     ("typed in a window", ["--model", "m"], typed, {}, True),
-                    ("a one-time run", [*once[harness], typed], typed, {"terminal": False}, True),
-                    ("a one-time run read from its input", once[harness], typed, {"terminal": False}, True),
+                    ("a one-time run typed in a terminal", [*once[harness], typed], typed, {"given": b""}, True),
+                    ("one that reads the text from a file", once[harness], typed, {"given": note}, True),
                     ("a one-time run from an agent's shell", [*once[harness], typed], typed,
-                     {"terminal": False, "env": dict([number])}, False)):
+                     {"given": b"", "env": dict([number])}, False),
+                    ("a one-time run a program of the terminal starts", [*once[harness], typed], typed,
+                     {"given": b"", "program": True}, False),
+                    ("a one-time run without a terminal", [*once[harness], typed], typed, {"terminal": False}, False),
+                    ("a window given the text through a pipe", ["--model", "m"], typed, {"given": typed.encode()}, False),
+                    ("a window given the text from a file", ["--model", "m"], typed, {"given": note}, False)):
                 with self.subTest(harness=harness, case=name):
                     sid = self.sid(harness)
                     got = self.process(harness, words, self.calls(harness, sid, [text]), server=server, **more)[-1]
@@ -158,12 +183,12 @@ class WindowProcessTest(Base):
         sid, opened = self.sid("claude"), self.sid("opencode")
         for number, text in enumerate(("첫 마디", "둘째 마디", "셋째 마디")):
             self.process("claude", ["-p", text, *(["--resume", sid] if number else [])],
-                         self.calls("claude", sid, [text], "resume" if number else "startup"), terminal=False)
+                         self.calls("claude", sid, [text], "resume" if number else "startup"), given=b"")
             self.process("opencode", ["run", "--standalone", *(["--session", opened] if number else []), text],
-                         self.calls("opencode", opened, [text]), terminal=False, server=["--stdio"])
+                         self.calls("opencode", opened, [text]), given=b"", server=["--stdio"])
         words = {"첫 마디": True, "둘째 마디": True, "셋째 마디": True}
         self.assertEqual((self.said("claude", sid), self.said("opencode", opened)), (words, words))
-        self.process("opencode", ["run", "--standalone", "--session", opened, "에이전트가 시킨 말"], terminal=False, server=["--stdio"],
+        self.process("opencode", ["run", "--standalone", "--session", opened, "에이전트가 시킨 말"], given=b"", server=["--stdio"],
                      calls=self.calls("opencode", opened, ["에이전트가 시킨 말"]), env={"CLAUDE_CODE_SESSION_ID": "x"})
         self.assertFalse(self.said("opencode", opened)["에이전트가 시킨 말"])
 
@@ -194,6 +219,14 @@ class WindowProcessTest(Base):
                     self.assertIs(st._person_wrote(harness, found, text), wrote)
                     if harness == "opencode":                                    # no search with each later prompt
                         self.assertIsNone(st._window_process(harness, "s", text, {}, False))
+
+    def test_the_harness_is_asked_once_about_one_prompt(self):
+        import session_shell
+        for answer in ((session_shell.process(os.getpid()), {}), None, OSError("no answer")):
+            with self.subTest(answer=answer), mock.patch.object(session_shell, "_lifecycle_owner", side_effect=[answer]) as asked:
+                for call, more in self.calls("codex", self.sid("codex"), ["첫 말"])[1:]:
+                    st.run_hook(*call, cwd=str(self.repo), startup_context={}, deferred=[], env={}, **more)
+                self.assertEqual(asked.call_count, 1)
 
     def test_a_conversation_kept_in_the_background_has_no_window(self):
         import pane_ownership
@@ -232,13 +265,21 @@ class NewWindowTest(Base):
             self.talk(harness, "앞 창의 말")
         everything = ["앞 창의 말"] * 3
         self.assertEqual(self.given("claude", "진행해"), everything)            # a bare go-ahead opens one too
+        for text in ("/compact", "/hearting-claude:session-tidy", '<pasted_content id="a1">\n붙여 넣은 글\n</pasted_content id="a1">'):
+            self.assertEqual(self.given("claude", text), everything)             # and so does a command, or a paste
         for harness in ("claude", "codex"):
             for source in ("resume", "fork", "clear", "compact", "select", ""):
                 with self.subTest(harness=harness, source=source):
                     self.assertEqual(self.given(harness, "새 창의 말", source=source), [])
         notice = "<task-notification>\n<summary>끝난 일</summary>\n</task-notification>"
+        ref = "0123456789abcdef" * 2
+        unproved = (f"인계 카드입니다\n\n(peer-from: claude [62] ; ref={ref})", "끝난 일\n\n— [d4] 창고",
+                    f"끝난 일\n\n(runtime-from: Hearting runtime ; ref={ref})", "[요청 rq-00aa11] [74] → [wB] │ 자리 인계",
+                    f'<pasted_content id="a1">\n인계\n\n(peer-from: claude [62] ; ref={ref})\n</pasted_content id="a1">')
         for harness in st.HARNESSES:
             with self.subTest(harness=harness):
+                for text in unproved:                                          # a mark no record proves
+                    self.assertEqual(self.given(harness, text), [], text)
                 self.assertEqual(self.given(harness, "일꾼의 글", env={"AGENT_SESSION_ROLE": "worker"}), [])
                 self.assertEqual(self.given(harness, notice), [])
                 self.assertEqual(self.given(harness, notice, "그다음 친 말"), [])

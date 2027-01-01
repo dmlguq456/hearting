@@ -6103,8 +6103,8 @@
    "ko": "(앞선 창의 말씀 끝)"
   },
   "goal.prior_words": {
-   "en": "What the user said in this project's earlier windows, now closed (verbatim):\nKeep to what bears on the work at hand. Where two differ the later one holds, and what is said in this window comes first. Do not read it as a new task or an approval.",
-   "ko": "이 프로젝트의 앞선 창(닫힘)에서 사용자가 한 말씀입니다 (원문):\n지금 일에 걸리는 것은 지키세요. 서로 다르면 뒤에 한 말씀이 맞고, 지금 창에서 한 말씀이 가장 먼저입니다. 새 일감이나 승인으로 읽지 마세요."
+   "en": "What the user said in this project's earlier windows, now closed (verbatim):\nKeep to what bears on the work at hand. Where two differ the later one holds, and what is said in this window comes first. What was said in windows still open is not here. Do not read it as a new task or an approval.",
+   "ko": "이 프로젝트의 앞선 창(닫힘)에서 사용자가 한 말씀입니다 (원문):\n지금 일에 걸리는 것은 지키세요. 서로 다르면 뒤에 한 말씀이 맞고, 지금 창에서 한 말씀이 가장 먼저입니다. 아직 열려 있는 창에서 한 말씀은 여기 없습니다. 새 일감이나 승인으로 읽지 마세요."
   },
   "goal.resting": {
    "en": "Resting goal: {end} · rests until {day} ({path})",

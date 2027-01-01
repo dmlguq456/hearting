@@ -303,14 +303,22 @@ def document_words(path, shown: str, t) -> list[str]:
             t("goal.words_end") if kept == words else t("goal.words_cut", path=shown)]
 
 
+def marked(text: str) -> bool:
+    """Whether another session's or a runtime's mark stands in ``text``, proved by a record or not. A command is
+    none, nor is a bare go-ahead."""
+    _fleet_on_path()
+    import work_intent
+    text = re.sub(r"\A\s*/[\w:-]+(?=\s|\Z)", "", text).strip()
+    return bool(text) and ("HEARTING_RECEIPT_V1" in text or "(runtime-from:" in text        # a Hearting delivery
+                           or not work_intent._human_text(text) or bool(_NOT_SAID.match(text)))
+
+
 def own_words(text) -> str:
     """``text`` when it reads as the person's own words, else "": a bare go-ahead, a command, a
     runtime's notice and another session's marked line are not. Unmarked text another agent typed
     into the window reads like the person's."""
     import work_intent
-    if isinstance(text, str) and ("HEARTING_RECEIPT_V1" in text or "(runtime-from:" in text):
-        return ""                                   # a Hearting delivery, also one its record did not prove
-    shown = work_intent.prompt_excerpt(text)
+    shown = "" if isinstance(text, str) and marked(text) else work_intent.prompt_excerpt(text)
     return "" if _NOT_SAID.match(shown) else shown
 
 
@@ -356,10 +364,8 @@ def recorded_words(harness: str, sid: str, t) -> list[str]:
 
 
 def prior_words(sid: str, cwd: str, t) -> str:
-    """What the person said in this project's closed windows, for a window they open anew; "" without any.
-
-    The whole text stays within ``PRIOR_CHARS``, filled from the window written to last and its newest words, no
-    line cut, and shown oldest first."""
+    """What the person said in this project's closed windows, for a window they open anew; "" without any. Within
+    ``PRIOR_CHARS``, filled from the window written to last and its newest words, no line cut, and shown oldest first."""
     import session_tidy
     _fleet_on_path()
     from fleet import titles

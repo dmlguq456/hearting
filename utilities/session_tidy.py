@@ -2318,8 +2318,8 @@ def closed_windows_of(cwd: str) -> Callable[[str, str], bool]:
     def closed(harness: str, sid: str) -> bool:
         rows = session_rows(harness, sid)
         folder = next((row["cwd"] for row in rows if row.get("cwd")), "")
-        key = cached_project_key(folder, cache) if folder != cwd else ""
-        return bool(recorded_end(rows) and folder and (folder == cwd or key and key == project_key_for(cwd)))
+        return bool(recorded_end(rows) and folder and (
+            folder == cwd or (key := cached_project_key(folder, cache)) and key == project_key_for(cwd)))
     return closed
 
 
@@ -3578,15 +3578,14 @@ def _command_words(pid: int) -> list:
     return [os.fsdecode(word) for word in process_row.argv(pid) or () if word]
 
 
-def _window_process(harness: str, sid: str, text: str, env, first: bool = True) -> Optional[int]:
-    """The process of this session's window or one-time run; None when it cannot be told.
-
-    Who came through OpenCode's shared service is looked for with the ``first`` prompt alone, as it takes a search."""
+def _window_process(harness: str, sid: str, text: str, env, first: bool = True, asked=None) -> Optional[int]:
+    """The process of this session's window or one-time run; None when it cannot be told. ``asked`` holds what this hook
+    was told already, a failure too. OpenCode's shared service takes a search: for the ``first`` prompt alone."""
     import process_row
     from pane_ownership import _caller_runtime
     if harness != "opencode":
         import session_shell
-        found = (session_shell._lifecycle_owner(harness, sid, env) or [None])[0]
+        found = ((asked[0] if asked else session_shell._lifecycle_owner(harness, sid, env)) or [None])[0]
         # The service above a conversation Claude keeps in the background was given the text, not this process.
         return found["pid"] if found and not (harness == "claude" and _caller_runtime(found["parent"], harness)[1]) else None
     owner, service = _caller_runtime(os.getpid(), harness)
@@ -3605,54 +3604,52 @@ def _window_process(harness: str, sid: str, text: str, env, first: bool = True) 
 def _person_wrote(harness: str, pid: Optional[int], text: str) -> Optional[bool]:
     """Whether the person gave this prompt to the process it came through; None when that cannot be told.
 
-    A window's command line carries the text another session opened it with; what it does not carry was typed in
-    the window. A one-time run always carries it: an agent's own shell hands its session's number down to one."""
+    A window's command line carries the text another session opened it with; what it does not carry was typed in the
+    window, unless its input is a pipe or a file. A one-time run was typed in a terminal when it leads its own job (one
+    a program starts runs in the program's): an agent's own shell hands its session's number down to it."""
     import process_row
     import session_identity
     words = _command_words(pid) if pid else []
     row = process_row.row(pid) if words else None
-    if row is None:
+    if row is None or not row["tty"]:
         return None
     once = {"claude": {"-p", "--print"}, "codex": {"exec", "e", "review"}, "opencode": {"run"}}[harness]
-    if row["tty"] and not once & set(words[1:]):
-        return not _carried(words[1:], text)
-    given = process_row.environ(pid)
-    return not session_identity.session_ids(dict(
-        os.fsdecode(entry).partition("=")[::2] for entry in given)) if given else None
+    if not once & set(words[1:]):
+        typed = any(fd == 0 and re.match(r"/dev/(pts/|tty)", path) for fd, path, _folder in process_row.open_files(pid, 1.0) or ())
+        return False if _carried(words[1:], text) else typed or None
+    given = process_row.environ(pid) if row["pgid"] == pid else None
+    return not session_identity.session_ids(dict(os.fsdecode(entry).partition("=")[::2] for entry in given)) if given else None
 
 
 def _forked(harness: str, sid: str, transcript: str) -> bool:
     """Whether the harness's own record says this conversation was copied from another (Claude says it at the start)."""
     if harness == "codex":
-        import goal_line
-        goal_line._fleet_on_path()
         from fleet.collectors import codex
         return bool(codex._rollout_meta(transcript).get("forked_from_id"))
     if harness == "opencode":
-        import sqlite3
         import tidy_transcripts
-        with contextlib.suppress(sqlite3.Error), tidy_transcripts._opencode_view(tidy_transcripts.opencode_db_path()) as con:
+        with contextlib.suppress(Exception), tidy_transcripts._opencode_view(tidy_transcripts.opencode_db_path()) as con:
             return bool((con.execute("SELECT fork_session_id FROM session_v2 WHERE id = ?", (sid,)).fetchone() or [None])[0])
     return False
 
 
-def _prompt_opening(seat: Seat, harness: str, sid: str, sequence: int, text: str, transcript: str, env) -> dict:
+def _prompt_opening(seat: Seat, harness: str, sid: str, sequence: int, text: str, transcript: str, env, asked=None) -> dict:
     """What the process a prompt came through says of it: ``person``, whether the person wrote it; ``new``, whether it
     opens a window the person opened anew.
 
-    Only the first prompt after the session's process opened is asked about, and every one of OpenCode's: it
-    records no start that says another process took the session up."""
-    starts = [row for row in _read_ledger_lines(seat) if row.get("event") == "start"
-              and (row.get("harness"), row.get("sid")) == (harness, sid)]
-    last = starts[-1] if starts else {}
+    Asked of the first prompt after the process opened, and of all of OpenCode's: it records no reopening."""
+    import goal_line
+    last = next((row for row in reversed(_read_ledger_lines(seat)) if row.get("event") == "start"
+                 and (row.get("harness"), row.get("sid")) == (harness, sid)), {})
     first = last.get("source") not in {"clear", "compact"} and sequence == int(last.get("prompt_seq") or 0) + 1
     if not first and harness != "opencode":
         return {"person": True}
     wrote = None
     with contextlib.suppress(Exception):
-        wrote = _person_wrote(harness, _window_process(harness, sid, text, env, first), text)
+        wrote = _person_wrote(harness, _window_process(harness, sid, text, env, first, asked), text)
     return {"person": wrote is True or not first and wrote is None,
             "new": bool(first and wrote and sequence == 1 and last.get("source") in {"startup", None if harness == "opencode" else "startup"}
+                        and not goal_line.marked(_PROMPT_PASTE_BLOCK.sub(lambda block: block["body"], text))
                         and not _forked(harness, sid, transcript))}
 
 
@@ -4788,19 +4785,20 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
     caller's own final output.
     """
     env = os.environ if env is None else env
+    asked = None
     if harness == "codex" and sid and event in ("start", "prompt"):
         # A shared daemon's inherited environment belongs to its first client.
         # The common shell bridge resolves the current thread's actual TUI and
         # applies its worker/attachment checks before selecting a terminal.
         with contextlib.suppress(Exception):
             import session_shell
-            session_shell.lifecycle(harness, event, sid, env=env, source=source)
+            asked = (session_shell.lifecycle(harness, event, sid, env=env, source=source),)
     if is_worker(env) or harness not in HARNESSES or not sid or event not in ("start", "prompt", "compact", "runtime-status"):
         return ""
     if env.get("HEARTING_SHELL_SOCKET") and event in ("start", "prompt") and harness == "claude":
         with contextlib.suppress(Exception):
             import session_shell
-            session_shell.lifecycle(harness, event, sid, env=env, source=source)
+            asked = (session_shell.lifecycle(harness, event, sid, env=env, source=source),)
     if event == "runtime-status":
         if harness == "opencode":
             observed = False
@@ -4987,7 +4985,7 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
                     clear.note_real_prompt_locked(seat, harness, sid, sequence, now)
             with contextlib.suppress(Exception):
                 if not notification and (prompt_meta or {}).get("child") is not True:
-                    opening = _prompt_opening(seat, harness, sid, sequence, prompt_text, transcript, env)
+                    opening = _prompt_opening(seat, harness, sid, sequence, prompt_text, transcript, env, asked)
             with contextlib.suppress(Exception):
                 record_prompt_display(seat, harness, sid, sequence, prompt_text, now, person=opening.get("person", False),
                                       answered=answered_wait, transcript=transcript,

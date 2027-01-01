@@ -1626,8 +1626,8 @@ def _lifecycle_owner(harness: str, sid: str, env: dict):
 
 
 def lifecycle(harness: str, event: str, sid: str, *, env=None, source: str = "",
-              seq: int | None = None) -> None:
-    """Silent native hook report, separate from all prompt classification.
+              seq: int | None = None):
+    """Silent native hook report, separate from all prompt classification. Gives the ``_lifecycle_owner`` it found.
 
     A start carries the native's own start reason (``clear`` keeps the process and its
     model, spec E9 rule 34 (f)). A caller can capture ``seq`` in monotonic
@@ -1650,7 +1650,7 @@ def lifecycle(harness: str, event: str, sid: str, *, env=None, source: str = "",
     me, env = selected
     endpoint, token = env.get("HEARTING_SHELL_SOCKET"), env.get("HEARTING_SHELL_TOKEN")
     if not endpoint or not token:
-        return
+        return selected
     if seq is None:
         import time
         seq = time.monotonic_ns() // 1000
@@ -1663,12 +1663,13 @@ def lifecycle(harness: str, event: str, sid: str, *, env=None, source: str = "",
     if (_report(endpoint, req).get("reason") != "selection-changed" or harness != "codex"
             or not any(row["native_pid"] == me["pid"] and row["native_start"] == me["start"]
                        for row in bindings(harness="codex", sid="-"))):
-        return
+        return selected
     # The seat still names no thread: Codex runs no start hook for a window reopened while its
     # thread's turn ran, and a start may have come while the footer could not be read. This
     # event's thread was proved the window's current one above, so it is selected first.
     _report(endpoint, {**req, "event": "select"})
     _report(endpoint, {**req, "seq": seq + 1})
+    return selected
 
 
 def _report(endpoint, req) -> dict:
