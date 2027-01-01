@@ -3393,10 +3393,9 @@ Use the exact `pane=` address from `start` for the first Codex `request` or `pro
 
 Window contract: every pane Hearting opens comes from
 `utilities/terminal_surface.py:open_pane`, reached through `peer-steward start`
-(another session), `hearting run pane open <command>` (a command output pane),
-`interactive-main-recovery --start` and Fleet `--window`. Peer start and
-recovery pass the Herdr reference they already checked (a project start passes
-its workspace, and no pane is split there). Without the `herdr` command a peer
+(another session), `hearting run pane open <command>` (a command output pane)
+and Fleet `--window`. Peer start passes the Herdr reference it already checked
+(a project start passes its workspace, and no pane is split there). Without the `herdr` command a peer
 start prints one `started=false reason=herdr-not-found` line, exits 4 and
 queues no retry notice; the work stays in the calling session. `pane open` and Fleet use the caller's
 Herdr pane when the shared live ownership proof holds, then the tmux server
@@ -3449,9 +3448,7 @@ the automatic clear and continue, `peer-steward prompt`, `clear`, `continue`,
 Fleet tags resolve among that server's panes), the Claude idle callback retries
 pending delivery there, the pane header of all three harnesses goes to the tmux
 pane title and the `@hearting_title` pane option (a shared Codex service, which
-runs hooks in some other pane's environment, sets none), and
-`interactive-main-recovery` checks and opens through tmux on a checked
-owner-only socket. An open question's notification (registration, then the 1 h
+runs hooks in some other pane's environment, sets none). An open question's notification (registration, then the 1 h
 and 6 h reminders) uses Herdr's `notification show`, tried again on the next
 refresh when it fails; without Herdr, and once in addition when Herdr's call
 fails, it is one status-line message on each client attached to the tmux

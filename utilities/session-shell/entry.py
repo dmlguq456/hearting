@@ -37,11 +37,8 @@ def interactive(harness, args):
             args and args[0] in {"auth", "doctor", "update", "install", "mcp", "plugin", "agents", "setup-token"})
     if harness == "opencode":
         return not (args and args[0] in {"run", "serve", "web", "auth", "models", "mcp", "upgrade", "uninstall", "stats", "export", "import", "db", "debug", "github", "acp"})
-    # Reuse the existing Codex command classifier without changing its ingress.
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("shell_codex_launcher", ROOT / "utilities/codex-launcher.py")
-    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
-    return module.should_manage(args)
+    import codex_command
+    return codex_command.interactive(args)
 
 
 def real_node(node):
