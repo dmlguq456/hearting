@@ -8662,19 +8662,14 @@ def recovery_records():
     The one reader of these records: routine recall never shows them. Nothing is changed;
     the caller (tools/install/herdr_recovery.py) validates each body against its own
     allowlisted schema. Per source the newest record of the recovery place (D-120) is given,
-    with the records kept from earlier boots. ``last_sync_applied_at`` is this store's newest
-    folded operation, so a record that just arrived is not read as freshly captured. A record
-    of this store still waiting for the remote asks for another send."""
+    with the records kept from earlier boots. A record of this store still waiting for the remote
+    asks for another send."""
     import recovery_slot
 
-    records, applied, remote = [], None, None
+    records, remote = [], None
     if DB.exists():
         con = get_con()
         try:
-            try:
-                applied = con.execute("SELECT MAX(applied_at) FROM sync_applied").fetchone()[0]
-            except sqlite3.Error:
-                applied = None
             try:
                 remote = bool(sync_v2.remote_policy(_sync_environment()).get("enabled"))
             except Exception:
@@ -8684,8 +8679,7 @@ def recovery_records():
             con.close()
     print(json.dumps({
         "records": records,
-        "remote_enabled": remote,
-        "last_sync_applied_at": applied}, sort_keys=True, ensure_ascii=False))
+        "remote_enabled": remote}, sort_keys=True, ensure_ascii=False))
     if any(record["exchange"].get("outbox_state") not in (None, "confirmed") for record in records):
         _exchange_retry_recovery()
 

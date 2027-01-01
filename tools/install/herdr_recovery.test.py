@@ -1586,9 +1586,9 @@ class MemoryExchangeTests(ExchangeFixture):
         result = self.publish()
         # A record with the right type but a malformed body is a typed problem, not a crash.
         self.sync("a", "b")
-        rows, applied = rec.read_records(env_b)
+        rows = rec.read_records(env_b)
         junk = {**rows[0], "id": "junk", "source_key": "herdr-recovery:junk:default", "body": "this is not json at all"}
-        with mock.patch.object(rec, "read_records", return_value=([junk, *rows], applied)):
+        with mock.patch.object(rec, "read_records", return_value=[junk, *rows]):
             found = rec.discover(env_b)
         self.assertEqual([p["status"] for p in found["problems"]], ["record-malformed"])
         self.assertEqual([s["source"] for s in found["sources"]], ["host-a/default"])
@@ -1658,7 +1658,7 @@ class MemoryExchangeTests(ExchangeFixture):
                  "body": rec.build_record(*rec.verify_bundle(Path(second["backup_path"]), full=True)[:1],
                                           rec.verify_bundle(Path(second["backup_path"]))[1],
                                           f"host-a/default/{second['generation']}").decode()}]
-        with mock.patch.object(rec, "read_records", return_value=(rows, None)):
+        with mock.patch.object(rec, "read_records", return_value=rows):
             entry = rec.discover(env_b)["sources"][0]
         self.assertTrue(entry["conflict"])
         self.assertEqual(entry["generation"], second["generation"])
