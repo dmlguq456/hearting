@@ -966,8 +966,33 @@ print(json.dumps({'type':'result','subtype':'success','is_error':False,'result':
         self.assertEqual(self.admission(gap["node"]).budget.state, "verdictless-bound")
         seals = self.jobs.parent / "recovery" / "partial-group"
         before = sorted(seals.glob("*.json"))
-        self.assert_atomic_refusal(reason="review-verdictless-bound")
+        refused = self.assert_atomic_refusal(reason="review-verdictless-bound")
         self.assertEqual(sorted(seals.glob("*.json")), before)
+        # The refusal carries the completion the owner may publish now, accepted exactly as printed.
+        # With its peer passed nothing is left: the same start reuses both and launches nothing.
+        self.complete_bound_leg(refused, gap["node"], "-inline")
+        finished = self.launch()
+        self.assertEqual((finished["state"], finished["newly_started"], finished["existing"]),
+                         ("idempotent-existing", 0, 2), finished)
+        self.assertEqual({leg["node"] for leg in finished["legs"]}, {gap["node"], sibling["node"]})
+        # Later content is not what the owner checked: that completion is not reused, and the refusal
+        # prints a fresh one for the new content.
+        (self.repo / "x").write_text("changed after the owner's check\n")
+        refused = self.assert_atomic_refusal(reason="review-verdictless-bound")
+        self.complete_bound_leg(refused, gap["node"], "-inline-2")
+
+    def complete_bound_leg(self, refused, node_id, attempt_suffix):
+        """Run a bound leg's printed completion command verbatim; it records an owner-run, not a review PASS."""
+        command = shlex.split(refused["recovery_complete_command"])
+        evidence = Path(command[command.index("--evidence") + 1])
+        self.assertIn(str(evidence), refused["recovery_hint"])
+        evidence.write_text("Checked by the owner: nothing blocks (" + attempt_suffix + ").\n")
+        self.run_cmd([sys.executable, *command[1:]])
+        marker = self.marker(node_id)
+        self.assertEqual((marker["attempt_id"], marker["reviewer_kind"], marker["review_independence"],
+                          marker["round_census"]["closure_class"]),
+                         (self.owner + "-" + node_id + attempt_suffix, "owner-inline", "degraded",
+                          "review-verdictless-bound"), marker)
 
     def _case_test_a_real_group_gap_puts_its_start_before_the_inspection(self):
         # No mocks past the outer CLI: the notice the supervisors render and the poll-fallback

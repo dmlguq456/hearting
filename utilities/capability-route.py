@@ -3164,7 +3164,9 @@ def main():
                             jobs=inherited_jobs
                 if a.check:
                     if a.output or review_claim or explicit_attempt_metadata or a.subsession_manifest:
-                        raise ValueError("owner-closure-check-requires-exact-jobs-attempt-and-no-overrides")
+                        raise ValueError("owner-closure-check-requires-exact-jobs-attempt-and-no-overrides"
+                                         + (": --check previews only an owner-closure of a blocking review; "
+                                            "drop --check to complete this node inline" if a.inline else ""))
                     if node.get("kind") != "review-worker":
                         # Owner closure answers only a blocking review. This
                         # read-only question has no answer for a resource node.

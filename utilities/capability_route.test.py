@@ -10175,6 +10175,10 @@ class EnvironmentAttemptDefaultTest(unittest.TestCase):
    with self.assertRaisesRegex(ValueError,"owner-closure-check-requires-exact-jobs-attempt-and-no-overrides"):
     self._main(["complete","--route",str(path),"--node",node["id"],"--evidence",str(evidence),
      "--check","--output",str(self.base/"out.json")],env)
+   # Together with --inline the refusal says what to leave out.
+   with self.assertRaisesRegex(ValueError,"^owner-closure-check-[a-z-]+: .*drop --check to complete this node inline$"):
+    self._main(["complete","--route",str(path),"--inline","--node",node["id"],"--evidence",str(evidence),
+     "--check"],env)
 
  def test_resource_check_is_not_applicable_without_jobs_or_attempt_and_shows_start_path(self):
   t=TestRoute()

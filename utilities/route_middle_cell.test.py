@@ -267,6 +267,14 @@ class Cell(FORM.FormFixtures):
                 self.assertEqual((refused.allowed, refused.reason), (False, action + "-review-of-own-work"))
                 # not even with no round left to run and nothing live
                 self.assertFalse(self.decide(route, node, [], "d1", action=action).allowed)
+        # so a review that reached no verdict offers the owner no completion command and no PASS
+        import review_round_cap
+        bound = review_round_cap.recovery_fields("review-worker", "verdictless-bound", route=route, node=node,
+                                                 jobs=Path(route["artifact_root"]) / "jobs.log",
+                                                 route_file=Path(route["artifact_root"]) / "route.json")
+        self.assertNotIn("recovery_complete_command", bound)
+        self.assertEqual((bound["recovery_surface"], bound["next_action"]), ("owner-report", "owner-report"))
+        self.assertIn("do not report PASS", bound["recovery_hint"])
         # a team conductor keeps both (unchanged)
         team = self.preset("autopilot-code", "dev", "standard")
         team_node = next(n for n in team["nodes"] if n["id"] == "impl-review")

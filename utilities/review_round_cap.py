@@ -306,9 +306,73 @@ def _convergence_fields(fields, node_kind, state, *, route, node, jobs, budget):
             "recovery_hint": hint if text in hint else text + (" " + hint if hint else "")}
 
 
+def owner_completion(route, node, jobs):
+    """The completion the owner wrote for a node bound by its verdict-less rounds, while it describes the
+    current content; None for any other completion, a stale one, or none."""
+    import json
+    import dispatch_contract as contract
+    path = contract._route_module().completion_dir(route["route_id"], jobs=jobs) / (str(node["id"]) + ".json")
+    try:
+        marker = json.loads(path.read_text(encoding="utf-8"))
+        bound = marker["round_census"]["closure_class"] in {"review-verdictless-bound", "owner-run-verdictless"}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return marker if bound and contract.completion_marker_is_current(route, node, path, marker, jobs=jobs) else None
+
+
+def _owner_completion_fields(route, node, jobs, route_file):
+    """What a node bound by its verdict-less rounds still has: the completion command accepted now, or why none is."""
+    if not route or not isinstance(node, Mapping) or not node.get("id") or jobs is None or not route_file:
+        return {}
+    import os
+    from pathlib import Path
+    from dataclasses import replace
+    import dispatch_contract as contract
+    import worker_bootstrap
+    from route_authority import decide_continuation
+    try:
+        if owner_completion(route, node, jobs) is not None:
+            return {"next_action": "successor-start", "required_action": "use-current-pass",
+                    "recovery_hint": "You already completed this node for the current content; "
+                                     "continue with the next node's printed start."}
+        budget = replace(round_budget(route, node, []), state="verdictless-bound")
+        if not decide_continuation(route, action="complete-inline", node=node, facts={"budget": budget}).allowed:
+            return {"next_action": "owner-report",
+                    "recovery_hint": "This check of your own work can run no further round and has no verdict on it. "
+                                     "Write that in your report and do not report PASS."}
+        output = worker_bootstrap.cycle_output_dir(route, route_file)
+        if not output:
+            return {}
+        # An attempt completes once: a completion of later content takes the next id and its own evidence file.
+        module, number = contract._route_module(), 1
+        owner = os.environ.get("AGENT_DISPATCH_ATTEMPT_ID") or route["route_id"]
+        while True:
+            suffix = f"-{number}" if number > 1 else ""
+            attempt = f"{owner}-{node['id']}-inline{suffix}"
+            if not module._attempt_completion_path(route, node["id"], attempt, jobs=jobs).exists():
+                break
+            number += 1
+        evidence = Path(output) / f"{node['id']}.owner-check{suffix}.md"
+        command = worker_bootstrap.inline_complete_command(
+            node["id"], evidence, Path(route_file).resolve(), attempt)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}  # a hint carries no authority; the refusal stands without it
+    return {"recovery_surface": "capability-route complete --inline", "recovery_complete_command": command,
+            "recovery_hint": "Its rounds ended without a verdict and no new one is admitted, so make this check "
+                f"yourself or in a native subagent and write what was checked and found to {evidence}. When nothing "
+                "blocks, run recovery_complete_command: it records an owner-run, degraded completion, not a review "
+                "PASS (add `--reviewer-subagent <its transcript>` when a subagent made the check). "
+                + ("Then repeat this same start for the rest of the group. Correct what another review of the group "
+                   "blocks on first: a later change of the content ends this completion."
+                   if node.get("parallel_group") else "Then continue with the next node's printed start.")
+                + " Report a check you cannot make as unverified."}
+
+
 def _recovery_fields(node_kind, state="exhausted", *, route=None, node=None, jobs=None, route_file=None):
     fields = _review_recovery_fields(node_kind, state, route=route, node=node, jobs=jobs,
                                      route_file=route_file)
+    if state == "verdictless-bound" and not is_deterministic_check(node):
+        fields.update(_owner_completion_fields(route, node, jobs, route_file))
     from route_form import one_shot_test_node
     test = one_shot_test_node(route)
     if test is not None and isinstance(node, Mapping) and node.get("id") == test["id"]:

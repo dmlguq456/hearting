@@ -861,6 +861,9 @@ def discover_unstarted_partial_group(jobs: Path, route: dict, nodes: list[dict],
                     break
         if not valid or len(no_starts) != 1:
             continue
+        gap = next(node for node in nodes if str(node["id"]) == str(no_starts[0][0]["route_node"]))
+        if DISPATCH_NODE.REVIEW_ROUND_CAP.owner_completion(route, gap, jobs):
+            continue  # the owner completed this leg itself: no gap is left
         if peer_unsettled:
             error = BatchError("partial-continuation-peer-unsettled",
                                f"group={group}:peer terminal state is not settled")
@@ -2780,11 +2783,16 @@ def current_completed_group_peers(jobs: Path, route: dict, nodes: list[dict], gr
     pass still describes the current source: restarting the group for the legs that did not finish
     must not judge the same bytes again, since every judgment counts as a round of that leg's own
     lineage. A leg whose source changed since, that blocked, or that ended without a verdict is not
-    reused, and no other kind of route reuses a pass this way."""
+    reused, and no other kind of route reuses a pass this way.
+
+    A leg the owner completed itself (`complete --inline`, after its two verdict-less rounds) is finished and
+    owes no round while that completion describes the current content; a leg beside it that passed is kept too."""
     design = route.get("capability") == "autopilot-design" and group == "visual-verify"
     from route_form import one_shot_review_node_ids
     solo_review = bool(nodes) and {str(node["id"]) for node in nodes} <= set(one_shot_review_node_ids(route))
-    if not design and not solo_review:
+    owner_completed = {str(node["id"]) for node in nodes
+                       if DISPATCH_NODE.REVIEW_ROUND_CAP.owner_completion(route, node, jobs)}
+    if not design and not solo_review and not owner_completed:
         return {}
     expected_assignment = "sha256:" + hashlib.sha256(prompt_text.encode("utf-8")).hexdigest()
     try:
@@ -2810,13 +2818,24 @@ def current_completed_group_peers(jobs: Path, route: dict, nodes: list[dict], gr
     roots = dispatch_state_roots(agent_home, jobs)
     for digest, rows in rows_by_manifest.items():
         try:
+            # A batch that started only the legs left beside an owner-completed one holds just their rows.
             payload = read_batch_input(jobs, [metadata for _fields, metadata in rows],
-                source_route=route, group=group, complete=True, node_ids=node_ids)
+                source_route=route, group=group, complete=not owner_completed, node_ids=node_ids)
             manifest, verified_digest, leg_digests = verify_manifest(payload["manifest"])
         except (RecoveryHistoryError, ReplicaBatchContractError, BatchError, KeyError, TypeError, ValueError):
             continue
         if verified_digest != digest or (manifest.get("parallel_group") or manifest.get("replica_group")) != group:
             continue
+        def peer(fields, metadata, member, **more):
+            return {"attempt_id": member["attempt_id"], "fields": fields, "metadata": metadata,
+                    "manifest": manifest, "member": member, "manifest_digest": verified_digest,
+                    "leg_digest": leg_digests[member["attempt_id"]], **more}
+
+        for member in manifest["members"]:
+            # The leg's last registered attempt keeps its seat in the group; the owner's completion finished it.
+            own = [row for row in rows if row[1].get("attempt_id") == member["attempt_id"]]
+            if member["route_node"] in owner_completed and len(own) == 1:
+                peers[member["route_node"]] = peer(*own[0], member, owner_completed=True)
         if any(member.get("assignment_sha256") != expected_assignment
                for member in manifest.get("members", [])):
             continue
@@ -2827,7 +2846,7 @@ def current_completed_group_peers(jobs: Path, route: dict, nodes: list[dict], gr
             node_id = str(member.get("route_node", ""))
             attempt_id = str(member.get("attempt_id", ""))
             exact = row_by_attempt.get(attempt_id, [])
-            if node_id not in node_ids or len(exact) != 1:
+            if node_id not in node_ids or node_id in owner_completed or len(exact) != 1:
                 continue
             fields, metadata = exact[0]
             if fields[1] != "done" or metadata.get("note") != "completed-marker":
@@ -2863,10 +2882,7 @@ def current_completed_group_peers(jobs: Path, route: dict, nodes: list[dict], gr
                                                                     "prior-attempt-not-ready")
                 raise BatchError(reason, f"node={node_id}:attempt={attempt_id}:{readiness.reason}")
             existing = peers.get(node_id)
-            candidate = {"attempt_id": attempt_id, "fields": fields, "metadata": metadata,
-                         "manifest": manifest, "member": member,
-                         "manifest_digest": verified_digest,
-                         "leg_digest": leg_digests[attempt_id]}
+            candidate = peer(fields, metadata, member)
             if existing and existing["attempt_id"] != attempt_id:
                 raise BatchError("batch-current-peer-ambiguous", node_id)
             peers[node_id] = candidate
@@ -3541,8 +3557,11 @@ def main(argv: list[str] | None = None) -> int:
             # start cut short (a member reserved but never claimed, or absent from the registry) is resumed
             # whole, as it was before a passed leg could be reused. Look for that batch first, and reuse the
             # passed leg only when there is none.
+            # A leg the owner completed itself can start no more, so it is never part of that batch.
+            kept = {node_id: peer for node_id, peer in reusable_peers.items() if peer.get("owner_completed")}
+
             def unfinished_probe(preview):
-                return unfinished_for(admit_pending({}, preview=preview)[0], {}) is not None
+                return unfinished_for(admit_pending(kept, preview=preview)[0], kept) is not None
             try:
                 resume_whole = unfinished_probe(True)
             except (BatchError, DispatchContractError, DISPATCH_NODE.DispatchNodeError, ValueError, OSError,
@@ -3779,9 +3798,8 @@ def main(argv: list[str] | None = None) -> int:
                 "child_spawned": "0",
             })
         # SD-154/B-2 (defect #2): a route-state refusal carries a supported
-        # next action rather than descending toward inline. `next_action` is
-        # not in `extra` already only for `review-verdictless-bound`, whose
-        # `review_budget_recovery_fields` above already supplies one.
+        # next action rather than descending toward inline. The review-budget
+        # refusals above already have theirs from `review_budget_recovery_fields`.
         if reason in ROUTE_STATE_REFUSAL_REASONS and "next_action" not in extra:
             node_hint = getattr(exc, "route_node", None) or detail
             extra["next_action"] = getattr(exc, "next_action", None) or route_state_next_action(
