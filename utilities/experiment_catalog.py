@@ -604,14 +604,15 @@ def _result_slot(row: Mapping[str, Any]) -> Tuple[Any, ...]:
 
 def compare(group: Optional[Mapping[str, Any]], cond_point: Optional[Mapping[str, Any]],
             target_point: Optional[Mapping[str, Any]] = None,
-            target_metric: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+            target_metric: Optional[Mapping[str, Any]] = None, *, scored: bool = False) -> Dict[str, Any]:
     """The only place that decides whether two values may be subtracted.
 
     `cond_point` is `{"key", "epoch", "value", "nonfinite"}` for the condition's LATEST value (a
     best value is never mixed in).  A `fixed` target comes from the group; a `condition` target
     comes in as `target_point` (the control's latest point) with `target_metric`, the metric
     declaration of the control's own group: key, unit, direction, split, and scoring must agree
-    with this group's before an epoch is looked at.  The first rule that applies wins."""
+    with this group's before an epoch is looked at.  The first rule that applies wins.  `scored`: the
+    values are written results, which say what split they are of; a run record only holds validation."""
     group = group or {}
     metric = group.get("metric") if isinstance(group.get("metric"), dict) else None
     target = group.get("target") if isinstance(group.get("target"), dict) else None
@@ -654,7 +655,7 @@ def compare(group: Optional[Mapping[str, Any]], cond_point: Optional[Mapping[str
         mismatch = _declaration_mismatch(metric, target_metric)
         if mismatch:
             return result("not-comparable", mismatch, baseline=baseline)
-    if declared_split and _split_name(declared_split) != "validation" and not re.search(
+    if not scored and declared_split and _split_name(declared_split) != "validation" and not re.search(
             r"(?<![a-z])(?:cv|dev|val|valid|validation)(?![a-z])", _fold(declared_split)):
         return result("not-comparable", "split-not-observed", baseline=baseline)
     if not fixed:
@@ -674,13 +675,14 @@ def compare(group: Optional[Mapping[str, Any]], cond_point: Optional[Mapping[str
 
 def describe_observation(root: Path, run_id: str, row_id: Optional[str], summary: Mapping[str, Any], *,
                          doc: Optional[Mapping[str, Any]] = None, now: Optional[float] = None) -> Optional[Dict[str, Any]]:
-    """What a notice about a live observation calls this run, and how its latest value stands against the
-    target: `{name, condition_id, group_name, goal, metric_key, decision_point, comparison}`.
+    """What a notice about a live observation calls this run, and how its condition's newest value stands
+    against the target: `{name, condition_id, group_name, goal, metric_key, decision_point, comparison}`.
 
     `summary` is the observation's metric summary (`latest_metrics`, `metric`, `latest`), read before the
     public record is written, so the first notice already has the name.  The comparison is the same
-    `compare()` a status makes; a control's value is read from its own public record.  None when the run
-    is not linked, or two conditions claim it (`describe_run` decides)."""
+    `compare()` a status makes; a control's value is read from its own public record and results.
+    `decision_point` stays this run's own.  None when the run is not linked, or two conditions claim it
+    (`describe_run` decides)."""
     root = Path(root)
     if doc is None:
         read = load(root)
@@ -696,16 +698,21 @@ def describe_observation(root: Path, run_id: str, row_id: Optional[str], summary
     target = (group or {}).get("target") if isinstance((group or {}).get("target"), dict) else None
     control_id = target.get("condition") if target and target.get("kind") == "condition" else None
     control_cond = by_id.get(control_id) if control_id else None
-    control_latest = control_metric = None
+    stamp = time.time() if now is None else now
+    row = _condition_status(root, group, cond, doc, by_id, stamp, {})
+    if latest and not (key and (row["latest"] or {}).get("key") == key != latest.get("key")):
+        row.update(latest=latest, best=_best)        # this look is newer than the record
+        row["history"] = _with_latest(row.get("history"), latest)
+    control = control_metric = None
     if control_cond is not None and control_id != cond["id"]:
         control_group = groups_by_id.get(control_cond.get("group"))
         control_metric = (control_group or {}).get("metric")
-        control_latest = _condition_status(root, control_group, control_cond, doc, by_id,
-                                           time.time() if now is None else now, {}).get("latest")
-    comparison = _condition_comparison(group, cond, latest, control_id, control_cond, control_latest, control_metric)
+        control = _condition_status(root, control_group, control_cond, doc, by_id, stamp, {})
+    newest, best = _newest(row, metric or {}, _way_ranks(doc, group))
+    comparison = _condition_comparison(group, cond, newest, control_id, control_cond, control, control_metric)
     point = {"metric": key, "epoch": latest.get("epoch"), "value": latest.get("value")} \
         if latest and key and latest.get("key") == key and latest.get("value") is not None else None
-    return {**info, "metric_key": key, "metric_unit": (metric or {}).get("unit"), "latest": latest,
+    return {**info, "metric_key": key, "metric_unit": (metric or {}).get("unit"), "latest": newest, "best": best,
             "decision_point": point, "comparison": comparison,
             # The words the notice's first line carries: the table's metric line and the catalog's terms.
             "metric": metric, "target": target,
@@ -1437,21 +1444,94 @@ def _condition_status(root: Path, group: Optional[Mapping[str, Any]], cond: Mapp
                           (current, ("progress", "expected_at", "observed_at", "observed_age_seconds",
                                      "since_last_progress_seconds"))):
         out.update((name, source[name]) for name in names if name in source)
+    out["history"] = _with_latest(out.get("history"), out["latest"])
     out["run_status"] = current.get("status")
     return out
 
 
+def _with_latest(history: Any, latest: Optional[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+    """A run's recorded points of one metric with its latest one (also a diverged one) last."""
+    if not latest or latest.get("value") is None and not latest.get("nonfinite"):
+        return list(history or [])
+    return [p for p in history or [] if (p.get("key"), p.get("epoch")) != (latest.get("key"), latest.get("epoch"))
+            and p.get("key") == latest.get("key")] + [dict(latest)]
+
+
+def _way_ranks(doc: Mapping[str, Any], group: Optional[Mapping[str, Any]]) -> Dict[Tuple[Any, ...], Tuple[Any, ...]]:
+    """`_way_rank` of each way the group's results were measured."""
+    found: Dict[Tuple[Any, ...], Tuple[Any, set]] = {}
+    for cond in doc.get("conditions") or ():
+        if group and cond.get("group") == group["id"]:
+            for value in cond.get("results") or ():
+                found.setdefault(_method(value), (value.get("metric"), set()))[1].add(cond["id"])
+    metric = (group or {}).get("metric") or {}
+    return {way: _way_rank(metric, declared, len(ids)) for way, (declared, ids) in found.items()}
+
+
+def _newest(row: Mapping[str, Any], metric: Mapping[str, Any], ranks: Mapping[Tuple[Any, ...], Any]
+            ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """(latest, best) of a condition, scored or recorded by its run: of the group's metric where it has one,
+    else of its results, else what its run recorded.  The highest epoch; at one epoch the result, and of
+    two results the one the group's first table holds.  A run that diverged since is its own newest.  A
+    result's point also carries its `metric` and `measured_on`; its best is of values measured the same way."""
+    run = row.get("latest") or {}
+    of_group = bool(run) and run.get("key") == metric.get("key")
+    results = [value for value in row.get("results") or () if _num(value.get("value")) is not None]
+    results = [value for value in results if value["metric"].get("key") == metric.get("key")] or ([] if of_group else results)
+    if not results:
+        return row.get("latest"), row.get("best")
+
+    def rank(value):
+        epoch = _num(value.get("epoch"))
+        return (epoch is not None, epoch or 0, [-x for x in ranks.get(_method(value), ())], str(value.get("measured_at") or ""))
+
+    def point(value):
+        return {"key": value["metric"].get("key"), "epoch": value.get("epoch"), "value": _num(value["value"]),
+                "nonfinite": False, "metric": dict(value["metric"]), "measured_on": value.get("measured_on")}
+    newest = max(results, key=rank)
+    if (run.get("nonfinite") or run.get("key") == newest["metric"].get("key")) and \
+            (_num(run.get("epoch")) or 0) > (_num(newest.get("epoch")) or 0):
+        return run, row.get("best")
+    alike = [value for value in results if _method(value) == _method(newest)]
+    direction = newest["metric"].get("direction")
+    best = (min if direction == "min" else max)(alike, key=lambda value: _num(value["value"])) if direction else None
+    return point(newest), point(best) if best else None
+
+
 def _condition_comparison(group: Optional[Mapping[str, Any]], cond: Mapping[str, Any], latest: Optional[Mapping[str, Any]],
                           control_id: Optional[str], control_cond: Optional[Mapping[str, Any]],
-                          control_latest: Optional[Mapping[str, Any]], control_metric: Any) -> Dict[str, Any]:
+                          control: Optional[Mapping[str, Any]], control_metric: Any) -> Dict[str, Any]:
     """One condition's `comparison`, the same for `status()` and for a notice written from a live
-    observation: the control itself has no target, any other condition goes through `compare()`."""
+    observation: the control itself has no target, any other condition goes through `compare()` with the
+    control's value measured the same way at the same epoch.  Where the control has that way at other
+    epochs only, `baseline["epochs"]` names them."""
     if control_id == cond["id"]:
         return {"state": "no-target", "reason": "is-control", "value": None, "baseline": None,
                 "delta": None, "delta_unit": None, "relative_percent": None, "better": None}
-    comparison = compare(group, latest, control_latest, control_metric if isinstance(control_metric, dict) else None)
+    metric = (group or {}).get("metric") or {}
+    measured = (latest or {}).get("metric")       # a written result says itself how it was measured
+    if measured and (control_id or measured.get("key") == metric.get("key")):
+        group = {**(group or {}), "metric": measured}
+    target, alike = None, []
+    if control and latest:
+        way = _method({"metric": measured or metric, "measured_on": latest.get("measured_on")})
+        values = _table_values({**control, "results": None}, control_metric or {}) + list(control.get("results") or ())
+        values = [value for value in values if _num(value.get("value")) is not None]
+        alike = [value for value in values if _method(value) == way]
+        at = {value.get("epoch"): value for value in alike}
+        found = at.get(latest.get("epoch")) or max(alike or values, key=lambda v: _num(v.get("epoch")) or 0, default=None)
+        target = {**found, "key": found["metric"].get("key")} if found else control.get("latest")
+        if found and "measured_on" in found:
+            control_metric = found["metric"]      # a written result says how it was measured; a run's own is its group's
+    comparison = compare(group, latest, target, control_metric if isinstance(control_metric, dict) else None,
+                         scored=bool(measured) and (not control_id or "measured_on" in (target or {})))
+    if target and not alike and comparison["reason"] in (None, "epoch-mismatch") and "metric" in target:
+        comparison = {**comparison, "state": "not-comparable", "reason": "data-mismatch", "delta": None,
+                      "delta_unit": None, "relative_percent": None, "better": None}
     if comparison["baseline"] and control_id and control_cond:
         comparison["baseline"]["label"] = control_cond.get("display_name") or None
+        if comparison["reason"] == "epoch-mismatch":
+            comparison["baseline"]["epochs"] = sorted({v["epoch"] for v in alike if type(v.get("epoch")) is int})
     return comparison
 
 
@@ -1494,11 +1574,12 @@ def status(root: Path, now: Optional[float] = None, expect: Sequence[str] = ()) 
             # The control's value was measured under its own group's declaration, not this one's.
             control_group = groups_by_id.get((by_id.get(control_id) or {}).get("group")) if control_id else None
             control_metric = (control_group or {}).get("metric")
+            ranks = _way_ranks(doc, group)
             for cond in conds:
                 row = statuses[cond["id"]]
+                row["latest"], row["best"] = _newest(row, (group or {}).get("metric") or {}, ranks)
                 row["comparison"] = _condition_comparison(
-                    group, cond, row.get("latest"), control_id, by_id.get(control_id),
-                    control.get("latest") if control else None, control_metric)
+                    group, cond, row["latest"], control_id, by_id.get(control_id), control, control_metric)
                 if row["run_status"] == "running" and row["latest"] is None:
                     out["waiting"].append({"condition_id": cond["id"], "display_name": cond.get("display_name") or None,
                                            "expected_at": row["expected_at"]})
@@ -1901,11 +1982,24 @@ def _age_text(seconds: int, t: Callable[..., str]) -> str:
 
 
 def _value_parts(latest: Optional[Mapping[str, Any]], comparison: Optional[Mapping[str, Any]], unit: Optional[str],
-                 t: Callable[..., str], key: Optional[str] = None) -> List[str]:
+                 t: Callable[..., str], metric: Optional[Mapping[str, Any]] = None) -> List[str]:
     """The latest value and how it stands against the target, in words: one place for a status line and a notice.
-    `key` is the declared metric: a latest value measured in another metric is named, not given `unit`."""
+    `metric` is the declared one and `unit` its unit: a latest value measured in another metric is named,
+    not given `unit`, and a scored one says what differs from the declaration."""
+    metric = metric or {}
+    key = metric.get("key")
     parts: List[str] = []
-    if latest and latest.get("value") is not None:
+    measured = (latest or {}).get("metric")
+    if measured:
+        unit = measured.get("unit") or None
+        way = [measured.get("key") if measured.get("key") != key else "",
+               measured.get("split") if measured.get("key") == key and measured.get("split") != metric.get("split") else "",
+               _short(measured.get("scoring")) if _fold(measured.get("scoring") or "") != _fold(metric.get("scoring") or "") else ""]
+        text = t("experiment.latest", value=_unit_text(latest["value"], unit),
+                 epoch=latest["epoch"]) if latest.get("epoch") is not None else \
+            t("experiment.latest_no_epoch", value=_unit_text(latest["value"], unit))
+        parts.append(text + (f" ({' · '.join(filter(None, way))})" if any(way) else ""))
+    elif latest and latest.get("value") is not None:
         parts.append(t("experiment.latest", value=_measured_text(latest, key, unit), epoch=latest.get("epoch")))
     elif latest and latest.get("nonfinite"):
         parts.append(t("experiment.latest_nonfinite", epoch=latest.get("epoch")))
@@ -1921,6 +2015,11 @@ def _value_parts(latest: Optional[Mapping[str, Any]], comparison: Optional[Mappi
                        delta=_signed(comparison["delta"]) + ("%p" if comparison.get("delta_unit") == "pp"
                                                              else f" {comparison['delta_unit']}" if comparison.get("delta_unit") else ""),
                        relative=(t("experiment.relative", value=_signed(round(relative, 1))) if relative is not None else "")))
+    elif state == "not-comparable" and (comparison.get("baseline") or {}).get("epochs"):
+        epochs = [str(epoch) for epoch in comparison["baseline"]["epochs"]]
+        epochs = epochs if len(epochs) <= 8 else [*epochs[:3], "…", *epochs[-3:]]
+        parts.append(t("experiment.vs_epochs", label=comparison["baseline"].get("label") or t("experiment.baseline"),
+                       epochs=" · ".join(epochs)))
     elif state == "not-comparable":
         parts.append(t("experiment.not_comparable", reason=t(f"experiment.reason.{reason}")))
     elif state == "no-target":
@@ -2058,7 +2157,7 @@ def notice_line(info: Mapping[str, Any], lang: Optional[str] = None) -> str:
     t = _translator(lang)
     return t("experiment.notice.line", name=info["name"], goal=info.get("goal") or t("experiment.notice.goal_missing"),
              values="; ".join(_value_parts(info.get("latest"), info.get("comparison"), info.get("metric_unit"), t,
-                                           info.get("metric_key"))))
+                                           info.get("metric"))))
 
 
 def notice_metric(info: Optional[Mapping[str, Any]], lang: Optional[str] = None, room: Optional[int] = None) -> str:
@@ -2119,7 +2218,7 @@ def _condition_line(row: Mapping[str, Any], group: Mapping[str, Any], t: Callabl
         parts.append(t("experiment.progress", reached=progress["reached"],
                        total=progress.get("total") if progress.get("total") is not None else "?",
                        unit=progress.get("unit") or ""))
-    parts.extend(_value_parts(row.get("latest"), row.get("comparison"), unit, t, metric.get("key")))
+    parts.extend(_value_parts(row.get("latest"), row.get("comparison"), unit, t, metric))
     if row.get("run_status") == "running":
         if row.get("expected_at"):
             parts.append(t("experiment.expected", time=_clock(row["expected_at"])))
@@ -2196,20 +2295,15 @@ def _table_values(row: Mapping[str, Any], metric: Mapping[str, Any]) -> List[Map
     """Use scored results and the public run's validation history and latest value: the run's own beside
     results only where they were measured one way, and at the epochs no result of that way holds."""
     results = list(row.get("results") or [])
-    latest = row.get("latest") or {}
-    if latest.get("value") is None and not latest.get("nonfinite"):
+    points = [p for p in row.get("history") or [] if metric.get("key") in (None, p.get("key"))]
+    if not points:
         return results
-    if metric.get("key") and latest.get("key") != metric["key"]:
-        return results
-    declared = dict(metric) if metric.get("key") else {"key": latest.get("key")}
+    declared = dict(metric) if metric.get("key") else {"key": points[-1].get("key")}
     told = {value.get("epoch") for value in results if _method(value) == _method({"metric": declared})}
     if results and not told:
         return results
-    points = [p for p in row.get("history") or [] if p.get("key") == latest.get("key")]
-    points = [p for p in points if p.get("epoch") != latest.get("epoch")] + [latest]
-    points = [p for p in points if p.get("epoch") not in told]
     return [{"metric": declared, "value": p.get("value"), "epoch": p.get("epoch"),
-             "nonfinite": bool(p.get("nonfinite"))} for p in points] + results
+             "nonfinite": bool(p.get("nonfinite"))} for p in points if p.get("epoch") not in told] + results
 
 
 def _data(row: Mapping[str, Any]) -> str:
@@ -2225,6 +2319,14 @@ def _method(row: Mapping[str, Any]) -> Tuple[Any, ...]:
     metric = row.get("metric") or {}
     return (*_result_slot({**row, "measured_on": _data(row)})[:4], _fold(metric.get("unit") or "").strip(),
             metric.get("direction") or "")
+
+
+def _way_rank(metric: Mapping[str, Any], measured: Any, conditions: int) -> Tuple[int, int, int]:
+    """Which way of measuring comes first in a group: its own metric's, then the one most conditions have,
+    then the one measured as the group declares."""
+    measured = measured if isinstance(measured, Mapping) else {}
+    return (int(measured.get("key") != metric.get("key")), -conditions,
+            int(bool(metric.get("key")) and _declaration_mismatch(metric, measured) is not None))
 
 
 def _column(row: Mapping[str, Any]) -> Tuple[int, float, str]:
@@ -2338,9 +2440,7 @@ def _group_sections(group: Mapping[str, Any], statuses: Mapping[str, Tuple[Mappi
             if _method(value) in methods:
                 _put_cell(methods[_method(value)][1], control, value)
     # The group's own metric first, then the way the most conditions were measured.
-    ordered = sorted(methods, key=lambda m: (
-        m[0] != metric.get("key"), -sum(cid in methods[m][1] for cid in ids),
-        bool(metric.get("key")) and _declaration_mismatch(metric, methods[m][0].get("metric")) is not None))
+    ordered = sorted(methods, key=lambda m: _way_rank(metric, methods[m][0].get("metric"), sum(cid in methods[m][1] for cid in ids)))
 
     def name_of(cid: str, bold: bool = False) -> str:
         name = statuses[cid][0].get("display_name") or t("experiment.unnamed")
@@ -2379,10 +2479,10 @@ def _group_sections(group: Mapping[str, Any], statuses: Mapping[str, Tuple[Mappi
             values += [_value_cell(cells[cid].get(c), t) for c in columns]
             lines.append("| " + " | ".join(_md_cell(v) for v in values) + " |")
         elsewhere = []
-        for cid in catalog_order:
-            if cid in shown:
+        for cid in catalog_order:    # the columns are few: a newest value none of them holds is said, never left out
+            column = max([c for c in cells[cid] if c[0] == 0] or cells[cid])
+            if column in columns:
                 continue
-            column = max(cells[cid])
             value, point = _value_cell(cells[cid][column], t), _point_name(column, cells[cid][column], True)
             elsewhere.append(f"{name_of(cid)}: " + (t("experiment.table.at", point=point, value=value) if point else value))
         if elsewhere:
@@ -2491,7 +2591,7 @@ def render_leaderboard(doc: Mapping[str, Any], group: Optional[str] = None, lang
     """Per group, what each condition changed, why, and what it scored, from a `status()` document.
 
     A table holds values measured one way (`_method`), its columns time points; the control leads,
-    then the conditions measured furthest along.  Conditions with a value only at another point, or
+    then the conditions measured furthest along.  A newest value at a point no column holds, and conditions with
     none yet, are named under it, and the runs no condition claims are summed up by job.  Markdown that
     pastes whole: only list lines follow a table without a blank line.  The same catalog and run
     records give the same text on every call."""
