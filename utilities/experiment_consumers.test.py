@@ -168,8 +168,9 @@ class Consumers(T.Base):
         reason = _reason_text("epoch-mismatch")
         self.assertIn("| epoch 9 | 10 | 12 |", texts["leaderboard"])             # every time point read, its own column
         self.assertNotIn("+0.5", texts["leaderboard"])
+        self.assertIn(reason, texts["fleet"])
+        self.assertIn("같은 epoch의 값이 없음(epoch 12에 있음)", texts["notice"])      # the same, and where it has one
         for consumer in ("fleet", "notice"):
-            self.assertIn(reason, texts[consumer], consumer)
             self.assertNotIn("+0.5", texts[consumer], consumer)                  # no difference anywhere
             self.assertNotIn("%p", texts[consumer].replace("비교 불가", ""), consumer)
             self.assertIn(NEW_B, texts[consumer], consumer)

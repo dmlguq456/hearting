@@ -1847,6 +1847,22 @@ def _value_text(value):
         return value
 
 
+def _told_values(info):
+    """The condition's newest value of the metric its results table compares, and its best, as the table's
+    status says them (`experiment_catalog._newest`); None when it has none and the run's own metric stands."""
+    latest = info.get("latest") or {}
+    if latest.get("value") is None or not (latest.get("metric") or latest.get("key") == info.get("metric_key")):
+        return None
+    unit = latest["metric"].get("unit") if latest.get("metric") else info.get("metric_unit")
+
+    def text(point):
+        return _catalog_module()._unit_text(point["value"], unit) + (
+            f"@{point['epoch']}" if point.get("epoch") is not None else "")
+    best, key = info.get("best") or {}, str(latest.get("key"))
+    return {"metric": key if len(key) <= 36 else key.split(",")[0][:36], "value": text(latest),
+            **({"best": text(best)} if best.get("value") is not None else {})}
+
+
 def _run_headline(run, event_kind, observation, context=None):
     """What the person in front of the window reads first: which run, and what became of it (12-30, the
     person, of a notice that began with orders to the agent: 「이거 무슨 알림이야?」). It is not a part of the
@@ -1884,7 +1900,10 @@ def _run_headline(run, event_kind, observation, context=None):
         return t("resource.head.ended", **said)
     summary, details = observation.get("summary") or {}, []
     latest, best = summary.get("latest"), summary.get("best")
-    if summary.get("metric") and isinstance(latest, dict):
+    told = _told_values((context or {}).get("info") or {})
+    if told:
+        details.append(t("resource.head.best", **told) if told.get("best") else t("resource.head.metric", **told))
+    elif summary.get("metric") and isinstance(latest, dict):
         shown = {"metric": str(summary["metric"])[:36], "value": _value_text(latest.get("value"))}
         details.append(t("resource.head.best", best=_value_text(best["value"]), **shown)
                        if isinstance(best, dict) and number(best.get("value")) is not None

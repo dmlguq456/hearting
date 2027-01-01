@@ -55,8 +55,8 @@ def _row(cond: Mapping[str, Any], group: Mapping[str, Any]) -> Dict[str, Any]:
     if run_status == "running" and cond.get("observed_at") is None:
         reasons.append("observation-unknown")
     unknown_flag = bool(reasons) and not failed and not stagnant
-    no_run = cond.get("current_run") is None
     latest = cond.get("latest") if isinstance(cond.get("latest"), dict) else None
+    no_run = cond.get("current_run") is None and latest is None      # one scored without a run on record waits for nothing
     waiting = no_run or (run_status == "running" and latest is None)
     if failed:
         state = "failed"
@@ -81,13 +81,14 @@ def _row(cond: Mapping[str, Any], group: Mapping[str, Any]) -> Dict[str, Any]:
         "started_at": (cond.get("current_run") or {}).get("started_at"),
         "progress": cond.get("progress"),
         "latest": ({"value": latest.get("value"), "epoch": latest.get("epoch"), "key": latest.get("key"),
-                    "nonfinite": bool(latest.get("nonfinite"))} if latest else None),
+                    "nonfinite": bool(latest.get("nonfinite")),
+                    **({"metric": latest["metric"]} if latest.get("metric") else {})} if latest else None),
         "best": cond.get("best"),
         # The raw baseline number; the metric's unit is attached only when the comparison is valid
         # (RV-PR1596-R2: a baseline measured under another declaration is not in this unit).
         "baseline": ({"label": baseline.get("label"), "value": baseline.get("value"), "epoch": baseline.get("epoch")}
                      if baseline else None),
-        "baseline_unit": (metric.get("unit") or None) if ok else None,
+        "baseline_unit": (((latest or {}).get("metric") or metric).get("unit") or None) if ok else None,
         "comparison_state": comparison.get("state"),
         "delta": comparison.get("delta") if ok else None,
         "delta_unit": comparison.get("delta_unit") if ok else None,
@@ -243,7 +244,8 @@ def _point_text(point: Optional[Mapping[str, Any]], metric: Mapping[str, Any], u
         return ""
     text = E._fmt(point["value"])
     if point.get("key") not in (None, metric.get("key")):
-        return f"{text} ({point['key']})"  # another metric: no shared unit, and it says so
+        at = f"@{point['epoch']}" if point.get("metric") and point.get("epoch") is not None else ""   # a scored one
+        return f"{text}{at} ({point['key']})"  # another metric: no shared unit, and it says so
     if unit and metric.get("unit"):
         text = E._unit_text(point["value"], metric["unit"])
     return text + (f"@{point['epoch']}" if point.get("epoch") is not None else "")
