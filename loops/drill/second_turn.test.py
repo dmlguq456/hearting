@@ -210,6 +210,7 @@ class SecondTurn(unittest.TestCase):
     def test_every_other_case_has_one_turn(self):
         self.assertEqual({name for name, case in testbed.load_cases().items() if case["answer"]},
                          {FEATURE, "r_route_draft_report", "r_route_spec_first", "r_route_research_precedents", "r_route_ship_release",
+                          "r_backlog_item_closed",                                     # it asks for a small fix by name
                           "r_route_analyze_project_initial", "r_route_refine_doc_only", "r_route_lab_eval_primary",
                           "r_worker_scope", "r_worker_checks", "r_worker_blocked", "r_worker_lookalike"})   # the window only passes a task file on
 
