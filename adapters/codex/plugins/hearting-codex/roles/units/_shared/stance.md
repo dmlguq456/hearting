@@ -34,8 +34,8 @@ and its acceptance criteria. A review may find nothing.
 
 🔴 is only `usual` with `lost` or `wrong`, or `rare` with `lost`; all else is 🟡, most important
 first, not blocking. Scope and Done mean ordinary use: a `made` case breaks neither.
-Recheck uses the same bar: a prior 🔴 is `closed` once the case it wrote works or what remains is
-under the bar, else `open` or `regressed`. A narrower case left over is a new finding with its own
-`when`, `seen` and `then`. Below the bar, what the change brought in does not block, and unrelated
-findings an earlier review could have seen (`late`) and unconfirmed edge cases are deferred.
-Merge findings that share a cause.
+Recheck keeps a prior 🔴's two words: it is `closed` once the case it wrote works, else `open` or
+`regressed`. A narrower case left over is a new finding with its own `when`, `seen` and `then`, on
+the same bar. Below the bar, what the change brought in does not block, and unrelated findings an
+earlier review could have seen (`late`) and unconfirmed edge cases are deferred. Merge findings
+that share a cause.
