@@ -1276,6 +1276,10 @@ def main(argv: list[str]) -> int:
             merge_observation_only=args.merge_observation_only,
             recordish=args.repository_kind == "non-git",
         )
+        if opencode_runtime.is_v2():
+            # A supervised owner rebuilds each turn's config from this base.
+            args.opencode_config_base_content = json.dumps(opencode_runtime.opencode_v2_worker_config(
+                json.loads(args.opencode_config_base_content.strip() or "{}")))
     except ExecutionAccessError as exc:
         return fail(exc.reason, 64, detail=exc.detail, child_spawned="0")
     except ValueError as exc:

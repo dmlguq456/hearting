@@ -1065,6 +1065,23 @@ def opencode_legacy_to_v2_config(config, *, original_v2=None):
     return value
 
 
+def opencode_v2_worker_config(config):
+    """Add what every OpenCode V2 worker run reads from OPENCODE_CONFIG_CONTENT.
+
+    A V2 run reads no config file in the worker home, and a supervised owner
+    rebuilds this variable from its base at every turn, so both carry these.
+    Native permissions are last-match, so the Skill deny goes after the user's rows.
+    """
+    value = deepcopy(dict(config))
+    rows = value.get("permissions", [])
+    if not isinstance(rows, list):
+        raise ValueError("OpenCode permissions must be a list")
+    deny = {"action": "skill", "resource": "*", "effect": "deny"}
+    value["permissions"] = [row for row in rows if row != deny] + [deny]
+    value["snapshot"] = False
+    return value
+
+
 def opencode_permission_from_config(config):
     """Read the final global legacy permission from a V1 or V2 config."""
     if isinstance(config, str):

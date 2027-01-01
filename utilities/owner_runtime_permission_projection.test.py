@@ -507,10 +507,22 @@ class OwnerRuntimePermissionProjectionTest(unittest.TestCase):
                     }},
                 }},
                 "permission": {"bash": "allow", "edit": "allow"},
+                "permissions": list(user_rows),
                 "plugin": ["fixture-plugin"],
             }
             os.environ["OPENCODE_CONFIG_CONTENT"] = json.dumps(original_config)
             return settings
+
+        # The user's own rows stay; a worker's Skill deny still ends up last.
+        user_rows = [{"action": "skill", "resource": "*", "effect": "allow"},
+                     {"action": "webfetch", "resource": "*", "effect": "deny"}]
+
+        def assert_worker_config(config):
+            rows = config["permissions"]
+            for row in user_rows:
+                self.assertIn(row, rows)
+            self.assertEqual([row["effect"] for row in rows if row["action"] == "skill"][-1], "deny", rows)
+            self.assertIs(config["snapshot"], False)
 
         real_resolve_settings = wrapper.resolve_model_settings
         api_calls = []
@@ -624,6 +636,9 @@ class OwnerRuntimePermissionProjectionTest(unittest.TestCase):
         self.assertTrue(runtime_dir)
         self.assertIn(runtime_dir, permission_context["execution_access_roots"])
         base_config = json.loads(permission_context["opencode_config_base"])
+        assert_worker_config(base_config)
+        # A one-shot worker runs on the launch environment as it is.
+        assert_worker_config(json.loads(launch_env["OPENCODE_CONFIG_CONTENT"]))
         self.assertEqual(base_config["providers"][provider]["models"][model_id]["limit"], {
             "context": 800000, "input": 580000, "output": 12000,
         })
@@ -688,6 +703,7 @@ class OwnerRuntimePermissionProjectionTest(unittest.TestCase):
                              {selected_variant: {"reasoningEffort": "high"}})
             self.assertEqual(model_config["options"], {"temperature": 0.2})
             config = row["config"]
+            assert_worker_config(config)
             legacy_roots = config.get("permission", {}).get("external_directory", {})
             legacy_allowed = (isinstance(legacy_roots, dict)
                               and legacy_roots.get(runtime_dir) == "allow")

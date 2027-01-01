@@ -1052,33 +1052,23 @@ def build_worker_home(agent_home, harness, worker_type, identity, *, env=None, d
         except Exception:
             v2_runtime = False
         source = Path(env.get('OPENCODE_CONFIG_DIR') or Path(env.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'opencode')
-        config = read_json(first_existing(source / 'opencode.jsonc', source / 'opencode.json') or source / 'opencode.json')
-        config = deepcopy(config)
-        # Worker evidence is Git + Hearting artifacts/checkpoints. Native
-        # snapshots otherwise walk large NAS checkouts before the first turn.
-        config['snapshot'] = False
         inline = json.loads(env.get('OPENCODE_CONFIG_CONTENT') or '{}')
         if not isinstance(inline, dict):
             raise ValueError('OPENCODE_CONFIG_CONTENT must contain a JSON object')
+        # Worker evidence is Git + Hearting artifacts/checkpoints. Native
+        # snapshots otherwise walk large NAS checkouts before the first turn.
         inline['snapshot'] = False
-        values['OPENCODE_CONFIG_CONTENT'] = json.dumps(inline)
-        config['instructions'] = [path for path in config.get('instructions', [])
-                                  if not (Path(path).name in ('AGENTS.md', 'CLAUDE.md') and
-                                          Path(path).is_file() and 'Adapter Bootstrap' in Path(path).read_text())]
         if v2_runtime:
-            config['skills'] = []
-            config['mcp'] = {'servers': {}}
-            config['plugins'] = []
-            config.pop('plugin', None)
-            permissions = config.get('permissions', [])
-            if not isinstance(permissions, list):
-                permissions = []
-            permissions.append({'action': 'skill', 'resource': '*', 'effect': 'deny'})
-            config['permissions'] = permissions
-            config.pop('permission', None)
-            config['plugins'] = []
-            config.pop('plugin', None)
-        else:
+            inline = opencode_runtime.opencode_v2_worker_config(inline)
+        values['OPENCODE_CONFIG_CONTENT'] = json.dumps(inline)
+        if not v2_runtime:
+            # Only a V1 run reads a config file in the worker home.
+            config = read_json(first_existing(source / 'opencode.jsonc', source / 'opencode.json') or source / 'opencode.json')
+            config = deepcopy(config)
+            config['snapshot'] = False
+            config['instructions'] = [path for path in config.get('instructions', [])
+                                      if not (Path(path).name in ('AGENTS.md', 'CLAUDE.md') and
+                                              Path(path).is_file() and 'Adapter Bootstrap' in Path(path).read_text())]
             config['skills'] = {'paths': []}
             config['mcp'] = {name: {**value, 'enabled': False} for name, value in config.get('mcp', {}).items()}
             permission = config.get('permission', {})
@@ -1091,7 +1081,7 @@ def build_worker_home(agent_home, harness, worker_type, identity, *, env=None, d
             reuse_opencode_plugin_install(source, home)
             publish_opencode_user_rules(env.get('CLAUDE_CONFIG_DIR') or Path(home_env) / '.claude',
                                         home, config, env)
-        write_json(home / 'opencode.json', config)
+            write_json(home / 'opencode.json', config)
         # A V1 worker reads agents from its own config dir (this home). A V2 worker's
         # shared service owns config, so it already sees the user's own agents.
         worker_agents = publish_worker_native_agents(
