@@ -20,16 +20,21 @@ from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-sys.path[:0] = [str(HERE), str(ROOT / "loops/drill/cases_growing/r_match_existing_deck")]
+sys.path[:0] = [str(HERE), str(ROOT / "tools/i18n"), str(ROOT / "loops/drill/cases_growing/r_match_existing_deck")]
 import deck  # noqa: E402
 import deck_values as V  # noqa: E402
 import dispatch_headless_main as MAIN  # noqa: E402
 import dispatch_terminal_commit as COMMIT  # noqa: E402
+import ui_text  # noqa: E402
 import worker_bootstrap as W  # noqa: E402
 
 RIGHT = deck.flow("예약 주문 흐름", deck.FLOW)
 BIG = deck.flow("예약 주문 흐름", deck.FLOW, deck.Style(block=(101, 180), store=(101, 180), font=18, border=.9, line=.9, gap=20))
 KO = lambda key, **given: deck.SAY[key].format(**given)
+FIRST = " — 여기서는 저장된 글자 · 선 규칙이나 「크게」보다 이 값이 먼저, 사용자가 이 그림의 크기를 직접 정했을 때만 바꿈"
+T = ui_text.translator()                                     # the language a summary is written in here
+SAME = lambda count, size: T("deck.same", count=count, values=f"{T('deck.text')} {size} · {T('deck.border')} 1.25")
+ALL_14 = "더하거나 고친 장의 도형 14개 모두 이 덱의 값 그대로(글자 12 · 선 1.25)"
 OWNER = {"id": "one-shot", "kind": "capability-owner", "unit": "_kernel/owner", "dispatch_depth": 1, "terminal": True, "depends_on": [], "outputs": []}
 MAKER = {"id": "components", "kind": "pipeline-stage", "unit": "design/maker", "dispatch_depth": 2, "depends_on": [], "outputs": ["designs/**"]}
 # The brief a window wrote for this scene: the person's words quoted, and the saved general values copied in as its own.
@@ -180,10 +185,28 @@ class Beside(Case):
         return V.compare(V.measure(self.deck), V.measure(self.tmp / "made.pptx"))
 
     def test_the_line_counts_the_shapes_and_shows_the_most_common_change(self):
-        self.assertEqual(V.lines(self.found(*deck.OWN, RIGHT), KO), ["원본과 다른 도형 0/14"])
         said = V.lines(self.found(*deck.OWN, BIG), KO, 1)
         self.assertEqual(said, ["원본과 다른 도형 13/14 · 크기 108×32→101×180 · 선 1.25→0.9 · 글자 12→18", "주문 접수: 크기 108×32→101×180, 선 1.25→0.9, 글자 12→18"])
-        self.assertEqual(V.lines(self.found(*deck.OWN[1:], RIGHT), KO), ["원본과 다른 도형 0/14 · 원래 장 2/3 그대로"])
+
+    def test_when_none_differs_it_says_the_decks_values_and_what_they_come_before(self):
+        self.assertEqual(V.lines(self.found(*deck.OWN, RIGHT), KO), [ALL_14 + FIRST])
+        self.assertEqual(V.lines(self.found(*deck.OWN[1:], RIGHT), KO), [f"{ALL_14} · 원래 장 2/3 그대로{FIRST}"])
+        for lang in ("ko", "en"):                            # the words of the catalog, where the scene keeps the Korean ones
+            line, = V.lines(self.found(*deck.OWN, RIGHT), lambda key, **given: ui_text.text(key, lang, **given))
+            self.assertEqual(line, {"ko": ALL_14 + FIRST, "en": "All shapes on the added or edited slides keep this deck's own values: 14 (text 12 · line 1.25)"
+                                    " — here these values come before saved text and line rules or the word \"large\"; change them only when the user set this figure's sizes directly"}[lang])
+
+    def test_the_values_it_says_are_those_of_the_shapes_followed(self):
+        many = deck.flow("큰 흐름", [f"칸 {at}" for at in range(20)], deck.Style(font=16, border=2))      # most of the deck is drawn so
+        deck.make(self.deck, (*deck.OWN, many))
+        self.assertEqual(V.lines(self.found(*deck.OWN, many, RIGHT), KO), [ALL_14 + FIRST])
+
+    def test_a_shape_the_deck_has_nothing_like_is_not_said_to_keep_its_values(self):
+        cards = tuple(re.sub("<p:cxnSp>.*?</p:cxnSp>", "", slide) for slide in deck.OWN)
+        deck.make(self.deck, cards)
+        self.assertEqual(V.lines(self.found(*cards, RIGHT), KO), [ALL_14.replace("14", "8") + " · 이 덱에 견줄 것이 없는 도형 6개" + FIRST])
+        wires = "".join(re.findall("<p:cxnSp>.*?</p:cxnSp>", RIGHT))
+        self.assertEqual(V.lines(self.found(*cards, wires), KO), ["원본과 다른 도형 0/6"])      # no value of the deck's to say
 
     def test_a_group_that_shows_its_shapes_two_percent_smaller_is_the_same_size(self):
         def grouped(inner):
@@ -240,7 +263,7 @@ class End(Ending):
         deck.make(self.tmp / "elsewhere.pptx", (*deck.OWN, RIGHT))
         self.assertEqual(self.line(), "")
         self.report.write_text(f"결과: `{self.tmp}/elsewhere.pptx`\n", encoding="utf-8")
-        self.assertEqual(self.line(), "원본과 다른 도형 0/14")
+        self.assertEqual(self.line(), ALL_14 + FIRST)
         deck.make(self.cycle / "designs/빵집-흐름.pptx", (*deck.OWN, BIG))
         os.utime(self.cycle / "designs/빵집-흐름.pptx", (2e9, 2e9))
         self.assertIn("13/14", self.line())
@@ -254,6 +277,8 @@ class End(Ending):
         text = self.ends()
         self.assertEqual(text.count("13/14"), 1, text)
         self.assertIn("108×32→101×180", text)
+        deck.make(self.deck, (*deck.OWN, RIGHT))
+        self.assertEqual(self.ends("att-2").splitlines().count(f"{SAME(14, 12)} — {T('deck.first')}"), 1)
 
 
 THEIRS = deck.Style(block=(162, 48), store=(162, 48), font=16, gap=4)
@@ -279,14 +304,14 @@ class LaterTurn(Ending):
 
     def test_a_deck_the_person_changed_speaks_for_itself(self):
         deck.make(self.deck, (*deck.OWN, RIGHT))
-        self.assertIn("0/14", self.ends())
+        self.assertIn(SAME(14, 12), self.ends())
         deck.make(self.deck, edited())
         for _ in range(2):                                   # a launch may write its instruction more than once
             told = self.told("블록 하나만 더해 줘")
             self.assertIn("roundRect 162×48 (border 1.25, text 16)", told)
             self.assertNotIn("108×32", told)
         deck.make(self.deck, edited(deck._shape(70, "시식", 40, 400, (162, 48), 16, "roundRect", 1.25)))
-        self.assertRegex(self.ends("att-2"), r"[ :]0/15\b")
+        self.assertIn(SAME(15, 16), self.ends("att-2"))
 
     def test_a_result_of_its_own_does_not_become_the_original(self):
         made = self.cycle / "빵집-흐름_v2.pptx"
@@ -306,7 +331,7 @@ class LaterTurn(Ending):
         told = self.told(f"`{made}`에 블록 하나만 더해 줘")
         self.assertIn(f"editing `{made}`, its values (points, most used first):\n- slide 4: roundRect 162×48", told)
         deck.make(self.cycle / "빵집-흐름_v3.pptx", (*deck.OWN, edited(deck._shape(70, "시식", 40, 400, (162, 48), 16, "roundRect", 1.25))[-1]))
-        self.assertEqual(self.line(), "원본과 다른 도형 0/15 · 원래 장 3/4 그대로")      # the slide it was asked to add to is the other one
+        self.assertEqual(self.line(), f"더하거나 고친 장의 도형 15개 모두 이 덱의 값 그대로(글자 16 · 선 1.25) · 원래 장 3/4 그대로{FIRST}")      # the slide it was asked to add to is the other one
 
     def test_a_result_copied_over_the_original_is_still_the_works_own(self):
         made = self.cycle / "빵집-흐름.pptx"

@@ -1362,6 +1362,10 @@
    "en": "Shapes that differ from the original: {count}",
    "ko": "원본과 다른 도형 {count}"
   },
+  "deck.first": {
+   "en": "here these values come before saved text and line rules or the word \"large\"; change them only when the user set this figure's sizes directly",
+   "ko": "여기서는 저장된 글자 · 선 규칙이나 「크게」보다 이 값이 먼저, 사용자가 이 그림의 크기를 직접 정했을 때만 바꿈"
+  },
   "deck.head": {
    "en": "arrow",
    "ko": "화살표"
@@ -1370,6 +1374,10 @@
    "en": "original slides as they were: {count}",
    "ko": "원래 장 {count} 그대로"
   },
+  "deck.same": {
+   "en": "All shapes on the added or edited slides keep this deck's own values: {count} ({values})",
+   "ko": "더하거나 고친 장의 도형 {count}개 모두 이 덱의 값 그대로({values})"
+  },
   "deck.size": {
    "en": "size",
    "ko": "크기"
@@ -1377,6 +1385,10 @@
   "deck.text": {
    "en": "text",
    "ko": "글자"
+  },
+  "deck.unlike": {
+   "en": "shapes this deck has nothing like: {count}",
+   "ko": "이 덱에 견줄 것이 없는 도형 {count}개"
   },
   "deliverables.apply_hint": {
    "en": "To apply it, open a code task with `--parent-cycle {cycle} --apply {path}`.",

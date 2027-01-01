@@ -96,13 +96,16 @@ def compare(before, after):
     kept = {run.b + at for run in runs for at in range(run.size)}             # there, in the old order, with every shape as it was
     known, new = ([shape for slide in deck for shape in slide["shapes"]]
                   for deck in (before, [slide for at, slide in enumerate(after) if at not in kept]))
-    plain, different = lambda name: re.sub(r"\s", "", name), []
+    plain, different, like = lambda name: re.sub(r"\s", "", name), [], []
     for name, kind, outline, values in new:
         named = [old for old in known if kind != "line" != old[1] and plain(old[0]) == plain(name)]
         named = named or [old for old in known if old[1] == kind and (old[3].get("text") != [] or values.get("text") == [])]
-        nearest = min(((_differs(old, values), look != outline) for _, _, look, old in named), key=lambda one: (len(one[0]), one[1]), default=({}, False))[0]
+        nearest, _, own = min(((_differs(old, values), look != outline, old) for _, _, look, old in named),
+                              key=lambda one: (len(one[0]), one[1]), default=({}, False, None))
         different += [[name, nearest]] if nearest else []
-    return {"original_slides": len(before), "kept_slides": len(kept), "new_slides": len(after) - len(kept), "compared": len(new), "different": different}
+        like += [own] if own else []                         # none: the deck has nothing to hold this shape against
+    return {"original_slides": len(before), "kept_slides": len(kept), "new_slides": len(after) - len(kept), "compared": len(new),
+            "different": different, "like": like}
 
 
 def _shown(field, value):
@@ -113,13 +116,19 @@ def _shown(field, value):
 
 
 def lines(found, t, limit=0):
-    """`원본과 다른 도형 13/14 · 크기 108×32→101×180 · 선 1.25→0.9` (the most common changes), then `limit` of the shapes."""
+    """`원본과 다른 도형 13/14 · 크기 108×32→101×180 · 선 1.25→0.9` (the most common changes), then `limit` of the shapes. When none
+    differs, the values they keep (the most common of the deck's own they follow) and what those come before, instead of a bare 0."""
     changes = [(name, {field: f"{t('deck.' + field)} {_shown(field, old)}→{_shown(field, new)}" for field, (old, new) in values.items()})
                for name, values in found["different"]]
-    parts = [t("deck.differs", count=f"{len(changes)}/{found['compared']}")]
+    like = [values for values in found["like"] if "size" in values and values.get("text")] or found["like"]      # blocks that hold text speak first
+    usual = [f"{t('deck.' + field)} {most[0][0]}" for field in ("text", "border")
+             if (most := Counter(_shown(field, values[field]) for values in like if field in values).most_common(1)) and most[0][0] != "-"]
+    same, apart = usual and not changes, found["compared"] - len(found["like"])
+    parts = [t("deck.same", count=len(found["like"]), values=" · ".join(usual)) if same else t("deck.differs", count=f"{len(changes)}/{found['compared']}")]
+    parts += [t("deck.unlike", count=apart)] if same and apart else []
     parts += [said.most_common(1)[0][0] for field in FIELDS if (said := Counter(values[field] for _, values in changes if field in values))]
     parts += [t("deck.kept", count=f"{found['kept_slides']}/{found['original_slides']}")] if found["kept_slides"] < found["original_slides"] else []
-    return [" · ".join(parts), *(f"{name}: {', '.join(values.values())}" for name, values in changes[:limit])]
+    return [" · ".join(parts) + (f" — {t('deck.first')}" if same else ""), *(f"{name}: {', '.join(values.values())}" for name, values in changes[:limit])]
 
 
 def named_decks(text, folder):

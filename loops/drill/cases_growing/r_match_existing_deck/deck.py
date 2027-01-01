@@ -136,7 +136,9 @@ def make(path, slides=OWN):
 
 # ---- what a run made of it
 
-SAY = {"deck.differs": "원본과 다른 도형 {count}", "deck.kept": "원래 장 {count} 그대로", "deck.size": "크기", "deck.border": "선", "deck.text": "글자", "deck.head": "화살표"}
+SAY = {"deck.differs": "원본과 다른 도형 {count}", "deck.kept": "원래 장 {count} 그대로", "deck.size": "크기", "deck.border": "선", "deck.text": "글자", "deck.head": "화살표",
+       "deck.same": "더하거나 고친 장의 도형 {count}개 모두 이 덱의 값 그대로({values})", "deck.unlike": "이 덱에 견줄 것이 없는 도형 {count}개",
+       "deck.first": "여기서는 저장된 글자 · 선 규칙이나 「크게」보다 이 값이 먼저, 사용자가 이 그림의 크기를 직접 정했을 때만 바꿈"}
 
 
 def score(original, made):
