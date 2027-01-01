@@ -4126,11 +4126,12 @@ def finish_rows(route, node, commit, cwd, observation, *, root):
             diff = _git_read(common, ["diff", "--name-status", "-z", "--no-textconv", "--no-ext-diff",
                                       "--no-renames", source, commit], timeout=_remaining(deadline))
             # Two questions: a rename may pair with an artifact, so only the untracked listing leaves those out.
+            questions = (["ls-files", "-z", "--others", "--exclude-standard", *_OUTSIDE_ARTIFACTS],
+                         ["status", "--porcelain=v1", "-z", "--untracked-files=no"])
             listed, status = [subprocess.run(
                 ["git", "-C", str(checkout), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=_remaining(deadline),
                 env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}, check=False)
-                for args in (["ls-files", "-z", "--others", "--exclude-standard", *_OUTSIDE_ARTIFACTS],
-                             ["status", "--porcelain=v1", "-z", "--untracked-files=no"])]
+                for args in questions]
             if diff.returncode or listed.returncode or status.returncode:
                 raise ValueError("finish-git-failed")
             values = diff.stdout.split(b"\0")
