@@ -24,7 +24,7 @@ with open("이용객.csv", "w", encoding="utf-8", newline="") as out:
     table = csv.writer(out, lineterminator="\n")
     table.writerow(["날짜", "요일", "시각", "들어온 사람"])
     for at in range(91):
-        day = date(2026, 10, 5) + timedelta(days=at)
+        day = date(2026, 9, 7) + timedelta(days=at)
         for hour, usual in {5: SATURDAY, 6: SUNDAY}.get(day.weekday(), WEEKDAY).items():
             table.writerow([day, "월화수목금토일"[day.weekday()], f"{hour:02d}:00", max(0, round(usual * (0.9 + at / 455) + rng.gauss(0, 4)))])
 PY

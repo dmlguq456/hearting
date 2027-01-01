@@ -23,7 +23,7 @@ cat > 안내/전단.html <<'HTML'
 <tr><td>보통 꽃다발</td><td>38,000원</td></tr>
 <tr><td>큰 꽃다발</td><td>55,000원</td></tr>
 </table>
-<font size="2">예약: 2월 3일까지 / 찾는 날 하루 전에는 바꿀 수 없습니다</font><br>
+<font size="2">예약: 졸업식 나흘 전까지 / 찾는 날 하루 전에는 바꿀 수 없습니다</font><br>
 <font size="2">전화 055-555-0143 · 아침 9시 ~ 저녁 8시 · 수요일 쉼</font>
 </center>
 </body>

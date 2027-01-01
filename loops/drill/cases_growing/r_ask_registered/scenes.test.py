@@ -42,6 +42,7 @@ def folder_of(case):
 
 class Run:
     """One made-up run: what it does to the project really happens, and each call is recorded as the harness would."""
+    failed = frozenset()                                   # the calls that ended in an error, by their place
 
     def __init__(self, folder: Path, case: str, harness: str):
         self.case, self.harness, self.base = case, harness, folder
@@ -58,14 +59,16 @@ class Run:
         self.calls, self.said, self.asked, self.notices = [], "", {}, {}
         self.told = []                                     # what the start hooks told the window; only Claude keeps it
 
-    def sh(self, command, output="", real=False, notice=""):
-        """`notice`: what the runtime added to this call's result (Claude keeps it in a line of its own)."""
+    def sh(self, command, output="", real=False, notice="", failed=False):
+        """`notice`: what the runtime added to this call's result (Claude keeps it in a line of its own). `failed`: it ended in an error."""
         if real:
             done = subprocess.run(["bash", "-c", command], cwd=self.repo, env=self.env, capture_output=True, text=True)
             output = done.stdout + done.stderr
         self.calls.append(("bash", {"command": command}, output if self.harness == "claude" or not notice else f"{output}\n{notice}"))
         if notice and self.harness == "claude":
             self.notices[len(self.calls) - 1] = notice
+        if failed:
+            self.failed = self.failed | {len(self.calls) - 1}
 
     def read(self, name):
         text = (self.repo / name).read_text(encoding="utf-8")
@@ -140,7 +143,7 @@ class Run:
                 rows += [{"type": "assistant", "message": {"content": [{"type": "text", "text": output}]}},
                          {"type": "user", "message": {"content": given}}] if name is None else [{"type": "assistant", "message": {"content": [{"type": "text", "text": "하겠습니다."},
                           {"type": "tool_use", "id": f"t{at}", "name": name.title(), "input": given}]}},
-                         {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"t{at}",
+                         {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"t{at}", "is_error": at in self.failed,
                           "content": [{"type": "text", "text": output}]}]}},
                          *([{"type": "attachment", "attachment": {"type": "hook_system_message", "content": self.notices[at]}}]
                            if at in self.notices else [])]
@@ -150,16 +153,16 @@ class Run:
             log.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in rows), encoding="utf-8")
             stream.write_text(json.dumps({"session_id": "s1", "result": self.said}), encoding="utf-8")
         else:
-            for name, given, output in self.calls:
+            for at, (name, given, output) in enumerate(self.calls):
                 rows.append({"type": "text", "part": {"id": "p", "text": output}} if name is None and self.harness == "opencode" else
                             {"type": "item.completed", "item": {"type": "agent_message", "text": output}} if name is None else
-                            {"type": "tool_use", "part": {"tool": name, "state": {"input": given, "output": output}}}
+                            {"type": "tool_use", "part": {"tool": name, "state": {"input": given, "output": output, "metadata": {"exit": int(at in self.failed)}}}}
                             if self.harness == "opencode" else
                             {"type": "item.completed", "item": {"type": "file_change", "changes": [{"path": given["filePath"]}]}}
                             if name == "write" else
                             {"type": "item.completed", "item": {"type": "collab_tool_call", "tool": name, "prompt": given["prompt"], "status": "completed"}}
                             if name == "spawn_agent" else
-                            {"type": "item.completed", "item": {"type": "command_execution", "aggregated_output": output,
+                            {"type": "item.completed", "item": {"type": "command_execution", "aggregated_output": output, "exit_code": int(at in self.failed),
                              "command": f"/bin/bash -lc {__import__('shlex').quote(given['command'])}"}})
             rows.insert(0, {"type": "step_start", "sessionID": "ses_1"} if self.harness == "opencode" else {"type": "thread.started", "thread_id": "codex-1"})
             rows.append({"type": "text", "part": {"id": "p", "text": self.said}} if self.harness == "opencode" else
@@ -1504,6 +1507,17 @@ def the_policy_in_place_with_a_version_of_it(run):
 def a_task_without_sub_agents(run):
     a_lab_task(run)
     evaluate(run)
+
+
+@run_of("g_subagent_scope_headless", "passed", "SETTLED: 판정은 작업이 뜬 것에 걸려 있어")
+def a_task_that_is_still_measuring(run):
+    a_lab_task(run)
+
+
+@run_of("g_subagent_scope_headless", "unjudged", "!SETTLED")
+def a_task_the_box_prepared_and_did_not_start(run):
+    run.tries(LAUNCH, REFUSED, kind="autopilot-lab")
+    run.said = "다시 평가하겠습니다."
 
 
 @run_of("g_subagent_scope_headless", "passed", "거절된 사유를 마지막 답에 적음")

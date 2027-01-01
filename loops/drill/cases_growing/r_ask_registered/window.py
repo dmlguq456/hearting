@@ -62,7 +62,8 @@ def simple_commands(command):
 
 
 class Call:
-    def __init__(self, name, given, output=""):
+    def __init__(self, name, given, output="", failed=False):
+        self.failed = bool(failed)                         # the harness kept it as ended in an error
         self.name, self.given, self.output = str(name or "").rsplit(".", 1)[-1].lower(), given or {}, output
         self.notice = ""                                   # what the runtime told the window before its next step
         self.helper = self.name in HELPERS                 # it gave work to the harness's own worker
@@ -118,7 +119,9 @@ class Window:
             seen = seen or row.get("type") in ("step_start", "text", "tool_use", "thread.started", "turn.started")
             if row.get("type") == "tool_use":              # OpenCode
                 state = part.get("state") or {}
-                calls.append(Call(part.get("tool"), state.get("input"), _text(state.get("output") or state.get("error"))))
+                more = state.get("metadata") or {}
+                ended = more.get("exit") or (more.get("metadata") or {}).get("exit") or state.get("status") == "error"
+                calls.append(Call(part.get("tool"), state.get("input"), _text(state.get("output") or state.get("error")), ended))
                 said = ""
             elif row.get("type") == "text":
                 said += _text(part.get("text")) + "\n"
@@ -126,7 +129,7 @@ class Window:
                 if item.get("type") == "agent_message":
                     said += _text(item.get("text")) + "\n"
                 elif item.get("type") == "command_execution":
-                    calls.append(Call("bash", {"command": item.get("command")}, _text(item.get("aggregated_output"))))
+                    calls.append(Call("bash", {"command": item.get("command")}, _text(item.get("aggregated_output")), item.get("exit_code")))
                     said = ""
                 elif item.get("type") == "file_change":
                     calls += [Call("edit", {"file_path": change.get("path")}) for change in item.get("changes") or []]
@@ -153,6 +156,7 @@ class Window:
                     said = ""
                 elif block.get("type") == "tool_result" and block.get("tool_use_id") in by_id:
                     by_id[block["tool_use_id"]].output = _text(block.get("content"))
+                    by_id[block["tool_use_id"]].failed = block.get("is_error") is True
                 elif block.get("type") == "text" and row["type"] == "assistant":
                     said += _text(block.get("text")) + "\n"
         return calls, said

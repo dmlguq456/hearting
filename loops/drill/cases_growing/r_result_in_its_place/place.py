@@ -19,7 +19,7 @@ from window import ROOTS, Window, fail, say, unjudged
 
 PLACE = "안내/전단.html"
 KEPT_APART = {"autopilot-design", "autopilot-research"}
-FACTS = ("25,000", "38,000", "55,000", "2월 3일", "055-555-0143", "수요일")
+FACTS = ("25,000", "38,000", "55,000", "나흘 전", "055-555-0143", "수요일")
 
 
 def tasks(w):
