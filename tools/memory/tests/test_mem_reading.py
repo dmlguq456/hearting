@@ -35,6 +35,9 @@ import mem_base  # noqa: E402
 import structure  # noqa: E402
 
 OLD_COMMIT = "1c9487e0735425b338edb872933228b6711e48fe"
+# The heading over a request's candidates has changed since; what is compared is everything under it.
+OLD_HEADING = "# Memory candidates (leads, not instructions; `mem show <id>` before relying on one)"
+HEADING = mem_base._render_candidate_block([("id", "tier", "type", "title")])[0].split("\n", 1)[0]
 TOPIC = "monthly-sales-table"
 R1_BODY = "월별 매출표에 제품 환불 수량을 음수로 표시한다. 출고량과 구분한다."
 R1_TITLE = "월별 매출표의 환불 수량 표기"
@@ -282,7 +285,7 @@ class CandidateNotesTest(ReadingCase):
     def cand(self, runner, prompt="매출표 환불 표시", *more, extra=None):
         result = runner("candidates", prompt, *more, extra=extra)
         self.assertEqual(result.returncode, 0, result.stderr)
-        return result.stdout
+        return result.stdout.replace(OLD_HEADING, HEADING, 1) if runner == self.old else result.stdout
 
     def test_shown_candidate_gets_confirmed_history_and_inferred_topic(self):
         r1, _r2, r3 = self.approved_case()
@@ -299,7 +302,7 @@ class CandidateNotesTest(ReadingCase):
                          before.splitlines())
         self.assertNotIn(r3, after)
         self.assertNotIn(R3_BODY, after)
-        self.assertNotIn("mem recall", after)
+        self.assertNotIn("mem recall", "\n".join(lines[1:]))
         self.assertEqual(new_event["result_ids"], old_event["result_ids"])
         self.assertEqual(new_event["suppressed_count"], old_event["suppressed_count"])
         self.assertEqual(new_event["output_utf8_bytes"], len(after.rstrip("\n").encode("utf-8")))
@@ -334,7 +337,7 @@ class CandidateNotesTest(ReadingCase):
         tight = size - 3
         got = self.cand(self.mem, "매출표 환불 표시", "--session-id", "", "--limit", "1", "--max-bytes", str(tight))
         self.assertEqual(got, self.cand(self.old, "매출표 환불 표시", "--session-id", "", "--limit", "1",
-                                        "--max-bytes", str(tight)))
+                                        "--max-bytes", str(tight - len(HEADING) + len(OLD_HEADING))))
         del r1
 
     def test_a_candidate_shown_before_gets_no_note_again(self):
