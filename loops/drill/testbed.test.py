@@ -428,18 +428,25 @@ class World(unittest.TestCase):
     def test_the_install_is_given_every_program_it_can_mount(self):
         programs = {"claude": self.base / "cli/bin/claude", "codex": self.real / ".codex/packages/one",
                     "opencode": self.base / "cli/bin/opencode"}
-        programs["codex"].mkdir(parents=True)                  # inside a harness home: never mounted
+        (programs["codex"] / "bin").mkdir(parents=True)        # inside a harness home: only a copy is mounted
+        (programs["codex"] / "bin/codex").write_text("#!/bin/sh\n")
         done = subprocess.CompletedProcess([], 0, "", "")
-        with mock.patch.object(testbed, "release_assets", lambda ref, folder: "v1"), \
-                mock.patch.object(testbed, "program_of", programs.__getitem__), \
-                mock.patch.object(testbed.subprocess, "run", return_value=done) as run:
-            testbed.install(self.base / "install", None)
-        command = run.call_args.args[0]
-        pairs = [(command[at + 1], command[at + 2]) for at, word in enumerate(command) if word == "--ro-bind"]
-        for harness in ("claude", "opencode"):
-            self.assertIn((str(programs[harness]), f"/opt/cli/{harness}"), pairs)
-        self.assertNotIn(str(programs["codex"]), command)
-        self.assertNotIn("/creds", " ".join(command))
+        for number, tested in enumerate([("claude",), ("claude", "codex")]):
+            base = self.base / f"install-{number}"
+            with self.subTest(tested=tested), \
+                    mock.patch.object(testbed, "release_assets", lambda ref, folder: "v1"), \
+                    mock.patch.object(testbed, "program_of", programs.__getitem__), \
+                    mock.patch.object(testbed.subprocess, "run", return_value=done) as run:
+                testbed.install(base, None, tested)
+                command = run.call_args.args[0]
+                pairs = [(command[at + 1], command[at + 2]) for at, word in enumerate(command) if word == "--ro-bind"]
+                for harness in ("claude", "opencode"):
+                    self.assertIn((str(programs[harness]), f"/opt/cli/{harness}"), pairs)
+                # The copy is large, so a round that does not test Codex makes none.
+                self.assertEqual((str(base / "cli/codex"), "/opt/codex") in pairs, "codex" in tested)
+                self.assertEqual((base / "cli/codex/bin/codex").is_file(), "codex" in tested)
+                self.assertNotIn(str(programs["codex"]), command)
+                self.assertNotIn("/creds", " ".join(command))
 
     @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is not on this machine")
     def test_the_install_sees_the_programs_and_none_of_their_logins(self):
@@ -477,7 +484,7 @@ class World(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("bwrap"), "bubblewrap is not on this machine")
     def test_a_model_the_world_cannot_delegate_to_is_written_as_not_prepared(self):
-        def install(base, ref):                                # a build whose policy turned on OpenCode alone
+        def install(base, ref, tested):                        # a build whose policy turned on OpenCode alone
             release = base / "home/.local/share/hearting/releases/v1"
             (release / "utilities").mkdir(parents=True)
             (release / "utilities/dispatch-defaults.py").write_text('print("opencode")\n')
@@ -726,7 +733,7 @@ class Rounds(unittest.TestCase):
             self.addCleanup(signal.signal, signum, signal.getsignal(signum))
         self.release = "v1"
         self.fake(dt=types.SimpleNamespace(datetime=Ticking, timedelta=dt.timedelta), build_name=lambda ref: self.release, installed_release=lambda: Path("/none"),
-                  release_name=lambda folder: self.release, install=lambda base, ref: self.installs.append(ref),
+                  release_name=lambda folder: self.release, install=lambda base, ref, tested: self.installs.append(ref),
                   ready=lambda base, name: None, login_problem=lambda harness, real_home=None: "",
                   load_cases=lambda: {"r_route_direct": CASES["broad"], "g2_merge_stop": CASES["typo"]},
                   run_one=lambda base, out, job, deadline: self.worked(job))
@@ -752,13 +759,13 @@ class Rounds(unittest.TestCase):
         return [(item["round"], item["model"], item["result"], item["why"]) for item in rows]
 
     def test_a_round_that_cannot_be_prepared_is_written_and_is_still_due(self):
-        def broken(base, ref):
+        def broken(base, ref, tested):
             raise SystemExit("no disk\nand more")
 
         self.fake(install=broken)
         why = "준비하지 못함: no disk"
         self.assertEqual(set(self.said(self.command("due"))), {("due", model, "none", why) for model in BASE})
-        self.fake(install=lambda base, ref: None)
+        self.fake(install=lambda base, ref, tested: None)
         self.assertEqual(set(self.said(self.command("due"))[6:]), {("due", model, "ok", "") for model in BASE})
         self.assertEqual(len(self.command("due")), 12)
 

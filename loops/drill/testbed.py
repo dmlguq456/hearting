@@ -308,8 +308,23 @@ def know_models(home: Path, tmp: Path, models: list[str]) -> None:
         time.sleep(1)
 
 
-def install(base: Path, ref: str | None) -> None:
-    """Install the build once into a template home; every run starts from a copy of it."""
+def mountable_program(base: Path, harness: str) -> Path | None:
+    """The harness's program as a world may mount it: the one of this machine, or a copy where that one lies
+    inside a harness home, as Codex's releases do. None where its folder is or holds such a home."""
+    program = program_of(harness)
+    meets = meets_harness_home(program)
+    if meets == HOLDS:                                        # a copy would carry the login and sessions along
+        return None
+    copy = base / "cli" / harness
+    if meets == INSIDE and not copy.exists():
+        copy.parent.mkdir(exist_ok=True)
+        shutil.copytree(program, copy, symlinks=True) if program.is_dir() else shutil.copy2(program, copy)
+    return copy if meets == INSIDE else program
+
+
+def install(base: Path, ref: str | None, tested: tuple[str, ...] = ()) -> None:
+    """Install the build once into a template home; every run starts from a copy of it. `tested`: the harnesses
+    of this round, whose program is copied where it cannot be mounted from its own place."""
     home, tmp, assets = base / "home", base / "tmp", base / "assets"
     for path in (*(home / part for part in (".local/bin", ".config/opencode", ".claude", ".codex",
                                             ".local/share/opencode", ".local/state", ".cache")), tmp):
@@ -326,7 +341,8 @@ def install(base: Path, ref: str | None) -> None:
     # Each run then keeps only its own harness connected (prepare).
     for harness in ("claude", "codex", "opencode"):
         with contextlib.suppress(SystemExit):                 # not on this machine: the rest runs as before
-            if not meets_harness_home(program := program_of(harness)):
+            program = mountable_program(base, harness) if harness in tested else program_of(harness)
+            if program and not meets_harness_home(program):
                 binds += cli_binds(harness, program)
     done = subprocess.run(world(home, tmp, argv, env, binds=binds),
                           capture_output=True, text=True, timeout=900, stdin=subprocess.DEVNULL)
@@ -350,15 +366,8 @@ def delegable(base: Path, harness: str) -> None:
 def ready(base: Path, name: str) -> str:
     """Prepare what one model needs beyond the installed build. Returns why it cannot run, or ""."""
     harness, model, _ = model_of(name)
-    program = program_of(harness)
-    meets = meets_harness_home(program)
-    if meets == HOLDS:                                        # a copy would carry the login and sessions along
-        return f"{harness} 프로그램 폴더가 실제 하네스 홈이거나 그것을 품고 있음: {program}"
-    if meets == INSIDE:                                       # Codex keeps its releases inside its own home
-        copy = base / "cli" / harness
-        if not copy.exists():
-            copy.parent.mkdir(exist_ok=True)
-            shutil.copytree(program, copy, symlinks=True) if program.is_dir() else shutil.copy2(program, copy)
+    if not mountable_program(base, harness):
+        return f"{harness} 프로그램 폴더가 실제 하네스 홈이거나 그것을 품고 있음: {program_of(harness)}"
     delegable(base, harness)
     if harness == "opencode":
         know_models(base / "home", base / "tmp", [model])
@@ -765,7 +774,7 @@ def run_round(out: Path, kind: str, models: list[str], names: list[str], repeat:
         able = [model for model in models if model not in blocked]
         try:
             if able:
-                install(base, ref)
+                install(base, ref, tuple({model_of(model)[0] for model in able}))
         except (Exception, SystemExit) as exc:
             if STOP.is_set():
                 raise

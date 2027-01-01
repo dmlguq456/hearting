@@ -67,8 +67,7 @@ mechanism × model.
   program. Each run copies that base home and, in the copy only, disconnects the other harnesses, so a
   run's window holds only the harness whose program it mounts; the base itself is unchanged. Before a
   model's cases run, the world's own routing policy must have its harness on; otherwise
-  they are recorded as 시험 못 함 (준비하지 못함). A program kept inside a harness home (Codex's releases) is
-  not seen by the install, so such a harness is not on.
+  they are recorded as 시험 못 함 (준비하지 못함). In a round that tests Codex, the install sees the copy above.
 - **OpenCode.** Its runs go one at a time, across every round on this machine.
 - **Window.** The case opens as the person's own window, so the hooks a worker skips run too, and a task it
   starts really runs, on the same model. Neither the window nor its tasks see the case files: the build's own
