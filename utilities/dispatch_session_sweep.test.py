@@ -2480,12 +2480,15 @@ class OpenCodeTurnCarrierTest(IsolatedRootMixin, unittest.TestCase):
         return self._seed(self.SID, recipient_kind="opencode-turn", **overrides)
 
     def _compute_notice(self, run_id, host, code=0, session_id=None, name=None, summary=""):
+        import resource_progress
         import session_notice
         text = ((f"{name}: " if name else "") + f"run {run_id} on {host} ended with exit {code}"
                 f"{summary}; read it with: compute-hosts tail {run_id}")
         row = session_notice.notify(
             "opencode", session_id or self.SID, key=f"compute-run:{run_id}", subject="compute run",
-            text=text, required_action="report-to-user", jobs=self.root / "jobs.log")
+            text=text, required_action="report-to-user", jobs=self.root / "jobs.log",
+            headline=resource_progress._run_headline(          # as `compute-hosts` sends it
+                {"run_id": run_id, "exit_code": code}, "final", {"elapsed_seconds": 7200}, {"info": {"name": name}}))
         return {**row, SWEEP.STORAGE_KEY: session_id or self.SID}
 
     def test_compute_run_notices_bundle_deterministically_and_preserve_each_marker(self):
@@ -2498,7 +2501,7 @@ class OpenCodeTurnCarrierTest(IsolatedRootMixin, unittest.TestCase):
         reverse = SWEEP.delivery_context([(self.root, list(reversed(records)))])
         self.assertEqual(forward, reverse)
         # The failure is shown first and on its own; the five normal ends are one routine line.
-        self.assertRegex(forward.splitlines()[0], "^Hearting notices — [0-9]+, 1 to look at: Run failed: ")
+        self.assertRegex(forward.splitlines()[0], "^Hearting notices — [0-9]+, 1 to look at: ‘gpu-a-20261024-120006-resnet-e4-w4’ failed ")
         lines = SWEEP.notice_text.under_first_line(forward).splitlines()
         self.assertEqual(lines[1], "Needs attention (1), shown first:")
         self.assertIn("ended with exit 2", lines[2])
