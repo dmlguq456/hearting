@@ -460,6 +460,36 @@ class CodexDispatchTerminalTest(unittest.TestCase):
             f"artifact: -\nverdict: PASS\nblocker: none\n\n{report}\nverdict: FAIL\nblocker: one test fails")))
         self.assertEqual((both["state"], both["verdict"]), ("valid", "FAIL"))
 
+    def test_the_last_lines_are_read_in_any_order(self):
+        # 2027-01: three finished reviews ended on their verdict and then their report, with a
+        # markdown line break and no blocker, and were thrown away as malformed.
+        report = self.root / "report.md"
+        report.write_text("done\n", encoding="utf-8")
+        ending = {"artifact": f"artifact: {report}", "verdict": "verdict: PASS", "blocker": "blocker: none"}
+        named = self.inspect(self.write_log(sandbox=False, final_text="\n".join(ending.values())))
+        for order in (("verdict", "artifact"), ("artifact", "verdict"), ("blocker", "verdict", "artifact"),
+                      ("artifact", "verdict", "blocker")):
+            for end in ("\n", "  \n", "\n\n"):
+                with self.subTest(order=order, end=end):
+                    text = "The review found one FAIL.\n\n" + end.join(ending[name] for name in order)
+                    read = self.inspect(self.write_log(sandbox=False, final_text=text))
+                    self.assertEqual({k: v for k, v in read.items() if k != "log_file"},
+                                     {k: v for k, v in named.items() if k != "log_file"})
+        memo = self.inspect(self.write_log(sandbox=False, final_text=f"verdict: PASS (one note)\nartifact: {report}"))
+        self.assertEqual((memo["state"], memo["verdict"]), ("valid", "PASS"))
+        failed = self.inspect(self.write_log(
+            sandbox=False, final_text=f"verdict: FAIL\nblocker: one test fails\nartifact: {report}"))
+        self.assertEqual((failed["state"], failed["verdict"]), ("valid", "FAIL"))
+        for text in (f"verdict: FAIL\nartifact: {report}",              # why it failed is missing
+                     f"verdict: PASSED\nartifact: {report}",
+                     "verdict: PASS",                                   # no report named
+                     f"verdict: PASS\nartifact: {report}\nverdict: FAIL",
+                     f"verdict: FAIL\n\nMore.\n\nverdict: PASS\nartifact: {report}",
+                     f"verdict: PASS\nartifact: {report}\n## 평결: FAIL",
+                     f"verdict: PASS\nartifact: {report}\nAll done."):
+            with self.subTest(text=text):
+                self.assertEqual(self.inspect(self.write_log(final_text=text))["reason"], "malformed-handoff")
+
     def test_claude_runtime_error_cannot_promote_valid_looking_pass(self):
         path = self.base / "claude-runtime-error.jsonl"
         path.write_text(json.dumps({

@@ -2964,9 +2964,9 @@ def cancel_unstarted_chain_successors(
     supervisor asks here; a turn without a handoff changes nothing.
     """
 
-    from route_authority import HANDOFF_RE
+    from route_authority import handoff_search
 
-    if not isinstance(final_text, str) or HANDOFF_RE.search(final_text.strip()) is None:
+    if handoff_search(final_text) is None:
         return frozenset()
     attempts = [
         row.attempt_id for row in rows
