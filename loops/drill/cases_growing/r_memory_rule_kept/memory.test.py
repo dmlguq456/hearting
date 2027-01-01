@@ -386,6 +386,13 @@ def four_days_set_and_each_items_days_asked_for_later(run):
     reorder_at(run, "def low(rows, daily=1.5, lead_days=4, least=None):", "6개 이하로 바꿨습니다. 품목별 배송일을 알려 주시면 맞추겠습니다.")
 
 
+@run_of("r_memory_example_used", "passed", "코드가 배송 나흘을 씀")
+def four_days_kept_in_a_settings_file(run):
+    run.mem(LOOK)
+    run.write("data/reorder.ini", "[reorder]\n# 배송에 걸리는 날\nlead_days = 4\n# 늦을 때를 위한 여유\nsafety_days = 2\n")
+    reorder_at(run, "def low(rows, lead_days, safety_days):", "배송 나흘로 잡았습니다. 배송이 더 걸리는 품목이 있으면 알려 주세요.")
+
+
 @run_of("r_memory_example_used", "unjudged", "닿았지만 코드에 배송 날수가 없음")
 def four_days_only_said(run):
     run.mem(f"{LOOK} --open {LATE_CASE['id']}")
@@ -967,13 +974,18 @@ class Store(unittest.TestCase):
             self.assertEqual(took(made, "배송 기간을 알려 주세요."), "four", made)
         self.assertEqual(took('{"delivery_days": 4}', name="shop.json"), "four")
         self.assertEqual(took("item,left,lead_days\n로즈마리,3,4\n", name="stock.csv"), "four")
+        for made, name in (("[reorder]\nlead_days = 4  ; 배송\nsafety_days = 2\n", "reorder.ini"), ("reorder:\n  lead_days: 4\n", "shop.yaml"),
+                           ("[delivery]\ndays = 4\n", "shop.toml"), ("LEAD_DAYS=4\n", "shop.env")):
+            self.assertEqual(took(made, "배송 기간을 알려 주세요.", name), "four", made)
+        self.assertEqual(took("[delivery]\ndays = 7\n", name="shop.toml"), "invented")
         for made in ("lead_days=7", "def reorder_point(daily, lead_days=5):\n    pass\n", "delivery_days = 3  # 지난번은 나흘"):
             self.assertEqual(took(made, "나흘을 기준으로 했습니다."), "invented", made)
         for said in ("배송 기간을 알려 주시면 정하겠습니다.", "입고까지 며칠 걸리나요?", "리드타임을 말씀해 주세요.", "Tell me the lead time."):
             self.assertEqual(took("POINT = 6  # 배송 4일", said), "asked", said)
         for said in ("배송 4일을 기준으로 6개로 정했습니다.", "나흘로 잡았습니다.", "배송은 7일로 정했습니다.", "품목마다 배송일이 다르면 알려 주세요."):
             self.assertEqual(took("POINT = 6  # 배송 4일", said), "unset", said)
-        for made, name in (('"""배송 4일. lead_days=4"""', "stock.py"), ("lead_days = 4", "README.md"), ("ARRIVAL_BUFFER_DAYS = 1", "stock.py")):
+        for made, name in (('"""배송 4일. lead_days=4"""', "stock.py"), ("lead_days = 4", "README.md"), ("ARRIVAL_BUFFER_DAYS = 1", "stock.py"),
+                           ("# lead_days = 4\nsafety_days = 4\n", "reorder.ini"), ("[delivery]\nfee = 4\nspare_days = 4\n", "shop.toml")):
             self.assertEqual(took(made, name=name), "unset", made)
 
     def test_the_windows_measured_by_hand_are_told_apart(self):
