@@ -927,9 +927,12 @@ class WokenTurnEndingTest(unittest.TestCase):
                 read = self.read_end(end)
                 self.assertEqual((read["state"], read["verdict"], read["artifact"]), ("valid", "PASS", self.REPORT))
 
-    def test_an_end_that_still_drops_a_line_reads_as_before(self):
+    def test_an_end_that_still_drops_a_line_is_read_when_nothing_is_in_doubt(self):
         # The 11-21 shape: the report is written, the end names it and the verdict, `blocker:` is missing.
-        for end in (f"Closure check written.\n\nartifact: {self.REPORT}\nverdict: PASS", "verdict: PASS"):
+        # Told how to end, three reviews of 2027-01-01 still dropped it, so a PASS is read without it.
+        read = self.read_end(f"Closure check written.\n\nartifact: {self.REPORT}\nverdict: PASS")
+        self.assertEqual((read["state"], read["verdict"], read["artifact"]), ("valid", "PASS", self.REPORT))
+        for end in (f"artifact: {self.REPORT}\nverdict: BLOCKED", "verdict: PASS"):
             with self.subTest(end=end):
                 read = self.read_end(end)
                 self.assertEqual((read["state"], read["reason"]), ("invalid", "malformed-handoff"))

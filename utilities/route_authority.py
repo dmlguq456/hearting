@@ -3639,6 +3639,25 @@ def _disposition_verdict(word: str) -> str | None:
     return None
 
 
+_HANDOFF_FIELD_RE = re.compile(r"(artifact|verdict|blocker):[ \t]*(\S.*)")
+
+
+def _fields_in_order(text: str) -> str:
+    """The last lines as ``HANDOFF_RE`` writes them, when only their order, a space at a line's
+    end or a PASS's blocker line is off; "" otherwise.
+
+    Three finished reviews of one evening ended on `verdict: PASS` and then their report, no
+    blocker, and were thrown away (2027-01). A field named twice leaves the verdict in doubt."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    found = [match.groups() for line in lines if (match := _HANDOFF_FIELD_RE.fullmatch(line))]
+    fields = dict(found)
+    if len(fields) != len(found) or not all(map(_HANDOFF_FIELD_RE.fullmatch, lines[-len(found):])):
+        return ""
+    if fields.get("verdict", "").startswith("PASS"):
+        fields.setdefault("blocker", "none")
+    return "\n".join(f"{name}: {fields[name]}" for name in ("artifact", "verdict", "blocker") if name in fields)
+
+
 def handoff_search(text) -> dict | None:
     """The final handoff's fields (``HANDOFF_RE``), or ``None``.
 
@@ -3648,7 +3667,7 @@ def handoff_search(text) -> dict | None:
     """
     if not isinstance(text, str):
         return None
-    match = HANDOFF_RE.search(text.strip())
+    match = HANDOFF_RE.search(text.strip()) or HANDOFF_RE.search(_fields_in_order(text))
     if match:
         return match.groupdict()
     loose = _DISPOSITION_HANDOFF_RE.search(text.strip())

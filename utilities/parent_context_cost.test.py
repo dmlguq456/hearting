@@ -493,7 +493,7 @@ class PassWithMemoHandoffTest(unittest.TestCase):
             with self.subTest(verdict):
                 self.assertEqual(self.classify(verdict, "none — see report").note, note)
         self.assertEqual(self.classify("PASS", "none").note, "completed-supervisor")
-        for text in ("artifact: /r\nverdict: PASS (ok)", "verdict: PASS (ok)\nblocker: none"):
+        for text in ("artifact: /r\nverdict: FAIL", "verdict: PASS (ok)\nblocker: none"):
             with self.subTest(text):
                 self.assertEqual(self.terminal.classify_session_result(
                     {"subtype": "success", "is_error": False, "result": text}, 0, runtime="claude").note,
