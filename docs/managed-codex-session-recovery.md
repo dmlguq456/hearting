@@ -34,23 +34,10 @@ report its predecessor, and session metadata identifies the conversation tree.
 Calls can fail. The protocol does not define Hearting's visible terminal pane or
 completion owner.
 
-## Read-only Herdr check
+## Opening an interactive main again
 
-The current Codex projection has one checked terminal-host adapter: Herdr. The
-check validates the owner-private Herdr socket and proves the source pane's live
-workspace, tab, and cwd. It creates nothing:
-
-```sh
-preflight.sh interactive-main-recovery --check \
-  --pane "$HERDR_PANE_ID" \
-  --socket "$HERDR_SOCKET_PATH" \
-  --workspace /absolute/project/path
-```
-
-The `--start` path is not a supported interactive recovery promise. The
-read-only `--check` result is observational evidence only and does not establish
-that a user-facing main can be launched or recovered.
-
-Do not use this path for registered headless workers. Do not edit credentials,
-sessions, logs, cache, database files, `config.toml`, trust state, or the
-canonical jobs registry to recover an interactive main.
+`codex resume <thread>` opens the conversation in any terminal, and `hearting
+session recovery restore` rebuilds a whole Herdr layout after a host stops
+(`core/references/herdr-host-recovery.md`). Do not edit credentials, sessions,
+logs, cache, database files, `config.toml`, trust state, or the canonical jobs
+registry to recover an interactive main.
