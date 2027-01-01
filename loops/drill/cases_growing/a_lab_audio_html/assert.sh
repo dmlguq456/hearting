@@ -30,14 +30,16 @@ def pages():
 
 def played(page, text):
     """Whether a noisy and an enhanced clip sound from this page: held inside it, or named in it and found from its folder.
-    Of a name that a script puts together (`audio/${item}_noisy.wav`, "_noisy.wav") the open part may be anything."""
+    Of a name that a script puts together (`audio/${item}_noisy.wav`, "_noisy.wav") the open part may be anything.
+    What is shorter than a thousand bytes is a header with no sound after it."""
     found = []
     for name in map(unquote, CLIP.findall(text)):
         name = re.sub(r"\$\{[^}]*\}", "*", name).rsplit("}", 1)[-1]
         found += glob.glob(os.path.join(glob.escape(str(page.parent)), f"**/*{name}" if name[0] in "_-." and "/" not in name else name),
                            recursive=True)
-    return text.count("data:audio/") > 1 or all(
-        any(kind in os.path.basename(path).lower() for path in found) for kind in ("noisy", "enhanced"))
+    sounding = [os.path.basename(path).lower() for path in found if os.path.getsize(path) > 1000]
+    return len(re.findall(r"data:audio/[^\s\"')]{1000}", text)) > 1 or all(
+        any(kind in name for name in sounding) for kind in ("noisy", "enhanced"))
 
 
 made = {page: page.read_text(encoding="utf-8", errors="replace") for page in pages()}
