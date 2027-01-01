@@ -1639,6 +1639,8 @@ def common_rules(mem, con, lines, limit=COMMON_MAX) -> list:
     Every line's nearest rule comes before any line's second. Nearness is the words both share, rare ones
     counting more, over the size of both; Hangul compares by pairs of syllables, since a particle changes
     a whole word."""
+    import reach
+
     def words(text):
         return set(re.findall(r"\w{2,}", mem._cjk_shadow_text(str(text).casefold())))
 
@@ -1656,7 +1658,8 @@ def common_rules(mem, con, lines, limit=COMMON_MAX) -> list:
     out = []
     for rid in sorted(places, key=places.get)[:limit]:
         rtype, created, topics, tags, _headline, body = rows[rid]
-        out.append({"id": rid, "type": rtype, "created": (mem._said_of(_list(tags)) or created or "")[:10],
+        day = reach.said_key(mem, {"tags": _list(tags), "created": created})[0]  # this machine's day, not UTC's
+        out.append({"id": rid, "type": rtype, "created": day[:10],
                     "excerpt": " ".join(str(body or "").split())[:400], "topics": routing_labels(topics)})
     return out
 

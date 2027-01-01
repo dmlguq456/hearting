@@ -208,7 +208,7 @@ class CommonRuleCase(unittest.TestCase):
                        CLAUDE_CODE_SESSION_ID="author").stdout
         return re.search(r"→ (\S+)", out).group(1)
 
-    def assemble(self, rows, cwd=None, harness="claude", limit=60):
+    def assemble(self, rows, cwd=None, harness="claude", limit=60, env=None):
         """The input the runner would hand the worker for one session of ``rows``."""
         self.n += 1
         sid = f"sess-{self.n}"
@@ -216,7 +216,7 @@ class CommonRuleCase(unittest.TestCase):
         transcript.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
         code = f"import sys; sys.path.insert(0, {str(ROOT / 'utilities')!r})\n" + ASSEMBLE
         done = self.iso.run([sys.executable, "-c", code, str(cwd or self.here), harness, sid, str(transcript),
-                             str(self.runs.parent / "inputs" / f"in{self.n}"), str(limit)], cwd=cwd or self.here)
+                             str(self.runs.parent / "inputs" / f"in{self.n}"), str(limit)], cwd=cwd or self.here, extra=env)
         self.assertEqual(done.returncode, 0, done.stderr)
         path = Path(done.stdout.strip().splitlines()[-1])
         return path, sid, json.loads(path.read_text(encoding="utf-8"))
@@ -464,6 +464,14 @@ class CommonChangeTest(CommonRuleCase):
         got = self.apply(path, "a", [{**self.rule(sid), "kind": "supersede", "old_id": old}])
         self.assertEqual([r["reason"] for r in got["skipped"]], ["preference-stale"])
         self.assertEqual(list(self.common()), [old])
+
+    def test_a_rule_is_offered_with_the_day_here_not_the_utc_day(self):
+        old = self.seed("user-correction", "표의 첫 열에는 이름을 쓴다")
+        with sqlite3.connect(self.iso.mem_store / "memory.db") as con:      # written at 00:30 here, UTC+9
+            con.execute("UPDATE records SET created='2026-12-02', tags=? WHERE id=?",
+                        (json.dumps(["preference-said:2026-12-01T15:30:00.000Z"]), old))
+        _path, _sid, doc = self.assemble([claude(SAID, T1)], env={"TZ": "KST-9"})
+        self.assertEqual([(r["id"], r["created"]) for r in doc["common_rules"]], [(old, "2026-12-02")])
 
     def test_only_a_rule_the_input_offered_may_be_changed(self):
         other = self.seed("lesson", "표는 언제나 화면 가운데에 둔다는 교훈이다")
