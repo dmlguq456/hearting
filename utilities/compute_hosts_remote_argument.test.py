@@ -45,6 +45,7 @@ esac
 """
 
 FAKE_TMUX = r"""#!/bin/sh
+if [ "$1" = "-f" ]; then shift 2; fi
 if [ "$1" = "-L" ]; then shift 2; fi
 if [ "$1" = "start-server" ]; then exit 0; fi
 [ "$1" = "new-session" ] || exit 1

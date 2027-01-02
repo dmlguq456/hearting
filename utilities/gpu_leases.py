@@ -108,6 +108,12 @@ def tmux_server_name(state_file):
     return "hearting-" + digest
 
 
+def _private_tmux(server):
+    """tmux for Hearting's own server, without anybody's configuration: a plugin in `~/.tmux.conf` put the
+    person's saved windows back into every server started for a run, and it then never ended."""
+    return ["tmux", "-f", "/dev/null", "-L", server]
+
+
 def _tmux_launch_server(state_file, environment):
     """The server a new session goes to: the shared one, unless it lives outside this launcher's
     user namespace.
@@ -761,8 +767,8 @@ def launch_compute(options, payload_source):
             # process outside the invoking release/session, then provide only
             # this launch's validated identity and cwd to its new session.
             _run_tmux_launch("start-server",
-                             ["tmux", "-L", server_name, "start-server"], server_env)
-            tmux_command = ["tmux", "-L", server_name, "new-session", "-d",
+                             [*_private_tmux(server_name), "start-server"], server_env)
+            tmux_command = [*_private_tmux(server_name), "new-session", "-d",
                             "-s", options["run_id"]]
             tmux_command.extend(["-c", launch_cwd,
                                  _tmux_launch_command(tmux_environment, command)])
@@ -1182,8 +1188,8 @@ def launch_compute_namespaced(options, payload_source):
             env.pop(key, None)
         server = _tmux_launch_server(path, env)
         if subprocess.call(["sh", "-c", "command -v tmux >/dev/null 2>&1"], env=env, cwd="/") == 0:
-            _run_tmux_launch("start-server", ["tmux", "-L", server, "start-server"], env)
-            cmd = ["tmux", "-L", server, "new-session", "-d", "-s", options["run_id"]]
+            _run_tmux_launch("start-server", [*_private_tmux(server), "start-server"], env)
+            cmd = [*_private_tmux(server), "new-session", "-d", "-s", options["run_id"]]
             cmd.extend(["-c", "/", _tmux_launch_command(tmux_environment, command)])
             _run_tmux_launch("new-session", cmd, env)
             transport = {"kind": "hearting-tmux-v1", "server": server}

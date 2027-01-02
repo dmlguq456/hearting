@@ -227,6 +227,7 @@ def install_fake_tmux(fakebin, *, stale_environment=None):
     for key, value in (stale_environment or {}).items():
         lines.append(f"export {key}={shlex.quote(value)}")
     lines.extend([
+        'if [ "$1" = "-f" ]; then shift 2; fi',
         'if [ "$1" = "-L" ]; then shift 2; fi',
         'if [ "$1" = "start-server" ]; then exit 0; fi',
         '[ "$1" = "new-session" ] || exit 1',
@@ -3103,6 +3104,35 @@ class ComputeHostsTest(unittest.TestCase):
             self.assertIsNone(conflict_process["owner"])
             self.assertEqual(conflict_process["attribution_reason"],
                              "ambiguous-session")
+
+    def test_the_server_of_a_run_holds_that_run_alone_whatever_the_persons_tmux_configuration_does(self):
+        # tmux-continuum put two windows saved in October into every server started for a run: shells that
+        # outlived the run, and a server that never ended.
+        env = {**self.env, "HOME": str(self.root / "home"), "PATH": os.pathsep.join(
+            entry for entry in self.env["PATH"].split(os.pathsep) if Path(entry) != self.fakebin)}
+        if shutil.which("tmux", path=env["PATH"]) is None:
+            self.skipTest("tmux is not installed")
+        (self.root / "home").mkdir()
+        (self.root / "home" / ".tmux.conf").write_text("new-session -d -s restored 'sleep 60'\n")
+        result = self.run_tool("run", "here", "--", "bash", "-c", "sleep 3", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        run_id = result.stdout.split()[1]
+        transport = json.loads((self.run_root / run_id / "meta.json").read_text())["tmux_transport"]
+        if transport["kind"] != "hearting-tmux-v1":
+            self.skipTest("tmux server is unavailable in this environment")
+
+        def sessions():
+            return subprocess.run(["tmux", "-f", "/dev/null", "-L", transport["server"], "list-sessions", "-F", "#S"],
+                                  capture_output=True, text=True, timeout=5, env=env).stdout.split()
+        try:
+            self.assertEqual(sessions(), [run_id])
+            deadline = time.monotonic() + 20
+            while sessions() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertEqual(sessions(), [])   # the run ended, and its server with it
+        finally:
+            subprocess.run(["tmux", "-f", "/dev/null", "-L", transport["server"], "kill-server"],
+                           capture_output=True, timeout=5, env=env)
 
     def test_stop_records_sigterm_exit_and_reason(self):
         # `stop` kills the tmux session before the run shell can write its

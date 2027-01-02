@@ -453,7 +453,7 @@ class LeasesTest(unittest.TestCase):
         tmux = fakebin / "tmux"
         tmux.write_text(
             "#!/bin/sh\n"
-            'if [ "$3" = "start-server" ]; then exit 0; fi\n'
+            'case "$*" in *start-server) exit 0 ;; esac\n'
             "exit 1\n",
             encoding="utf-8",
         )
