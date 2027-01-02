@@ -4124,9 +4124,10 @@ class ReviewAndCorrectionInSealedSummaryTest(unittest.TestCase):
         from parent_next_directive import correction_command
         command = correction_command("att-owner", str(self.jobs), agent_home=Path(T.__file__).resolve().parents[1])
         self.assertIn("capability-route.py correct", command)
-        for taken in ({}, {"nodes": self.TEAM}, {"profile": "balanced"}, {"lines": None}):
+        for taken in ({}, {"nodes": self.TEAM}, {"nodes": [self.REVIEW, *self.SOLO]},
+                      {"profile": "balanced"}, {"lines": None}):
             self.assertEqual(self.lines(**taken)[1], [f"고칠 것이 나오면: {command} --message-file <글>"])
-        for refused in ({"route_plan": {"index": 0}}, {"parent_cycle_id": "cyc_x"}, {"nodes": [*self.SOLO, self.REVIEW]},
+        for refused in ({"route_plan": {"index": 0}}, {"parent_cycle_id": "cyc_x"}, {"nodes": [self.REVIEW]},
                         {"capability": "unit", "nodes": [{"id": "unit", "unit": "qa/code-review", "dispatch_depth": 1}]}):
             self.assertEqual(self.lines(**refused)[1], [])
         with mock.patch("work_start.takes_correction", side_effect=OSError("lineage")):

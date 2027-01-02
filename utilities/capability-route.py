@@ -2543,9 +2543,8 @@ def main():
             print_next_line(result)
             return code
         if isinstance(frame_raw,dict) and a.message_file and not ROUTE_PLAN.is_framed_route(frame_raw):
-            # A closed route its owner finished PASS takes the text as its next owner turn, or a team route as
-            # a new route from its making stage (work_start.correct_owner_route); any other state keeps the
-            # owner input path below.
+            # A closed PASS takes the next owner turn or a reviewed continuation via correct_owner_route.
+            # Other states use the owner input path below.
             from work_start import correct_owner_route, corrected_as
             try:
                 verified=verify_route(frame_raw)
@@ -2559,7 +2558,7 @@ def main():
                     verified=verify_route(newest)
             except (ValueError, KeyError, TypeError, OSError):
                 verified=None   # an unverifiable record keeps the owner input path, which reports it
-            taken=(correct_owner_route(verified,frame_path,jobs,message,a.request_id)
+            taken=(correct_owner_route(verified,frame_path,jobs,message,a.request_id,message_file=a.message_file)
                    if verified is not None else None)
             if taken is not None:
                 code,result=taken

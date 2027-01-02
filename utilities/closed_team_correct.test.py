@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`correct` on a team route that closed PASS: the correction runs as a new route from `execute`.
+"""`correct` after PASS: a team starts again at execute and a reviewed solo starts with a fresh set of checks.
 
 The closed route here is a real one: compiled, begun, every stage completed with its own marker, closed and
 sealed. Only the owner launch is replaced, so no model runs.
@@ -10,6 +10,7 @@ import json
 import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
+import shlex
 import subprocess
 import tempfile
 import types
@@ -22,6 +23,7 @@ sys.path.insert(0, str(HERE))
 import artifact_identity  # noqa: E402
 import artifact_producer as P  # noqa: E402
 import dispatch_registry_archive as ARCHIVE  # noqa: E402
+import dispatch_terminal_commit as TERMINAL  # noqa: E402
 import start_receipt  # noqa: E402
 import work_start as W  # noqa: E402
 from review_source_subject import is_implementation_review, is_source_test, seal_attempt  # noqa: E402
@@ -68,19 +70,24 @@ class ClosedTeamCorrectTest(unittest.TestCase):
         self.git("commit", "-qm", text)
 
     def compose(self, **extra):
+        harnesses = ("claude", "codex", "opencode")
         tuples = [{"parent_harness": h, "child_harness": h, "parent_transport": "headless",
                    "parent_sandbox": R.WRAPPER_PARENT_SANDBOXES[h][0], "status": "supported",
                    "launch_authority": "conductor", "probe_source": "fixture", "probe_time": "2026-10-08T00:00:00Z",
                    "failure_class": "", "checked_worktree": str(self.repo), "failure_scope": "none",
                    "codex_command": "ok" if h == "codex" else "not-applicable",
-                   "retry_on_isolated_worktree": 0} for h in ("claude", "codex", "opencode")]
+                   "retry_on_isolated_worktree": 0} for h in harnesses]
+        candidates = [{"harness": h, "transport": "headless", "surface": "registered-headless", "status": "supported",
+                       "probe_source": "fixture", "probe_time": "2026-10-08T00:00:00Z"} for h in harnesses]
+        options = {"capability": "autopilot-code", "capability_mode": "dev", "shape": "staged",
+                   "graph": "plan,plan-check,execute,impl-review,test,report", "parent_harness": "codex",
+                   "slug": "closed-team", "campaign_key": "flags", **extra}
         route = R.compose_route(
-            capability="autopilot-code", capability_mode="dev", shape="staged",
-            graph="plan,plan-check,execute,impl-review,test,report", cwd=self.repo,
-            artifact_root=self.root, spec_read="fixture", parent_harness="codex",
+            cwd=self.repo, artifact_root=self.root, spec_read="fixture",
             dispatch_evidence={"tuples": tuples, "native_subagent": []},
+            registered_headless_evidence={"candidates": candidates},
             work_request={"text": "Intent: name every flag in the README.\n\nWrite the flag list.",
-                          "owner_harness": None}, **{"slug": "closed-team", "campaign_key": "flags", **extra})
+                          "owner_harness": None}, **options)
         path = R.canonical_route_path(self.root, route["route_id"])
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(route))
@@ -95,9 +102,23 @@ class ClosedTeamCorrectTest(unittest.TestCase):
 
     def finish(self, route, path, tag, *, status="done", **owner):
         """Run `route` to its PASS close: its cycle, every stage's output and marker, the owner's row, the seal."""
-        begun = P.begin(self.root, route_file=path, capability="autopilot-code", intensity="standard")
+        begun = P.begin(self.root, route_file=path, capability=route["capability"], intensity=route["effective_intensity"])
         output = Path(begun["cycle_dir"]) / "artifacts"
+        owner_node = {}
         for node in route["nodes"]:
+            if R.owner_executed_terminal(node):
+                report = output / "owner-report.md"
+                report.write_text(f"{tag}: work complete\n")
+                log = self.base / f"{tag}.jsonl"
+                result = f"artifact: {report}\nverdict: PASS\nblocker: none"
+                harness = owner.get("harness", "codex")
+                events = ([{"type": "item.completed", "item": {"type": "agent_message", "text": result}},
+                           {"type": "turn.completed"}] if harness == "codex" else
+                          [{"type": "result", "subtype": "success", "runtime": harness, "result": result}])
+                log.write_text("".join(json.dumps(event) + "\n" for event in events))
+                owner_node = {"route_node": node["id"], "route_id": route["route_id"], "route_hash": route["route_hash"],
+                              "log_file": str(log), "note": "completed-supervisor", "launch_outcome": "reaped-before-publish"}
+                continue
             attempt = f"att-{tag}-{node['id']}"
             names = [name.replace("**", "log.md") for name in node["outputs"] if name != "source-diff"]
             for name in names:
@@ -115,15 +136,17 @@ class ClosedTeamCorrectTest(unittest.TestCase):
                 meta.update(seal_attempt(self.jobs, route, node, attempt, worktree=self.repo, attempt_metadata=meta))
             R._publish_completion_locked(route, node, node["id"], output / names[0], attempt_id=attempt,
                                          attempt_metadata=meta, jobs=self.jobs)
-            self.row(attempt, "done", failure_class="pass", launch_started="1", note="completed-marker",
+            self.row(attempt, "done", failure_class="pass", launch_started="1", launch_outcome="reaped-before-publish",
+                     note="completed-marker",
                      worker_type=node.get("worker_type") or "stage",
                      **{key: value for key, value in meta.items() if key not in ("attempt_id",) and key not in (
                          "attempt_schema_version", "transport", "execution_surface", "registered_worker", "fallback_hop")})
         self.row(f"att-{tag}-owner", status, dispatch_depth="1", worker_type="owner", unit="_kernel/owner",
-                 parent_sid=PARENT, parent_harness="codex", harness="codex", owner_harness="codex",
-                 launch_started="1", capability="autopilot-code", capability_mode="dev", intensity="standard",
-                 artifact_root=str(self.root), owner_route_file=str(path), owner_route_id=route["route_id"],
-                 owner_route_hash=route["route_hash"], **{"failure_class": "pass", **owner})
+                 parent_sid=PARENT, parent_harness="codex", launch_started="1",
+                 capability=route["capability"], capability_mode=route["capability_mode"],
+                 intensity=route["effective_intensity"], artifact_root=str(self.root), owner_route_file=str(path),
+                 owner_route_id=route["route_id"], owner_route_hash=route["route_hash"],
+                 **{"harness": "codex", "owner_harness": "codex", "failure_class": "pass", **owner_node, **owner})
         R.close_route(route, path, summary=f"{tag} closed", jobs=self.jobs)
         self.assertIn(P.finalize(self.root, cycle_id=begun["cycle_id"])["status"], {"sealed", "already-sealed"})
         return begun
@@ -150,10 +173,11 @@ class ClosedTeamCorrectTest(unittest.TestCase):
 
     def earlier(self, route=None, cycle=None):
         """Every byte the closed route left: its markers, its closure and its whole cycle folder."""
-        folders = (R.completion_dir((route or self.route)["route_id"], jobs=self.jobs),
+        route_id = (route or self.route)["route_id"]
+        folders = (R.completion_dir(route_id, jobs=self.jobs),
                    Path((cycle or self.cycle)["cycle_dir"]))
         return {str(p): p.read_bytes() for folder in folders for p in folder.rglob("*") if p.is_file()
-                and p.suffix != ".lock"} | {"outcome": self.path.with_suffix(".outcome.json").read_bytes()}
+                and p.suffix != ".lock"} | {"outcome": R.outcome_path(R.canonical_route_path(self.root, route_id)).read_bytes()}
 
     def test_the_correction_runs_from_execute_and_keeps_the_plan_and_the_earlier_result(self):
         before = self.earlier()
@@ -263,21 +287,93 @@ class ClosedTeamCorrectTest(unittest.TestCase):
         self.assertEqual((new["source_route_id"], [node["id"] for node in new["nodes"]]),
                          (self.route["route_id"], ["execute", "impl-review", "test", "report"]))
 
-    def cli(self, text, given=None):
+    def cli(self, text, given=None, *, command=None):
         """`capability-route.py correct --route <closed route> --message-file <text>` (no message when `text` is
         None); the start is recorded."""
         message = self.base / "message.md"
         message.write_text(text or "")
         out, err = io.StringIO(), io.StringIO()
         started = {"state": "running", "parent_next": "end-turn"}
-        with mock.patch.object(sys, "argv", ["capability-route.py", "correct", "--route", given or str(self.path),
-                                             *(["--message-file", str(message)] if text is not None else []),
-                                             "--jobs", str(self.jobs)]), \
+        argv = command or ["capability-route.py", "correct", "--route", given or str(self.path), "--jobs", str(self.jobs)]
+        if text is not None:
+            argv = [*argv, "--message-file", str(message)]
+        with mock.patch.object(sys, "argv", argv), \
                 mock.patch.object(W, "start_work", side_effect=lambda route, path, jobs, **_: {
                     **started, "route_id": route["route_id"], "route_file": str(path)}) as start, \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = R.main()
         return code, json.loads(out.getvalue().splitlines()[0]), err.getvalue(), start.call_count
+
+    def test_reviewed_solo_notice_opens_a_new_cycle_and_requires_every_review_and_test(self):
+        for harness, intensity in (("claude", "standard"), ("codex", "strong"), ("opencode", "thorough")):
+            with self.subTest(harness=harness, intensity=intensity):
+                route, path = self.compose(shape="solo", graph=None, intensity=intensity, slug=f"solo-{harness}",
+                                           selection_pins=R._parse_selection_pins([f"owner={harness}"], None))
+                cycle = self.finish(route, path, harness, harness=harness, owner_harness=harness)
+                closure = R.outcome_path(path)
+                self.assertTrue(json.loads(closure.read_text())["terminal_gate_proven"])
+                original = self.earlier(route, cycle)
+                request = types.SimpleNamespace(jobs=str(self.jobs), owner_attempt_id=f"att-{harness}-owner",
+                                                route_file=str(path))
+                command = TERMINAL._correction(request, route)
+                self.assertTrue(command, "the completion notice must advertise a correction")
+                self.assertEqual(R.resolve_route_argument(request.owner_attempt_id, self.jobs), path)
+                R.verify_route(route)
+                argv = shlex.split(command)[1:]
+                code, receipt, err, starts = self.cli(TEXT, command=argv)
+                self.assertEqual((code, starts), (0, 1), (receipt, err))
+                target = Path(receipt["route_file"])
+                new = json.loads(target.read_text())
+                self.assertEqual(receipt["continues_route_id"], route["route_id"])
+                self.assertNotEqual(new["route_id"], route["route_id"])
+                for key in ("cwd", "capability", "capability_mode", "selection", "effective_intensity", "selection_pins"):
+                    self.assertEqual(new[key], route[key], key)
+                nodes = [node["id"] for node in route["nodes"]]
+                self.assertEqual([node["id"] for node in new["nodes"]], nodes)
+                self.assertEqual(new["reused_nodes"], [])
+                self.assertEqual(new["parent_cycle_id"], cycle["cycle_id"])
+                self.assertIn(str(Path(cycle["cycle_dir"]) / "artifacts"), new["work_request"]["text"])
+                self.assertTrue(new["work_request"]["text"].endswith(TEXT))
+                self.assertNotIn("plan and plan review", new["work_request"]["text"])
+                self.assertEqual(set(TERMINAL.owner_workflow_gaps(self.jobs, {"workflow_completion": "runtime-v1"}, new)),
+                                 set(nodes) - {"one-shot"})
+                code, again, err, _ = self.cli(TEXT, command=argv)
+                self.assertEqual((code, again["duplicate"], again["route_id"]), (0, True, new["route_id"]), err)
+                self.assertEqual(len(W._corrections_of(route)), 1)
+                self.commit(f"{harness}: corrected source")
+                next_cycle = self.finish(new, target, f"{harness}-next", harness=harness, owner_harness=harness)
+                self.assertTrue(json.loads(R.outcome_path(target).read_text())["terminal_gate_proven"])
+                self.assertNotEqual(next_cycle["cycle_id"], cycle["cycle_id"])
+                code, later, err, _ = self.cli("Update the example too.", command=argv)
+                self.assertEqual((code, later["continues_route_id"]), (0, new["route_id"]), err)
+                self.assertEqual(self.earlier(route, cycle), original)
+
+    def test_reviewed_solo_remembers_why_a_missing_worktree_cannot_continue(self):
+        route, path = self.compose(shape="solo", graph=None, intensity="standard", slug="solo-missing")
+        self.finish(route, path, "missing")
+        self.repo.rename(self.base / "moved")
+        code, receipt = self.correct(route=route, path=path)
+        self.assertEqual((code, receipt["reason"]), (69, f"worktree-missing:{self.repo}"), receipt)
+        self.assertIn(W.WORK_FOLDER_GONE, receipt["next_step"])
+        self.assertEqual(W._corrections_of(route), [])
+
+    def test_a_closed_route_without_execute_offers_a_compose_command_for_the_submitted_file(self):
+        route, path = self.compose(graph="plan,plan-check,report", slug="no-execute")
+        self.finish(route, path, "no-execute")
+        code, receipt, err, starts = self.cli(TEXT, given=str(path))
+        self.assertEqual((code, receipt["reason"], starts), (69, "owner-continue-route-shape", 0), receipt)
+        self.assertIn("parent_next_command", receipt)
+        command = receipt["parent_next_command"]
+        argv = shlex.split(command)
+        self.assertIn(command, err)
+        self.assertEqual(argv[2], "compose")
+        self.assertIn("--start", argv)
+        for flag, value in (("--cwd", route["cwd"]), ("--capability", route["capability"]),
+                            ("--intensity", route["effective_intensity"]), ("--shape", route["selection"]["shape"]),
+                            ("--prompt-file", str(self.base / "message.md"))):
+            self.assertEqual(argv[argv.index(flag) + 1], value)
+        self.assertEqual(Path(argv[argv.index("--prompt-file") + 1]).read_text(), TEXT)
+        self.assertEqual(self.made(), [])
 
     def test_the_command_names_the_new_route_and_sends_a_later_text_to_it(self):
         code, receipt, err, starts = self.cli(TEXT)
@@ -447,8 +543,13 @@ class ClosedTeamCorrectTest(unittest.TestCase):
                                            "\tcancelled\t" + str(self.repo) + "\t" + str(self.repo) + "\tatt-first-owner\t"))
         self.assertIsNone(self.correct())
         self.jobs.write_text(lines)
-        code, receipt = self.correct(route={**self.route, "route_plan": {"index": 0}})
+        message = self.base / "plan leg correction.md"
+        message.write_text(TEXT)
+        code, receipt = self.correct(route={**self.route, "route_plan": {"index": 0}}, message_file=message)
         self.assertEqual((code, receipt["reason"]), (69, "owner-continue-route-shape"))
+        argv = shlex.split(receipt["parent_next_command"])
+        self.assertNotIn("--route-plan", argv)
+        self.assertEqual(argv[argv.index("--prompt-file") + 1], str(message))
         self.assertEqual((self.made(), self.launched), ([], []))
 
     def test_a_route_that_cannot_be_built_keeps_the_closed_one_and_says_why(self):
