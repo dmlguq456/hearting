@@ -83,6 +83,14 @@ def tearDownModule():
     _STATE_TMP.cleanup()
 
 
+def rewrite(jobs, text):
+    """Put ``text`` in as a new file, as the registry does it: a second text of the same length written
+    over the first within one clock tick looks unchanged to the registry reader."""
+    following = jobs.with_name('jobs.next')
+    following.write_text(text)
+    os.replace(following, jobs)
+
+
 class ReplacementTest(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
@@ -109,7 +117,9 @@ class ReplacementTest(unittest.TestCase):
 
     def write(self,meta,status='done',append=False,stamp='now',worktree=None):
         line=stamp+'\t'+status+'\t'+str(self.root)+'\t'+str(worktree or self.root)+'\ttask\t'+','.join(k+'='+v for k,v in meta.items())+'\n'
-        with self.jobs.open('a' if append else 'w') as f:f.write(line)
+        if append:
+            with self.jobs.open('a') as f:f.write(line)
+        else:rewrite(self.jobs,line)
 
     def claim(self):return R.claim(self.jobs,'att-source')
 
@@ -3288,7 +3298,7 @@ class ReplacementTest(unittest.TestCase):
                 'note': 'dead-worker-blocked', 'failure_class': 'blocked'}
         self.write(meta, 'open')
         I.initialize_owner_input(self.jobs, meta['attempt_id'], 'claude-next-turn')
-        self.jobs.write_text(self.jobs.read_text().replace('\topen\t', '\tdone\t'))
+        rewrite(self.jobs, self.jobs.read_text().replace('\topen\t', '\tdone\t'))
         return meta
 
     def _answer(self, aid='att-source', text='approved: start the full run', request_id='answer-1'):
@@ -3657,7 +3667,7 @@ class ReplacementTest(unittest.TestCase):
         meta.pop('launch_outcome', None)
         self.write(meta, 'open')
         I.initialize_owner_input(self.jobs, meta['attempt_id'], 'claude-next-turn')
-        self.jobs.write_text(self.jobs.read_text().replace('\topen\t', '\tdone\t'))
+        rewrite(self.jobs, self.jobs.read_text().replace('\topen\t', '\tdone\t'))
         return meta
 
     def _observed_launch(self, report):
@@ -4169,7 +4179,7 @@ class ReplacementTest(unittest.TestCase):
                 'failure_class': 'pass', 'workflow_completion': 'runtime-v1', 'log_file': str(log), **changes}
         meta.pop('launch_outcome', None)
         self.write(meta, 'open')
-        self.jobs.write_text(self.jobs.read_text().replace('\topen\t', '\tdone\t'))
+        rewrite(self.jobs, self.jobs.read_text().replace('\topen\t', '\tdone\t'))
         return meta
 
     def _gaps(self, value=None):
@@ -4336,7 +4346,7 @@ class ReplacementTest(unittest.TestCase):
                     classifier_source='supervisor-terminal-v1', process_exit='0',
                     reconcile_reason='pass-blocker-not-none', terminal_event='turn.completed')
         self.write(meta)
-        self.jobs.write_text(self.jobs.read_text().replace('\topen\t', '\tdone\t'))
+        rewrite(self.jobs, self.jobs.read_text().replace('\topen\t', '\tdone\t'))
         fields, stored = R._rows(self.jobs.read_text().splitlines())['att-source']
         self.assertTrue(R.route_authority.owner_result_format_only_end(fields[1], stored))
         self.assertTrue(self._answer()['retained'])
@@ -4469,7 +4479,7 @@ class ReplacementTest(unittest.TestCase):
                 'note': 'dead-worker-fail', 'failure_class': 'fail'}
         self.write(meta, 'open')
         I.initialize_owner_input(self.jobs, meta['attempt_id'], 'claude-next-turn')
-        self.jobs.write_text(self.jobs.read_text().replace('\topen\t', '\tdone\t'))
+        rewrite(self.jobs, self.jobs.read_text().replace('\topen\t', '\tdone\t'))
         for index in range(1, test_fails + 1):
             self.write({'attempt_schema_version': '2', 'attempt_id': f'att-test-{index}', 'route_id': 'rt-test',
                         'route_hash': 'sha256:test', 'route_node': 'test', 'worker_type': 'stage',
@@ -4974,7 +4984,7 @@ class ReplacementTest(unittest.TestCase):
         meta = {**self.meta, 'worker_type': 'owner', 'note': 'dead-exact-pid'}
         self.write(meta, 'open')
         I.initialize_owner_input(self.jobs, meta['attempt_id'], 'claude-next-turn')
-        self.jobs.write_text(self.jobs.read_text().replace('\topen\t', '\tdone\t'))
+        rewrite(self.jobs, self.jobs.read_text().replace('\topen\t', '\tdone\t'))
         with self.assertRaises(I.InputError) as refused:
             self._answer()
         self.assertEqual(str(refused.exception), "owner-input-unavailable-retain-correction")
@@ -5169,7 +5179,7 @@ class ReplacementTest(unittest.TestCase):
         record = self.claim()
         _, commands = self._launch()
         self._moved_successor(record, commands[0], harness='codex')
-        self.jobs.write_text(self.jobs.read_text().replace('launch_claimed=0', 'launch_claimed=1'))
+        rewrite(self.jobs, self.jobs.read_text().replace('launch_claimed=0', 'launch_claimed=1'))
         self._move_owner('opencode')
         before = (R._directory(self.jobs)/'inputs'/(record['replacement_attempt_id']+'.json')).read_bytes()
         with self.assertRaises(D.DispatchContractError):
@@ -5356,7 +5366,7 @@ class ReplacementTest(unittest.TestCase):
         lines = self.jobs.read_text().replace('\tdone\t', '\topen\t')
         self.jobs.write_text(lines)
         I.initialize_owner_input(self.jobs, 'att-source', 'claude-next-turn')
-        self.jobs.write_text(lines.replace('\topen\t', '\tdone\t'))
+        rewrite(self.jobs, lines.replace('\topen\t', '\tdone\t'))
         self._answer()
         fields, meta = R._rows(self.jobs.read_text().splitlines())['att-source']
         self.assertIsNone(R.death_kind(fields, meta, jobs=self.jobs))
@@ -5470,7 +5480,7 @@ class ReplacementTest(unittest.TestCase):
         settled=[]
         def reconcile(jobs,row):
             settled.append(row.attempt_id)
-            self.jobs.write_text(self.jobs.read_text().replace('\topen\t','\tdone\t'))
+            rewrite(self.jobs, self.jobs.read_text().replace('\topen\t','\tdone\t'))
             return {'attempt_id':row.attempt_id,'closed':True,'reason':'host-reboot'}
         with mock.patch('dispatch_completion_join.exact_attempt_row',
                         side_effect=lambda jobs,attempt:SimpleNamespace(attempt_id=attempt)), \
