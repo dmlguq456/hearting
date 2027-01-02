@@ -88,7 +88,7 @@ def load_cases(drill: Path = DRILL) -> dict[str, dict]:
         if "MECHANISMS" in values:
             cases[folder.name] = {"mechanisms": [int(n) for n in values["MECHANISMS"].split()],
                                   "adapters": values.get("ADAPTERS", "").split(),
-                                  "answer": values.get("ANSWER_CARD", "").strip(),
+                                  "answer": values.get("ANSWER_CARD", "").strip(), "second": (folder / "second.sh").is_file(),
                                   "timeout": int(values.get("TIMEOUT") or 1800)}
     return cases
 
@@ -442,7 +442,8 @@ def only_connected(home: Path, tmp: Path, harness: str) -> None:
 
 
 def prepare(base: Path, root: Path, harness: str, model: str, answers: str = "") -> tuple[Path, dict]:
-    """`answers`: "<case> <kind>" when a start card of that kind is answered and the window goes on for one more turn."""
+    """`answers`: "<case> <kind>" when the window may go on for one more turn: after a start card of that kind, or `-` for none, and
+    with what the case's second.sh says."""
     (root / "tmp").mkdir(parents=True)
     subprocess.run(["cp", "-a", str(base / "home"), str(root / "home")], check=True)
     home = root / "home"
@@ -601,7 +602,8 @@ def run_one(base: Path, out: Path, job: dict, deadline: float) -> dict:
     root = base / "runs" / job["run"]
     started = time.time()
     record = not_run(job, "")
-    home, env = prepare(base, root, harness, model, f"{job['case']} {job['answer']}" if job.get("answer") else "")
+    goes_on = job.get("answer") or ("-" if job.get("second") else "")
+    home, env = prepare(base, root, harness, model, f"{job['case']} {goes_on}" if goes_on else "")
     env["DRILL_RELEASE"] = job["release"]
     # The cases and their runner come from this checkout; everything they call is the build under test.
     shutil.copytree(TREE / "loops", root / "loops", ignore=shutil.ignore_patterns("results", "metrics.csv", "*.log"))
@@ -776,7 +778,8 @@ def run_round(out: Path, kind: str, models: list[str], names: list[str], repeat:
     plan = [{"run": f"{batch}-{model.replace('/', '_').replace(':', '-')}-{name}-{n}", "batch": batch, "round": kind,
              "case": name, "n": n, "model": model, "release": release,
              "worked": any(was[number, model]["state"] == OK for number in cases.get(name, {}).get("mechanisms", ())),
-             "timeout": cases.get(name, {}).get("timeout", 1800), "answer": cases.get(name, {}).get("answer", "")}
+             "timeout": cases.get(name, {}).get("timeout", 1800), "answer": cases.get(name, {}).get("answer", ""),
+             "second": cases.get(name, {}).get("second", False)}
             for n in range(1, repeat + 1) for name in names for model in models
             if not cases.get(name, {}).get("adapters") or model_of(model)[0] in cases[name]["adapters"]]
     print(f"{kind}: {len(plan)} runs on Hearting {release} ({', '.join(models)})", flush=True)

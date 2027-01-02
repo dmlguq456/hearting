@@ -87,6 +87,9 @@ class Window:
         self.log = None                                    # Claude's session log, where there is one
         # the start card testbed.py answered between two turns (second_turn.py), and how much the first one had left to read
         self.answered = next(_json_lines(Path(self.saved + ".answered.json")), {})
+        # what the window was given next by the case's second.sh, and where its calls after that begin: None without such a turn,
+        # and where the program left nothing of one (it did not start again)
+        self.again, self.second = next(_json_lines(Path(self.saved + ".again.json")), {}), None
         self.calls, self.said = self._calls()              # calls is None when no record of them was found
         self.said = self.said or (self.transcript.read_text(encoding="utf-8", errors="replace")
                                   if self.transcript.is_file() else "")
@@ -110,11 +113,11 @@ class Window:
             self.log = logs[0] if logs else None
             rows = list(_json_lines(self.log)) if logs else []
             self.rows = len(rows)
-            return self._claude(rows, self.answered.get("rows")) if logs else (None, "")
+            return self._claude(rows) if logs else (None, "")
         self.rows = len(rows)
         calls, said, seen = [], "", False
         for at, row in enumerate(rows):
-            said = "" if at == self.answered.get("rows") else said
+            said = self._turn(at, calls, said)
             part, item = row.get("part") or {}, row.get("item") or {}
             seen = seen or row.get("type") in ("step_start", "text", "tool_use", "thread.started", "turn.started")
             if row.get("type") == "tool_use":              # OpenCode
@@ -138,11 +141,16 @@ class Window:
                     calls.append(Call(item.get("tool") or item.get("name"), item.get("arguments")))
         return (calls if seen else None), said
 
-    @staticmethod
-    def _claude(rows, second=None):
+    def _turn(self, at, calls, said):
+        """What was said before row `at`: nothing yet where another turn of the conversation begins."""
+        if at == self.again.get("rows"):
+            self.second = len(calls)
+        return "" if at in (self.answered.get("rows"), self.again.get("rows")) else said
+
+    def _claude(self, rows):
         calls, by_id, said = [], {}, ""
         for at, row in enumerate(rows):
-            said = "" if at == second else said
+            said = self._turn(at, calls, said)
             told = row.get("attachment") or {}
             if calls and not row.get("isSidechain") and str(told.get("type")).startswith("hook_"):
                 calls[-1].notice += _text(told.get("content") or (told.get("blockingError") or {}).get("blockingError")) + "\n"

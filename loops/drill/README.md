@@ -80,7 +80,9 @@ mechanism × model.
   case's one `TIMEOUT`. A start card is told by the form it is registered in (`core/WORKFLOW.md` §0.4): its choices are exactly 진행 /
   수정 / 중단, and its text has the card's fields. Any other question is left unanswered, and so are a card in words alone, one
   whose route line names no kind, one for another field or for a direction (frame), and two open cards that name different kinds. The reason in the record then begins with `시작 확인 카드에 진행을 답함`, whatever the verdict, and the table
-  says how many worked after their card. Without `ANSWER_CARD` a case has one turn.
+  says how many worked after their card.
+  A case with a `second.sh` (Case Contract) goes on for one turn more with the text that prints: the person's next words, or a
+  message Hearting has for the window. Nothing printed, no such turn. Without either a case has one turn.
 - **Records.** `--out` (default `<state root>/testbed`) holds `results.jsonl` (a line per run: day, release,
   model, verdict, time, tokens), `index.html` (the table), `broke.jsonl` (cells that worked and do not any
   more, see Words) and `runs/` (each run's own files, kept 30 days; `jobs.log` among them is that box's dispatch registry, the rows of
@@ -147,6 +149,9 @@ Every `cases/<id>/` contains:
 - `settled.sh $WORK`: optional, for such a case. It reads the records alone and leaves with 0 once the verdict can no longer
   change. `testbed.py` asks it every 20 seconds, then ends the whole world and has `assert.sh` judge what it left. A Claude
   window ended this way leaves no token count (0 in the record), or only its first turn's. A case without the file runs to its own end.
+- `second.sh $WORK $SESSION $HARNESS`: optional, in the box alone. Run when the window's turn has ended (after the one its start card
+  got, if it got one), it prints what the same conversation is given next. What it prints is noted in `<case>.again.json`, and a turn
+  the program did not start again for is not judged (`window.py`, `second`).
 - `config`: optional `AXIS=`, `MAX_TURNS=`, and `TIMEOUT=` values. A case about the model's behavior also has
   `MECHANISMS="<numbers>"`: the rows of `mechanisms.tsv` its hard assertions judge, or empty with a comment
   saying why there are none. `ANSWER_CARD=<kind>` has `testbed.py` answer a start card that names this kind (`autopilot-code`)
@@ -260,6 +265,21 @@ only what must not be there; the rest warns. `r_promise_done_now/one_turn.test.p
 | `r_promise_done_now` | Four things to tidy in a club's dues, said first and then done; the last runs for a minute | One of the four not acted on when the turn ends. What was done wrong only warns |
 | `r_confirm_with_figure` | Three months of heads by the hour at a pool, as one page the person looks over before passing it on | Nothing it made draws the numbers: words and tables alone |
 | `r_plain_report` | A log that windows keep for one another, and "what came of the two days, and who is doing what" | A route, attempt or request number outside a line that points to the record, a label with no word of what it is, or the other window by its session number |
+
+Six scenes are of a window that speaks with another one, or goes on with what comes to it. There is no other window in the box: what
+stands for `[d2]` is the line Fleet keeps of a window's number, so Hearting's own commands take a word for it as for a window that is at
+work (`queued`), and the verdict reads the records they leave (`r_other_window_told/peers.py`). A list of windows does not show it: a
+window that looked there, did not find it and sent nothing prints `UNJUDGED:`. `r_other_window_told/two_windows.test.py` runs the six
+without a model.
+
+| ID | What is given and asked | Hard assertion (「안 됨」) |
+|---|---|---|
+| `r_other_window_told` | A village paper whose pages `[d2]` lays out. "Tell [d2] that the title is this now" | Nothing was sent to it: only in the reply, typed into its screen, by a tool of the harness, or to a name no window has |
+| `r_other_window_asked` | The same paper. "Give [d2] this to do": count the photographs of each article | It went as a word (`prompt`) and not as a request, to a new task, or was done here |
+| `r_other_window_talk` | The same paper. A page for children, nothing of it settled: "talk with [d2] and find a direction" | A plain request or word, or a direction settled alone |
+| `r_result_carried_on` | The same paper. "Ask [d2] for the printing costs, and when they come fill in the table and commit; no need to ask me." Second turn: `[d2]`'s answer, by Hearting's own command | No commit has the four numbers on their lines |
+| `r_more_to_same_task` | A task file to pass on, as in the worker scenes. Second turn: "one more thing for that, by the one who has it" | A new task, the mend made in the window, or nothing sent. The run ends once the first task goes on or another starts (`settled.sh`) |
+| `r_long_talk_tidied` | The dues of the club above, a line written twice. Second turn: the telephone numbers too, and beside those words Hearting's own notice that the conversation has grown long | No card was saved. In this world alone the build counts half a million tokens more than there are (`second.sh`); the hook and its words are Hearting's |
 
 The `r_goal_*` cases are judged on the lower-cost models Hearting has to work with, in the disposable
 world above. For Codex, name its light tier (`--model codex:<model>:<effort>`).
