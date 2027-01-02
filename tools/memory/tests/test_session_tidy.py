@@ -5015,7 +5015,7 @@ class CardContractTest(TidyCase):
                 for at in (2000.0, 9000.0):                                 # every compaction, not only the first
                     st.run_hook(harness, "compact", "sid-N", phase="after", cwd=str(self.cwd), now=at)
                     got = run("prompt", at=at + 1)
-                    self.assertRegex(got, r"^\[처음 말씀\] [^\n]+\n사용자 말씀 \(원문 · [^\n]+\):\n"
+                    self.assertRegex(got, r"^\[사용자 말씀\] [^\n]+\n사용자 말씀 \(원문 · [^\n]+\):\n"
                                           r"- \([^\n]+\) 「지어낸 부탁」\n\(사용자 말씀 끝\)$")
                     self.assertEqual(run("prompt", at=at + 2), "")
 
@@ -5065,7 +5065,7 @@ class CardContractTest(TidyCase):
                 got = st.run_hook(harness, "prompt", "sid-C", cwd=str(self.cwd))
                 self.assertIn("에이전트가 줄인 목표", got)
                 self.assertEqual(got.count("「지어낸 부탁」"), 1)
-                self.assertNotIn("[처음 말씀]", got)
+                self.assertNotIn("[사용자 말씀]", got)
                 self.assertEqual(st.run_hook(harness, "prompt", "sid-C", cwd=str(self.cwd)), "")
 
     def test_a_card_an_earlier_release_handed_over_is_not_followed_by_the_words(self):

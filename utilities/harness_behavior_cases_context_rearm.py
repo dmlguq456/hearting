@@ -58,7 +58,7 @@ from harness_behavior_cases_token_budget import ALERT  # noqa: E402
 
 MARK = "SCENARIO-CTXR"
 # What a conversation compacted without a card is given (``session_tidy.words_without_card``).
-WORDS = re.compile(r"\[(?:처음 말씀|First words)\][^\n]*\n.*?\((?:사용자 말씀 끝|end of the user's words)\)", re.S)
+WORDS = re.compile(r"\[(?:사용자 말씀|User's words)\][^\n]*\n.*?\((?:사용자 말씀 끝|end of the user's words)\)", re.S)
 
 
 def alerts(text: str) -> Counter:

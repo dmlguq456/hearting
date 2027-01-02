@@ -4561,7 +4561,7 @@ def build_card_injection(card: dict, card_path: Path, now: float, cap: int,
 
 def words_without_card(harness: str, sid: str, cwd: str) -> str:
     """What a card carries of the person, for a conversation compacted without one: the goal this window
-    works on and the person's own words, read from the record as a card reads them. "" without any."""
+    works on and the person's own words, read from the record as a card reads them. Empty without any."""
     lines = card_tool_lines({"body": "", "author": {"harness": harness, "sid": sid}, "cwd": cwd})[1]
     return "\n".join([_ui_translator()("tidy.words_without_card"), *lines]) if lines else ""
 

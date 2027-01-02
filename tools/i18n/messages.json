@@ -9727,8 +9727,8 @@
    "ko": "{record} 기록: 이 묶음의 기록에 무엇을 썼는지가 없어 되돌리지 않았습니다"
   },
   "tidy.words_without_card": {
-   "en": "[First words] This conversation was compacted without a tidy card. This window's goal and the user's own words, carried from the record as written:",
-   "ko": "[처음 말씀] 이 대화는 정리 카드 없이 압축됐음. 하팅이 기록에서 그대로 옮긴 이 창의 목표와 사용자 말씀:"
+   "en": "[User's words] This conversation was compacted without a tidy card. This window's goal and what the user said, carried from the record as written:",
+   "ko": "[사용자 말씀] 이 대화는 정리 카드 없이 압축됐음. 하팅이 기록에서 그대로 옮긴 이 창의 목표와 말씀:"
   },
   "viewer.busy": {
    "en": "Port {port} is already in use by another service or root. Try hearting view --port 0 for a free port.",
