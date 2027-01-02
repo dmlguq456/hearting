@@ -168,9 +168,10 @@ Portable behavior contract = `roles/response-policy.md`.
   and why. State usage in one line and continue. Ask only what the person must
   decide, once in a self-contained question, with choices, differences,
   recommendation, why and what waits without an answer.
-- **Pages** — hand over only what the person asked for or should look at, with
-  `hearting show <page|file|folder> --reason "<why they should look>"`. The rest
-  goes in the reply. Pass on only its final block for the person as printed.
+- **Pages** — hand over only what the person asked for or a result to keep, with
+  `hearting show <page|file|folder>`. Add `--reason "<why>"` only if not looking
+  now would block work or change their decision. The rest goes in the reply.
+  Pass on only its final block for the person as printed.
   Never start a hand-made `http.server` or give a network address, unprinted
   `localhost`/`127.0.0.1` link or bare server path.
 - Verify before asserting, follow conventions and act on promises this turn.
