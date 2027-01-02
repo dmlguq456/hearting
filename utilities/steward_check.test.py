@@ -3075,6 +3075,101 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
         for finished in ("해결 확인", "W7 백로그", "정본 문서"):
             self.assertNotIn(finished, text)
 
+    def test_a_record_that_waits_for_the_user_is_not_work_to_start(self):
+        """01-02: a supervising window was told every two hours to start an experiment whose
+        own record said it waits for the user's answer."""
+        rows = (("w1", "unresolved-obligation", "[]", "새 구조: 확인 실험은 사용자 답 대기"),
+                ("w2", "unresolved-obligation", "[]", "waiting for the user's answer: which layout"),
+                ("n1", "unresolved-obligation", "[]", "사용자 답을 기다리는 질문 없음, 표 다시 재기"),
+                ("n2", "unresolved-obligation", "[]", "(1) 색은 사용자 답 대기 (2) 표 다시 재기"),
+                ("n3", "unresolved-obligation", "[]", "원격 확인 대기"))
+        work, decisions = self.real_open_work(rows=rows)
+        self.assertCountEqual(decisions, [rows[0][3], rows[1][3]])
+        self.assertCountEqual(work, [row[3] for row in rows[2:]])
+
+    def test_a_question_on_the_panel_is_not_raised_again_and_its_work_not_started(self):
+        self.seen = {"targets": [target("e7", state="idle")], "pending_messages": 0,
+                     "open_work": ["#1425 review"], "user_decisions": ["layout"], "asked": 2}
+        self.register()
+        self.step(T0 + INTERVAL)
+        text = self.notice()["text"]
+        self.assertIn("open: #1425 review → one-off: start a route", text)
+        self.assertNotIn("layout", text)
+        self.assertIn("Start nothing that waits for the user's answer: 2 asked on the panel.", text)
+        out = self.check(T0 + INTERVAL + 10)
+        self.assertIn(" user_decisions=1 asked_on_panel=2", out)
+        self.assertIn("awaiting_user=layout (asked on the panel; start it only after the answer)", out)
+        self.assertNotIn("raise it to the user", out)
+        self.assertIn("start nothing that waits for the user's answer", out)
+
+    def test_many_actions_and_questions_stay_within_the_notice_limit(self):
+        self.seen = {"targets": [target(f"t{i}", state="idle") for i in range(8)], "pending_messages": 0,
+                     "open_work": ["x" * 200 + str(i) for i in range(10)], "asked": 3}
+        self.register()
+        self.step(T0 + INTERVAL)
+        text = self.notice()["text"]
+        self.assertLessEqual(len(text), session_notice.MAX_TEXT)
+        self.assertIn("3 asked on the panel", text)
+        self.assertIn("→ one-off: start a route", text)
+
+    def test_only_an_answer_awaited_wakes_the_steward_once_per_changed_state(self):
+        self.seen = {"targets": [target("e7", state="idle")], "pending_messages": 0,
+                     "open_work": [], "user_decisions": ["layout"], "asked": 1}
+        self.register()
+        self.step(T0 + INTERVAL)
+        self.assertEqual(self.notice()["required_action"], "run-steward-check")
+        self.assertIn("Start nothing that waits for the user's answer: 1 asked on the panel.", self.notice()["text"])
+        self.assertNotIn("steward off", self.notice()["text"])
+        self.deliver_and_ack()
+        for cycle in (1, 2, 3):
+            self.step(T0 + cycle * INTERVAL + 100)
+        self.assertEqual(self.notify.call_count, 1)
+        self.assertEqual(self.obs()["reason"], "quiet-no-change")
+        # A helper whose window cannot be told does not keep the check awake (as elsewhere).
+        unknown = {**target("x", state="unknown", liveness="unknown"), "unresolved": True}
+        self.assertTrue(SC._quiet({**self.seen, "targets": [*self.seen["targets"], unknown]}))
+        self.seen["open_work"] = ["new item"]            # work to give is offered again
+        self.step(T0 + 4 * INTERVAL + 200)
+        self.assertEqual(self.notify.call_count, 2)
+        self.assertIn("open: new item", self.notice()["text"])
+
+    def test_a_window_at_work_or_an_unasked_decision_is_still_checked_every_interval(self):
+        for seen in ({"targets": [target("e7", state="working")], "asked": 1},
+                     {"targets": [target("e7", state="idle")], "asked": 0}):
+            with self.subTest(seen=seen):
+                self.seen = {"pending_messages": 0, "open_work": [], "user_decisions": ["layout"], **seen}
+                self.assertFalse(SC._quiet(self.seen))
+        # Fewer questions than decisions: which one was asked is not known, so none is dropped.
+        two = {**self.seen, "user_decisions": ["layout", "name"], "asked": 1}
+        self.assertFalse(SC._quiet(two))
+        self.assertEqual([action for action in SC.next_actions(two, {}, T0)], [
+            "awaiting user decision: layout → raise it to the user unless it is on the panel",
+            "awaiting user decision: name → raise it to the user unless it is on the panel"])
+        self.register()
+        for cycle in (1, 2):
+            now = T0 + cycle * (INTERVAL + 100)
+            self.step(now)
+            self.assertEqual(self.notify.call_count, cycle)
+            self.assertIn("awaiting user decision: layout → raise it to the user", self.notice()["text"])
+            self.deliver_and_ack()
+            self.step(now + 100)
+
+    def test_asked_counts_this_windows_own_open_questions(self):
+        import human_wait_state as state
+        import session_tidy as tidy
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.tmp)}), \
+                mock.patch.object(state, "_request_producer"):
+            self.assertEqual(SC._asked_on_panel(HARNESS, SID), 0)
+            row = state.register_message(HARNESS, SID, tidy.Seat("project", "seat-a"), "색은 무엇으로 할까요?",
+                                         sequence=0, cwd=self.tmp)
+            state.register_message(HARNESS, "another-window", tidy.Seat("project", "seat-b"),
+                                   "이름은 무엇으로 할까요?", sequence=0, cwd=self.tmp)
+            self.assertEqual(SC._asked_on_panel(HARNESS, SID), 1)
+            state.close_message(HARNESS, SID, "seat-a", row["id"])
+            self.assertEqual(SC._asked_on_panel(HARNESS, SID), 0)
+            with mock.patch.object(state, "signals_with_holders", side_effect=OSError):
+                self.assertEqual(SC._asked_on_panel(HARNESS, SID), 0)   # unread: raised again, never forgotten
+
     def test_unchanged_open_records_send_no_further_turn(self):
         self.seen = {"targets": [target("e7", state="done")], "pending_messages": 0,
                      "open_work": ["next slice"]}

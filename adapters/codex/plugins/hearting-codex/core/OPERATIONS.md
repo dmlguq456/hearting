@@ -3275,7 +3275,10 @@ an unobserved session is not declared dead. It also shows remaining work from ex
 sources only — the holder repository's open records
 (`fleet.session_work.observe`, the repo page's work source, kept only when the shared
 `memory.open_stage` classification calls them open; a record awaiting a user decision is
-shown as one to raise with the user, not one to assign; a record handed off — every route
+shown as one to raise with the user, not one to assign, and while the holder's question is open
+on the panel it is not raised again: the request then says to start nothing that waits for the
+answer, and with nothing else left and no target at work it is sent once per changed state; a
+record handed off — every route
 it names is one the holder launched that still runs, or it names a peer request the holder
 or its confirmed predecessor sent that is still open and whose recipient has not ended — is
 neither offered nor counted as remaining work; an obligation record another session wrote —

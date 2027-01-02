@@ -64,6 +64,9 @@ TEXT_RUN_CHECK = (
 TEXT_ASSIGN_NEXT = (
     "Steward check: work remains. Do these now: {actions}. Then run "
     "`peer-steward steward check`. A status line alone does not move the work.")
+# Ends the notice while the holder's own questions stand on the panel: a record's words alone cannot
+# tell which work waits for their answers, so no notice reads as telling it to start that.
+TEXT_ASKED = " Start nothing that waits for the user's answer: {count} asked on the panel."
 
 # Herdr states in which a live target is waiting for its next step.
 _WAITING_STATES = frozenset({"idle", "done", "unused", "stale"})
@@ -72,6 +75,12 @@ _MAX_HEADLINE = 70
 # Headline or tag words that mark an open record as the user's decision, not a worker's.
 _USER_DECISION_WORDS = ("사용자 결정", "user decision")
 _USER_DECISION_TAGS = frozenset({"user-decision", "needs-user", "awaiting-user"})
+# The same said of the whole record as a wait ("… 실험은 사용자 답 대기", "waiting for the user's answer"):
+# not one that says nobody waits, nor one that lists several items, only some of which wait.
+_USER_WAIT_RE = re.compile(
+    r"사용자[^,.;]{0,12}?(?:답|답변|결정|승인|확인|선택)(?:을|를|이|가)?\s*(?:대기|기다)(?![^,.;]{0,12}없)"
+    r"|(?<!not )(?<!no )\b(?:awaiting|waiting (?:for|on)) (?:the |a )?(?:user|person|owner)\b", re.I)
+_SEVERAL_ITEMS_RE = re.compile(r"\(2\)|②")
 # Record types that are one session's promise.
 _OBLIGATION_TYPES = ("unresolved-obligation", "obligation")
 # The sender delay notice's body (peer-steward ``_ensure_sender_delay_notice``):
@@ -557,7 +566,25 @@ def _is_open_work(memory, row: dict) -> bool:
 def _is_user_decision(row: dict, headline: str) -> bool:
     tags = {str(tag).strip("[]\"' ").casefold() for tag in row.get("tags") or ()}
     text = headline.casefold()
-    return bool(tags & _USER_DECISION_TAGS) or any(word in text for word in _USER_DECISION_WORDS)
+    return (bool(tags & _USER_DECISION_TAGS) or any(word in text for word in _USER_DECISION_WORDS)
+            or bool(_USER_WAIT_RE.search(text) and not _SEVERAL_ITEMS_RE.search(text)))
+
+
+def _asked_on_panel(harness: str, session_id: str) -> int:
+    """How many questions this holder registered for the user are open on the panel now."""
+    try:
+        import human_wait_state
+        return sum(holder == (harness, session_id) and signal.get("mode") == "message"
+                   for signal, holder in human_wait_state.signals_with_holders())
+    except Exception:  # noqa: BLE001 - an unread question is raised again rather than forgotten
+        return 0
+
+
+def _unasked(observation: dict) -> list:
+    """The user decisions still to raise: none while as many questions stand on the panel, else every
+    one, since which of them was asked is not known."""
+    decisions = list(observation.get("user_decisions") or ())
+    return decisions if len(decisions) > int(observation.get("asked") or 0) else []
 
 
 def _repo_key(cwd):
@@ -1156,6 +1183,7 @@ def _observe_role(harness: str, session_id: str) -> dict:
     bundle = {"attempts": interrupted, "unknown": unknown} if interrupted else None
     return {"targets": targets, "pending_messages": pending,
             "open_work": work, "user_decisions": decisions, "lab": lab,
+            "asked": _asked_on_panel(harness, session_id),
             "flagged": flagged, "parented_routes": count(counted, session_id),
             "preboot_unfinished": bundle}
 
@@ -1308,7 +1336,8 @@ def next_actions(observation: dict, waiting_since=None, now: float | None = None
     """Open work with conditional options, then decisions awaiting the user.
 
     Each eligible waiting target is offered at most once; queued requests and reboot
-    interruptions retain their existing priority. Empty when nothing remains.
+    interruptions retain their existing priority. A decision already asked on the panel
+    (``_unasked``) is nothing to do before the answer. Empty when nothing remains to do.
     """
     now = _now() if now is None else now
     waiting_since = waiting_since or {}
@@ -1327,9 +1356,10 @@ def next_actions(observation: dict, waiting_since=None, now: float | None = None
             since = f" {minutes} min" if minutes else ""
             line += f" · ongoing duty: give it to a waiting window ({_label(target['name'])}{since})"
         actions.append(line)
-    for headline in observation.get("user_decisions") or ():
+    unless = " unless it is on the panel" if observation.get("asked") else ""
+    for headline in _unasked(observation):
         short = headline if len(headline) <= _MAX_HEADLINE else headline[:_MAX_HEADLINE - 1] + "…"
-        actions.append(f"awaiting user decision: {short} → raise it to the user")
+        actions.append(f"awaiting user decision: {short} → raise it to the user{unless}")
     pending = int(observation.get("pending_messages") or 0)
     if pending:
         actions.insert(0, f"{pending} peer request(s) queued for you → handle them as they arrive")
@@ -1383,9 +1413,11 @@ def _quiet(observation: dict) -> bool:
     records alone do not repeat; a live unfinished target is checked every interval.
     Unresolved targets remain visible, but only repeat when positively live. Only an
     idle target whose outstanding row is a queued peer request is the runtime's
-    delivery; a working target with one is still checked every interval."""
+    delivery; a working target with one is still checked every interval. While all that
+    remains waits for an answer asked on the panel, idle targets have nothing to be given."""
+    only_answers = bool(observation.get("user_decisions")) and not next_actions(observation)
     return not any(t["state"] != "done" and t["liveness"] != "ended"
-                   and not (_queued_for(t) and t["state"] == "idle")
+                   and not (_queued_for(t) and t["state"] == "idle") and not (only_answers and _waiting(t))
                    for t in observation["targets"]
                    if not t.get("unresolved") or t["liveness"] == "live")
 
@@ -1402,7 +1434,11 @@ def _classify(observation: dict) -> str:
     return "run-steward-check"
 
 
-def _actions_text(actions: list[str], limit: int | None = None, *, max_actions=_MAX_ACTIONS) -> str:
+def _asked_tail(observation: dict) -> str:
+    return TEXT_ASKED.format(count=observation["asked"]) if observation.get("asked") else ""
+
+
+def _actions_text(actions: list[str], limit: int | None = None, *, max_actions=_MAX_ACTIONS, tail="") -> str:
     """The assign-next notice within the carrier's text limit."""
     import session_notice
     limit = session_notice.MAX_TEXT if limit is None else limit
@@ -1410,7 +1446,7 @@ def _actions_text(actions: list[str], limit: int | None = None, *, max_actions=_
     while True:
         more = len(actions) - len(shown)
         joined = "; ".join([*shown, *([f"+{more} more"] if more else [])])
-        text = TEXT_ASSIGN_NEXT.format(actions=joined)
+        text = TEXT_ASSIGN_NEXT.format(actions=joined) + tail
         if len(text) <= limit or not shown:
             return text
         shown.pop()
@@ -1434,7 +1470,7 @@ def _notice_text(base: str, seen: dict, action: str, key: str, waiting_since, no
     for count in range(maximum, -1, -1):
         advice = base
         if actions is not None:
-            advice = _actions_text(actions, max_actions=count)
+            advice = _actions_text(actions, max_actions=count, tail=_asked_tail(seen))
         elif action == "tidy-and-release":
             advice = TEXT_TIDY_AND_RELEASE.format(count=len(seen["targets"]),
                                                  names=_names(seen["targets"], count))
@@ -1770,9 +1806,9 @@ def _due_pass(duty, store, observation, harness, session_id, now) -> None:
     elif action == "tidy-and-release":
         text = TEXT_TIDY_AND_RELEASE.format(count=len(seen["targets"]), names=_names(seen["targets"]))
     elif action == "assign-next":
-        text = _actions_text(next_actions(seen, waiting_since, now))
+        text = _actions_text(next_actions(seen, waiting_since, now), tail=_asked_tail(seen))
     else:
-        text = TEXT_RUN_CHECK
+        text = TEXT_RUN_CHECK + _asked_tail(seen)
     cycle = int(observation.get("cycle") or 0)
     key = _notice_key(harness, session_id, observation["epoch"], cycle)
     text = _notice_text(text, seen, action, key, waiting_since, now, line, names)
@@ -1986,7 +2022,8 @@ def cmd_check(harness: str, session_id: str, *, now: float | None = None, out=No
         print(line + names, file=out)
     actions = next_actions(seen, waiting_since, now)
     goals = open_goal_lines(harness, [session_id, *role.get("origins", ())], now)
-    if not targets and not actions:
+    asked = [] if _unasked(seen) else seen.get("user_decisions") or []
+    if not targets and not actions and not asked:
         for text in goals:
             print(text, file=out)
         print("hint=nothing to supervise; tidy finished sessions and release with "
@@ -2001,6 +2038,7 @@ def cmd_check(harness: str, session_id: str, *, now: float | None = None, out=No
     print(f"pending_messages={seen['pending_messages']} undelivered_notices={undelivered}"
           f" open_work={len(seen.get('open_work') or ())}"
           + (f" user_decisions={len(seen['user_decisions'])}" if seen.get("user_decisions") else "")
+          + (f" asked_on_panel={seen['asked']}" if seen.get("asked") else "")
           + (f" parented_routes={routes}" if flagged and isinstance(routes, int) else ""),
           file=out)
     waiting = waiting_targets(seen, waiting_since, now) if flagged else []
@@ -2008,9 +2046,12 @@ def cmd_check(harness: str, session_id: str, *, now: float | None = None, out=No
         print("waiting=" + ",".join(waiting), file=out)
     for text in goals:                                    # right above what to do next
         print(text, file=out)
+    for headline in asked:
+        print(f"awaiting_user={headline} (asked on the panel; start it only after the answer)", file=out)
     for action in actions:
         print(f"next={action}", file=out)
     if actions:
-        print("hint=do the next actions now; release only when none remain", file=out)
+        print("hint=do the next actions now; release only when none remain"
+              + ("; start nothing that waits for the user's answer" if seen.get("asked") else ""), file=out)
     print(f"next_due_in_minutes={-(-interval // 60)}", file=out)
     return 0
