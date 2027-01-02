@@ -1177,9 +1177,11 @@ def _launcher_route(values=None):
     """`{route_id, route_file, source}` of the route this launch belongs to, or None.
 
     A registered owner or worker names its route in its environment; an interactive
-    session's route is the latest one its own route-chain ledger recorded. This is
-    attribution for the run record, not authority over the route: nothing is
-    refused when it is unknown.
+    session's route is the latest one its own route-chain ledger recorded, while that
+    is open: once it has ended (its outcome stands beside it), what the session
+    starts is work of its own and goes by the run's own name. This is attribution
+    for the run record, not authority over the route: nothing is refused when it is
+    unknown.
     """
     values = os.environ if values is None else values
     route_file, source = None, None
@@ -1196,7 +1198,8 @@ def _launcher_route(values=None):
             identity = route_chain.writer_identity(values)
             lines = route_chain.read_tail(*identity) if identity else []
             last = max(lines, key=lambda line: line.get("ts") or 0) if lines else {}
-            if isinstance(last.get("route_file"), str) and last["route_file"]:
+            if (isinstance(last.get("route_file"), str) and last["route_file"]
+                    and not Path(last["route_file"]).with_suffix(".outcome.json").exists()):
                 route_file, source = last["route_file"], "session-route-chain"
         except Exception:
             return None
