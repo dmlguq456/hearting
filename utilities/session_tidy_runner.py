@@ -624,9 +624,6 @@ def _target_sessions(item: dict, seat) -> list:
     return [caller] + [t for t in rows if t["skip"]][:MAX_TARGETS] + [t for t in rows if not t["skip"]][:MAX_TARGETS - 1]
 
 
-MAX_SILENT_HOPS = 16
-
-
 def _unread_entry(target: dict, chunk) -> dict:
     import tidy_transcripts as tt
     return {"harness": target["harness"], "sid": target["sid"], "role": target["role"],
@@ -651,39 +648,28 @@ def assemble(item: dict, batch: str, run_dir: Path) -> Bundle:
         if not target["transcript"]:
             skipped.append({"harness": target["harness"], "sid": target["sid"], "reason": "no-record"})
             continue
-        for hop in range(MAX_SILENT_HOPS + 1):
-            chunk = tt.read_pending(target["harness"], target["sid"], target["transcript"],
-                                    limit_bytes=min(SESSION_CHUNK_BYTES, remaining))
-            if chunk.error:
-                skipped.append({"harness": target["harness"], "sid": target["sid"], "reason": chunk.error})
-                break
-            if chunk.skipped_oversize:
-                skipped.append({"harness": target["harness"], "sid": target["sid"], "reason": "oversize-row"})
-            if chunk.cursor_to == chunk.cursor_from:
-                if chunk.pending_after:                 # blocked at an open question: nothing readable yet
-                    unread.append(_unread_entry(target, chunk))
-                break                                   # (or nothing unread at all)
-            if not chunk.text and not chunk.choices:
-                # Nothing to tidy in this range (tool output only): it counts as read, then look further back.
-                tt.mark_applied(target["harness"], target["sid"], chunk)
-                if chunk.pending_after and hop < MAX_SILENT_HOPS:
-                    continue
-                if chunk.pending_after:
-                    unread.append(_unread_entry(target, chunk))
-                break
-            remaining -= len(chunk.text.encode("utf-8"))
-            sessions.append({"harness": target["harness"], "sid": target["sid"], "role": target["role"],
-                             "unit": chunk.unit, "cursor_from": chunk.cursor_from, "cursor_to": chunk.cursor_to,
-                             "total": chunk.total, "eof": chunk.eof, "pending_after": chunk.pending_after,
-                             "rows": chunk.rows, "skipped_oversize": chunk.skipped_oversize,
-                             "blocked": chunk.blocked, "text": chunk.text, "said": chunk.said, "own": chunk.own})
-            cursors.append({"harness": target["harness"], "sid": target["sid"], "cursor": chunk.cursor_to,
-                            "source": target["transcript"], "chunk": chunk})
-            for choice in chunk.choices:
-                choices.append({**choice, "session": target["sid"]})
-            if chunk.pending_after:
-                unread.append(_unread_entry(target, chunk))
-            break
+        chunk = tt.read_pending(target["harness"], target["sid"], target["transcript"],
+                                limit_bytes=min(SESSION_CHUNK_BYTES, remaining))
+        if chunk.error:
+            skipped.append({"harness": target["harness"], "sid": target["sid"], "reason": chunk.error})
+            continue
+        if chunk.skipped_oversize:
+            skipped.append({"harness": target["harness"], "sid": target["sid"], "reason": "oversize-row"})
+        if chunk.pending_after:
+            unread.append(_unread_entry(target, chunk))
+        if chunk.cursor_to == chunk.cursor_from:
+            continue
+        cursors.append({"harness": target["harness"], "sid": target["sid"], "cursor": chunk.cursor_to,
+                        "source": target["transcript"], "chunk": chunk})
+        if not chunk.text and not chunk.choices:
+            continue
+        remaining -= len(chunk.text.encode("utf-8"))
+        sessions.append({"harness": target["harness"], "sid": target["sid"], "role": target["role"],
+                         "unit": chunk.unit, "cursor_from": chunk.cursor_from, "cursor_to": chunk.cursor_to,
+                         "total": chunk.total, "eof": chunk.eof, "pending_after": chunk.pending_after,
+                         "rows": chunk.rows, "skipped_oversize": chunk.skipped_oversize,
+                         "blocked": chunk.blocked, "text": chunk.text, "said": chunk.said, "own": chunk.own})
+        choices.extend({**choice, "session": target["sid"]} for choice in chunk.choices)
     from turn_change_record import supplementary_records
     automatic_records = [row for target in targets if not target.get("skip") for row in supplementary_records(
         target['harness'], target['sid'], item['cwd'])]
@@ -1310,6 +1296,7 @@ def process_item(item: dict) -> None:
             # Unread ranges left means the read part had nothing to tidy, never "nothing new".
             notify(item, st._ui_translator()("tidy.runner.nothing_in_range", note=note) if note
                    else st._ui_translator()("tidy.runner.nothing_new"), level="done")
+            advance_watermarks(bundle)
             end_batch_files(item, run_dir, True)
             set_status(item, "notified", result="nothing-in-range" if note else "nothing-new")
             finished = True

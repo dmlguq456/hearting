@@ -39,9 +39,10 @@ When `append_caller_session_text` is true, append the caller's `sessions[].text`
 to `idle_card.conversation`; that tail is shared with the existing memory input.
 Memory actions still concern the unread `sessions` ranges, not the older card context.
 
-`sessions[].text` is the **newest** unread part of a record, oldest line first. When
-`pending_after` is not empty, an older part of that record is still unread and a later tidy
-will read it; judge only what you were given and never say or imply the rest was reviewed.
+`sessions[].text` contains unread conversation chosen newest first across unread ranges and shown
+oldest line first. `pending_after` lists what remains unread for a later tidy. Judge only what you
+were given and never say or imply the rest was reviewed.
+Read every `sessions[].text` to the end in successive small slices if one tool output cannot show it all.
 
 The input and the output file sit together in a folder under the project's artifact root
 (`.runtime/session-tidy/<batch>/`, the path is in the prompt). That folder is the one place

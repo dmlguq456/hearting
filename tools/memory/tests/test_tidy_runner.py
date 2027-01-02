@@ -1124,6 +1124,43 @@ class HandCallCwdTest(RunnerCase):
 class NativeCwdAttributionTest(RunnerCase):
     VARIANTS = ("claude", "codex", "opencode-v1", "opencode-v2")
 
+    def test_assemble_counts_conversation_across_six_megabytes_of_tools(self):
+        for harness in ("claude", "codex", "opencode"):
+            with self.subTest(harness=harness), self.iso.patched_environ():
+                cwd = str(self.cwd)
+                words = [f"말씀 {i}" for i in range(4)]
+                path, sid = write_harness_record(self.iso, harness, "tool-gap", [("user", "옛 말씀")], cwd)
+                tt.mark_applied(harness, sid, tt.read_pending(harness, sid, path))
+                payload = "x" * (2 * 1024 * 1024 + 1)
+                if harness == "opencode":
+                    with sqlite3.connect(path) as con:
+                        for n, word in enumerate(words):
+                            for kind, body in (("text", {"text": word}), ("tool", {"output": payload})):
+                                key = f"new-{kind}-{n}"
+                                con.execute("INSERT INTO message VALUES (?, ?, 2, 2, ?)",
+                                            (key, sid, json.dumps({"role": "user" if kind == "text" else "assistant"})))
+                                con.execute("INSERT INTO part VALUES (?, ?, ?, 2, 2, ?)",
+                                            (key, key, sid, json.dumps({"type": kind, **body})))
+                else:
+                    from test_session_tidy import codex_row
+                    with path.open("a", encoding="utf-8") as out:
+                        for word in words:
+                            if harness == "claude":
+                                rows = [claude_row("user", word), {"type": "user", "message": {"content": [
+                                    {"type": "tool_result", "content": payload}]}}]
+                            else:
+                                rows = [codex_row("user", word), {"type": "response_item", "payload": {
+                                    "type": "function_call_output", "output": payload}}]
+                            for row in rows:
+                                out.write(json.dumps(row, ensure_ascii=False) + "\n")
+                self.assertGreater(path.stat().st_size, 6 * 1024 * 1024)
+                seat = st.resolve_seat(harness, self.cwd, sid=sid)
+                item = runner.enqueue_item(seat, harness, sid, cwd, str(path), start=False)
+                bundle = runner.assemble(item, item["id"], self.state / "runs" / item["id"])
+                session, = json.loads(bundle.path.read_text())["sessions"]
+                self.assertEqual(session["text"].splitlines(), [f"[user] {word}" for word in words])
+                self.assertEqual(session["pending_after"], [])
+
     def native_record(self, variant, number, cwd, text, active=None):
         if variant in ("claude", "codex"):
             path, sid = write_harness_record(self.iso, variant, f"project-{number}", [("user", text)], str(cwd))
@@ -1735,7 +1772,7 @@ class TailFirstRunTest(RunnerCase):
         self.assertEqual(self.notices()[-1], "[정리] 새로 정리할 대화가 없습니다.")
         self.assertTrue(all("일부만 읽음" not in n for n in self.notices()[-1:]))
 
-    def test_an_append_is_read_first_and_the_older_front_is_not_overwritten(self):
+    def test_an_append_shares_the_next_input_with_the_older_unread_front(self):
         path = self.big(rows=700)
         first = self.enqueue("sid-A")
         self.wait_status(first, "notified")
@@ -1745,8 +1782,9 @@ class TailFirstRunTest(RunnerCase):
         second = self.enqueue("sid-A")
         self.wait_status(second, "notified")
         data = self.saved_input(2)["sessions"][0]
-        self.assertEqual(data["text"], "[user] 그 뒤에 이어진 결정")
-        self.assertEqual(self.watermark("sid-A")["pending"], backlog)            # the front waits where it was
+        self.assertTrue(data["text"].endswith("\n[user] 그 뒤에 이어진 결정"))
+        self.assertNotIn("최근 결정 마커", data["text"])
+        self.assertLess(self.watermark("sid-A")["pending"][0][1], backlog[0][1])
 
     def test_a_part_with_nothing_to_tidy_never_reads_as_nothing_new(self):
         rows = [claude_row("user", "처음 대화")] + [
