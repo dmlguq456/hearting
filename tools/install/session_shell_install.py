@@ -456,15 +456,44 @@ def build_packages(source, target, *, node, npm, env, probe, failed, whole, time
             os.rename(stage, target)
 
 
+def _builds_for_node(compiler):
+    """Whether ``compiler`` takes the C++ version Node 24's headers ask for, under the name they use."""
+    try:
+        return not subprocess.run([compiler, "-std=gnu++20", "-x", "c++", "-fsyntax-only", "-"],
+                                  input=b"#include <string>\n", capture_output=True, timeout=10).returncode
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _newer_compiler():
+    """The newest versioned ``g++`` that can build the panel where the plain one is too old, else None.
+
+    GCC knows ``-std=gnu++20`` from 10 on. Ubuntu 20.04's ``g++`` is 9, often with ``g++-10`` beside it.
+    """
+    if not sys.platform.startswith("linux") or os.environ.get("CXX") or _builds_for_node("g++"):
+        return None
+    versioned = (shutil.which(f"g++-{version}") for version in range(30, 9, -1))
+    return next((path for path in versioned if path and _builds_for_node(path)), None)
+
+
 def prepare_assets(*, dry_run=False, timeout=None):
     node, npm, env = _runtime(_finder())
     if not node or not npm:
         raise RuntimeUnavailable("session shell runtime unavailable; native launchers remain in use")
     target = _entry().asset_root(node)
     if not _ready(target) and not dry_run:
-        build_packages(_source(), target, node=node, npm=npm, env=env, timeout=timeout, ready={"key": target.name},
-                       whole=_ready, probe=["-e", "require('node-pty');require('@xterm/headless');require('@xterm/addon-unicode11')"],
-                       failed="session shell asset build failed; native launchers remain in use")
+        compiler = _newer_compiler()
+        if compiler:
+            env = dict(env or os.environ, CXX=compiler)
+        try:
+            build_packages(_source(), target, node=node, npm=npm, env=env, timeout=timeout, ready={"key": target.name},
+                           whole=_ready, probe=["-e", "require('node-pty');require('@xterm/headless');require('@xterm/addon-unicode11')"],
+                           failed="session shell asset build failed; native launchers remain in use")
+        except BuildFailed as exc:
+            if "-std=gnu++" not in exc.output:  # only a compiler that refuses it prints the option
+                raise
+            raise BuildFailed(f"{exc}; the C++ compiler is too old for this Node: install GCC 10 or later, "
+                              "or set CXX to one", exc.output) from exc
     return target
 
 

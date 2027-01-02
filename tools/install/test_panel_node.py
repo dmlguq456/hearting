@@ -128,6 +128,34 @@ class NodelessHostTest(unittest.TestCase):
         return [row for row in self.run_command("verify", "--runtime", "codex")["checks"]
                 if row["id"] == "session-shell.panel"]
 
+    def build_with(self, compilers, *, npm="exit 0", **environment):
+        """Prepare the panel with these stand-in compilers (name to exit code): the CXX npm was given."""
+        case = Path(tempfile.mkdtemp(dir=self.root))  # its own programs and cache, so each one builds
+        programs = {"node": FAKE_NODE.decode(), "npm": f'#!/bin/sh\necho "${{CXX-none}}" > {case}/cxx\n{npm}\n',
+                    **{name: f"#!/bin/sh\nexit {code}\n" for name, code in compilers.items()}}
+        for name, text in programs.items():
+            (case / name).write_text(text)
+            (case / name).chmod(0o755)
+        with mock.patch.object(session_shell_install.sys, "platform", "linux"), \
+                mock.patch.dict(os.environ, {"PATH": f"{case}:{os.environ['PATH']}",
+                                             "XDG_CACHE_HOME": str(case / "cache"), **environment}):
+            session_shell_install.prepare_assets()
+        return Path((case / "cxx").read_text().strip()).name
+
+    def test_a_host_whose_compiler_is_too_old_builds_with_the_newer_one_beside_it(self):
+        self.assertEqual(self.build_with({"g++": 1, "g++-9": 1, "g++-10": 0, "g++-12": 0}), "g++-12")
+        self.assertEqual(self.build_with({"g++": 1, "g++-10": 0, "g++-12": 1}), "g++-10")
+        # A compiler that can build it, and one the person chose, stay as they are.
+        self.assertEqual(self.build_with({"g++": 0, "g++-12": 0}), "none")
+        self.assertEqual(self.build_with({"g++": 1, "g++-12": 0}, CXX="mine"), "mine")
+
+    def test_a_build_no_compiler_here_can_do_says_what_is_missing(self):
+        refused = "echo \"npm error g++: error: unrecognized command line option '-std=gnu++20'\"; exit 1"
+        with self.assertRaisesRegex(ValueError, "native launchers remain in use; the C.. compiler is too old"):
+            self.build_with({"g++": 1}, npm=refused)
+        with self.assertRaisesRegex(ValueError, "native launchers remain in use$"):
+            self.build_with({"g++": 1}, npm="echo npm error network; exit 1")
+
     def test_first_install_and_update_bring_node_before_the_panel(self):
         order = []
         ensure_node, ensure_panel = node_runtime.ensure_node, session_shell_install.ensure
