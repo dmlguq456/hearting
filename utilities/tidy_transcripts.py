@@ -13,9 +13,8 @@ What this adds over ``tools/fleet/refresh_title.read_delta`` /
   record per question;
 * it finds the conversation records of the same seat over the last three days;
 * it keeps the per-session watermark: the **ranges still unread** (``pending``) inside
-  the snapshot it last saw.  ``read_pending`` hands out the *newest* unread range's
-  last whole rows first (so a long record's recent decisions are never starved by its
-  old front), and ``mark_applied`` removes only the range a successful apply covered.
+  the snapshot it last saw. ``read_pending`` fills a conversation text budget from
+  unread ranges, newest first. ``mark_applied`` removes only what a successful apply covered.
   A new append becomes its own range; an old unread front is never overwritten by a
   newer end-of-file.
 
@@ -29,7 +28,7 @@ or unreadable record):
 
     locate_transcript(harness, sid, hint=None) -> Path | None
     read_chunk(harness, source, cursor=0, sid=None, limit_bytes=DEFAULT_CHUNK_BYTES) -> Chunk
-    read_pending(harness, sid, source, limit_bytes=...) -> Chunk        # newest unread range, tail first
+    read_pending(harness, sid, source, limit_bytes=...) -> Chunk        # unread ranges, tail first
     mark_applied(harness, sid, chunk) -> dict                           # drop that range from "unread"
     read_watermark(harness, sid) -> dict            {"cursor": int, "pending": [[from, to], ...], ...}
     write_watermark(harness, sid, cursor, **meta) -> dict               # legacy: "read up to cursor"
@@ -39,6 +38,7 @@ or unreadable record):
 
 from __future__ import annotations
 
+from bisect import bisect_left
 import contextlib
 import dataclasses
 import datetime
@@ -63,6 +63,7 @@ import session_tidy  # noqa: E402
 from session_tidy import iso_utc, now_epoch, read_json, atomic_write_json, ensure_dir, state_root  # noqa: E402
 from fleet import refresh_title as _rt  # noqa: E402  (text parsers reused, file not modified)
 import session_summary_trigger as _sst  # noqa: E402
+from goal_line import own_words  # noqa: E402
 
 HARNESSES = session_tidy.HARNESSES
 DEFAULT_CHUNK_BYTES = 256 * 1024
@@ -860,7 +861,7 @@ def _choice_record(harness, call_id, asked_at, question, answers, answer_raw, no
 _CLAUDE_PAIR_RE = re.compile(r'"([^"]*)"="([^"]*)"')
 
 
-def _claude_choices(data, uses: dict) -> list:
+def _claude_choices(data, uses: dict, lookup=None, before: int = 0) -> list:
     out = []
     message = data.get("message") if isinstance(data, dict) else None
     content = message.get("content") if isinstance(message, dict) else None
@@ -881,13 +882,14 @@ def _claude_choices(data, uses: dict) -> list:
                     and isinstance(result.get("questions"), list):
                 questions, answers = result["questions"], result["answers"]
                 notes = result.get("annotations") if isinstance(result.get("annotations"), dict) else {}
-            elif tid in uses and not block.get("is_error") and isinstance(block.get("content"), str):
-                questions = uses[tid]["questions"]
+            elif not block.get("is_error") and isinstance(block.get("content"), str) and '"="' in block["content"]:
                 answers = {k: v for k, v in _CLAUDE_PAIR_RE.findall(block["content"])}
-                notes = {}
+                questions, notes = [], {}
             else:
                 continue
-            asked = (uses.get(tid) or {}).get("asked_at") or stamp
+            call = uses.get(tid) or (lookup(tid, before) if answers and lookup else {})
+            questions = questions or call.get("questions", [])
+            asked = call.get("asked_at") or stamp
             for index, question in enumerate(questions):
                 if not isinstance(question, dict):
                     continue
@@ -906,7 +908,7 @@ def _claude_choices(data, uses: dict) -> list:
     return out
 
 
-def _codex_records(data, calls: dict, path: Optional[Path], before: int) -> list:
+def _codex_records(data, calls: dict, lookup=None, before: int = 0) -> list:
     payload = data.get("payload") if isinstance(data, dict) else None
     if not isinstance(payload, dict) or data.get("type") != "response_item":
         return []
@@ -922,9 +924,6 @@ def _codex_records(data, calls: dict, path: Optional[Path], before: int) -> list
     if kind != "function_call_output":
         return []
     call_id = payload.get("call_id")
-    call = calls.get(call_id) or (_find_codex_call(path, call_id, before) if path else None)
-    if not call:
-        return []
     raw = payload.get("output")
     try:
         result = json.loads(raw) if isinstance(raw, str) else raw
@@ -932,6 +931,9 @@ def _codex_records(data, calls: dict, path: Optional[Path], before: int) -> list
         return []
     answers = result.get("answers") if isinstance(result, dict) else None
     if not isinstance(answers, dict) or not answers:
+        return []
+    call = calls.get(call_id) or (lookup(call_id, before) if lookup else {})
+    if not call:
         return []
     out = []
     for index, question in enumerate(call["questions"]):
@@ -951,30 +953,39 @@ def _codex_records(data, calls: dict, path: Optional[Path], before: int) -> list
     return out
 
 
-def _find_codex_call(path: Path, call_id, before: int) -> Optional[dict]:
-    """The function_call an output row answers, when it sits in an earlier chunk."""
-    if not call_id:
-        return None
-    needle = str(call_id).encode("utf-8")
-    try:
-        with open(path, "rb") as handle:
-            position = 0
-            for line in handle:
-                position += len(line)
-                if position > before:
-                    break
-                if needle in line and b"request_user_input" in line:
-                    try:
-                        data = json.loads(line)
-                    except ValueError:
-                        continue
-                    found: dict = {}
-                    _codex_records(data, found, None, 0)
-                    if call_id in found:
-                        return found[call_id]
-    except OSError:
-        return None
-    return None
+def _question_calls(harness: str, path: Path):
+    """Look up calls before an answer, indexing the prefix at most once per read."""
+    tool = b"AskUserQuestion" if harness == "claude" else b"request_user_input"
+    extract = _claude_choices if harness == "claude" else _codex_records
+    calls, scanned = {}, False
+
+    def lookup(call_id, before):
+        nonlocal scanned
+        if not call_id or before <= 0:
+            return {}
+        if not scanned:
+            scanned = True
+            try:
+                with open(path, "rb") as handle:
+                    position = 0
+                    for line in handle:
+                        position += len(line)
+                        if position > before:
+                            break
+                        if tool in line:
+                            found: dict = {}
+                            try:
+                                extract(json.loads(line), found)
+                            except ValueError:
+                                continue
+                            for key, call in found.items():
+                                calls.setdefault(key, (position, call))
+            except OSError:
+                pass
+        position, call = calls.get(call_id, (0, {}))
+        return call if position <= before else {}
+
+    return lookup
 
 
 def _opencode_choices(part: dict) -> list:
@@ -1059,20 +1070,28 @@ def _complete_rows(path: Path, cursor: int, limit: int) -> tuple[list, int, bool
         return rows, new_cursor, new_cursor >= size, skipped
 
 
-def _add_dialogue(chunk: Chunk, texts: list, role: str, text: str, stamp, peer: bool, typed: bool = False) -> None:
+def _add_dialogue(chunk: Chunk, texts: list, role: str, text: str, stamp, peer: bool, typed: bool = False,
+                  memory: bool = False, whole: bool = True) -> None:
     """Record the time of every user part before rendering. Fleet keeps the original row.
-    ``typed``: the whole native row is this one text, and the harness says the person typed it."""
+    ``typed`` is the native input mark. Evidence also requires one whole native text."""
     if role != "user":
-        texts.append(f"[{role}] {text}" if role else text)
+        if not memory or role == "assistant":
+            texts.append(f"[{role}] {text}" if role else text)
         return
     when = _row_time(stamp)
     parts = [(False, text)]
     if peer:
         parts = [(True, text)] if _peer_row(text) else _row_parts(text)
-        if typed and parts == [(False, text.strip())] and _own_line(text):
-            chunk.own.append(len(texts))
     for is_peer, piece in parts:
+        words = piece
+        if memory and typed and not is_peer:
+            while pasted := session_tidy._PROMPT_PASTE_BLOCK.match(words):
+                words = words[pasted.end():].lstrip()
+        if memory and (is_peer or not typed or not own_words(words) or _typed_by_hearting(words)):
+            continue
         if not is_peer:
+            if peer and typed and whole and parts == [(False, text.strip())] and _own_line(text):
+                chunk.own.append(len(texts))
             chunk.said.append([len(texts), when])
         texts.append(f"[{'peer' if is_peer else 'user'}] {piece}")
 
@@ -1103,11 +1122,14 @@ def _row_time(stamp) -> str:
         return ""
 
 
-def _digest_rows(harness: str, path: Path, lines: list, before: int, chunk: Chunk, peer: bool = False) -> None:
+def _digest_rows(harness: str, path: Path, lines: list, before: int, chunk: Chunk, peer: bool = False,
+                 lookup=None, memory: bool = False) -> None:
     """Fill ``chunk`` (rows, text, choices) from whole JSONL rows; ``before`` is where they start."""
     texts: list = []
     uses: dict = {}
     calls: dict = {}
+    if lookup is None and path:
+        lookup = _question_calls(harness, path)
     for raw in lines:
         try:
             data = json.loads(raw)
@@ -1115,13 +1137,13 @@ def _digest_rows(harness: str, path: Path, lines: list, before: int, chunk: Chun
             continue
         chunk.rows += 1
         role, blocks = _dialogue_blocks(data, harness, peer)
-        typed = peer and role == "user" and len(blocks) == 1 and _typed_row(harness, data)
+        typed = peer and role == "user" and _typed_row(harness, data)
         for text in blocks:
-            _add_dialogue(chunk, texts, role, text, data.get("timestamp"), peer, typed)
+            _add_dialogue(chunk, texts, role, text, data.get("timestamp"), peer, typed, memory, whole=len(blocks) == 1)
         if harness == "claude":
-            chunk.choices.extend(_claude_choices(data, uses))
+            chunk.choices.extend(_claude_choices(data, uses, lookup, before))
         else:
-            chunk.choices.extend(_codex_records(data, calls, path, before))
+            chunk.choices.extend(_codex_records(data, calls, lookup, before))
     _join_lines(chunk, texts)
 
 
@@ -1213,7 +1235,7 @@ def _open_question(part, updated_ms) -> bool:
             and now_epoch() - float(updated_ms or 0) / 1000 < OPEN_QUESTION_STALE_SEC)
 
 
-def _digest_opencode(rows, chunk: Chunk, peer: bool = False) -> None:
+def _digest_opencode(rows, chunk: Chunk, peer: bool = False, memory: bool = False) -> None:
     """Fill ``chunk`` (rows, text, choices) from ``_opencode_session`` rows, oldest first."""
     texts = []
     for row in rows:
@@ -1226,7 +1248,9 @@ def _digest_opencode(rows, chunk: Chunk, peer: bool = False) -> None:
             text = _rt._opencode_text(part).strip()
             if text:  # when its message was made (``time_created``), never when the row last changed
                 _add_dialogue(chunk, texts, role, text, row[6] if len(row) > 6 else None, peer,
-                              typed=_typed_row("opencode", part))
+                              typed=_typed_row("opencode", part), memory=memory)
+    if memory and texts and role == "assistant":
+        texts = ["[assistant] " + "\n".join(text.removeprefix("[assistant] ") for text in texts)]
     _join_lines(chunk, texts)
 
 
@@ -1618,7 +1642,7 @@ def _stat(path) -> Optional[os.stat_result]:
 # Unread ranges: newest first
 # ---------------------------------------------------------------------------
 
-MAX_BACK_SCAN = 256 * 1024 * 1024
+MAX_BACK_SCAN = 64 * 1024 * 1024
 
 
 def _merge_ranges(ranges) -> list:
@@ -1669,43 +1693,26 @@ def _row_end(path, size: int) -> int:
         return size - len(tail)               # half-written: stays unread until it is whole
 
 
-def _tail_rows(path: Path, lo: int, hi: int, limit: int) -> tuple[list, int, int]:
-    """The last whole rows of ``[lo, hi)`` within ``limit`` bytes: ``(rows, start, skipped_oversize)``.
+def _tail_rows(handle, lo: int, hi: int, limit: int):
+    """Yield complete raw rows and their offsets, newest first, within the scan window."""
+    start = max(lo, hi - limit)
+    handle.seek(start)
+    buf = handle.read(hi - start)
+    # The first row may straddle the scan boundary. Leave it for the next read.
+    floor = buf.find(b"\n") + 1 if start > lo else 0
+    if start > lo and not floor:
+        return
+    end = len(buf)
+    while end > floor:
+        at = buf.rfind(b"\n", floor, end - (buf[end - 1] == 10)) + 1
+        at = max(at, floor)
+        yield start + at, buf[at:end]
+        end = at
 
-    ``lo`` and ``hi`` sit on row boundaries.  One row longer than ``limit`` is read whole
-    (up to ``MAX_ROW_BYTES``); a longer one is stepped over and counted, so a giant tool
-    output cannot stall the range.
-    """
-    with open(path, "rb") as handle:
-        want = max(lo, hi - max(1, limit))
-        handle.seek(want)
-        buf = handle.read(hi - want)
-        if want > lo:
-            handle.seek(want - 1)
-            if handle.read(1) != b"\n":
-                cut = buf.find(b"\n")
-                if 0 <= cut < len(buf) - 1:
-                    buf, want = buf[cut + 1:], want + cut + 1
-                else:
-                    # One row spans the whole window: find where it starts.
-                    start, scanned = want, 0
-                    while start > lo:
-                        step = min(1 << 20, start - lo)
-                        start -= step
-                        scanned += step
-                        handle.seek(start)
-                        block = handle.read(step)
-                        found = block.rfind(b"\n")
-                        if found >= 0:
-                            start += found + 1
-                            break
-                        if scanned > MAX_BACK_SCAN:
-                            raise OSError("row too long to step over")
-                    if hi - start > MAX_ROW_BYTES:
-                        return [], start, 1
-                    handle.seek(start)
-                    return [r for r in handle.read(hi - start).split(b"\n") if r.strip()], start, 0
-        return [r for r in buf.split(b"\n") if r.strip()], want, 0
+
+def _pending_ranges(mark: dict) -> list:
+    return [list(r) for r in mark["pending"] if isinstance(r, list) and len(r) == 2
+            and (mark.get("schema") != 2 or r[1] == mark["end"])]
 
 
 def _plan_jsonl(path, mark: dict) -> dict:
@@ -1716,7 +1723,7 @@ def _plan_jsonl(path, mark: dict) -> dict:
     pending = mark.get("pending")
     if isinstance(pending, list) and mark.get("unit") == "byte" and isinstance(mark.get("end"), int):
         if (mark.get("inode") in (None, 0, inode)) and mark["end"] <= end:
-            ranges = [list(r) for r in pending if isinstance(r, list) and len(r) == 2]
+            ranges = _pending_ranges(mark)
             if end > mark["end"]:
                 ranges.append([mark["end"], end])
             return {"unit": "byte", "end": end, "ranges": _merge_ranges(ranges), "inode": inode, "size": info.st_size}
@@ -1739,10 +1746,10 @@ def _plan_opencode(unit: str, rows: list, mark: dict) -> dict:
     pending = mark.get("pending")
     if isinstance(pending, list) and mark.get("unit") == unit and isinstance(mark.get("end"), int) \
             and mark["end"] <= end:
-        ranges = [list(r) for r in pending if isinstance(r, list) and len(r) == 2]
+        ranges = _pending_ranges(mark)
         if end > mark["end"]:
             ranges.append([mark["end"], end])
-        if mark.get("snapshot_ms"):
+        if mark.get("snapshot_ms") and mark.get("schema") != 2:
             # A row that changed after the last snapshot (a tool part that was still running) is read again.
             ranges += [[row[0], row[0] + 1] for row in rows
                        if row[0] < mark["end"] and row[1] > int(mark["snapshot_ms"])]
@@ -1753,77 +1760,137 @@ def _plan_opencode(unit: str, rows: list, mark: dict) -> dict:
     return {"unit": unit, "end": end, "ranges": _merge_ranges(ranges), "snapshot_ms": snapshot_ms}
 
 
-def _read_opencode_tail(db_path: Path, sid: str, mark: dict, limit: int) -> Chunk:
+def _take_tail(chunk: Chunk, rows, limit: int, memory: bool) -> Chunk:
+    """Take rendered rows newest first, then restore their text and offsets to chronological order."""
+    plan = chunk.plan
+    chunk.cursor_from = chunk.cursor_to = plan["ranges"][-1][1] if plan["ranges"] else plan["end"]
+    used, taken, edge = 0, [], None
+    for lo, row in rows:
+        if memory:
+            if lo != edge:
+                edge, latest, needs_reply = lo, None, False
+                frontier = chunk.cursor_from, chunk.rows, chunk.skipped_oversize, len(taken)
+            if row.text.startswith("[assistant] "):
+                reply = "[assistant] " + row.text.removeprefix("[assistant] ")[-1500:]
+                if needs_reply:
+                    row.text, needs_reply = reply, False
+                else:
+                    if latest is None:
+                        latest = reply
+                    row.text = ""
+            elif row.said and latest:
+                row.text += "\n" + latest
+        size = len(row.text.encode("utf-8")) + bool(used and row.text)
+        if size and used and used + size > limit:
+            if memory and row.said and latest:
+                # Keep this range's closing reply with its first prompt for the next read.
+                chunk.cursor_from, chunk.rows, chunk.skipped_oversize, keep = frontier
+                del taken[keep:]
+            break
+        if memory and row.said:
+            latest, needs_reply = "", True
+        used += size
+        chunk.cursor_from = row.cursor_from
+        chunk.rows += row.rows
+        chunk.skipped_oversize += row.skipped_oversize
+        if row.text or row.choices:
+            taken.append(row)
+    texts, offset = [], 0
+    for row in reversed(taken):
+        chunk.choices.extend(row.choices)
+        if row.text:
+            chunk.said.extend([offset + at, when] for at, when in row.said)
+            chunk.own.extend(offset + at for at in row.own)
+            texts.append(row.text)
+            offset += len(row.text) + 1
+    chunk.text = "\n".join(texts)
+    chunk.pending_after = _subtract(plan["ranges"], chunk.cursor_from, chunk.cursor_to)
+    chunk.eof = not chunk.pending_after
+    return chunk
+
+
+def _opencode_tail_rows(rows, chunk, memory):
+    scanned = 0
+    for lo, hi in reversed(chunk.plan["ranges"]):
+        inside = rows[bisect_left(rows, lo, key=lambda r: r[0]):bisect_left(rows, hi, key=lambda r: r[0])]
+        blocked = next((r[0] for r in inside if any(_open_question(part, r[1]) for part in r[4])), None)
+        if blocked is not None:
+            chunk.blocked = "open-question"
+            if hi != chunk.cursor_to:  # Do not span an open question in an older range.
+                return
+            chunk.cursor_from = chunk.cursor_to = blocked
+            inside = inside[:bisect_left(inside, blocked, key=lambda r: r[0])]
+        for row in reversed(inside):
+            source = row[5]
+            size = len(source.encode("utf-8")) if isinstance(source, str) else _row_size(row)
+            if scanned and scanned + size > MAX_BACK_SCAN:
+                return
+            scanned += size
+            part = Chunk(chunk.harness, chunk.source, row[0], row[0] + 1)
+            _digest_opencode([row], part, peer=True, memory=memory)
+            yield lo, part
+        yield lo, Chunk(chunk.harness, chunk.source, lo, lo)  # Include gaps between native cursors.
+
+
+def _read_opencode_tail(db_path: Path, sid: str, mark: dict, limit: int, memory: bool = False) -> Chunk:
     chunk = Chunk("opencode", str(db_path), 0, 0, unit="rowid")
     if not sid:
         chunk.error = "no session id"
         return chunk
-    # The plan needs every row's cursor and update time (``_plan_opencode``), so this read
-    # stays whole; only the rows the budget takes are sized.
-    unit, rows, error = _opencode_session(db_path, sid, sized=False)
-    if error:
-        chunk.error = error
+    unit, rows, chunk.error = _opencode_session(db_path, sid, sized=False)
+    if chunk.error:
         return chunk
-    plan = _plan_opencode(unit, rows, mark)
-    chunk.plan, chunk.total, chunk.unit = plan, plan["end"], unit
-    ranges = plan["ranges"]
-    if not ranges:
-        chunk.cursor_from = chunk.cursor_to = plan["end"]
-        return chunk
-    lo, hi = ranges[-1]
-    inside = [row for row in rows if lo <= row[0] < hi]
-    blocked_at = next((row[0] for row in inside if any(_open_question(part, row[1]) for part in row[4])), None)
-    if blocked_at is not None:
-        chunk.blocked, hi = "open-question", blocked_at
-    low, taken, used = hi, [], 0
-    if hi > lo:
-        low = lo
-        for row in reversed([row for row in inside if row[0] < hi]):
-            size = _row_size(row)
-            if used and used + size > limit:
-                low = row[0] + 1
-                break
-            used += size
-            taken.append(row)
-    _digest_opencode(list(reversed(taken)), chunk, peer=True)
-    chunk.cursor_from, chunk.cursor_to = low, hi
-    chunk.pending_after = _subtract(ranges, low, hi)
-    chunk.eof = not chunk.pending_after
-    return chunk
+    chunk.plan = _plan_opencode(unit, rows, mark)
+    chunk.total, chunk.unit = chunk.plan["end"], unit
+    return _take_tail(chunk, _opencode_tail_rows(rows, chunk, memory), limit, memory)
 
 
-def _read_jsonl_tail(harness: str, path: Path, mark: dict, limit: int) -> Chunk:
+def _jsonl_tail_rows(path, chunk, memory):
+    remaining = MAX_BACK_SCAN
+    lookup = _question_calls(chunk.harness, path)
+    with open(path, "rb") as handle:
+        for lo, hi in reversed(chunk.plan["ranges"]):
+            for at, raw in _tail_rows(handle, lo, hi, remaining):
+                part = Chunk(chunk.harness, chunk.source, at, at + len(raw))
+                if len(raw.rstrip(b"\n")) > MAX_ROW_BYTES:
+                    part.skipped_oversize = 1
+                else:
+                    _digest_rows(chunk.harness, path, [raw], at, part, peer=True, lookup=lookup, memory=memory)
+                yield lo, part
+            remaining -= hi - lo
+            if remaining <= 0:
+                return
+
+
+def _read_jsonl_tail(harness: str, path: Path, mark: dict, limit: int, memory: bool = False) -> Chunk:
     chunk = Chunk(harness, str(path), 0, 0)
     try:
-        plan = _plan_jsonl(path, mark)
-        chunk.plan, chunk.total = plan, plan["end"]
-        if not plan["ranges"]:
-            chunk.cursor_from = chunk.cursor_to = plan["end"]
-            return chunk
-        lo, hi = plan["ranges"][-1]
-        lines, start, skipped = _tail_rows(path, lo, hi, limit)
+        chunk.plan = _plan_jsonl(path, mark)
+        chunk.total = chunk.plan["end"]
+        if chunk.plan["ranges"]:
+            _take_tail(chunk, _jsonl_tail_rows(path, chunk, memory), limit, memory)
+            if chunk.cursor_from == chunk.cursor_to:
+                raise OSError("no complete row in scan window")
+        else:
+            chunk.cursor_from = chunk.cursor_to = chunk.total
     except OSError as exc:
         chunk.error = f"unreadable: {exc.__class__.__name__}"
-        return chunk
-    _digest_rows(harness, path, lines, start, chunk, peer=True)
-    chunk.cursor_from, chunk.cursor_to, chunk.skipped_oversize = start, hi, skipped
-    chunk.pending_after = _subtract(plan["ranges"], start, hi)
-    chunk.eof = not chunk.pending_after
     return chunk
 
 
-def read_pending(harness: str, sid: str, source, limit_bytes: int = DEFAULT_CHUNK_BYTES) -> Chunk:
-    """The newest unread range's last whole rows (at most ``limit_bytes``), chronological inside.
+def read_pending(harness: str, sid: str, source, limit_bytes: int = DEFAULT_CHUNK_BYTES, *, memory=False) -> Chunk:
+    """Fill a UTF-8 conversation budget newest first, returning only unread rows in order.
 
-    ``cursor_from``/``cursor_to`` are the range this chunk covers; ``pending_after`` is what stays
-    unread once it is applied.  Nothing is written: ``mark_applied`` records it after a successful apply.
+    The cursor bounds span the rows read, including any gaps already read. ``pending_after``
+    records what stays unread on successful apply. In memory mode the budget counts directly
+    typed words and selected reply tails. Reading alone does not advance the mark.
     """
     mark = read_watermark(harness, sid)
     limit = max(1, int(limit_bytes))
     if harness == "opencode":
-        return _opencode_retry(lambda: _read_opencode_tail(Path(source), sid or "", mark, limit))
+        return _opencode_retry(lambda: _read_opencode_tail(Path(source), sid or "", mark, limit, memory))
     if harness in ("claude", "codex"):
-        return _read_jsonl_tail(harness, Path(source), mark, limit)
+        return _read_jsonl_tail(harness, Path(source), mark, limit, memory)
     return Chunk(harness, str(source), 0, 0, error="unknown harness")
 
 
@@ -1838,10 +1905,10 @@ def mark_applied(harness: str, sid: str, chunk: Chunk, *, now: Optional[float] =
         return {}
     if harness != "opencode":
         info = _stat(chunk.source)
-        if info is None or (plan.get("inode") and plan["inode"] != info.st_ino):
+        if info is None or info.st_size < plan["end"] or (plan.get("inode") and plan["inode"] != info.st_ino):
             return {}
     ranges = _subtract(plan["ranges"], chunk.cursor_from, chunk.cursor_to)
-    value = {"schema": 2, "harness": harness, "sid": sid, "unit": plan["unit"],
+    value = {"schema": 3, "harness": harness, "sid": sid, "unit": plan["unit"],
              "cursor": ranges[0][0] if ranges else plan["end"], "end": plan["end"], "pending": ranges,
              "updated": iso_utc(now_epoch() if now is None else now)}
     for key in ("inode", "size", "snapshot_ms"):

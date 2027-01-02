@@ -369,6 +369,10 @@ they replace their counterparts in the previous card (untouched sections
 keep their previous bytes; with no previous card `--edit` writes as new).
 The stored card is the complete merged card either way.
 
+Memory tidy reads unread ranges newest first and gives the worker directly typed words and nearby
+reply tails in chronological order. With no such words, choices, pending answers or idle card to write,
+the ordinary empty tidy finishes without a worker. An idle card still uses the full conversation.
+
 The memory worker of a tidy also links new and changed records to existing
 topics and related records, and classifies up to 20 unclassified records of the
 last 21 days, oldest first (memory-system D-90). Topics and candidate links the

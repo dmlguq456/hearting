@@ -56,7 +56,7 @@ watching and nobody will answer a question. Read one input file, write one outpu
 stop.
 
 **Input**: `input_v1.json` (path in the prompt, read only): the seat and project, the
-conversation still unread for each session (`sessions[].text`), the user's own
+selected unread dialogue for each session (`sessions[].text`), the user's own
 question-tool answers (`user_choices`, already recorded by code — never re-add them),
 waiting answers (`pending_decisions`), related active records of this project
 (`existing_records`: id, tier, type, created, headline, excerpt, topics, inferred, history,
@@ -70,9 +70,11 @@ When `append_caller_session_text` is true, append the caller's `sessions[].text`
 to `idle_card.conversation`; that tail is shared with the existing memory input.
 Memory actions still concern the unread `sessions` ranges, not the older card context.
 
-`sessions[].text` is the **newest** unread part of a record, oldest line first. When
-`pending_after` is not empty, an older part of that record is still unread and a later tidy
-will read it; judge only what you were given and never say or imply the rest was reviewed.
+`sessions[].text` contains the user's directly typed words in full and the last 1,500 characters of
+the reply preceding each prompt and of the final reply in a range with a prompt. Each reply appears
+once, and the dialogue is shown oldest first. `pending_after` lists what remains unread for a later
+tidy. Judge only what you were given and never say or imply the rest was reviewed.
+Read every `sessions[].text` to the end in successive small slices if one tool output cannot show it all.
 
 The input and the output file sit together in a folder under the project's artifact root
 (`.runtime/session-tidy/<batch>/`, the path is in the prompt). That folder is the one place
@@ -125,10 +127,8 @@ only — no Markdown fence, no prose:
   condition (this week's usage, limit, credit or time to reset of a harness, or a temporary
   outage) goes to `working`, which expires, even when it is a `decision` or a
   `user-correction`. Do not move such a `user_choices` answer to `durable`.
-- An `unresolved-obligation` is a promise a session in `sessions[]` made itself. A `[peer]` line
-  is another session's message, not the user's. A promise of another session (another project's
-  included) that a `[peer]` line carries or the conversation only quotes or relays is not this
-  project's open work: do not record it, except what is itself a `decision` or an `artifact-pointer`.
+- Record an `unresolved-obligation` only when a session makes the promise to the user in one of
+  the retained replies in `sessions[]`. Quoted or relayed promises do not qualify.
 - Skip chatter, status narration, progress, anything already in `existing_records`,
   anything the user did not decide or correct, and anything that will not matter after
   three weeks. Empty `actions` is a correct answer.

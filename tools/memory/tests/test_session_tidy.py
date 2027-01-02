@@ -2545,7 +2545,7 @@ class TailFirstReadingTest(TidyCase):
             self.assertEqual(c.cursor_to, a.cursor_from)                     # continues right before it
             self.assertNotIn("최근 결정 마커", c.text)
 
-    def test_an_append_is_read_first_and_the_old_unread_front_stays_pending(self):
+    def test_an_append_is_read_with_the_old_unread_front(self):
         path = self.make("claude", n=1500)
         added = [claude_row("user", f"새 {i}") for i in range(3)]
 
@@ -2555,7 +2555,8 @@ class TailFirstReadingTest(TidyCase):
                     handle.write(json.dumps(row, ensure_ascii=False) + "\n")
 
         chunks = self.drain("claude", path, limit=128 * 1024, appended=append)
-        self.assertEqual(chunks[1].text, "[user] 새 0\n[user] 새 1\n[user] 새 2")         # the delta, before any backlog
+        self.assertTrue(chunks[1].text.endswith("\n[user] 새 0\n[user] 새 1\n[user] 새 2"))
+        self.assertNotIn("최근 결정 마커", chunks[1].text)
         self.assertTrue(chunks[1].pending_after)                                          # the front is still unread
         texts = "\n".join(c.text for c in chunks)
         self.assertEqual(sorted(re.findall(r"행 (\d{5})", texts)), [f"{i:05d}" for i in range(1500)])
@@ -2570,6 +2571,42 @@ class TailFirstReadingTest(TidyCase):
             chunks = self.drain("claude", path, limit=1 << 30)
         self.assertEqual((chunks[0].cursor_from, chunks[0].cursor_to), (cut, len(raw)))
         self.assertIn("최근 결정 마커", chunks[0].text)
+
+    def test_schema_2_drops_only_old_disjoint_backlog(self):
+        path = self.iso.root / "legacy.jsonl"
+        rows = [json.dumps(claude_row("user", word)).encode() + b"\n"
+                for word in ("old backlog", "applied", "unfinished tail", "new append")]
+        path.write_bytes(b"".join(rows))
+        tail = len(rows[0]) + len(rows[1])
+        end = tail + len(rows[2])
+        with self.library():
+            st.atomic_write_json(tt.watermark_path("claude", self.SID), {
+                "schema": 2, "unit": "byte", "cursor": 0, "end": end,
+                "pending": [[0, len(rows[0])], [tail, end]]})
+            first = tt.read_pending("claude", self.SID, path, limit_bytes=18)
+            self.assertEqual(first.text, "[user] new append")
+            self.assertEqual(tt.mark_applied("claude", self.SID, first)["schema"], 3)
+            second = tt.read_pending("claude", self.SID, path)
+            self.assertEqual(second.text, "[user] unfinished tail")
+            self.assertFalse(second.pending_after)
+
+    def test_two_reads_cover_the_gap_and_an_append_during_apply(self):
+        path = self.iso.root / "two.jsonl"
+        rows = [{**claude_row("user", text), "origin": "human", "promptSource": "typed"}
+                for text in ("앞 하나", "앞 둘", "새 하나", "새 둘", "방금")]
+        jsonl(path, rows[:-1])
+        with self.library():
+            first = tt.read_pending("claude", self.SID, path, limit_bytes=34)
+            self.assertEqual(first.text.splitlines(), ["[user] 새 하나", "[user] 새 둘"])
+            self.assertEqual(tt.read_pending("claude", self.SID, path, limit_bytes=34), first)
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(rows[-1]) + "\n")
+            tt.mark_applied("claude", self.SID, first)
+            next_chunk = tt.read_pending("claude", self.SID, path, limit_bytes=50)
+            self.assertEqual(next_chunk.text.splitlines(), ["[user] 앞 하나", "[user] 앞 둘", "[user] 방금"])
+            self.assertEqual([next_chunk.text[at:at + 7] for at, _ in next_chunk.said], ["[user] "] * 3)
+            self.assertEqual(next_chunk.own, [at for at, _ in next_chunk.said])
+            self.assertFalse(next_chunk.pending_after)
 
     def test_a_replaced_record_is_read_again_from_its_start_and_a_half_row_waits(self):
         path = self.iso.root / "r.jsonl"
@@ -2595,7 +2632,7 @@ class TailFirstReadingTest(TidyCase):
         self.addCleanup(setattr, tt, "MAX_ROW_BYTES", original)
         chunks = self.drain("claude", path, limit=200)
         self.assertEqual(sum(c.skipped_oversize for c in chunks), 1)
-        self.assertEqual([c.text for c in chunks if c.text], ["[user] 뒤", "[user] 앞"])
+        self.assertEqual([c.text for c in chunks if c.text], ["[user] 앞\n[user] 뒤"])
 
     def test_a_question_and_its_answer_in_different_chunks_still_pair_when_the_answer_is_read_first(self):
         path = FIXTURES / "codex-choice.jsonl"
@@ -2603,6 +2640,52 @@ class TailFirstReadingTest(TidyCase):
             choices = [c for chunk in self.drain("codex", path, limit=1) for c in chunk.choices]
         self.assertEqual(sorted(tuple(c["answers"]) for c in choices),
                          [("진행 (Recommended)",), ("한 파일만 하고 나머지는 나중에",)])
+
+    def test_a_claude_plain_tool_answer_finds_the_question_before_the_chunk(self):
+        path = self.iso.root / "claude-choice-crossing.jsonl"
+        question = {"question": "Proceed?", "options": [{"label": "Yes"}]}
+        ask = {"type": "tool_use", "id": "call-1", "name": "AskUserQuestion", "input": {"questions": [question]}}
+        answer = {"type": "tool_result", "tool_use_id": "call-1", "content": '"Proceed?"="Yes"'}
+        jsonl(path, [{"type": "assistant", "message": {"content": [ask]}},
+                     claude_row("assistant", "older reply"),
+                     claude_row("user", "newest line"),
+                     {"type": "user", "message": {"content": [answer]}}])
+        with self.library():
+            first = tt.read_pending("claude", self.SID, path, limit_bytes=18)
+            self.assertEqual(first.text, "[user] newest line")
+            self.assertTrue(first.pending_after)
+            self.assertEqual([c["answers"] for c in first.choices], [["Yes"]])
+
+    def test_memory_input_does_not_fetch_a_reply_that_was_already_read(self):
+        path = self.iso.root / "earlier-reply.jsonl"
+        jsonl(path, [claude_row("assistant", "이전 구간의 제안")])
+        with self.library():
+            tt.mark_applied("claude", self.SID, tt.read_pending("claude", self.SID, path))
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps({**claude_row("user", "그게 최선이겠네요"),
+                                         "origin": "human", "promptSource": "typed"}) + "\n")
+            chunk = tt.read_pending("claude", self.SID, path, memory=True)
+            self.assertEqual(chunk.text, "[user] 그게 최선이겠네요")
+            self.assertEqual(chunk.own, [0])
+
+    def test_memory_input_keeps_the_closing_reply_when_an_unread_range_does_not_fit(self):
+        path = self.iso.root / "two-ranges.jsonl"
+        texts = (("user", "Please keep the earlier decision"), ("assistant", "I will keep it"),
+                 ("assistant", "An already read reply"), ("user", "Please keep the newer decision"))
+        lines = [json.dumps({**claude_row(role, text), "origin": "human", "promptSource": "typed"}).encode() + b"\n"
+                 for role, text in texts]
+        path.write_bytes(b"".join(lines))
+        older_end, append_at = sum(map(len, lines[:2])), sum(map(len, lines[:3]))
+        with self.library():
+            st.atomic_write_json(tt.watermark_path("claude", self.SID), {
+                "schema": 3, "cursor": 0, "unit": "byte", "end": append_at, "pending": [[0, older_end]]})
+            first = tt.read_pending("claude", self.SID, path, limit_bytes=64, memory=True)
+            self.assertEqual(first.text, "[user] Please keep the newer decision")
+            self.assertEqual(first.pending_after, [[0, older_end]])
+            tt.mark_applied("claude", self.SID, first)
+            second = tt.read_pending("claude", self.SID, path, limit_bytes=64, memory=True)
+            self.assertEqual(second.text, "[user] Please keep the earlier decision\n[assistant] I will keep it")
+            self.assertFalse(second.pending_after)
 
     def test_opencode_holds_back_at_an_open_question_and_rereads_a_row_that_changed(self):
         load_opencode_fixture(self.iso.opencode_db)
@@ -3927,7 +4010,7 @@ def peer_form_rows(pm, pr, harness):
     return out
 
 
-def write_harness_record(iso, harness, sid, rows, cwd):
+def write_harness_record(iso, harness, sid, rows, cwd, *, typed=False):
     """One conversation record in the harness's own on-disk shape; returns ``(source, sid)``."""
     if harness == "claude":
         path = iso.claude_dir / "projects" / "-forms" / f"{sid}.jsonl"
@@ -3939,14 +4022,19 @@ def write_harness_record(iso, harness, sid, rows, cwd):
                     "type": "hook_additional_context", "hookEvent": "UserPromptSubmit", "content": [text]}})
             else:
                 out.append({"type": kind, "cwd": cwd, "sessionId": sid, "message": {"role": kind, "content": text}})
+                if kind == "user" and typed:
+                    out[-1].update(origin="human", promptSource="typed")
         jsonl(path, out)
         return path, sid
     if harness == "codex":
         sid = "33333333-3333-4333-8333-" + hashlib.sha256(sid.encode()).hexdigest()[:12]
         path = iso.codex_home / "sessions" / "2026" / "11" / "29" / f"rollout-2026-11-29T01-00-00-{sid}.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
-        jsonl(path, [{"type": "session_meta", "payload": {"id": sid, "cwd": cwd}}]
-              + [codex_row(kind, text) for kind, text in rows])
+        out = [codex_row(kind, text) for kind, text in rows]
+        for row in out:
+            if typed and row["payload"]["role"] == "user":
+                row["payload"]["internal_chat_message_metadata_passthrough"] = {"content_item_kinds": ["user.text"]}
+        jsonl(path, [{"type": "session_meta", "payload": {"id": sid, "cwd": cwd}}, *out])
         return path, sid
     db = iso.root / f"opencode-{sid}.db"
     con = sqlite3.connect(db)
