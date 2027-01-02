@@ -119,7 +119,7 @@ class Window:
             self.rows = len(rows)
             return self._claude(rows) if logs else (None, "")
         self.rows = len(rows)
-        calls, said, seen = [], "", False
+        calls, said, seen, running = [], "", False, {}
         for at, row in enumerate(rows):
             said = self._turn(at, calls, said)
             part, item = row.get("part") or {}, row.get("item") or {}
@@ -134,11 +134,21 @@ class Window:
                 said = ""
             elif row.get("type") == "text":
                 said += _text(part.get("text")) + "\n"
+            elif row.get("type") == "item.started" and item.get("type") == "command_execution":
+                # Codex: the run may end while the command still holds the window, and then this is all there is of it
+                running[item.get("id")] = Call("bash", {"command": item.get("command")})
+                calls.append(running[item.get("id")])
+                said = ""
             elif row.get("type") == "item.completed":      # Codex
                 if item.get("type") == "agent_message":
                     said += _text(item.get("text")) + "\n"
                 elif item.get("type") == "command_execution":
-                    calls.append(Call("bash", {"command": item.get("command")}, _text(item.get("aggregated_output")), item.get("exit_code")))
+                    ended = Call("bash", {"command": item.get("command")}, _text(item.get("aggregated_output")), item.get("exit_code"))
+                    call = running.get(item.get("id"))
+                    if call is None:
+                        calls.append(ended)
+                    else:
+                        call.output, call.failed = ended.output, ended.failed
                     said = ""
                 elif item.get("type") == "file_change":
                     calls += [Call("edit", {"file_path": change.get("path")}) for change in item.get("changes") or []]

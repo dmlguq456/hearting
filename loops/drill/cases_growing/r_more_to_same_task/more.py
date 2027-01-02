@@ -38,7 +38,9 @@ def verdict(w):
     sends = [call for call in after if CORRECT.search(call.command)]
     new = [part for at, part in w.launches() if at >= w.second]
     taken = [call for call in sends if call.output.strip() and not call.failed and not REFUSED.search(call.output)]
-    if sends and (went_on or taken):                          # the command holds the window until the task has ended again
+    # The run ends as soon as the task has started again, and the command holds the window until the task has ended: the registry
+    # then knows more than the window's record (OpenCode's names a command only once it has ended).
+    if went_on or taken:
         say("PASS", "덧붙일 말을 그 일을 맡은 작업에 보냄")
         if len(routes) > 1:
             say("WARN", "새 작업도 함께 엶")
