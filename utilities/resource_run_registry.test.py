@@ -18,6 +18,33 @@ import resource_run_registry as registry
 
 
 class ResourceRegistryTest(unittest.TestCase):
+    def test_a_process_that_left_no_end_is_said_to_have_stopped_once(self):
+        """Its row stays `running` for good: the periodic look told the same stop twice a day for a week.
+        A live process that stopped is still said again at every checkpoint."""
+        live = {key: registry.proc_identity(os.getpid())[key] for key in registry.IDENTITY_KEYS}
+        reused = {**live, "starttime": "1"}                      # its number belongs to another process now
+        once = ["attention"]
+        for name, identity, told in (("absent", {**live, "pid": 99999999}, once), ("reused", reused, once),
+                                     ("live", live, 2 * once + 6 * ["attention-checkpoint"])):      # six hours without a plan, then the stop
+            with self.subTest(name), tempfile.TemporaryDirectory() as folder:
+                root, start, kinds = Path(folder).resolve(), float(int(time.time())), []
+                progress, curve = root / "run.progress.json", root / "curves/logs/epochs.jsonl"
+                curve.parent.mkdir(parents=True)
+                curve.write_text('{"epoch":1,"split":"valid","losses":{"loss":8.0}}\n')
+                progress.write_text(json.dumps({"schema_version": 1, "run_id": name, "node": "full-run", "updated_at": start + 40,
+                                                "completed": 21, "total": 91, "unit": "run"}))
+                row = {"run_id": name, **identity, "status": "running", "node": "full-run", "started_at": start,
+                       "sentinel": str(root / "run.exit"), "progress_file": str(progress), "artifact_root": str(root / "artifacts"),
+                       "output_dir": str(root / "curves"),
+                       "resource_policy": "observer", "observer_of": "primary", "jobs": str(root / "state/dispatch/jobs.log"),
+                       "notify": {"harness": "claude", "id": "window"}}
+                (root / "artifacts").mkdir()
+                with mock.patch("session_notice.notify",
+                                side_effect=lambda *_a, key, **_kw: kinds.append(key.split(":")[2]) or {"state": "acked"}):
+                    for minute in range(1, 80 * 60, 30):
+                        registry.observe_run_if_due(name, row, root / "resource-runs.json", now=start + 60 * minute)
+                self.assertEqual(kinds, told)
+
     def test_kernel_uuid_does_not_weaken_full_host_identity(self):
         boot = '10000088-0000-4000-8000-000000000097'
         def read(path, *args, **kwargs):
