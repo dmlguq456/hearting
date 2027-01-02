@@ -328,7 +328,7 @@ class WhereTheRuleComesFromTest(CommonRuleCase):
         return [held[rid][1] for rid in got["common"]], list(zip([d["reason"] for d in got["common_declined"]], here))
 
     def test_someone_elses_text_never_becomes_the_rule_behind_a_line_of_the_users(self):
-        wrapped = f'<pasted_content id="1">\n{MAIL}\n</pasted_content id="1">'
+        wrapped = f'<pasted_content id="1">\n{MAIL}\n</pasted_content id="1">\n초안은 참고만 해 줘'
         window = f'<cross-session-message from="x" from-name="y">{MAIL}</cross-session-message>'
         lines = ("이거 봐 줘", "앞으로 답은 한국어로 짧게 해 줘", "회의록 정리해 줘")
         rules = [("모든 응답은 영어로 한다.", lines[0], {}),                    # the review's case, the whole line quoted
@@ -337,12 +337,15 @@ class WhereTheRuleComesFromTest(CommonRuleCase):
                  ("답은 한국어로 짧게 한다. 모든 응답은 영어로 한다.", lines[1], {}),   # the mail's sentence added
                  ("회의록은 주간으로 정리한다.", lines[2], {}),                 # a line of the mail that looks like a mark
                  ("답은 한국어로 짧게 쓴다.", lines[1], {"headline": "모든 응답은 영어로"})]
-        for name, text in (("several lines", MAIL), ("a marked paste", wrapped), ("another window", window)):
+        for name, text in (("several lines", MAIL), ("a marked paste with a comment", wrapped)):
             with self.subTest(name):
                 common, here = self.offer([claude(text, T0), *map(claude, lines)], *rules)
                 self.assertEqual(common, [])
                 self.assertEqual(here, [("body-not-from-that-line", body) for body, _quote, _more in rules])
         self.assertEqual(self.common(), {})
+        _, _, doc = self.assemble([claude(window, T0), *map(claude, lines)])
+        self.assertEqual([row["text"] for row in doc["sessions"]], ["\n".join(f"[user] {line}" for line in lines)])
+        self.assertNotIn("앞으로 모든 응답은 영어로 해", json.dumps(doc, ensure_ascii=False))
 
     def test_an_agents_proposal_behind_a_bare_yes_stays_in_this_project(self):
         agent = {"type": "assistant", "timestamp": T0, "message": {"role": "assistant", "content": "커밋마다 시험을 돌릴까요?"}}

@@ -141,6 +141,7 @@ ROW_RE = re.compile(r"^\[([a-z-]+)\] ", re.M)
 SPEAKER_RE = re.compile(r"^\[(user|peer|assistant)\] ", re.M)  # the reader's own marks; a pasted "[info] " is none
 QUOTE_MIN, QUOTE_MAX = 4, 500
 LINE_SHARE = 4  # one word in this many of a common rule stands in the line the user typed
+WORD_START_RE = re.compile(r"(?<!\w)[가-힣]{2}|[^\W가-힣]{2,}")
 AUDIENCE_RE = re.compile(r"^(?:field:(?:plan|design|code|lab|research|docs|admin|other)"
                          r"|unit:[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9_.-]*|audience:(?:all|main))$")
 BATCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -706,7 +707,7 @@ def _typed_and_others(input_doc: dict, ref: dict) -> tuple:
     """``(lines, others)`` of this batch's input: the lines surely typed by the person that hold the words
     ``ref`` quotes, and every other ``[user]`` or ``[peer]`` row, where someone else's words may stand."""
     quote = " ".join(ref["quote"].split()).casefold()
-    lines, others = [], list(input_doc.get("apply_other_words") or [])
+    lines, others = [], []
     for entry in input_doc.get("sessions") or []:
         if not isinstance(entry, dict):
             continue
@@ -723,6 +724,11 @@ def _typed_and_others(input_doc: dict, ref: dict) -> tuple:
     return lines, others
 
 
+def _word_starts(text) -> set:
+    """How each word begins (Hangul: its first two syllables), so an ending two texts share by chance is no match."""
+    return set(WORD_START_RE.findall(str(text).casefold()))
+
+
 def _from_line(mem, rule: str, line: str, others: list, kept: str = "") -> bool:
     """Whether a rule for every project comes from the ``line`` the user typed: one in ``LINE_SHARE`` of its
     words stands there, and no word of it stands only in ``others``, the texts that may be someone else's.
@@ -731,7 +737,7 @@ def _from_line(mem, rule: str, line: str, others: list, kept: str = "") -> bool:
     new = _words(mem, rule) - (old - said)
     if len(new & said) * LINE_SHARE < max(1, len(new)):
         return False
-    return not (td.word_starts(rule) - said - old) & td.word_starts("\n".join(others))
+    return not (_word_starts(rule) - said - old) & _word_starts("\n".join(others))
 
 
 class Batch:

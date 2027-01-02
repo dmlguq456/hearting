@@ -92,7 +92,6 @@ class Chunk:
     blocked: str = ""      # "open-question": stopped before an unanswered question
     said: list = dataclasses.field(default_factory=list)   # [offset in text, row time] of each ``[user]`` line
     own: list = dataclasses.field(default_factory=list)    # offsets of the ``[user]`` lines surely the person's own (``_own_line``)
-    omitted: list = dataclasses.field(default_factory=list)  # user or peer pieces kept out of memory input
     error: str = ""
     unit: str = "byte"     # "byte" (Claude, Codex) | "rowid" (OpenCode V1) | "seq" (OpenCode 2)
     total: int = 0         # end of the snapshot this chunk was cut from
@@ -1084,8 +1083,11 @@ def _add_dialogue(chunk: Chunk, texts: list, role: str, text: str, stamp, peer: 
     if peer:
         parts = [(True, text)] if _peer_row(text) else _row_parts(text)
     for is_peer, piece in parts:
-        if memory and (is_peer or not typed or not own_words(piece) or _typed_by_hearting(piece)):
-            chunk.omitted.append(piece)
+        words = piece
+        if memory and typed and not is_peer:
+            while pasted := session_tidy._PROMPT_PASTE_BLOCK.match(words):
+                words = words[pasted.end():].lstrip()
+        if memory and (is_peer or not typed or not own_words(words) or _typed_by_hearting(words)):
             continue
         if not is_peer:
             if peer and typed and whole and parts == [(False, text.strip())] and _own_line(text):
@@ -1791,12 +1793,11 @@ def _take_tail(chunk: Chunk, rows, limit: int, memory: bool) -> Chunk:
         chunk.cursor_from = row.cursor_from
         chunk.rows += row.rows
         chunk.skipped_oversize += row.skipped_oversize
-        if row.text or row.choices or row.omitted:
+        if row.text or row.choices:
             taken.append(row)
     texts, offset = [], 0
     for row in reversed(taken):
         chunk.choices.extend(row.choices)
-        chunk.omitted.extend(row.omitted)
         if row.text:
             chunk.said.extend([offset + at, when] for at, when in row.said)
             chunk.own.extend(offset + at for at in row.own)

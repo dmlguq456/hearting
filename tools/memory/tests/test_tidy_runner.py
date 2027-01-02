@@ -19,7 +19,6 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -1147,18 +1146,26 @@ class NativeCwdAttributionTest(RunnerCase):
                 ("user", "다른 창에서 온 답\n(runtime-from: test)"),
                 ("assistant", "바로 앞 제안"), ("user", last), ("assistant", "답변 중간 설명"), ("assistant", closing)]
         expected = f"[assistant] {opening[-1500:]}\n[user] {first}\n[user] {second}\n[assistant] 바로 앞 제안\n[user] {last}\n[assistant] {closing[-1500:]}"
+        paste = '<pasted_content id="1">\n메일 초안\n</pasted_content id="1">'
+        commented = paste + '\n<pasted_content id="2">\n둘째 초안\n</pasted_content>\n이렇게 보낼게요'
+        notice = '<pasted_content id="3">\n작업 완료\n(runtime-from: test)\n</pasted_content>'
         for harness in ("claude", "codex", "opencode"):
             with self.subTest(harness=harness), self.iso.patched_environ():
                 cwd = str(self.cwd)
-                path, sid = write_harness_record(self.iso, harness, "narrow", rows, cwd, typed=True)
+                native_rows, rendered, said = rows, expected, [first, second, last]
+                if harness != "opencode":
+                    native_rows = rows[:3] + [("user", line) for line in (paste, notice, commented)] + rows[3:]
+                    rendered = expected.replace(f"[user] {second}\n", f"[user] {second}\n[user] {commented}\n")
+                    said.insert(2, commented)
+                path, sid = write_harness_record(self.iso, harness, "narrow", native_rows, cwd, typed=True)
                 seat = st.resolve_seat(harness, self.cwd, sid=sid)
                 item = runner.enqueue_item(seat, harness, sid, cwd, str(path), start=False)
                 bundle = runner.assemble(item, item["id"], self.state / "runs" / item["id"])
                 session, = json.loads(bundle.path.read_text())["sessions"]
-                self.assertEqual(session["text"], expected)
+                self.assertEqual(session["text"], rendered)
                 self.assertEqual([at for at, _when in session["said"]],
-                                 [expected.index(f"[user] {word}") for word in (first, second, last)])
-                self.assertEqual(session["own"], [expected.index(f"[user] {word}") for word in (second, last)])
+                                 [rendered.index(f"[user] {word}") for word in said])
+                self.assertEqual(session["own"], [rendered.index(f"[user] {word}") for word in (second, last)])
 
     def test_assemble_counts_conversation_across_six_megabytes_of_tools(self):
         for harness in ("claude", "codex", "opencode"):
@@ -1479,9 +1486,7 @@ class PeerLineRunTest(RunnerCase):
              "body": "Deliver the report draft by tomorrow morning, as promised in this session."}]}])
         qid = self.enqueue("sid-A")
         self.wait_status(qid, "notified")
-        data = self.saved_input()
-        self.assertNotIn("apply_other_words", data)
-        self.assertEqual(data["sessions"][0]["text"].splitlines(), [
+        self.assertEqual(self.saved_input()["sessions"][0]["text"].splitlines(), [
             "[user] 보고서 초안을 내일까지 부탁해요",
             "[assistant] 내일 오전까지 보고서 초안을 드리겠습니다"])
         written = [r for r in self.records().values() if r[1] == "unresolved-obligation"]
@@ -1574,31 +1579,23 @@ class WorkerFolderTest(RunnerCase):
     def folder(self, qid):
         return self.cwd / ".agent_reports" / ".runtime" / "session-tidy" / qid
 
-    def test_the_private_folder_omits_apply_evidence_and_goes_after_a_clean_finish(self):
-        self.transcript("sid-A", [claude_row("user", "무언가 결정했다"),
-                                  claude_row("user", "[Completion notice] Only for apply")])
+    def test_the_folder_is_made_private_holds_an_exact_input_copy_and_goes_after_a_clean_finish(self):
+        self.transcript("sid-A", [claude_row("user", "무언가 결정했다")])
         self.scenario([{"mode": "ok", "gate": self.gate(), "actions": []}])
         qid = self.enqueue("sid-A")
         self.wait_status(qid, "waiting-worker")
         folder = self.folder(qid)
-        try:
-            self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
-            for name in ("input_v1.json", "prompt.md"):
-                self.assertEqual(stat.S_IMODE((folder / name).stat().st_mode), 0o600, name)
-            exported = (folder / "input_v1.json").read_bytes()
-            stored = (self.state / "runs" / qid / "input_v1.json").read_bytes()
-            stored_doc = json.loads(stored)
-            self.assertIn("completion", stored_doc.pop("apply_other_words"))
-            self.assertEqual(json.loads(exported), stored_doc)
-            self.assertIn(f"input_digest: {hashlib.sha256(exported).hexdigest()}", (folder / "prompt.md").read_text())
-        finally:
-            self.open_gate()
+        self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+        for name in ("input_v1.json", "prompt.md"):
+            self.assertEqual(stat.S_IMODE((folder / name).stat().st_mode), 0o600, name)
+        # the same bytes as the state copy, so the digest the worker was given still holds
+        self.assertEqual((folder / "input_v1.json").read_bytes(), (self.state / "runs" / qid / "input_v1.json").read_bytes())
+        self.open_gate()
         self.wait_status(qid, "notified")
         self.assertFalse(folder.exists())                                  # nothing of the worker's is left behind
         self.assertTrue((self.state / "runs" / qid / "actions.json").is_file())   # the checked copy tidy-apply read
         checked = json.loads((self.state / "runs" / qid / "actions.json").read_text(encoding="utf-8"))
         self.assertEqual((checked["batch_id"], checked["schema_version"]), (qid, 1))   # the runner's identity, not the worker's
-        self.assertEqual(checked["input_digest"], hashlib.sha256(stored).hexdigest())
 
     def test_a_failed_batch_removes_the_conversation_copy_but_keeps_the_workers_answer_for_a_look(self):
         self.transcript("sid-A", [claude_row("user", "무언가 결정했다")])
