@@ -16,6 +16,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -29,6 +30,7 @@ import artifact_producer_store as producer_store  # noqa: E402
 import dispatch_seat_handover as handover  # noqa: E402
 import peer_obligations  # noqa: E402
 
+CLOCK_TICK = 0.02   # longer than a kernel clock tick: two changes within one leave the same file times
 REF = "ref_" + "1" * 32
 REV = "rrev_" + "2" * 32
 
@@ -84,6 +86,7 @@ class SharedRevisionReads(unittest.TestCase):
         # Same size, same mtime: the ctime still moves, so the bytes are re-proved.
         path = self.directory / "b/prd.md"
         info = path.stat()
+        time.sleep(CLOCK_TICK)
         path.write_bytes(b"# X\n")
         os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
         with self.assertRaises(spec.ProducerError) as caught:
@@ -148,6 +151,7 @@ class SharedRevisionReads(unittest.TestCase):
         self.assertEqual(dict(tree), files)
         # Rewriting the provider's bytes changes the later revision's identity.
         provider = self.directory / "b/prd.md"
+        time.sleep(CLOCK_TICK)
         provider.write_bytes(b"# Z\n")
         with self.assertRaises(spec.ProducerError):
             spec._verified_shared_spec_record(self.root, REF, later)

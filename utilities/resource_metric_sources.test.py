@@ -10,6 +10,7 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -48,6 +49,17 @@ class MetricSourcesTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        # These tests change the sources right after a read. Within one kernel clock tick the
+        # files would keep their times, so each read ends a tick later.
+        read = metrics.read_admission_sources
+
+        def read_then_tick(*args, **kwargs):
+            result = read(*args, **kwargs)
+            time.sleep(0.02)
+            return result
+        patch = mock.patch.object(metrics, "read_admission_sources", read_then_tick)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def test_fixed_json_sources_decode_and_keep_progress_separate(self):
         logs = self.root / "logs"

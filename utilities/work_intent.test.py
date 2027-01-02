@@ -1787,6 +1787,7 @@ class UnconfirmedStartTest(unittest.TestCase):
         ledger = Path(route_chain.ledger_path("claude", "fixture"))
         ledger.unlink()
         self.assertEqual(self.observe(), ("", {}))
+        time.sleep(0.02)  # past the clock tick of the old ledger: a new one as long can take its inode too
         self.record_compose({**self.route, "route_id": "rt-1111111111111111"}, 18.0)
         self.assertEqual(self.observe(), ("", {}))
         self.count.assert_not_called()

@@ -34,8 +34,11 @@ class _ResumeFixture(unittest.TestCase):
         self.runner.start();self.addCleanup(self.runner.stop)
 
     def transcript(self,sid,rows):
-        p=self.iso.root/(sid+'.jsonl')
-        p.write_text(''.join(json.dumps({'sessionId':sid,'timestamp':'2020-01-01T00:00:00Z',**r})+'\n' for r in rows))
+        # A new file each time: a rewrite as long as the last one and in its clock tick would
+        # leave the file's times as they were.
+        p=self.iso.root/(sid+'.jsonl'); staged=self.iso.root/(sid+'.next')
+        staged.write_text(''.join(json.dumps({'sessionId':sid,'timestamp':'2020-01-01T00:00:00Z',**r})+'\n' for r in rows))
+        staged.replace(p)
         return str(p)
 
     def hook(self,sid,rows):

@@ -32,6 +32,7 @@ import json
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -828,6 +829,7 @@ class R8ManyRoutes(Case):
             self.assertEqual(find.call_count, 1)
             (root / "y/artifacts").mkdir(parents=True)
             found.append({"campaign_id": "c", "cycle_id": "y"})
+            time.sleep(0.02)  # past the clock tick of the last change: within it the folder keeps its times
             (cycles / "y.json").write_text("{}")
             self.assertEqual(frame_discussion._cycle_output(record)[1], root / "y/artifacts")
             # Moved from its old place: looked for again.

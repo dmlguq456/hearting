@@ -199,6 +199,7 @@ class PendingWaitTest(unittest.TestCase):
             raw = ledger.journal_path.read_text(encoding="utf-8")
             changed = raw.replace("BLOCKED_HUMAN_GATE", "CANCELLED_________")
             self.assertEqual(len(changed), len(raw))
+            time.sleep(0.02)  # past the clock tick of the last change: within it the file keeps its times
             ledger.journal_path.write_text(changed, encoding="utf-8")
             parsed = H._journal(ledger)
             self.assertEqual(loads.call_count, 1)

@@ -44,14 +44,14 @@ class NativeDisplayTests(unittest.TestCase):
         mock.patch.object(session_view,'observe',return_value=({},[])).start()
         self.reader = fast.NativeDisplayReader()
 
-    def write(self, percentage=37, **changes):
+    def write(self, percentage=37, *, mode=0o600, **changes):
         value = dict(schema='hearting-native-display-v1',harness='opencode',sid='exact',
                      pid=1234,start='native-birth',host_pid=4321,host_start='host-birth',
                      incarnation='a'*48,values=dict(context_percent=percentage,model='Native model',effort='high'))
         value.update(changes)
         temporary=self.root/'next.json'
         temporary.write_text(json.dumps(value))
-        temporary.chmod(0o600)
+        temporary.chmod(mode)
         temporary.replace(self.root/'native-display.json')
 
     def test_native_changes_update_without_mutating_or_recollecting_the_base(self):
@@ -236,7 +236,9 @@ class NativeDisplayTests(unittest.TestCase):
     def test_absent_refused_or_explicitly_empty_feeds_still_clear(self):
         feed = self.root/'native-display.json'
         cases = (('absent', feed.unlink, ()),
-                 ('group-writable', lambda: feed.chmod(0o620), ()),
+                 # A new file, like every feed: a chmod in the clock tick of the write
+                 # leaves the same stat times.
+                 ('group-writable', lambda: self.write(91, mode=0o620), ()),
                  ('other-session', lambda: self.write(91, sid='another'), ()),
                  ('other-incarnation', lambda: self.write(91, incarnation='b'*48), ()))
         for name, change, expected in cases:

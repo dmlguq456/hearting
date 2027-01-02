@@ -228,6 +228,14 @@ class RegistryGenerationRetentionTest(unittest.TestCase):
                 dispatch._PARSED_REGISTRY_SEGMENTS,
                 dispatch._PARSED_REGISTRY_DIAGNOSTICS)
 
+    @staticmethod
+    def _replace(path, text):
+        """Change `path` as a new file: a same-length rewrite in place can land in the clock
+        tick of the last write, and then its stat does not change."""
+        staged = path.with_name(path.name + ".next")
+        staged.write_text(text, encoding="utf-8")
+        os.replace(staged, path)
+
     def _clear_caches(self):
         with dispatch._PARSED_REGISTRY_CACHE_LOCK:
             for cache in (*self._cache_maps(), dispatch._PARSED_REGISTRY_PATH_ORDER):
@@ -301,7 +309,7 @@ class RegistryGenerationRetentionTest(unittest.TestCase):
         reader.start()
         try:
             self.assertTrue(ready.wait(5), "reader did not pin the initial generation")
-            self.jobs.write_text(self._row("att-new"), encoding="utf-8")
+            self._replace(self.jobs, self._row("att-new"))
             new_rows = dispatch.parsed_registry_rows(str(self.jobs))
         finally:
             resume.set()
@@ -348,7 +356,7 @@ class RegistryGenerationRetentionTest(unittest.TestCase):
         raced = self.jobs.with_name("raced.log")
         raced.write_text(self._row("att-before"), encoding="utf-8")
         dispatch.parsed_registry_rows(str(raced))
-        raced.write_text(self._row("att-during"), encoding="utf-8")
+        self._replace(raced, self._row("att-during"))
 
         def remove_during_read(*args, **kwargs):
             raced.unlink()

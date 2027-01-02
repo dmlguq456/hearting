@@ -6,11 +6,14 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
 
 import artifact_directory_bundle as B
+
+CLOCK_TICK = 0.02   # longer than a kernel clock tick: two changes within one leave the same file times
 
 
 class DirectoryBundleTests(unittest.TestCase):
@@ -218,6 +221,7 @@ class DirectoryBundleTests(unittest.TestCase):
             original = B._hash_fd
             def mutate(fd, rel):
                 facts = original(fd, rel)
+                time.sleep(CLOCK_TICK)
                 target.write_bytes(b"other")
                 return facts
             B._hash_fd = mutate
@@ -536,6 +540,7 @@ class RetiredBundleTests(unittest.TestCase):
         self.delete("é.csv")
         places = B.retired_places(self.root, retired)
         self.assertTrue(B.places_hold(self.root, places))
+        time.sleep(CLOCK_TICK)
         (self.raw / "chunks/a.npz").write_bytes(b"aaa")
         self.assertFalse(B.places_hold(self.root, places))
 
