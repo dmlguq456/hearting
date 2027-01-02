@@ -3278,7 +3278,9 @@ sources only — the holder repository's open records
 shown as one to raise with the user, not one to assign; one its writer tagged `awaiting-user`
 is not raised again while the holder's question is open on the panel, and with nothing else
 left and no target or route at work the request is sent once per changed state. While such a
-question is open the request also says to start nothing that waits for the answer; a
+question is open the request also says to start nothing that waits for the answer; a record
+that opens with a goal document's rest line (`상태: 쉼 YYYY-MM-DD까지 — …`) is not offered through
+that day, and work that only rests is quiet in the same way; a
 record handed off — every route
 it names is one the holder launched that still runs, or it names a peer request the holder
 or its confirmed predecessor sent that is still open and whose recipient has not ended — is
