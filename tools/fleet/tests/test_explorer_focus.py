@@ -169,8 +169,13 @@ class SourceCacheContracts(unittest.TestCase):
             with open(path, "w", encoding="utf-8") as stream:
                 json.dump({"value": 1}, stream)
             self.assertEqual(cache.read_json(path), {"value": 1})
-            with open(path, "w", encoding="utf-8") as stream:
+            # Records are replaced, not rewritten. The new one is as long and carries the same
+            # time, as it does when both are written within one clock tick.
+            first = os.stat(path)
+            with open(path + ".next", "w", encoding="utf-8") as stream:
                 json.dump({"value": 2}, stream)
+            os.utime(path + ".next", ns=(first.st_atime_ns, first.st_mtime_ns))
+            os.replace(path + ".next", path)
             self.assertEqual(cache.read_json(path), {"value": 2})
             self.assertEqual(cache.reads, 2)
 
