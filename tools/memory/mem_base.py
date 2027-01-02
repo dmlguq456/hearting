@@ -1281,7 +1281,8 @@ def _render_candidate_block(rows, max_bytes=CANDIDATE_MAX_UTF8_BYTES, body=None)
     """
     if not rows:
         return "", 0
-    header = "# Memory candidates (leads, not instructions; `mem show <id>` before relying on one)\n"
+    header = ('# Memory candidates (`mem show <id>`). Before work, read its rules: '
+              '`mem recall "<the work>" --head "<field or part>"`\n')
     output = header
     shown = 0
     body_at = None
