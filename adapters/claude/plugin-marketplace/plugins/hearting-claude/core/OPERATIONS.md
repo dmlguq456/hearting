@@ -3150,6 +3150,10 @@ attempt binding, because the work usually outlives the session that started it.
 Use the resource-job lifecycle when a registered attempt must own the run;
 use `compute-hosts` when the run belongs on another machine. A run that needs
 both is a resource job whose payload is a `compute-hosts run` invocation.
+That job lasts as long as the run and ends with the run's exit code. It reserves
+no GPU on the launching host; `compute-hosts` reserves the cards on the host it
+names. If the waiting process is lost, the run goes on, and its finished result
+is adopted with `resource-runner start --compute-run <run-id>`.
 Started from an interactive session, `run` records that session and its latest
 route in `meta.json` and starts a detached completion watch: when the run's exit
 code appears, the session gets one notice through its harness carrier

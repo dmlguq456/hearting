@@ -3009,6 +3009,61 @@ class TestRunner(unittest.TestCase):
         self.assertIn("hash-bound smoke attestation required", unattested.stderr)
         self.assertNotIn("unattested", json.loads(self.registry.read_text())["runs"])
 
+    def test_a_run_started_on_a_host_ends_with_the_work_and_not_with_its_launch(self):
+        # Six trainings of December and January ended here as succeeded 7 seconds to 65 minutes before they
+        # really did; two of them had failed.
+        config = self.base / "compute-hosts.yaml"
+        config.write_text(f"schema_version: 1\nrun_root: {self.base / 'runs'}\nhosts:\n"
+                          "  here:\n    ssh_host: local\n    note: local fixture\n")
+        fakebin = self.base / "fake-tmux-bin"
+        compute_tests = importlib.util.spec_from_file_location(
+            "compute_hosts_fixture", ROOT / "utilities" / "compute_hosts.test.py")
+        fixture = importlib.util.module_from_spec(compute_tests)
+        compute_tests.loader.exec_module(fixture)
+        fixture.install_fake_tmux(fakebin)
+        env = {**self._host_env(), "COMPUTE_HOSTS_CONFIG": str(config),
+               "HARNESS_STATE_ROOT": str(self.base / "compute-state"),
+               "PATH": str(fakebin) + os.pathsep + os.environ.get("PATH", "")}
+        env = fixture.without_live_session(env)
+        self._host_route()
+        self._resume_route()
+        for launch, route, node, jobs in (("plain", self.host_path, "host-run", self.host_jobs),
+                                          ("owned", self.resume_path, "resume-run", self.jobs)):
+            with self.subTest(launch=launch):
+                ended = self.base / (launch + "-ended")
+                command = ["env", "FIXTURE=1", sys.executable, str(ROOT / "utilities/compute-hosts.py"), "run", "here",
+                           "--gpus", "", "--cwd", str(self.repo), "--", "bash", "-c",
+                           f'sleep 1; printf "%s" "$HEARTING_COMPUTE_WAIT" > {shlex.quote(str(ended))}; exit 7']
+                started = subprocess.run(
+                    [sys.executable, str(RUNNER), "--registry", str(self.registry), "start", "--run-id", launch,
+                     "--cwd", str(self.repo), "--log", str(self.base / (launch + ".log")), "--route", str(route),
+                     "--node", node, "--jobs", str(jobs), "--", *command],
+                    env=env, text=True, capture_output=True, timeout=60)
+                self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
+                row = json.loads(self.registry.read_text())["runs"][launch]
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline and R.read_sentinel(row["sentinel"]) is None:
+                    time.sleep(.05)
+                self.assertEqual(R.read_sentinel(row["sentinel"]), 7, Path(row["log"]).read_text())
+                self.assertEqual(ended.read_text(), "")   # the wait is the launcher's: the work does not inherit it
+                self.assertEqual(row["command"], command)
+
+    def test_a_run_started_on_a_host_reserves_no_gpu_here(self):
+        node, run = {"resource_class": "gpu"}, ["compute-hosts", "run", "gpu-a", "--gpus", "0", "--", "python3", "t.py"]
+        with mock.patch.dict(os.environ), \
+                mock.patch.object(R.gpu_leases, "resource_admission", return_value="admitted") as admission:
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            for command in (run, ["env", "A=1", "CUDA_VISIBLE_DEVICES=", *run],
+                            ["python3", "/x/utilities/compute-hosts.py", *run[1:]]):
+                self.assertEqual(R.launch_gpus(node, command, gpu_scoped=True),
+                                 (None, None, {"HEARTING_COMPUTE_WAIT": "1"}), command)
+            admission.assert_not_called()
+            # Anything else keeps its own end and this host's admission, also a program that starts runs itself.
+            for command in (["python3", "train.py"], ["compute-hosts", "runs"], [*run[:5], "--dry-run", *run[5:]],
+                            ["bash", "drive.sh", "compute-hosts", "run", "gpu-a", "--", "x"], ["env"]):
+                with mock.patch("sys.stderr"):
+                    self.assertEqual(R.launch_gpus(node, command), "admitted", command)
+
     def test_host_run_start_refuses_a_strict_request_and_a_stale_attestation_still_applies(self):
         self._host_route()
         request = self.base / "strict-request.json"

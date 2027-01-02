@@ -3677,6 +3677,7 @@ def cmd_run(args):
     tmux_environment.update({
         "HEARTING_COMPUTE_RUN_ID": run_id,
         "HEARTING_COMPUTE_HOST": name,
+        "HEARTING_COMPUTE_WAIT": "",   # the launcher's own; a run started by this one decides for itself
         "HEARTING_GPU_LEASE_RELEASE": "",
     })
     declaration_note = _progress_declaration_note(command, workdir, host, config, resource_parent, output_dir)
@@ -3790,7 +3791,8 @@ def _run_end(run_dir, *, sleep=time.sleep):
     """Stay until the run ends: its exit code, or 1 when its host says it is gone without one.
 
     Whoever stops waiting leaves the run going; a host that does not answer is asked again. "Gone" is
-    believed at the second look, 30 seconds on: a shared folder may show the code that much later."""
+    believed at the second look, 30 seconds on: a shared folder may show the code that much later.
+    A run past its first ten minutes is a long one and is looked at less often."""
     looks = lost = 0
     while True:
         gone = looks % 15 == 14 and _run_session_alive(run_dir) is False
@@ -3805,7 +3807,7 @@ def _run_end(run_dir, *, sleep=time.sleep):
             print(f"compute-hosts: {run_dir.name} ended without an exit code", file=sys.stderr)
             return 1
         looks += 1
-        sleep(2)
+        sleep(2 if looks < 300 else 20)
 
 
 COMPLETION_POLL_SECONDS = 60

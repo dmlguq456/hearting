@@ -156,7 +156,11 @@ visibility. If the run predates automatic indexing, import its registry with
 `resource-runner index --registry <existing-resource-runs.json>` and repeat
 the visibility check.
 
-A run started on another host through `compute-hosts` has no local PID or Fleet
+A full run on another host is launched as the resource job's command
+(`resource-runner start … -- compute-hosts run <host> … -- <cmd>`): the row works
+until that run ends and takes its exit code.
+
+A run started there directly with `compute-hosts` has no local PID or Fleet
 row. Its run id is only a candidate. To connect it to a failed supervised
 resource, invoke the existing `resource-runner start --compute-run <run-id>`
 path from the same open route. That path checks the sealed contract, recorded
