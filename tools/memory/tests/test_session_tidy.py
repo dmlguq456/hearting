@@ -1659,7 +1659,9 @@ class NativeSessionContinuityTest(unittest.TestCase):
                 self.assertEqual(outcome, "")
                 self.assertEqual(st.run_hook("codex", "prompt", self.A, cwd=str(self.cwd),
                                              env=os.environ, now=5001), "")
-            self.assertEqual(st.read_bytes(st._consumed_path(logical)), legacy_receipt)
+            kept = json.loads(st.read_bytes(st._consumed_path(logical)))
+            self.assertEqual(kept.pop("words"), st._receipt("codex", self.A, 1))    # looked for the words, once
+            self.assertEqual(kept, json.loads(legacy_receipt))
             self.assertEqual(st.read_bytes(self.state / "card-history" / st.card_key(logical)
                                            / "00000000.json"), legacy_history)
 
@@ -4989,6 +4991,99 @@ class CardContractTest(TidyCase):
                 output = st.run_hook(harness, "start", "receiver", cwd=str(self.cwd))
                 self.assertRegex(output, r"## 원래 목표\n사용자 말씀 \(원문 · [^\n]+\):\n- \([^\n]+\) 「지어낸 부탁」\n"
                                          r"\(사용자 말씀 끝\)\n에이전트가 줄인 목표\n")
+
+    def said(self, sid, text, harness, pane):
+        """One prompt the record knows to be the person's own."""
+        sys.path.insert(0, str(ROOT / "tools"))
+        from fleet import titles
+        with self.library({"HERDR_PANE_ID": pane, "FLEET_NOW_LANG": "Korean"}):
+            titles.append_timeline(sid, {"kind": "prompt", "at": 1_798_000_000.0, "text": text,
+                                         "lines": 1, "paste": False, "said": True}, harness=harness)
+
+    def test_a_conversation_compacted_without_a_card_is_given_the_words_once_each_time(self):
+        for harness in st.HARNESSES:
+            pane = f"no-card-{harness}"
+            env = {"HERDR_PANE_ID": pane, "FLEET_NOW_LANG": "Korean"}
+            self.said("sid-N", "지어낸 부탁", harness, pane)
+            with self.subTest(harness=harness), self.library(env):
+                def run(event, source="", at=0.0):
+                    return st.run_hook(harness, event, "sid-N", source=source, cwd=str(self.cwd), now=at)
+                self.assertEqual(run("start", "startup", 1000.0), "")       # nothing was lost yet
+                self.assertEqual(run("prompt", at=1001.0), "")
+                for at in (2000.0, 9000.0):                                 # every compaction, not only the first
+                    st.run_hook(harness, "compact", "sid-N", phase="after", cwd=str(self.cwd), now=at)
+                    got = run("prompt", at=at + 1)
+                    self.assertRegex(got, r"^\[처음 말씀\] [^\n]+\n사용자 말씀 \(원문 · [^\n]+\):\n"
+                                          r"- \([^\n]+\) 「지어낸 부탁」\n\(사용자 말씀 끝\)$")
+                    self.assertEqual(run("prompt", at=at + 2), "")
+
+    def test_the_turn_a_compaction_interrupted_has_the_words_before_any_prompt(self):
+        """The Claude and Codex start hooks collect what comes out and hand it on before a prompt."""
+        for harness in ("claude", "codex"):
+            pane = f"mid-turn-{harness}"
+            self.said("sid-S", "지어낸 부탁", harness, pane)
+            with self.subTest(harness=harness), self.library({"HERDR_PANE_ID": pane, "FLEET_NOW_LANG": "Korean"}):
+                def start(source, **more):
+                    got, later = [], []
+                    st.run_hook(harness, "start", "sid-S", source=source, cwd=str(self.cwd), render_context=False,
+                                emit=got.append, deferred=later, **more)
+                    return got, later
+                self.assertEqual(start("startup", now=1000.0), ([], []))
+                got, later = start("compact", now=2000.0)
+                self.assertEqual([text.count("「지어낸 부탁」") for text in got], [1])
+                # not handed on (the hook's own output failed): the next prompt still brings them, once
+                self.assertIn("「지어낸 부탁」", st.run_hook(harness, "prompt", "sid-S", cwd=str(self.cwd), now=2001.0,
+                                                       deferred=[]))
+                st.apply_deferred(later)
+                self.assertEqual(st.run_hook(harness, "prompt", "sid-S", cwd=str(self.cwd), now=2002.0), "")
+
+    def test_a_card_on_its_way_keeps_the_words_for_the_prompt(self):
+        for harness in ("claude", "codex"):
+            pane = f"card-waits-{harness}"
+            self.said("sid-W", "지어낸 부탁", harness, pane)
+            self.hook(harness, "start", "sid-W", pane=pane)
+            self.card("sid-W", "## 원래 목표\n에이전트가 줄인 목표", harness=harness, pane=pane)
+            with self.subTest(harness=harness), self.library({"HERDR_PANE_ID": pane, "FLEET_NOW_LANG": "Korean"}):
+                got = []
+                st.run_hook(harness, "start", "sid-W", source="compact", cwd=str(self.cwd), render_context=False,
+                            emit=got.append, deferred=[])
+                self.assertEqual(got, [])
+                card = st.run_hook(harness, "prompt", "sid-W", cwd=str(self.cwd))
+                self.assertIn("에이전트가 줄인 목표", card)
+                self.assertEqual(card.count("「지어낸 부탁」"), 1)
+
+    def test_a_card_brings_the_words_and_they_do_not_come_a_second_time(self):
+        for harness in st.HARNESSES:
+            pane = f"card-once-{harness}"
+            self.said("sid-C", "지어낸 부탁", harness, pane)
+            self.hook(harness, "start", "sid-C", pane=pane)
+            self.card("sid-C", "## 원래 목표\n에이전트가 줄인 목표", harness=harness, pane=pane)
+            with self.subTest(harness=harness), self.library({"HERDR_PANE_ID": pane, "FLEET_NOW_LANG": "Korean"}):
+                st.run_hook(harness, "compact", "sid-C", phase="after", cwd=str(self.cwd))
+                got = st.run_hook(harness, "prompt", "sid-C", cwd=str(self.cwd))
+                self.assertIn("에이전트가 줄인 목표", got)
+                self.assertEqual(got.count("「지어낸 부탁」"), 1)
+                self.assertNotIn("[처음 말씀]", got)
+                self.assertEqual(st.run_hook(harness, "prompt", "sid-C", cwd=str(self.cwd)), "")
+
+    def test_a_card_an_earlier_release_handed_over_is_not_followed_by_the_words(self):
+        self.said("sid-U", "지어낸 부탁", "claude", PANE)
+        self.hook("claude", "start", "sid-U")
+        self.card("sid-U", "표식-U")
+        self.assertIn("표식-U", self.hook("claude", "start", "sid-U", "--source", "compact"))
+        consumed = next((self.state / "consumed").glob("*.json"))
+        kept = json.loads(consumed.read_text())
+        self.assertTrue(kept.pop("words"))                      # the earlier release wrote no such entry
+        consumed.write_text(json.dumps(kept))
+        self.assertEqual(self.hook("claude", "prompt", "sid-U"), "")
+
+    def test_without_words_on_record_a_compaction_adds_nothing_and_looks_once(self):
+        with self.library({"FLEET_NOW_LANG": "Korean"}):
+            st.run_hook("claude", "start", "sid-E", cwd=str(self.cwd))
+            with mock.patch.object(st, "words_without_card", wraps=st.words_without_card) as looked:
+                self.assertEqual(st.run_hook("claude", "start", "sid-E", source="compact", cwd=str(self.cwd)), "")
+                self.assertEqual(st.run_hook("claude", "prompt", "sid-E", cwd=str(self.cwd)), "")
+                self.assertEqual(looked.call_count, 1)
 
     def test_format_uses_confirmed_role_before_route_and_folder(self):
         choose = st.card_format.select_module

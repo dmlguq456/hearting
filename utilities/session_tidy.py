@@ -3233,10 +3233,10 @@ def apply_deferred(entries) -> int:
             continue
         try:
             kind = entry.get("kind")
-            if kind == "startup-context":
+            if kind in ("startup-context", "words"):
                 data = read_json(path)
                 data = dict(data) if isinstance(data, dict) else {}
-                data.update(schema=SCHEMA, startup_context=entry.get("receipt"))
+                data.update({"schema": SCHEMA, kind.replace("-", "_"): entry.get("receipt")})
                 atomic_write_json(path, data)
             elif kind in ("card-consumed", "memory-consumed"):
                 data = read_json(path)
@@ -4559,6 +4559,37 @@ def build_card_injection(card: dict, card_path: Path, now: float, cap: int,
     return f"{header}\n{trimmed}\n{footer}" + (f"\n{previous_line}" if previous_line else "")
 
 
+def words_without_card(harness: str, sid: str, cwd: str) -> str:
+    """What a card carries of the person, for a conversation compacted without one: the goal this window
+    works on and the person's own words, read from the record as a card reads them. "" without any."""
+    lines = card_tool_lines({"body": "", "author": {"harness": harness, "sid": sid}, "cwd": cwd})[1]
+    return "\n".join([_ui_translator()("tidy.words_without_card"), *lines]) if lines else ""
+
+
+def _words_after_compaction(seat: Seat, harness: str, sid: str, cwd: str, epoch: int,
+                            card_due: bool) -> tuple[Optional[dict], str]:
+    """``(receipt entry, text)`` of the person's words, once per compaction.
+
+    A compaction keeps the work and loses the person's own words, more with each one. A card brings
+    them back; when the harness compacted by itself, or the person typed /compact, no card comes, so
+    they come in without one."""
+    path, receipt = _consumed_path(seat), _receipt(harness, sid, epoch)
+    given = read_json(path) if epoch else None
+    given = given if isinstance(given, dict) else {}
+    if not epoch or given.get("words") == receipt or (
+            not card_due and receipt in (given.get("receipts") or ())):
+        return None, ""
+    return ({"kind": "words", "path": str(path), "receipt": receipt},
+            "" if card_due else words_without_card(harness, sid, cwd))
+
+
+def _card_waits(seat: Seat) -> bool:
+    """Whether the seat's latest card was not handed over yet: a prompt does that, with the words in it."""
+    card, consumed = read_latest_card(seat), read_json(_consumed_path(seat))
+    return bool(card) and not (isinstance(consumed, dict) and consumed.get("receipts")
+                               and consumed.get("generation") == card.get("generation"))
+
+
 # ---------------------------------------------------------------------------
 # Hook
 # ---------------------------------------------------------------------------
@@ -4955,9 +4986,18 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
                 predecessor = _confirmed_clear_predecessor(seat, harness, sid)
                 if predecessor:
                     _closed.append(predecessor)
-        if not render_context:
-            return ""
         epoch = int(row.get("epoch", 0) or 0)
+        if not render_context:
+            if event == "start" and source == "compact" and emit and not _card_waits(seat):
+                # The turn a compaction interrupted goes on at once, often for many steps before a prompt.
+                words_due, words = _words_after_compaction(seat, harness, sid, cwd, epoch, False)
+                if words:
+                    emit(words)
+                if words_due and deferred is not None:
+                    deferred.append(words_due)
+                elif words_due:
+                    apply_deferred([words_due])
+            return ""
         if startup_context is not None and event == "prompt":
             # Reuse the existing consumption file and deferred commit boundary:
             # a failed outer render leaves this first-prompt probe due.
@@ -5081,6 +5121,11 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
                     card, card_text_path(card_seat), now, room, previous_transcript=previous, prepared=prepared))
             if memory_text:
                 parts.append(memory_text)
+        receipt = _receipt(harness, sid, epoch)
+        words_due, words = _words_after_compaction(seat, harness, sid, cwd, epoch, card_due)
+        if words:
+            tool_bytes = len(words.encode("utf-8")) + 1     # on top of the byte budget, as with a card
+            parts.append(words)
         if not card and handed and handover is not None:
             resume_text = handover.resume_line(seat, harness, sid)
             if resume_text:
@@ -5118,6 +5163,7 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
                                                     read_context=read_context)
                 if notice:
                     emit_human(notice)
+        repeat_entries.extend([words_due] if words_due else [])
         if not text:
             apply_deferred(repeat_entries)     # nothing goes out, so nothing is left to protect
             return ""
@@ -5132,12 +5178,12 @@ def _run_hook(harness: str, event: str, sid: str, *, source: str = "", transcrip
             receipts.append({"kind": "card-consumed",
                              "path": str(_consumed_path(card_seat)),
                              "generation": card["generation"],
-                             "receipt": _receipt(harness, sid, epoch)})
+                             "receipt": receipt})
         if memory_due and memory_text:
             receipts.append({"kind": "memory-consumed",
                              "path": str(_consumed_path(card_seat)),
                              "revision": memory["revision"],
-                             "receipt": _receipt(harness, sid, epoch)})
+                             "receipt": receipt})
         if notices:
             own_ids = {item.get("id") for item in notice_groups[0][1]}
             inherited_ids = {item.get("id") for _origin, group in notice_groups[1:]

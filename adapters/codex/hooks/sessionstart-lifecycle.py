@@ -181,7 +181,7 @@ def main() -> int:
         except Exception:
             pass
 
-    parts = []
+    parts, given = [], []
     try:
         if not worker:
             forget_shown_candidates(payload)
@@ -193,7 +193,7 @@ def main() -> int:
                     session_tidy.run_hook("codex", "start", sid,
                         source=nested_string(payload, "source"),
                         transcript=nested_string(payload, "transcript_path", "transcriptPath"),
-                        cwd=current_cwd, render_context=False, **display)
+                        cwd=current_cwd, render_context=False, emit=parts.append, deferred=given, **display)
                 except Exception:
                     pass
             # Use the same bounded summary as Claude/OpenCode on every start
@@ -205,6 +205,8 @@ def main() -> int:
             if summary_enabled():
                 parts.append(run_preflight("memory", current_cwd, sid))
         emit_context("SessionStart", parts)
+        if given:
+            session_tidy.apply_deferred(given)
     finally:
         if not worker:
             request_lifecycle_recovery()

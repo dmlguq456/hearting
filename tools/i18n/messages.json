@@ -9726,6 +9726,10 @@
    "en": "record {record}: this batch's journal does not say what it wrote, so undo left everything as it is",
    "ko": "{record} 기록: 이 묶음의 기록에 무엇을 썼는지가 없어 되돌리지 않았습니다"
   },
+  "tidy.words_without_card": {
+   "en": "[First words] This conversation was compacted without a tidy card. This window's goal and the user's own words, carried from the record as written:",
+   "ko": "[처음 말씀] 이 대화는 정리 카드 없이 압축됐음. 하팅이 기록에서 그대로 옮긴 이 창의 목표와 사용자 말씀:"
+  },
   "viewer.busy": {
    "en": "Port {port} is already in use by another service or root. Try hearting view --port 0 for a free port.",
    "ko": "{port} 포트를 다른 서비스나 산출물 루트가 사용 중입니다. hearting view --port 0으로 빈 포트를 사용하세요."
