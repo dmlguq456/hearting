@@ -19,6 +19,7 @@ import os, sys  # noqa: E401
 if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a direct run re-enters under tools/run-tests.py isolation
     os.execv(sys.executable, [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../run-tests.py"), "--direct-run", sys.executable, *sys.orig_argv[1:]])
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1573,23 +1574,31 @@ class WorkerFolderTest(RunnerCase):
     def folder(self, qid):
         return self.cwd / ".agent_reports" / ".runtime" / "session-tidy" / qid
 
-    def test_the_folder_is_made_private_holds_an_exact_input_copy_and_goes_after_a_clean_finish(self):
-        self.transcript("sid-A", [claude_row("user", "무언가 결정했다")])
+    def test_the_private_folder_omits_apply_evidence_and_goes_after_a_clean_finish(self):
+        self.transcript("sid-A", [claude_row("user", "무언가 결정했다"),
+                                  claude_row("user", "[Completion notice] Only for apply")])
         self.scenario([{"mode": "ok", "gate": self.gate(), "actions": []}])
         qid = self.enqueue("sid-A")
         self.wait_status(qid, "waiting-worker")
         folder = self.folder(qid)
-        self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
-        for name in ("input_v1.json", "prompt.md"):
-            self.assertEqual(stat.S_IMODE((folder / name).stat().st_mode), 0o600, name)
-        # the same bytes as the state copy, so the digest the worker was given still holds
-        self.assertEqual((folder / "input_v1.json").read_bytes(), (self.state / "runs" / qid / "input_v1.json").read_bytes())
-        self.open_gate()
+        try:
+            self.assertEqual(stat.S_IMODE(folder.stat().st_mode), 0o700)
+            for name in ("input_v1.json", "prompt.md"):
+                self.assertEqual(stat.S_IMODE((folder / name).stat().st_mode), 0o600, name)
+            exported = (folder / "input_v1.json").read_bytes()
+            stored = (self.state / "runs" / qid / "input_v1.json").read_bytes()
+            stored_doc = json.loads(stored)
+            self.assertIn("completion", stored_doc.pop("apply_other_words"))
+            self.assertEqual(json.loads(exported), stored_doc)
+            self.assertIn(f"input_digest: {hashlib.sha256(exported).hexdigest()}", (folder / "prompt.md").read_text())
+        finally:
+            self.open_gate()
         self.wait_status(qid, "notified")
         self.assertFalse(folder.exists())                                  # nothing of the worker's is left behind
         self.assertTrue((self.state / "runs" / qid / "actions.json").is_file())   # the checked copy tidy-apply read
         checked = json.loads((self.state / "runs" / qid / "actions.json").read_text(encoding="utf-8"))
         self.assertEqual((checked["batch_id"], checked["schema_version"]), (qid, 1))   # the runner's identity, not the worker's
+        self.assertEqual(checked["input_digest"], hashlib.sha256(stored).hexdigest())
 
     def test_a_failed_batch_removes_the_conversation_copy_but_keeps_the_workers_answer_for_a_look(self):
         self.transcript("sid-A", [claude_row("user", "무언가 결정했다")])
