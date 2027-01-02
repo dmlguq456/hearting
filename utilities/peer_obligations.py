@@ -3236,6 +3236,19 @@ class ObligationStore:
         return [copy.deepcopy(record) for record in self._selected_records(
             states, kinds, cached_terminal, fast_active_only)]
 
+    def recent(self, *, kinds: Iterable[str], since: float) -> list[dict]:
+        """Every record of ``kinds`` written at or after ``since``, finished ones too, read from the
+        folder itself: ``list`` and a pass's snapshot of it hold the unfinished ones alone."""
+        wanted, found = set(kinds), []
+        with contextlib.suppress(OSError), os.scandir(self.root) as entries:
+            for entry in entries:
+                with contextlib.suppress(OSError, ObligationError):
+                    if entry.name.endswith(".json") and entry.stat(follow_symlinks=False).st_mtime >= since:
+                        record = _read_record(self.root / entry.name)
+                        if record is not None and (record.get("intent") or {}).get("kind") in wanted:
+                            found.append(record)
+        return found
+
     def has_active(self, *, kinds: Iterable[str] | None = None) -> bool:
         """Whether ``list(kinds=kinds, fast_active_only=True)`` would be non-empty.
 

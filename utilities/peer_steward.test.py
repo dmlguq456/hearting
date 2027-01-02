@@ -1492,14 +1492,23 @@ class ClosedTargetNoticeTest(unittest.TestCase):
 
     def passes(self, *after, dead=(41,), end="no-handover", moves=False, retired_by=None):
         """The texts told over one pass with both windows open and one per list of ``after`` (session, pid)."""
-        import dispatch_seat_handover as handover
-        import session_notice
         windows, told = {}, []
         role = {"holder": {"harness": self.STEWARD[0], "sid": self.STEWARD[1]},
                 "targets": [{"harness": self.TARGET[0], "session_id": self.TARGET[1], "name": "target"}]}
-        store = mock.Mock()
-        store.list.return_value = [{"intent": {"identity": {"session_id": self.TARGET[1]},
-                                               "requester": {"session_id": retired_by}}}] if retired_by else []
+        with tempfile.TemporaryDirectory() as root:
+            store = peer_steward.peer_obligations.ObligationStore(root)
+            if retired_by:
+                # As a real close leaves it: finished before the pass that finds the window gone.
+                duty = store.create("retire-target", "retire", {"session_id": self.TARGET[1]},
+                                    {"requester": {"session_id": retired_by}})
+                store.update(duty["id"], state="complete", result="normal-exit", delivery="completed",
+                             cleanup="complete", observation={"phase": "complete", "terminal_followup": "complete"})
+                self.assertEqual(store.list(kinds={"retire"}, cached_terminal=True), [])
+            return self._passes(store, windows, told, role, after, dead, end, moves)
+
+    def _passes(self, store, windows, told, role, after, dead, end, moves):
+        import dispatch_seat_handover as handover
+        import session_notice
         follows = SimpleNamespace(state=end, harness="codex", session_id="sid-next")
         both = [(*self.STEWARD, 40), (*self.TARGET, 41)]
         with mock.patch.object(peer_steward, "process_start_ticks", return_value="7"), \
