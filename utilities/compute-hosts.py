@@ -1966,6 +1966,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 import time
 import unicodedata
 from pathlib import Path
@@ -2645,8 +2646,66 @@ def record_bridge_claim(pid, expected_start, owner, session_owner):
         BRIDGE_CLAIMS.setdefault(key, claim)
 
 
+# The GPUs' memory from the CUDA driver library, which goes on working when nvidia-smi does not. Opening a
+# card takes memory on it for a moment, so this is asked only for a run about to start, never by a passing
+# look. A second opening, on a card that may be idle, says how much of the first was this look's own.
+CUDA_MEMORY = r'''
+import ctypes, json
+cuda = ctypes.CDLL("libcuda.so.1")
+count, rows = ctypes.c_int(), []
+assert cuda.cuInit(0) == 0 and cuda.cuDeviceGetCount(ctypes.byref(count)) == 0
+def opened(device):
+    context, free, total = ctypes.c_void_p(), ctypes.c_size_t(), ctypes.c_size_t()
+    code = cuda.cuCtxCreate_v2(ctypes.byref(context), 0, device)
+    if not code:
+        code = cuda.cuMemGetInfo_v2(ctypes.byref(free), ctypes.byref(total))
+    return context, code, (total.value - free.value) >> 20
+for index in range(count.value):
+    device, total, raw = ctypes.c_int(), ctypes.c_size_t(), (ctypes.c_ubyte * 16)()
+    assert cuda.cuDeviceGet(ctypes.byref(device), index) == 0
+    assert cuda.cuDeviceTotalMem_v2(ctypes.byref(total), device) == 0
+    assert cuda.cuDeviceGetUuid_v2(raw, device) == 0
+    first, code, used = opened(device)
+    if code == 2:
+        used = total.value >> 20                     # no room left even to open it
+    elif code:
+        used = None
+    elif used < 2048:
+        second, code, both = opened(device)
+        if not code:
+            used = max(0, 2 * used - both)
+        if second:
+            cuda.cuCtxDestroy_v2(second)
+    if first:
+        cuda.cuCtxDestroy_v2(first)
+    text = bytes(raw).hex()
+    rows.append({"index": index, "used": used, "total": total.value >> 20, "uuid": "GPU-" + "-".join(
+        (text[:8], text[8:12], text[12:16], text[16:20], text[20:]))})
+print(json.dumps(rows))
+'''
+
+
+def read_cuda_memory(gpus):
+    # All or none: the cards take CUDA's PCI order, which is nvidia-smi's, and a card CUDA does not see
+    # would shift the numbers of the others. A device minor is not that number.
+    try:
+        looked = subprocess.run([sys.executable or "python3", "-c", CUDA_MEMORY], text=True, capture_output=True, timeout=8.0,
+                                env={**{k: v for k, v in os.environ.items() if k != "CUDA_VISIBLE_DEVICES"},
+                                     "CUDA_DEVICE_ORDER": "PCI_BUS_ID"})
+        rows = {row["uuid"]: row for row in json.loads(looked.stdout)} if not looked.returncode else {}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+        return False
+    if not gpus or set(rows) != {gpu["uuid"] for gpu in gpus} or any(row["used"] is None for row in rows.values()):
+        return False
+    for gpu in gpus:
+        row = rows[gpu["uuid"]]
+        gpu.update(index=row["index"], memory_total_mib=row["total"], memory_used_mib=row["used"], memory_source="cuda")
+        del gpu["observation_source"]
+    return True
+
+
 def gpu_failure_status(error, running_count):
-    # The error proves mismatch, not how it happened. Reboot is a host signal.
+    # The error proves mismatch, not how it happened.
     mismatch = "driver/library version mismatch" in str(error).lower()
     library = re.search(r"NVML library version:\s*([0-9]+(?:\.[0-9]+)+)", str(error))
     library = library.group(1) if library else None
@@ -2656,23 +2715,14 @@ def gpu_failure_status(error, running_count):
         version = ""
     module = re.search(r"NVRM version:.*?\s([0-9]+(?:\.[0-9]+)+)(?:\s|$)", version)
     module = module.group(1) if module else None
-    try:
-        Path("/var/run/reboot-required").stat()
-        reboot = True
-    except FileNotFoundError:
-        reboot = False
-    except OSError:
-        reboot = None
     summary = "GPU 상태 확인 불가"
     if mismatch:
         summary += " · 드라이버 불일치"
         summary += "(라이브러리 %s / 모듈 %s)" % (library or "모름", module or "모름")
-    if reboot:
-        summary += " · 호스트 재부팅 필요"
     summary += " · 실행 중 %d개 확인" % running_count
     return {"code": "nvml-driver-mismatch" if mismatch else "gpu-observation-unavailable",
             "library_version": library, "module_version": module,
-            "reboot_required": reboot, "running_count": running_count, "summary": summary}
+            "running_count": running_count, "summary": summary}
 
 
 def gpu_proc_fallback():
@@ -2850,6 +2900,10 @@ if gpu_rows is None:
     if fallback_detail:
         payload["process_error"] = fallback_detail
     payload["gpu_status"] = gpu_failure_status(gpu_error, running_count)
+    if PROBE_INPUTS.get("HEARTING_GPU_MEMORY") == "1":
+        payload["gpu_status"]["memory"] = "read" if read_cuda_memory(payload["gpus"]) else "unread"
+        if payload["gpu_status"]["memory"] == "read":
+            payload["gpu_status"]["error"] = payload.pop("gpu_error")    # the cards are observed after all
     # A host without NVIDIA devices or an installed query tool remains GPU-less.
     if not payload["gpus"] and isinstance(gpu_error, str) and "No such file or directory" in gpu_error:
         payload.pop("gpu_error", None)
@@ -2965,7 +3019,8 @@ def _bridge_claim_proposals(host_name, values, ssh_session_bridges):
     return claims
 
 
-def probe_host(name, host, owner_claims=None, ssh_session_bridges=None):
+def probe_host(name, host, owner_claims=None, ssh_session_bridges=None, *, gpu_memory=False):
+    """`gpu_memory`: a run is about to start here, so a GPU nvidia-smi cannot read is read through CUDA."""
     observed_at = datetime.datetime.now().timestamp()
     claims_json = json.dumps(list(owner_claims or ()), separators=(",", ":"))
     if ssh_session_bridges is None:
@@ -2984,7 +3039,8 @@ def probe_host(name, host, owner_claims=None, ssh_session_bridges=None):
     # the same 131072-byte limit as one argument, so they travel in the source.
     opening = "python3 - <<'PY'\n"
     inputs = {"HEARTING_OWNER_CLAIMS_JSON": claims_json,
-              "HEARTING_SSH_SESSION_BRIDGES_JSON": bridges_json}
+              "HEARTING_SSH_SESSION_BRIDGES_JSON": bridges_json,
+              **({"HEARTING_GPU_MEMORY": "1"} if gpu_memory else {})}
     before = before.replace(opening, "%sPROBE_INPUTS = %r\n" % (opening, inputs), 1)
     script = before + lease_code + ending + after
     try:
@@ -3041,7 +3097,8 @@ def probe_host(name, host, owner_claims=None, ssh_session_bridges=None):
         row["detail"] = str(payload["gpu_error"])[:120]
     if isinstance(payload.get("gpu_status"), dict):
         row["gpu_status"] = payload["gpu_status"]
-        row["unplaced_gpu_reservations"] = payload.get("gpu_leases") or []
+        row["unplaced_gpu_reservations"] = ((payload.get("gpu_leases") or [])
+                                            if payload["gpu_status"].get("memory") != "read" else [])
     if payload.get("process_error"):
         row["process_detail"] = str(payload["process_error"])[:120]
     bridge_claims = _bridge_claim_proposals(name, payload.get("ssh_bridge_claims"),
@@ -3493,19 +3550,20 @@ def _run_id(host_name, label, now, run_root=None):
     return candidate
 
 
-def _run_gpu_observation(name, host):
+def _run_gpu_observation(name, host, *, gpu=True):
     """Use the normal bounded probe; admission also checks locked reservations."""
     try:
-        row = probe_host(name, host, ssh_session_bridges=[])
+        row = probe_host(name, host, ssh_session_bridges=[], gpu_memory=gpu)
     except (OSError, subprocess.TimeoutExpired) as exc:
         row = {"reachable": False, "detail": str(exc)[:120], "gpus": [],
                "observed_at": datetime.datetime.now().timestamp()}
     gpus = [{key: gpu.get(key) for key in
              ("index", "uuid", "name", "free_mib", "total_mib", "utilization_gpu_pct", "processes", "reservations", "observation_source")}
+            | ({"used_mib": gpu["used_mib"], "memory_source": gpu["memory_source"]} if gpu.get("memory_source") else {})
             for gpu in row.get("gpus", [])]
     idle = [gpu for gpu in row.get("gpus", [])
             if row.get("reachable") and not row.get("process_detail") and not row.get("reservation_detail")
-            and gpu.get("utilization_gpu_pct") == 0
+            and _gpu_leases().gpu_quiet(gpu)
             and gpu.get("processes") == []
             and not gpu.get("reservations")
             and type(gpu.get("free_mib")) is int and gpu["free_mib"] > 0]
@@ -3531,10 +3589,11 @@ def _print_run_gpu_observation(observation):
                      .isoformat(timespec="seconds")
                      if isinstance(observed_at, (int, float)) else "unknown")
     print(f"  GPUs observed at: {observed_time}")
-    if not observation.get("reachable") or observation.get("detail"):
-        summary = _gpu_leases().gpu_status_text(observation.get("gpu_status"))
-        print("  " + summary if summary else
-              f"  GPU headroom: unknown ({observation.get('detail') or 'probe unavailable'})")
+    summary = _gpu_leases().gpu_status_text(observation.get("gpu_status"))
+    if summary:
+        print("  " + summary)
+    elif not observation.get("reachable") or observation.get("detail"):
+        print(f"  GPU headroom: unknown ({observation.get('detail') or 'probe unavailable'})")
     elif not observation["gpus"]:
         print("  GPU headroom: no GPUs observed")
     for gpu in observation["gpus"]:
@@ -3655,13 +3714,13 @@ def cmd_run(args):
              f"( {body} ) > {shlex.quote(str(log_path))} 2>&1; "
              f"run_status=$?; printf '%s\\n' \"$run_status\" "
              f"> {shlex.quote(str(exit_path))}")
-    gpu_observation = _run_gpu_observation(name, host)
     import gpu_leases
     command_devices = gpu_leases.requested_devices(command)
     if args.gpus is not None and command_devices is not None and command_devices != args.gpus:
         raise ConfigError("command CUDA_VISIBLE_DEVICES conflicts with --gpus")
     requested = args.gpus if args.gpus is not None else gpu_leases.requested_devices(
         command, os.environ.get("CUDA_VISIBLE_DEVICES"))
+    gpu_observation = _run_gpu_observation(name, host, gpu=requested not in {"", "-1"})
     lease_owner = owner
     resolved_session_env = gpu_leases.launcher_session_environment({}, owner=owner)
     tmux_environment = {

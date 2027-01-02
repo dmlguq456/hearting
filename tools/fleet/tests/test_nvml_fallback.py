@@ -76,7 +76,8 @@ class NVMLFallbackTest(unittest.TestCase):
         for index in devices:
             (base / "fd" / str(index + 10)).symlink_to("/dev/nvidia%d" % index)
 
-    def probe(self, error=ERROR, overrides=None, script=None):
+    def probe(self, error=ERROR, overrides=None, script=None, cuda=None):
+        """`cuda`: what the driver library says of each card, asked as for a run about to start."""
         real_path, real_readlink = Path, os.readlink
 
         def mapped_path(value, *args):
@@ -88,16 +89,22 @@ class NVMLFallbackTest(unittest.TestCase):
         def readlink(value, *args, **kwargs):
             return real_readlink(mapped_path(value), *args, **kwargs)
 
+        def run(argv, **_given):
+            if argv[0] == "nvidia-smi" or cuda is None:
+                self.assertEqual(argv[0], "nvidia-smi")       # a passing look never opens a card
+                return subprocess.CompletedProcess(argv, 1, "", error)
+            return subprocess.CompletedProcess(argv, 0 if cuda else 1, json.dumps(cuda), "")
+
         script = (script or CH.PROBE_SCRIPT).split("python3 - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
         output = io.StringIO()
         with mock.patch("pathlib.Path", side_effect=mapped_path), \
                 mock.patch("os.readlink", side_effect=readlink), \
                 mock.patch("os.access", return_value=True), \
-                mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, "", error)), \
+                mock.patch("subprocess.run", side_effect=run), \
                 contextlib.redirect_stdout(output):
             try:
                 helpers, body = script.split("\ncpu_count = os.cpu_count()", 1)
-                namespace = {}
+                namespace = {} if cuda is None else {"PROBE_INPUTS": {"HEARTING_GPU_MEMORY": "1"}}
                 exec(compile(helpers, "<nvml-fixture-helpers>", "exec"), namespace)
                 namespace.update(overrides or {})
                 exec(compile("cpu_count = os.cpu_count()" + body, "<nvml-fixture>", "exec"), namespace)
@@ -120,13 +127,46 @@ class NVMLFallbackTest(unittest.TestCase):
         status = host["gpu_status"]
         self.assertEqual(status["running_count"], 2)
         self.assertEqual((status["library_version"], status["module_version"]), ("580.178", "580.173.02"))
-        self.assertIn("재부팅 필요", status["summary"])
+        self.assertNotIn("재부팅", status["summary"])              # the host asks for one; whether to is not a run's to say
         self.assertNotIn("업데이트", status["summary"])
 
-    def test_unknown_error_or_missing_reboot_signal_does_not_invent_a_cause(self):
-        (self.root / "var/run/reboot-required").unlink()
-        status = self.probe()["gpu_status"]
-        self.assertNotIn("재부팅 필요", status["summary"])
+    def observation(self, cuda):
+        with mock.patch.object(CH, "probe_host", return_value=self.probe(cuda=cuda)):
+            return CH._run_gpu_observation("gpu", {"ssh_host": "local"})
+
+    @staticmethod
+    def cards(*used):
+        """CUDA's order is the cards' PCI order; the fixture's device minors run the other way."""
+        return [{"index": index, "uuid": "GPU-%d" % (1 - index), "total": 48508, "used": mib} for index, mib in enumerate(used)]
+
+    def test_a_run_starts_on_a_free_card_whose_memory_was_read(self):
+        for pid in (71, 72, 73):
+            (self.root / ("proc/%d/stat" % pid)).unlink()
+        seen = self.observation(self.cards(18, 20))
+        self.assertEqual([(g["index"], g["uuid"], g["free_mib"]) for g in seen["gpus"]], [(0, "GPU-1", 48490), (1, "GPU-0", 48488)])
+        self.assertEqual(seen["suggested_gpu"], 0)
+        self.assertEqual([gpu_leases.select(seen, [], asked) for asked in (None, "1")], [["0"], ["1"]])
+        reserved = [{"gpus": ["0"], "owner": None, "task": "train", "run_id": "", "started_at": 1}]
+        self.assertEqual(gpu_leases.select(seen, reserved, None), ["1"])
+
+    def test_a_card_in_use_is_refused_by_its_memory_or_its_process(self):
+        # Another account holds the first card: no process of it is visible, only its memory. The second has this account's run.
+        (self.root / "proc/72/stat").unlink()
+        seen = self.observation(self.cards(21000, 30))
+        self.assertIsNone(seen["suggested_gpu"])
+        with self.assertRaisesRegex(gpu_leases.GPUUnavailable, "gpu0: 21000 MiB in use; gpu1: .*free GPUs: none"):
+            gpu_leases.select(seen, [], None)
+
+    def test_cards_that_do_not_all_answer_stay_unknown(self):
+        for cuda in ([], self.cards(18), self.cards(18, None), [{**row, "uuid": "GPU-x"} for row in self.cards(18, 20)]):
+            with self.subTest(cuda=cuda):
+                seen = self.observation(cuda)
+                self.assertEqual(seen["gpu_status"]["memory"], "unread")
+                self.assertTrue(all(g["free_mib"] is None for g in seen["gpus"]))
+                with self.assertRaises(gpu_leases.GPUUnavailable):
+                    gpu_leases.select(seen, [], None, share=True)
+
+    def test_unknown_error_does_not_invent_a_cause(self):
         status = self.probe("GPU read failed")["gpu_status"]
         self.assertNotIn("드라이버 불일치", status["summary"])
         self.assertIsNone(status["library_version"])
@@ -170,7 +210,7 @@ class NVMLFallbackTest(unittest.TestCase):
             for width in (60, 100, 168):
                 rows = render._compute_host_rows(width)
                 text = "\n".join(render._plain(row) for row in rows)
-                self.assertIn('GPU unavailable', text)
+                self.assertIn('GPU status unreadable', text)
                 self.assertIn("runs:2", text)
                 self.assertIn("unknown", text)
                 self.assertIn("fix.yaml", text)
@@ -269,26 +309,23 @@ class NVMLFallbackTest(unittest.TestCase):
                 self.assertIn("fix.yaml", output.getvalue())
 
     def test_status_line_reads_in_the_declared_language_and_the_payload_stays(self):
-        for reboot in (True, False):
-            if not reboot:
-                (self.root / "var/run/reboot-required").unlink()
-            for error in (None, "GPU read failed"):
-                status = (self.probe(error) if error else self.probe())["gpu_status"]
-                with self.subTest(reboot=reboot, error=error):
-                    with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "Korean"}):
-                        self.assertEqual(gpu_leases.gpu_status_text(status), status["summary"])
-                    with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "English"}):
-                        english = gpu_leases.gpu_status_text(status)
-                    self.assertTrue(english.startswith("GPU unavailable"), english)
-                    self.assertTrue(english.endswith(" · runs on the GPU: 2"), english)
-                    self.assertEqual(" · reboot needed" in english, reboot)
-                    self.assertTrue(status["summary"].startswith("GPU 상태 확인 불가"))
+        for error in (None, "GPU read failed"):
+            status = (self.probe(error) if error else self.probe())["gpu_status"]
+            with self.subTest(error=error):
+                with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "Korean"}):
+                    self.assertTrue(gpu_leases.gpu_status_text(status).startswith("GPU 상태 확인 불가"))
+                with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "English"}):
+                    english = gpu_leases.gpu_status_text(status)
+                self.assertTrue(english.startswith("GPU status unreadable"), english)
+                self.assertTrue(english.endswith(" · runs on the GPU: 2"), english)
+                self.assertNotIn("reboot", english)
+                self.assertTrue(status["summary"].startswith("GPU 상태 확인 불가"))
         host = self.probe()
         self.assertIn(" · driver mismatch (library 580.178 / module 580.173.02)",
                       self._english(gpu_leases.gpu_status_text, host["gpu_status"]))
         with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "English"}):
             with self.assertRaisesRegex(gpu_leases.GPUUnavailable,
-                                        r"^GPU unavailable.* · runs on the GPU: 2 · devices in use: GPU 0, GPU 1"
+                                        r"^GPU status unreadable.* · runs on the GPU: 2 · devices in use: GPU 0, GPU 1"
                                         r" · cannot reserve a GPU for a new run$"):
                 gpu_leases.select(host, [], requested=None)
 

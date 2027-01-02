@@ -3044,17 +3044,21 @@ or an unambiguous CUDA visibility/order mapping to place managed runs. A default
 numeric CUDA ordinal is not a device minor; ambiguous placement retains only
 device-access evidence. The probe collapses descendants
 of the same managed run already represented on those devices, preserves exact
-session attribution, and leaves NVML-only utilization and memory unknown.
+session attribution, and leaves utilization unknown. Memory stays unknown to a
+passing look; for a run about to start the probe reads it once from the CUDA
+driver library, which works on when NVML does not.
 Device access without a resolvable visibility mask remains access evidence,
 not a claim that computation uses every opened device. Fleet and admission
 consume the probe's shared Korean diagnostic: an observed NVML mismatch,
-library and loaded module versions when readable, and the host's existing
-reboot-required signal. Missing signals remain unknown; no driver-update cause
-is inferred. GPU admission remains closed while measurement is unavailable,
-including `--share`, and names observed occupancy without reporting free GPUs.
-Fallback GPU indexes identify physical device minors. Existing reservations
-whose NVML index cannot be mapped stay visible at host level with unknown
-device placement; they are not attached to a guessed GPU.
+library and loaded module versions when readable. Missing signals remain
+unknown; no driver-update cause is inferred, and no reboot is asked for. With
+the memory read, admission takes a GPU with no visible process, no reservation
+and no more memory in use than a display holds: memory also shows another
+account's work, which proc does not. Those rows carry NVML's own indexes (PCI
+order). Without it GPU admission remains closed, including `--share`, and names
+observed occupancy without reporting free GPUs; indexes are then physical device
+minors, and existing reservations whose NVML index cannot be mapped stay visible
+at host level with unknown device placement, not attached to a guessed GPU.
 Fleet's outer collection deadline includes local preparation and parallel host
 samples, with bounded headroom for proc fallback; per-host SSH waits stay bounded.
 Rendered rows carried across a viewer replacement retain their observation age.

@@ -269,12 +269,11 @@ def _gpu_token(gpu, available, show_name=False, sessions=None, index_width=1,
 
 def _gpu_status_text(status):
     """Fleet vocabulary from the common measurement, without changing its payload."""
-    text = "GPU unavailable"
+    text = "GPU status unreadable"
     if status.get("code") == "nvml-driver-mismatch":
         text += " · driver mismatch (lib %s / module %s)" % (
             status.get("library_version") or "unknown", status.get("module_version") or "unknown")
-    if status.get("reboot_required"):
-        text += " · reboot needed"
+    text += " · memory checked at launch"
     count = status.get("running_count")
     if type(count) is int:
         text += " · runs:%d" % count
