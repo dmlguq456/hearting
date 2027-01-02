@@ -621,16 +621,29 @@ def gpu_status_text(status, t=None):
     if status.get("code") == "nvml-driver-mismatch":
         text += t("compute.driver_mismatch", library=status.get("library_version") or t("compute.unknown"),
                   module=status.get("module_version") or t("compute.unknown"))
-    if status.get("reboot_required"):
-        text += t("compute.reboot_needed")
+    text += t({"read": "compute.memory_read", "unread": "compute.memory_unread"}.get(
+        status.get("memory"), "compute.memory_at_start"))
     return text + t("compute.running", count=count)
+
+
+# Memory in use below this is a display's, not a computation's: an empty CUDA process alone holds more.
+IDLE_GPU_MIB = 256
+
+
+def gpu_quiet(gpu):
+    """Whether nothing computes on it as far as it was read: by its utilization, or, where only its memory
+    could be read, by the memory in use. That shows another account's process, which /proc here does not."""
+    if gpu.get("memory_source"):
+        return type(gpu.get("used_mib")) is int and gpu["used_mib"] < IDLE_GPU_MIB
+    return gpu.get("utilization_gpu_pct") == 0
 
 
 def select(observation, leases, requested=None, share=False):
     if requested in {"", "-1"}:
         return []  # explicit CPU-only
     if (not observation.get("reachable") or observation.get("detail")
-            or observation.get("reservation_detail") or observation.get("gpu_status")
+            or observation.get("reservation_detail")
+            or observation.get("gpu_status") and observation["gpu_status"].get("memory") != "read"
             or any(g.get("observation_source") for g in observation.get("gpus", []))):
         status = observation.get("gpu_status") or {}
         if status.get("summary"):
@@ -653,8 +666,9 @@ def select(observation, leases, requested=None, share=False):
             busy.setdefault(device, []).append("%s · %s · pid %s" % (
                 owner_label(owner), process.get("command") or process.get("process_name") or "GPU process",
                 process.get("pid", "?")))
-        if gpu.get("utilization_gpu_pct") != 0 and device not in busy:
-            busy[device] = ["GPU active or utilization unknown"]
+        if not gpu_quiet(gpu) and device not in busy:
+            busy[device] = ["%s MiB in use" % gpu.get("used_mib") if gpu.get("memory_source") else
+                            "GPU active or utilization unknown"]
         if observation.get("process_detail") and device not in busy:
             busy[device] = ["GPU processes unknown"]
     free = sorted((device for device in gpus if device not in busy),

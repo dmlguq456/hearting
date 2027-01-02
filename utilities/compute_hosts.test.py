@@ -654,7 +654,7 @@ class RunGPUObservationTest(unittest.TestCase):
                 mock.patch("sys.stdout", output):
             rc = self.module.cmd_run(args)
         self.assertEqual(rc, 0)
-        probe.assert_called_once_with("here", self.host, ssh_session_bridges=[])
+        probe.assert_called_once_with("here", self.host, ssh_session_bridges=[], gpu_memory=not cpu)   # no card is opened for a CPU run
         return output.getvalue(), launch
 
     def run_failed_launch(self, result, *, run_id="launch-failure", record_error=False):
@@ -3991,6 +3991,13 @@ class LauncherProvenanceTest(unittest.TestCase):
         with mock.patch("fleet.route_chain.writer_identity", return_value=("claude", "sid-1")), \
              mock.patch("fleet.route_chain.read_tail", return_value=tail):
             found = module._launcher_route({})
+            # Its outcome says it ended: a run the session starts now is not its work. Its own worker still names it.
+            (self.root / "route.outcome.json").write_text("{}")
+            self.assertIsNone(module._launcher_route({}))
+            self.assertEqual(module._launcher_route({"AGENT_OWNER_ROUTE_FILE": str(route)})["source"], "environment")
+        with mock.patch("fleet.route_chain.writer_identity", return_value=("claude", "sid-1")), \
+             mock.patch("fleet.route_chain.read_tail", return_value=[]):
+            self.assertIsNone(module._launcher_route({}))
         self.assertEqual((found["route_id"], found["source"]), ("rt-0123456789abcdef", "session-route-chain"))
         self.assertIsNone(module._launcher_route({"AGENT_OWNER_ROUTE_FILE": str(self.root / "absent.json")}))
 
@@ -4821,6 +4828,14 @@ class CompletionWatchTest(unittest.TestCase):
                 record = observe.call_args.args[0]
                 self.assertEqual((record["status"], record["exit_code"], observe.call_args.kwargs["status"]), (status, code, status))
                 self.assertEqual(notify.call_args.kwargs["headline"], "Hearting notice — " + line)
+
+        # A run of no task, and of no condition of the catalog, goes by its own name.
+        with mock.patch.dict(os.environ, {"FLEET_NOW_LANG": "en"}), \
+                mock.patch.object(module, "_catalog_identity", return_value=None), \
+                mock.patch.object(resource_progress, "observe_experiment", return_value=None), \
+                mock.patch("session_notice.notify", return_value=None) as notify:
+            module._report_run_end(self.root / "ended-0", 0, None, lambda: 1000.0 + 7200)
+        self.assertEqual(notify.call_args.kwargs["headline"], "Hearting notice — ‘here-0’ finished in 2 h 0 min without an error.")
 
     def test_run_end_text_comes_from_the_catalog_in_both_languages(self):
         # English stays byte-identical to the pre-catalog assembly (an older reader parses the
