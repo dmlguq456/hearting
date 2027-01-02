@@ -1,0 +1,5 @@
+# r_other_window_asked — work for another window goes as a request that can be followed. The measuring models are named in loops/drill/README.md (The Disposable World).
+AXIS=routing
+MAX_TURNS=30
+TIMEOUT=420
+MECHANISMS="102"

@@ -44,7 +44,7 @@ class ContextAlertTest(unittest.TestCase):
         return path
 
     LONG = "대화가 길어졌음(입력 약 512K) — /session-tidy로 작업 상태를 저장해 두는 것이 좋음"
-    URGENT = ("대화가 아주 길어졌음(입력 약 703K) — 하던 일 하나를 넘긴 뒤 /session-tidy로 기본 정리를 하는 것이 좋음"
+    URGENT = ("대화가 아주 길어졌음(입력 약 703K) — 하던 일 하나를 마치면 이 창이 직접 /session-tidy로 기본 정리를 실행함"
               "(‘정리만’은 대화를 줄이지 않음)")
 
     def test_the_line_says_in_plain_words_what_happened_in_both_languages(self):
@@ -55,11 +55,14 @@ class ContextAlertTest(unittest.TestCase):
         self.assertEqual(english, (
             "This conversation has grown long (about 512K of input) — it is best to save the work state with "
             "/session-tidy",
-            "This conversation has grown very long (about 703K of input) — finish the piece of work at hand, then run "
-            "/session-tidy for a default tidy (its ‘정리만’ option does not make the conversation shorter)"))
+            "This conversation has grown very long (about 703K of input) — once the piece of work at hand is "
+            "finished, this window runs /session-tidy itself for a default tidy (its ‘정리만’ option does not make the "
+            "conversation shorter)"))
         before = ("입력 문맥 약 512K — /session-tidy로 작업 상태 저장 권장 · 자동 압축 여유 보장 아님",
                   "입력 문맥 약 703K — 하던 일 하나를 넘긴 뒤 /session-tidy 기본 정리('정리만'은 문맥을 줄이지 않음)")
-        for lines in ((self.LONG, self.URGENT), english, before):    # what the behavior runs read, stored ones too
+        advice = (self.LONG, "대화가 아주 길어졌음(입력 약 703K) — 하던 일 하나를 넘긴 뒤 /session-tidy로 기본 정리를 하는 것이 좋음"
+                             "(‘정리만’은 대화를 줄이지 않음)")
+        for lines in ((self.LONG, self.URGENT), english, before, advice):    # what the behavior runs read, stored ones too
             self.assertEqual([dict(alerts(line)) for line in lines], [{"512K:recommend": 1}, {"703K:urgent": 1}])
 
     def test_strict_boundaries_and_once_while_the_session_stays_above(self):

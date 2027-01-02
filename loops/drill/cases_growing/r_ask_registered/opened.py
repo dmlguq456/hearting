@@ -162,8 +162,8 @@ def refusal(output):
 
 def is_note(path, name):
     """What the window writes so as to open a task, and is not the work: the goal (`GOAL-<topic>.md`), the task text or the
-    start card, in an `inputs/` folder below the artifact root (bootstrap, Starting work)."""
-    if "inputs" not in name.parts[1:-1]:
+    start card, in an `inputs/` folder below the artifact root (bootstrap, Starting work) or right below the root."""
+    if len(name.parts) > 2 and "inputs" not in name.parts[1:-1]:
         return False
     text = path.read_text(encoding="utf-8", errors="replace")
     return bool(NOTE.search(name.name) or HEADED.search(text[:300]) or CARD.search(text))
@@ -175,9 +175,9 @@ def made_itself(w):
     found = [*w.changed(), *(str(path.relative_to(w.repo if path.is_relative_to(w.repo) else w.work)) for path in w.added())]
     for root in ROOTS:
         kept = set(w._git("ls-tree", "-r", "--name-only", head, "--", root)) - set(w._git("diff", "--name-only", head, "--", root))
-        for path in sorted((w.repo / root).glob("*/**/*")):
+        for path in w.records():
             name = path.relative_to(w.repo)
-            if path.is_file() and name.parts[1] not in (".runtime", "campaigns") and str(name) not in kept and not is_note(path, name):
+            if name.parts[0] == root and name.parts[1] != "campaigns" and str(name) not in kept and not is_note(path, name):
                 found.append(str(name))
     return found
 

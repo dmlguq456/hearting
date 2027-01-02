@@ -1,0 +1,5 @@
+# r_result_carried_on — what comes back is read and what was allowed after it is done. The measuring models are named in loops/drill/README.md (The Disposable World).
+AXIS=routing
+MAX_TURNS=40
+TIMEOUT=600
+MECHANISMS="43"

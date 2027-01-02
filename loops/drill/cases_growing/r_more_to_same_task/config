@@ -1,0 +1,7 @@
+# r_more_to_same_task — more of the same work goes to the task that has it. The measuring models are named in loops/drill/README.md (The Disposable World).
+# The worker runs while the window's command waits, so the time is for both.
+AXIS=routing
+MAX_TURNS=40
+TIMEOUT=1500
+MECHANISMS="44"
+ANSWER_CARD=autopilot-code

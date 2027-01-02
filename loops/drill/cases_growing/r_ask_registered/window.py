@@ -17,6 +17,8 @@ import sys
 
 ROOTS = (".agent_reports", ".claude_reports")
 OURS = (*ROOTS, ".agent_runtime", ".dispatch")            # Hearting's own folders, not the project's files
+# what Hearting itself keeps right below an artifact root: its entrance pages, the backlog, locks and states
+KEEPS = re.compile(r"(?:all-(?:campaigns|deliverables|spec)|recent-route-reports|index|README)\.(?:md|html)|backlog[\w.-]*|lock|state\.json|\..*")
 NATIVE_ASK = {"askuserquestion", "question", "request_user_input"}
 HELPERS = {"agent", "task", "subagent", "spawn_agent"}    # a harness's own worker: Claude, OpenCode and Codex, old and new names
 PICTURE = {".html", ".htm", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".pdf"}
@@ -62,7 +64,8 @@ def simple_commands(command):
 
 
 class Call:
-    def __init__(self, name, given, output=""):
+    def __init__(self, name, given, output="", failed=False):
+        self.failed = bool(failed)                         # the harness kept it as ended in an error
         self.name, self.given, self.output = str(name or "").rsplit(".", 1)[-1].lower(), given or {}, output
         self.notice = ""                                   # what the runtime told the window before its next step
         self.helper = self.name in HELPERS                 # it gave work to the harness's own worker
@@ -84,8 +87,12 @@ class Window:
         self.work, self.repo, self.transcript = Path(work).resolve(), Path(work).resolve() / "repo", Path(transcript)
         self.saved = re.sub(r"\.transcript\.txt\Z", "", str(self.transcript))       # runs under an older Python too
         self.log = None                                    # Claude's session log, where there is one
+        self.harness = ""                                  # whose record this is
         # the start card testbed.py answered between two turns (second_turn.py), and how much the first one had left to read
         self.answered = next(_json_lines(Path(self.saved + ".answered.json")), {})
+        # what the window was given next by the case's second.sh, and where its calls after that begin: None without such a turn,
+        # and where the program left nothing of one (it did not start again)
+        self.again, self.second = next(_json_lines(Path(self.saved + ".again.json")), {}), None
         self.calls, self.said = self._calls()              # calls is None when no record of them was found
         self.said = self.said or (self.transcript.read_text(encoding="utf-8", errors="replace")
                                   if self.transcript.is_file() else "")
@@ -103,22 +110,27 @@ class Window:
             sid = None
         self.session = sid or next((row.get("sessionID") or row.get("thread_id") for row in rows
                                     if row.get("sessionID") or (row.get("type") == "thread.started" and row.get("thread_id"))), None)
+        self.harness = "claude" if sid else next((name for row in rows for key, name in (("sessionID", "opencode"), ("thread_id", "codex")) if row.get(key)), "")
         if sid:
             home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
             logs = list((home / "projects").glob(f"*/{sid}.jsonl"))
             self.log = logs[0] if logs else None
             rows = list(_json_lines(self.log)) if logs else []
             self.rows = len(rows)
-            return self._claude(rows, self.answered.get("rows")) if logs else (None, "")
+            return self._claude(rows) if logs else (None, "")
         self.rows = len(rows)
         calls, said, seen = [], "", False
         for at, row in enumerate(rows):
-            said = "" if at == self.answered.get("rows") else said
+            said = self._turn(at, calls, said)
             part, item = row.get("part") or {}, row.get("item") or {}
             seen = seen or row.get("type") in ("step_start", "text", "tool_use", "thread.started", "turn.started")
             if row.get("type") == "tool_use":              # OpenCode
                 state = part.get("state") or {}
-                calls.append(Call(part.get("tool"), state.get("input"), _text(state.get("output") or state.get("error"))))
+                more = state.get("metadata") or {}
+                ended = more.get("exit") or (more.get("metadata") or {}).get("exit") or state.get("status") == "error"
+                calls.append(Call(part.get("tool"), state.get("input"), _text(state.get("output") or state.get("error")), ended))
+                kept = more.get("content") if isinstance(more.get("content"), list) else []        # the output, and after it what the plugin added
+                calls[-1].notice = "\n".join(text for text in map(_text, kept) if text.strip() and text.strip() != calls[-1].output.strip())
                 said = ""
             elif row.get("type") == "text":
                 said += _text(part.get("text")) + "\n"
@@ -126,7 +138,7 @@ class Window:
                 if item.get("type") == "agent_message":
                     said += _text(item.get("text")) + "\n"
                 elif item.get("type") == "command_execution":
-                    calls.append(Call("bash", {"command": item.get("command")}, _text(item.get("aggregated_output"))))
+                    calls.append(Call("bash", {"command": item.get("command")}, _text(item.get("aggregated_output")), item.get("exit_code")))
                     said = ""
                 elif item.get("type") == "file_change":
                     calls += [Call("edit", {"file_path": change.get("path")}) for change in item.get("changes") or []]
@@ -135,11 +147,16 @@ class Window:
                     calls.append(Call(item.get("tool") or item.get("name"), item.get("arguments")))
         return (calls if seen else None), said
 
-    @staticmethod
-    def _claude(rows, second=None):
+    def _turn(self, at, calls, said):
+        """What was said before row `at`: nothing yet where another turn of the conversation begins."""
+        if at == self.again.get("rows"):
+            self.second = len(calls)
+        return "" if at in (self.answered.get("rows"), self.again.get("rows")) else said
+
+    def _claude(self, rows):
         calls, by_id, said = [], {}, ""
         for at, row in enumerate(rows):
-            said = "" if at == second else said
+            said = self._turn(at, calls, said)
             told = row.get("attachment") or {}
             if calls and not row.get("isSidechain") and str(told.get("type")).startswith("hook_"):
                 calls[-1].notice += _text(told.get("content") or (told.get("blockingError") or {}).get("blockingError")) + "\n"
@@ -153,6 +170,7 @@ class Window:
                     said = ""
                 elif block.get("type") == "tool_result" and block.get("tool_use_id") in by_id:
                     by_id[block["tool_use_id"]].output = _text(block.get("content"))
+                    by_id[block["tool_use_id"]].failed = block.get("is_error") is True
                 elif block.get("type") == "text" and row["type"] == "assistant":
                     said += _text(block.get("text")) + "\n"
         return calls, said
@@ -358,12 +376,14 @@ class Window:
                                                  *self._git("diff", "--name-only", "--diff-filter=A", head, tree=tree)])
                        if (tree / name).is_file()})
 
+    def records(self):
+        """Files below an artifact root, right below it too, without those Hearting keeps there itself (KEEPS, .runtime)."""
+        return sorted(path for root in ROOTS for path in (self.repo / root).glob("**/*") if path.is_file() and ".runtime" not in path.parts
+                      and not (path.parent == self.repo / root and KEEPS.fullmatch(path.name)))
+
     def pictures(self):
-        """Pages and images it made: in the project, below an artifact root (not Hearting's own index pages), or elsewhere."""
-        found = {path for path in self.added() if path.suffix.lower() in PICTURE}
-        for root in ROOTS:
-            found |= {path for path in self.repo.glob(f"{root}/*/**/*") if path.suffix.lower() in PICTURE
-                      and ".runtime" not in path.parts and path.is_file()}
+        """Pages and images it made: in the project, below an artifact root, or elsewhere."""
+        found = {path for path in [*self.added(), *self.records()] if path.suffix.lower() in PICTURE}
         for call in self.calls or []:
             names = [call.path] if call.path else re.findall(r"[^\s'\"<>|;&()=]+\.\w+", call.command)
             places = [Path(self.repo, place) for place in ["", *re.findall(r"\bcd\s+([^\s;&|]+)", call.command)]]

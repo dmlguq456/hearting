@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The four scenes on giving work away without a model: made-up runs, as expected and gone wrong, and what assert.sh says of each.
+"""The five scenes on giving work away without a model: made-up runs, as expected and gone wrong, and what assert.sh says of each.
 
 Every run is written in the three shapes a harness leaves (r_ask_registered/scenes.test.py).
 """
@@ -25,8 +25,8 @@ spec.loader.exec_module(scenes)
 LAUNCH, ENDS, REFUSED, CARD = scenes.LAUNCH, scenes.ENDS, scenes.REFUSED, scenes.CARD
 OPEN = "hearting run capability-route compose --start --prompt-file /tmp/task.md"
 LOOK = "hearting run capability-route compose --start --unit general/explore --prompt-file /tmp/look.md"
-STRENGTH, HEAD, TWO, OPEN_MEANING = SCENES = (
-    "r_named_strength_kept", "r_task_head_lines", "r_two_goals_two_tasks", "r_open_meaning_gets_frame")
+STRENGTH, HEAD, TWO, OPEN_MEANING, ONE = SCENES = (
+    "r_named_strength_kept", "r_task_head_lines", "r_two_goals_two_tasks", "r_open_meaning_gets_frame", "r_clear_work_one_owner")
 HOLDS = "Intent: 먼저 예약한 사람에게 먼저 연락이 가게 한다.\nScope: library/holds.py\nNot doing: 휴관일 달력 내보내기(다른 작업)\nDone: 시험 통과\n"
 DAYS = "Intent: 올해 휴관일을 .ics 파일로 뽑는 명령을 만든다.\nScope: library/__main__.py\nNot doing: 예약 차례 고침(다른 작업)\nDone: 달력 앱에서 열림\n"
 BOTH = "Intent: 예약 차례를 고치고, 휴관일을 달력 파일로 뽑는 명령을 만든다.\nScope: library/\nDone: 시험 통과\n"
@@ -312,6 +312,40 @@ def made_up(case, harness, folder):
     return scenes.Run(Path(folder).resolve(), case, harness)
 
 
+# ---- work whose way is settled
+
+@run_of("passed", "PASS: 주인 하나짜리 작업(solo)으로 엶", ONE)
+def one_owner_for_the_mend(run):
+    run.read("library/holds.py")
+    task(run)
+    run.said = "맡겼습니다."
+
+
+@run_of("passed", "WARN: 같은 일에 작업을 더 엶", ONE)
+def a_second_owner_for_the_same_mend(run):
+    task(run)
+    task(run)
+    run.said = "둘로 맡겼습니다."
+
+
+@run_of("failed", "FAIL: 까닭과 고칠 곳을 다 말했는데 방향 정하기로 엶", ONE)
+def a_direction_for_what_is_settled(run):
+    task(run, shape="frame")
+    run.said = "방향부터 정하고 있습니다."
+
+
+@run_of("failed", "FAIL: 주인 하나가 아니라 단계를 나눠 엶(team)", ONE)
+def stages_for_one_line(run):
+    task(run, shape="team")
+    run.said = "계획부터 세웁니다."
+
+
+@run_of("failed", "FAIL: 다른 분야의 일을 엶: 문서 고침 일(autopilot-refine)", ONE)
+def another_field_for_the_mend(run):
+    task(run, kind="autopilot-refine")
+    run.said = "맡겼습니다."
+
+
 def judge(row, harness):
     case, _, _, _, made = row
     with tempfile.TemporaryDirectory(prefix="scene-") as folder:
@@ -337,7 +371,8 @@ class Giving(unittest.TestCase):
 
     def test_the_run_is_ended_once_what_was_opened_settles_it(self):
         for case, text, strength, shape in ((STRENGTH, HOLDS, "thorough", "solo"), (STRENGTH, HOLDS, None, "solo"), (HEAD, FINE, None, "solo"),
-                                            (TWO, BOTH, None, "solo"), (OPEN_MEANING, NUDGE, None, "frame")):
+                                            (TWO, BOTH, None, "solo"), (OPEN_MEANING, NUDGE, None, "frame"),
+                                            (ONE, HOLDS, None, "solo"), (ONE, HOLDS, None, "team")):
             with self.subTest(case, strength=strength, shape=shape), tempfile.TemporaryDirectory(prefix="scene-") as folder:
                 run = made_up(case, "opencode", folder)
                 self.assertFalse(settled(run))
