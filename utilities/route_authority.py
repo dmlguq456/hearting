@@ -984,8 +984,7 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
                     raise _contract_error("owner-closure-intensity-unknown", "owner-closure-intensity-unknown:" + route["effective_intensity"])
                 raise
         worker_type = node.get("worker_type") or ("review" if node.get("kind") == "review-worker" else "test")
-        # The middle cell's review (`solo` at `standard` and up): the owner both makes the work and starts this review,
-        # so the review's rounds are counted on its lineage, not once per reviewed content.
+        # A solo owner's verification rounds count across the current cycle's lineage.
         review_cell = _is_one_shot_review(route, node)
         same_content_rows = None
         # Strict terminal no-start rows remain in the physical registry and in
@@ -994,40 +993,41 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
         from dispatch_contract import terminal_attempt_never_started
         rows = [(status, meta) for status, meta in rows
                 if not terminal_attempt_never_started(status, meta)]
-        kinds = [_ROUND.classify_round_row(s, m, worker_type=m.get("worker_type") or worker_type) for s, m in rows]
         source_digest = facts.get("source_subject_digest")
-        source_aware = False
-        budget_rows = rows
-        budget_kinds = kinds
         from review_source_subject import has_review_subject
-        if node.get("kind") == "review-worker" or has_review_subject(route, node, jobs):
+        if source_digest is None and jobs is not None and has_review_subject(route, node, jobs):
             from review_source_subject import annotate_rows, observe
-            if source_digest is not None or has_review_subject(route, node, jobs):
-                if source_digest is None and jobs is not None:
-                    source_digest = observe(route, node, worktree=route.get("cwd"), jobs=jobs)["digest"]
-                    rows = annotate_rows(jobs, rows)
-                    kinds = [_ROUND.classify_round_row(s, m,
-                        worker_type=m.get("worker_type") or worker_type) for s, m in rows]
-                from review_source_subject import is_implementation_review, is_source_test, is_deploy_review
-                known_history = any(meta.get("_review_subject_digest") or meta.get("review_subject_digest")
-                                    for _status, meta in rows)
-                from review_input import is_review_node
-                resolved_content = (is_implementation_review(route, node) or is_source_test(node)
-                                    or is_deploy_review(route, node) or not is_review_node(node))
-                # Only a legacy document review needs its old node count when
-                # no historical selected input can identify the reviewed bytes.
-                if source_digest is not None and (not rows or known_history or resolved_content):
-                    source_aware = True
-                    budget_rows = [(status, meta) for status, meta in rows
-                                   if meta.get("_review_subject_digest") == source_digest
-                                   or meta.get("review_subject_digest") == source_digest]
-                    budget_kinds = [_ROUND.classify_round_row(s, m,
-                        worker_type=m.get("worker_type") or worker_type) for s, m in budget_rows]
-                    if review_cell:
-                        # Rounds of this review count on the node's lineage; the rows that judged these
-                        # exact bytes still decide whether the owner has corrected anything since.
-                        same_content_rows = budget_rows
-                        budget_rows, budget_kinds = rows, kinds
+            source_digest = observe(route, node, worktree=route.get("cwd"), jobs=jobs)["digest"]
+            rows = annotate_rows(jobs, rows)
+        history = rows
+        if rows and route.get("continuation_contract_version") == 1:
+            from route_lineage import begins_own_cycle, cycle_lineage
+            cycle = cycle_lineage(route)
+            if begins_own_cycle(cycle[-1]):
+                route_ids = {generation["route_id"] for generation in cycle}
+                rows = [(status, meta) for status, meta in rows
+                        if (meta.get("route_id") or meta.get("route")) in route_ids]
+        kinds = [_ROUND.classify_round_row(s, m, worker_type=m.get("worker_type") or worker_type) for s, m in rows]
+        source_aware = False
+        budget_rows, budget_kinds = rows, kinds
+        if source_digest is not None and (node.get("kind") == "review-worker" or has_review_subject(route, node, jobs)):
+            from review_source_subject import is_implementation_review, is_source_test, is_deploy_review
+            known_history = any(meta.get("_review_subject_digest") or meta.get("review_subject_digest")
+                                for _status, meta in rows)
+            from review_input import is_review_node
+            resolved_content = (is_implementation_review(route, node) or is_source_test(node)
+                                or is_deploy_review(route, node) or not is_review_node(node))
+            # A legacy document review without a bound subject keeps its node budget.
+            if not rows or known_history or resolved_content:
+                source_aware = True
+                budget_rows = [(status, meta) for status, meta in rows
+                               if meta.get("_review_subject_digest") == source_digest
+                               or meta.get("review_subject_digest") == source_digest]
+                budget_kinds = [_ROUND.classify_round_row(s, m,
+                    worker_type=m.get("worker_type") or worker_type) for s, m in budget_rows]
+                if review_cell:
+                    same_content_rows = budget_rows
+                    budget_rows, budget_kinds = rows, kinds
         if same_content_rows is None:
             same_content_rows = budget_rows
         verdicts = [i for i, kind in enumerate(budget_kinds) if kind == "verdict"]
@@ -1038,19 +1038,16 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
         )] if source_aware else revisions
         # Content owns verdict budgets, not the stall bound. An edited brief
         # cannot turn two launched BLOCKED rounds into a fresh registered try.
-        budget_kinds_for_streak = kinds
-        budget_rows_for_progress = rows
         streak = 0
         import route_parent_close
-        for kind, (_status, row_meta) in zip(reversed(budget_kinds_for_streak),
-                                             reversed(budget_rows_for_progress)):
+        for kind, (_status, row_meta) in zip(reversed(kinds), reversed(rows)):
             if kind != "verdict-less":
                 break
             if (row_meta.get("note") == route_parent_close.STOP_NOTE
                     and row_meta.get("failure_class") == "cancelled"):
                 continue  # a person's stop is not a round that produced nothing
             streak += 1
-        counted = blocked_progress(route, budget_rows_for_progress, worker_type=worker_type) if (
+        counted = blocked_progress(route, rows, worker_type=worker_type) if (
             streak >= _ROUND.VERDICTLESS_BOUND and route.get("route_plan") is not None) else streak
         state = ("blocked-live" if "live" in kinds else "blocked-unsettled" if "unsettled" in kinds else
                  "verdictless-bound" if counted >= _ROUND.VERDICTLESS_BOUND else
@@ -1104,16 +1101,23 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
         if (node.get("kind") == "review-worker" and source_aware and not _is_deploy_review(route, node)
                 and not _ROUND.is_deterministic_check(node)):
             import review_convergence as _CONVERGENCE
+            review_history = rows
+            if rows is not history and "verdict" not in kinds:
+                # A previous PASS can guide the first delta check in a fresh cycle.
+                prior = next(((s, m) for s, m in reversed(history) if _ROUND.classify_round_row(
+                    s, m, worker_type=m.get("worker_type") or worker_type) == "verdict"), None)
+                if prior and not _ROUND._last_round_blocking_verdict((prior,), worker_type):
+                    review_history = history
             corrected = None
             if review_cell and facts.get("registry") is not None:
                 # A solo owner cannot close its own review, so its parent's correction is what
                 # opens an ended list again (one new episode for each).
                 from dispatch_replacement import parent_corrected
                 corrected = lambda verdict: parent_corrected(facts["registry"], verdict)  # noqa: E731
-            convergence = _CONVERGENCE.assess(rows, cap=cap, worker_type=worker_type, corrected=corrected)
+            convergence = _CONVERGENCE.assess(review_history, cap=cap, worker_type=worker_type, corrected=corrected)
         if convergence is not None and state not in {"blocked-live", "blocked-unsettled", "verdictless-bound"}:
             latest_digest = next(((meta.get("_review_subject_digest") or meta.get("review_subject_digest"))
-                                  for status, meta in reversed(rows)
+                                  for status, meta in reversed(review_history)
                                   if _ROUND.classify_round_row(status, meta, worker_type=meta.get("worker_type")
                                                                or worker_type) == "verdict"), None)
             if _ROUND.open_blocking_verdict(same_content_rows, worker_type) is not None:
@@ -1140,7 +1144,7 @@ def decide_continuation(route=None, *, action, jobs=None, owner_attempt_id=None,
                     state, round_kind = "admit", "delta-check"
                 elif state == "admit":
                     round_kind = "delta-check"
-        budget = _ROUND.RoundBudget(len(verdicts), counted, budget_kinds_for_streak.count("verdict-less"), cap, state,
+        budget = _ROUND.RoundBudget(len(verdicts), counted, kinds.count("verdict-less"), cap, state,
             len(rows) + 1, len(rows) + 1 if rows else 0,
             round_kind,
             _round_action(state, node.get("kind")), closure, counted < streak,

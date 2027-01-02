@@ -27,6 +27,7 @@ import dispatch_terminal_commit as TERMINAL  # noqa: E402
 import start_receipt  # noqa: E402
 import work_start as W  # noqa: E402
 from review_source_subject import is_implementation_review, is_source_test, seal_attempt  # noqa: E402
+from workflow_state import route_node  # noqa: E402
 
 R = W._route_module()
 PARENT = "fixture-parent"
@@ -379,6 +380,102 @@ class ClosedTeamCorrectTest(unittest.TestCase):
         self.assertEqual((code, receipt["reason"]), (69, f"worktree-missing:{self.repo}"), receipt)
         self.assertIn(W.WORK_FOLDER_GONE, receipt["next_step"])
         self.assertEqual(W._corrections_of(route), [])
+
+    def qa_round(self, route, node, attempt, *, verdict=True):
+        identity = {"route_id": route["route_id"], "route_hash": route["route_hash"], "route_node": node["id"]}
+        binding = seal_attempt(self.jobs, route, node, attempt, worktree=self.repo)
+        self.row(attempt, "done", dispatch_depth="2", worker_type=node.get("worker_type") or "stage",
+                 note="completed-marker" if verdict else "dead-worker-blocked",
+                 failure_class="pass" if verdict else "blocked", launch_started="1",
+                 launch_outcome="reaped-before-publish", **identity, **binding)
+
+    def open_correction(self, path, text):
+        code, receipt, err, starts = self.cli(text, given=str(path))
+        self.assertEqual((code, starts), (0, 1), (receipt, err))
+        target = Path(receipt["route_file"])
+        return json.loads(target.read_text()), target
+
+    def test_first_unchanged_correction_starts_after_two_verdicts_in_the_closed_cycle(self):
+        from review_input import _dispatch_node_module
+        dispatch = _dispatch_node_module()
+        route, path = self.compose(shape="solo", graph=None, intensity="standard", slug="solo-two-verdicts")
+        self.qa_round(route, route_node(route, "impl-review"), "att-prior")
+        self.finish(route, path, "two-verdicts")
+        new, target = self.open_correction(path, "Update only the report.")
+        node = route_node(new, "impl-review")
+
+        argv = ["dispatch-node.py", "--route", str(target), "--node", node["id"],
+                "--action", "dry-run", "--adapter", "codex", "--jobs", str(self.jobs),
+                "--parent", "att-fixture-owner"]
+        out = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(dispatch, "run_launcher", return_value=0) as run, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ended:
+            dispatch.main()
+        self.assertEqual(ended.exception.code, 0, out.getvalue())
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[1], "dry-run")
+        self.assertFalse((R.completion_dir(new["route_id"], jobs=self.jobs) / "impl-review.json").exists())
+
+    def test_second_corrections_admit_fresh_review_and_test_rounds(self):
+        from review_input import _dispatch_node_module
+        dispatch = _dispatch_node_module()
+        for shape, intensity, change in (("solo", "standard", False), ("solo", "strong", True),
+                                          ("staged", "standard", False)):
+            with self.subTest(shape=shape, intensity=intensity, changed_source=change):
+                tag = f"{shape}-{intensity}-rounds"
+                graph = None if shape == "solo" else "plan,plan-check,execute,impl-review,test,report"
+                route, path = self.compose(shape=shape, graph=graph, intensity=intensity, slug=tag)
+                self.finish(route, path, tag)
+                first, first_path = self.open_correction(path, "Follow-up one.")
+                if change:
+                    self.commit("first corrected source")
+                self.finish(first, first_path, tag + "-first")
+                second, _ = self.open_correction(path, "Follow-up two.")
+                if change:
+                    self.commit("second corrected source")
+                for node in second["nodes"]:
+                    if node["id"] == "test" or node["id"].startswith("impl-review"):
+                        with self.subTest(node=node["id"]):
+                            admission = dispatch.admit_round(second, node, self.jobs, record_auto_revisions=False)
+                            budget = admission.budget
+                            self.assertEqual((budget.state, budget.verdict_rounds, budget.next_round),
+                                             ("admit", 0, 1), budget)
+                            if change and node["kind"] == "review-worker":
+                                self.assertEqual(budget.round_kind, "delta-check")
+                                rows = dispatch.prior_round_attempts(self.jobs, second["route_id"], node["id"], route=second)
+                                prompt = dispatch.round_protocol_block(budget, rows, "review", node["id"], jobs=self.jobs,
+                                                                       current_manifest=admission.source_subject_manifest)
+                                self.assertIn("delta check", prompt)
+                                self.assertIn("README", prompt)
+
+    def test_resume_counts_rounds_in_the_same_correction_cycle(self):
+        from review_input import _dispatch_node_module
+        dispatch = _dispatch_node_module()
+        route, path = self.compose(shape="solo", graph=None, intensity="standard", slug="solo-round-resume")
+        self.finish(route, path, "before-resume")
+        check = "impl-review"
+        old_node = route_node(route, check)
+        self.qa_round(route, old_node, "att-old-verdictless-1", verdict=False)
+        self.qa_round(route, old_node, "att-old-verdictless-2", verdict=False)
+        correction, _ = self.open_correction(path, "Follow-up with its own rounds.")
+        node = route_node(correction, check)
+        budget = dispatch.admit_round(correction, node, self.jobs, record_auto_revisions=False).budget
+        self.assertEqual((budget.state, budget.verdictless_streak), ("admit", 0), budget)
+        self.qa_round(correction, node, "att-new-first")
+        self.qa_round(correction, node, "att-new-second")
+        resumed = R.build_continuation_route(correction, resume_from_node=check, requested_boundary=check,
+                                             reason="resume unfinished work", artifact_root=self.root)
+        target = R.canonical_route_path(self.root, resumed["route_id"])
+        R.publish_continuation_route(resumed, correction, target)
+        for current in (correction, resumed):
+            budget = dispatch.admit_round(current, route_node(current, check), self.jobs,
+                                          record_auto_revisions=False).budget
+            self.assertEqual((budget.state, budget.verdict_rounds, budget.cap), ("exhausted", 2, 2), budget)
+        self.qa_round(correction, node, "att-new-verdictless-1", verdict=False)
+        self.qa_round(resumed, route_node(resumed, check), "att-new-verdictless-2", verdict=False)
+        budget = dispatch.admit_round(resumed, route_node(resumed, check), self.jobs,
+                                      record_auto_revisions=False).budget
+        self.assertEqual((budget.state, budget.verdictless_streak), ("verdictless-bound", 2), budget)
 
     def test_a_closed_route_without_execute_offers_a_compose_command_for_the_submitted_file(self):
         route, path = self.compose(graph="plan,plan-check,report", slug="no-execute")
