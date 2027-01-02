@@ -2493,6 +2493,17 @@ class ComputeHostsTest(unittest.TestCase):
                 (run_dir / "exit_code").write_text("5\n", encoding="utf-8")
         with mock.patch.object(module, "_run_session_alive", return_value=None):
             self.assertEqual(module._run_end(run_dir, sleep=later), 5)
+        # A training of days is not read every two seconds: after ten minutes it is looked at every twenty.
+        (run_dir / "exit_code").unlink()
+        slept.clear()
+
+        def much_later(seconds):
+            slept.append(seconds)
+            if len(slept) == 302:
+                (run_dir / "exit_code").write_text("0\n", encoding="utf-8")
+        with mock.patch.object(module, "_run_session_alive", return_value=True):
+            self.assertEqual(module._run_end(run_dir, sleep=much_later), 0)
+        self.assertEqual((set(slept[:299]), slept[299:]), ({2}, [20, 20, 20]))
         (run_dir / "exit_code").unlink()
         for kept_there, end in ((9, 9), (None, 1)):
             with self.subTest(kept_there=kept_there), contextlib.redirect_stderr(io.StringIO()) as said, \

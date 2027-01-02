@@ -260,8 +260,7 @@ def _resource_payload_tokens(argv):
 _COMPUTE_HOSTS_PARSER = None
 
 
-def _resource_compute_hosts_run(argv):
-    """Parse a remote compute-hosts invocation without launching it."""
+def _parse_compute_run(argv):
     global _COMPUTE_HOSTS_PARSER
     if _COMPUTE_HOSTS_PARSER is None:
         import importlib.util
@@ -273,9 +272,35 @@ def _resource_compute_hosts_run(argv):
         spec.loader.exec_module(module)
         _COMPUTE_HOSTS_PARSER = module
     try:
-        parsed = _COMPUTE_HOSTS_PARSER.parse_run_invocation(argv)
+        return _COMPUTE_HOSTS_PARSER.parse_run_invocation(argv)
     except (SystemExit, TypeError, ValueError):
         return None
+
+
+def starts_compute_run(command):
+    """Whether this command is one `compute-hosts run`, with or without `env NAME=value` before it.
+
+    That command returns once the work has started on the host it names. A job made of it waits for the
+    work's own end, and reserves no GPU here: `compute-hosts` reserves the cards on that host."""
+    words = list(command)
+    if words and Path(words[0]).name == "env":
+        words = words[1:]
+        while words and re.match(r"[A-Za-z_][A-Za-z0-9_]*=", words[0]):
+            words = words[1:]
+    return (any(Path(word).name in {"compute-hosts", "compute-hosts.py"} for word in words[:2])
+            and _parse_compute_run(words) is not None)
+
+
+def launch_gpus(node, command, **options):
+    """This host's GPU admission for one launch: (lease file, lease, payload environment)."""
+    if starts_compute_run(command):
+        return None, None, {"HEARTING_COMPUTE_WAIT": "1"}
+    return gpu_leases.resource_admission(node, command, **options)
+
+
+def _resource_compute_hosts_run(argv):
+    """Parse a remote compute-hosts invocation without launching it."""
+    parsed = _parse_compute_run(argv)
     cwd = getattr(parsed, "cwd", None)
     payload = getattr(parsed, "command", None)
     if (not isinstance(cwd, str) or not Path(cwd).is_absolute()
@@ -1087,7 +1112,7 @@ def start_verified(registry, args, route, route_file, placeholder, *,
         # devices before arming/releasing the actual execution.
         queued_intent = intent_only
         if not queued_intent:
-            lease_path, gpu_lease, gpu_env = gpu_leases.resource_admission(
+            lease_path, gpu_lease, gpu_env = launch_gpus(
                 node, placeholder["command"], gpu_scoped=args.node in gpu_resource_nodes(route),
                 share=getattr(args, "share", False), jobs=jobs, run_id=args.run_id)
         output_receipt = RUN_EVIDENCE.paths({"artifact_base": artifacts["AGENT_ARTIFACT_OUTPUT_DIR"],
@@ -2957,7 +2982,7 @@ def _main(argv=None, *, controller=None):
             Path(str(sentinel)+".partial").unlink()
         lease_path, gpu_lease, gpu_env = None, None, {}
         try:
-            lease_path, gpu_lease, gpu_env = gpu_leases.resource_admission(
+            lease_path, gpu_lease, gpu_env = launch_gpus(
                 node, command, gpu_scoped=args.node in gpu_resource_nodes(route),
                 share=args.share, jobs=args.jobs, run_id=args.run_id)
         except Exception:
