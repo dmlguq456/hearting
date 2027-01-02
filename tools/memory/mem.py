@@ -39,6 +39,15 @@ from pathlib import Path
 _PROCESS_STARTED = time.monotonic()
 
 MEM_MODULE_DIR = Path(__file__).resolve().parent
+
+# The `mem` launcher on PATH runs on the first python3 there, which can be too old
+# (an activated environment, the system's own). Start again on the one Hearting chooses.
+_SELECT_PYTHON = MEM_MODULE_DIR.parents[1] / "utilities" / "select-python.sh"
+if __name__ == "__main__" and sys.version_info < (3, 11) and _SELECT_PYTHON.is_file():
+    os.execv("/bin/sh", ["sh", "-c", '. "$0"; if [ -n "$HEARTING_PYTHON_ERROR" ]; then '
+                         'echo "mem: $HEARTING_PYTHON_ERROR" >&2; exit 1; fi; exec "$HEARTING_PYTHON" "$@"',
+                         str(_SELECT_PYTHON), str(Path(__file__).resolve()), *sys.argv[1:]])
+
 if str(MEM_MODULE_DIR) not in sys.path:
     sys.path.insert(0, str(MEM_MODULE_DIR))
 
