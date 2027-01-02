@@ -684,9 +684,11 @@ class CardConsumeTest(TidyCase):
                 self.card(sid, f"card-{harness}", harness=harness)
                 sent, deferred, startup = [], [], {}
                 with mock.patch.object(st, "read_latest_card", wraps=st.read_latest_card) as read:
-                    st.run_hook(harness, "start", sid, source="compact", cwd=str(self.cwd),
+                    st.run_hook(harness, "start", sid, source="resume", cwd=str(self.cwd),
                                 render_context=False, emit=sent.append, deferred=deferred)
                     read.assert_not_called()
+                st.run_hook(harness, "start", sid, source="compact", cwd=str(self.cwd),
+                            render_context=False, emit=sent.append, deferred=deferred)
                 self.assertEqual(sent, [])
                 self.assertEqual(deferred, [])
                 st.run_hook(harness, "prompt", sid, cwd=str(self.cwd), emit=sent.append,
