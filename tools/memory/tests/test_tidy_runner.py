@@ -221,7 +221,10 @@ def jsonl(path: Path, rows) -> None:
 
 
 def claude_row(kind: str, text: str, cwd: str = "/w") -> dict:
-    return {"type": kind, "cwd": cwd, "sessionId": "s", "message": {"role": kind, "content": text}}
+    row = {"type": kind, "cwd": cwd, "sessionId": "s", "message": {"role": kind, "content": text}}
+    if kind == "user":
+        row.update(origin="human", promptSource="typed")
+    return row
 
 
 def alive(pid: int) -> bool:
@@ -448,19 +451,19 @@ class IdleBackgroundCardRunTest(RunnerCase):
             self.assertIn("FULL-HISTORY-END", data["idle_card"]["previous_card"])
             self.assertEqual(data["idle_card"]["card_format"], st.card_format.policy())
             text = data["idle_card"]["conversation"]
-            # The card's input and the sessions' input read one way: the peer row is tagged alike, and sent once.
-            self.assertTrue(data["idle_card"]["append_caller_session_text"])
-            text += next(row["text"] for row in data["sessions"] if row["sid"] == sid)
+            self.assertFalse(data["idle_card"]["append_caller_session_text"])
             self.assertEqual((text.count("[peer] 내일 보고하겠습니다"), text.count("[user] 내일 보고하겠습니다")), (1, 0))
-            # A mixed row reads alike in the whole conversation and in the shared unread tail (PR #2001 review Δ6).
+            # The idle card still receives every peer message, including the mixed rows.
             for mine, promise in (("옛 저장 방식은 내가 정한다", "옛 약속"), ("새 저장 방식도 내가 정한다", "새 약속")):
                 self.assertEqual((text.count("[user] " + mine), text.count("[peer] " + envelope.format(promise)),
                                   text.count(promise)), (1, 1, 1))
-            self.assertIn("[user] 새 저장 방식도 내가 정한다\n[peer] " + envelope.format("새 약속"),
-                          next(row["text"] for row in data["sessions"] if row["sid"] == sid))
+            self.assertIn("[user] 새 저장 방식도 내가 정한다", data["sessions"][0]["text"])
+            self.assertNotIn("[peer]", data["sessions"][0]["text"])
             self.assertIn(original, text)
             self.assertNotIn(original, data["sessions"][0]["text"])
             self.assertEqual(len(self.calls()), 1)
+            argv = self.calls()[0]["argv"]
+            self.assertEqual(argv[argv.index("--model-profile") + 1], "balanced-deep")
             self.assertEqual(st.read_prompt_seq(seat), sequence)
             self.assertEqual(st.read_latest_card(seat)["body"], body)
             self.assertTrue(clear._accepted_queue_relation(clear.read_reservation(seat.key), seat))
@@ -613,7 +616,7 @@ class EnqueueTest(RunnerCase):
         data = self.saved_input()
         self.assertEqual(data["caller"], {"harness": "claude", "sid": CHOICE_SID})
         self.assertEqual(data["limits"], {"max_new_records": 10, "max_duplicate_groups": 5})
-        self.assertIn("정리 시험을 시작합니다", data["sessions"][0]["text"])
+        self.assertEqual(data["sessions"][0]["text"], "")  # A choice alone still dispatches the worker.
         self.assertIn("저장 방식을 어떻게 할까요?", {c["question"] for c in data["user_choices"]})
         self.assertEqual(data["sessions"][0]["cursor_from"], 0)
 
@@ -649,7 +652,7 @@ class EnqueueTest(RunnerCase):
         self.assertEqual(argv[0], "--start")
         self.assertEqual(value("--worker-type"), "support")
         self.assertEqual(value("--unit"), "ops/session-tidy-memory")
-        self.assertEqual(value("--model-profile"), "balanced-deep")
+        self.assertEqual(value("--model-profile"), "balanced")
         self.assertEqual(value("--dispatch-depth"), "1")
         self.assertEqual(value("--capability"), "session-tidy")
         self.assertEqual(value("--slug"), f"session-{qid}")
@@ -690,10 +693,20 @@ class EnqueueTest(RunnerCase):
         self.assertFalse((self.state / "queue").exists())
 
     def test_nothing_new_to_tidy_ends_without_a_worker(self):
-        qid = self.enqueue("sid-empty")      # no record of this session at all
+        sid = "sid-empty"
+        path = self.transcript(sid, [claude_row("assistant", "An automated note")])
+        card = self.cli("card", "--harness", "claude", "--session-id", sid, "--text", "Keep the current card")
+        self.assertEqual(card.returncode, 0, card.stderr)
+        qid = self.enqueue(sid)
         self.wait_status(qid, "notified")
         self.assertEqual(self.calls(), [])
+        self.assertEqual(self.watermark(sid)["cursor"], path.stat().st_size)
         self.assertEqual(self.notices(), ["[정리] 새로 정리할 대화가 없습니다."])
+        with self.iso.patched_environ(self.env()):
+            st.run_hook("claude", "start", sid, source="compact", cwd=str(self.cwd), render_context=False)
+            sent = []
+            st.run_hook("claude", "prompt", sid, cwd=str(self.cwd), prompt_text="Next task", emit=sent.append)
+        self.assertIn("Keep the current card", "\n".join(sent))
 
 
 class ProjectCardSlotRunTest(RunnerCase):
@@ -1124,6 +1137,28 @@ class HandCallCwdTest(RunnerCase):
 class NativeCwdAttributionTest(RunnerCase):
     VARIANTS = ("claude", "codex", "opencode-v1", "opencode-v2")
 
+    def test_memory_input_keeps_exact_words_and_nearby_reply_tails(self):
+        opening = "버" * 1200 + "앞" * 1100 + "뒤" * 400
+        closing = "버" * 300 + "끝" * 1500
+        first, second, last = "저장 방식을 바꿔 주세요\n지금 쓰는 경로도 보존해 주세요", "기록은 한 곳에 모아 주세요", "세 번째 방안으로 해 주세요"
+        rows = [("assistant", opening), ("user", first), ("user", second),
+                ("assistant", "작업 중간 설명 " + "무" * 70000), ("user", "[Completion notice] The task ended"),
+                ("user", "다른 창에서 온 답\n(runtime-from: test)"),
+                ("assistant", "바로 앞 제안"), ("user", last), ("assistant", "답변 중간 설명"), ("assistant", closing)]
+        expected = f"[assistant] {opening[-1500:]}\n[user] {first}\n[user] {second}\n[assistant] 바로 앞 제안\n[user] {last}\n[assistant] {closing[-1500:]}"
+        for harness in ("claude", "codex", "opencode"):
+            with self.subTest(harness=harness), self.iso.patched_environ():
+                cwd = str(self.cwd)
+                path, sid = write_harness_record(self.iso, harness, "narrow", rows, cwd, typed=True)
+                seat = st.resolve_seat(harness, self.cwd, sid=sid)
+                item = runner.enqueue_item(seat, harness, sid, cwd, str(path), start=False)
+                bundle = runner.assemble(item, item["id"], self.state / "runs" / item["id"])
+                session, = json.loads(bundle.path.read_text())["sessions"]
+                self.assertEqual(session["text"], expected)
+                self.assertEqual([at for at, _when in session["said"]],
+                                 [expected.index(f"[user] {word}") for word in (first, second, last)])
+                self.assertEqual(session["own"], [expected.index(f"[user] {word}") for word in (second, last)])
+
     def test_assemble_counts_conversation_across_six_megabytes_of_tools(self):
         for harness in ("claude", "codex", "opencode"):
             with self.subTest(harness=harness), self.iso.patched_environ():
@@ -1151,6 +1186,7 @@ class NativeCwdAttributionTest(RunnerCase):
                             else:
                                 rows = [codex_row("user", word), {"type": "response_item", "payload": {
                                     "type": "function_call_output", "output": payload}}]
+                                rows[0]["payload"]["internal_chat_message_metadata_passthrough"] = {"content_item_kinds": ["user.text"]}
                             for row in rows:
                                 out.write(json.dumps(row, ensure_ascii=False) + "\n")
                 self.assertGreater(path.stat().st_size, 6 * 1024 * 1024)
@@ -1163,7 +1199,7 @@ class NativeCwdAttributionTest(RunnerCase):
 
     def native_record(self, variant, number, cwd, text, active=None):
         if variant in ("claude", "codex"):
-            path, sid = write_harness_record(self.iso, variant, f"project-{number}", [("user", text)], str(cwd))
+            path, sid = write_harness_record(self.iso, variant, f"project-{number}", [("user", text)], str(cwd), typed=True)
             if active is not None:
                 os.utime(path, (active, active))
             return sid, path
@@ -1429,7 +1465,7 @@ class NativeCwdAttributionTest(RunnerCase):
 
 
 class PeerLineRunTest(RunnerCase):
-    """A ``[peer]`` line marks another session's words; this session's own promise stays as it was."""
+    """The memory input keeps the promise to the user while omitting the peer's words."""
 
     def test_own_promises_stay_in_the_input_and_are_still_written(self):
         self.transcript("sid-A", [
@@ -1444,8 +1480,7 @@ class PeerLineRunTest(RunnerCase):
         self.wait_status(qid, "notified")
         self.assertEqual(self.saved_input()["sessions"][0]["text"].splitlines(), [
             "[user] 보고서 초안을 내일까지 부탁해요",
-            "[assistant] 내일 오전까지 보고서 초안을 드리겠습니다",
-            "[peer] 다른 저장소 일은 제가 모레 끝내겠습니다", "", "(peer-from: codex [d4] 감독 ; ref=" + "a" * 32 + ")"])
+            "[assistant] 내일 오전까지 보고서 초안을 드리겠습니다"])
         written = [r for r in self.records().values() if r[1] == "unresolved-obligation"]
         self.assertEqual([(r[0], r[3]) for r in written],
                          [("active", "Deliver the report draft by tomorrow morning, as promised in this session.")])

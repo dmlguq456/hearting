@@ -35,9 +35,9 @@ The worker is registered under the session's own git worktree; a session outside
 the seat's home worktree, ``${XDG_DATA_HOME:-~/.local/share}/hearting/home-worktree``, made once
 (:func:`home_worktree`); its artifact root is that folder's ``.agent_reports``.
 
-Reading is tail first (``tidy_transcripts.read_pending``): the newest unread range's last whole
-rows are the worker's input; only a successful apply removes that range from the unread ones, so a
-long record's older front stays pending and a short result line says "일부만 읽음(범위)".  A finished
+Reading is tail first (``tidy_transcripts.read_pending``): the worker gets directly typed words
+and nearby replies in chronological order. Successful apply or an empty tidy clears the read ranges,
+so older unread ranges stay pending and a short result line says "일부만 읽음(범위)". A finished
 batch also refreshes the seat card's "참고할 기억" list (``session_tidy.update_memory_refs``).
 
 Test hooks are honoured only inside a test root: ``HEARTING_TIDY_TEST_ROOT`` must
@@ -85,7 +85,6 @@ except ImportError:  # a partial tree without it (e.g. a fixture release): no re
 SCHEMA = 1
 UNIT = "ops/session-tidy-memory"
 CAPABILITY = "session-tidy"
-MODEL_PROFILE = "balanced-deep"
 MODEL_ROLE = "deep editor"
 
 TUNABLES = {
@@ -649,7 +648,7 @@ def assemble(item: dict, batch: str, run_dir: Path) -> Bundle:
             skipped.append({"harness": target["harness"], "sid": target["sid"], "reason": "no-record"})
             continue
         chunk = tt.read_pending(target["harness"], target["sid"], target["transcript"],
-                                limit_bytes=min(SESSION_CHUNK_BYTES, remaining))
+                                limit_bytes=min(SESSION_CHUNK_BYTES, remaining), memory=True)
         if chunk.error:
             skipped.append({"harness": target["harness"], "sid": target["sid"], "reason": chunk.error})
             continue
@@ -939,7 +938,7 @@ def remove_exchange(path, only_conversation: bool = False) -> bool:
     return _gone(folder)
 
 
-def launch_command(item: dict, prompt: Path, slug: str) -> list:
+def launch_command(item: dict, prompt: Path, slug: str, *, idle_card=False) -> list:
     injected = injected_executable("HEARTING_TIDY_WORKER_CMD")
     harness = WORKER_HARNESS.get(item["harness"], "claude")
     if injected:
@@ -951,7 +950,8 @@ def launch_command(item: dict, prompt: Path, slug: str) -> list:
         "--slug", slug, "--capability", CAPABILITY, "--capability-mode", "default",
         "--intensity", "standard", "--dispatch-depth", "1", "--worker-type", "support",
         "--unit", UNIT, "--owner", CAPABILITY, "--assigned-contract", "session-tidy-memory",
-        "--model-profile", MODEL_PROFILE, "--model-role", MODEL_ROLE, "--prompt-file", str(prompt)]
+        "--model-profile", "balanced-deep" if idle_card else "balanced",
+        "--model-role", MODEL_ROLE, "--prompt-file", str(prompt)]
 
 
 def parse_receipt(text: str) -> dict:
@@ -967,7 +967,7 @@ def dispatch_worker(item: dict, batch: str, run_dir: Path, bundle: Bundle) -> di
     prompt = write_prompt(run_dir, batch, bundle)
     slug = os.environ.get("HEARTING_TIDY_SLUG") if test_root() else None
     slug = re.sub(r"[^a-z0-9-]", "-", (slug or f"session-{batch}").lower())[:64]
-    command = launch_command(item, prompt, slug)
+    command = launch_command(item, prompt, slug, idle_card=bundle.idle_card_requested)
     deadline = time.monotonic() + tunable("GOVERNOR_WAIT")
     attempt = 0
     while True:

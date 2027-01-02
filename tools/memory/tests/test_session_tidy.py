@@ -2656,6 +2656,37 @@ class TailFirstReadingTest(TidyCase):
             self.assertTrue(first.pending_after)
             self.assertEqual([c["answers"] for c in first.choices], [["Yes"]])
 
+    def test_memory_input_does_not_fetch_a_reply_that_was_already_read(self):
+        path = self.iso.root / "earlier-reply.jsonl"
+        jsonl(path, [claude_row("assistant", "이전 구간의 제안")])
+        with self.library():
+            tt.mark_applied("claude", self.SID, tt.read_pending("claude", self.SID, path))
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps({**claude_row("user", "그게 최선이겠네요"),
+                                         "origin": "human", "promptSource": "typed"}) + "\n")
+            chunk = tt.read_pending("claude", self.SID, path, memory=True)
+            self.assertEqual(chunk.text, "[user] 그게 최선이겠네요")
+            self.assertEqual(chunk.own, [0])
+
+    def test_memory_input_keeps_the_closing_reply_when_an_unread_range_does_not_fit(self):
+        path = self.iso.root / "two-ranges.jsonl"
+        texts = (("user", "Please keep the earlier decision"), ("assistant", "I will keep it"),
+                 ("assistant", "An already read reply"), ("user", "Please keep the newer decision"))
+        lines = [json.dumps({**claude_row(role, text), "origin": "human", "promptSource": "typed"}).encode() + b"\n"
+                 for role, text in texts]
+        path.write_bytes(b"".join(lines))
+        older_end, append_at = sum(map(len, lines[:2])), sum(map(len, lines[:3]))
+        with self.library():
+            st.atomic_write_json(tt.watermark_path("claude", self.SID), {
+                "schema": 3, "cursor": 0, "unit": "byte", "end": append_at, "pending": [[0, older_end]]})
+            first = tt.read_pending("claude", self.SID, path, limit_bytes=64, memory=True)
+            self.assertEqual(first.text, "[user] Please keep the newer decision")
+            self.assertEqual(first.pending_after, [[0, older_end]])
+            tt.mark_applied("claude", self.SID, first)
+            second = tt.read_pending("claude", self.SID, path, limit_bytes=64, memory=True)
+            self.assertEqual(second.text, "[user] Please keep the earlier decision\n[assistant] I will keep it")
+            self.assertFalse(second.pending_after)
+
     def test_opencode_holds_back_at_an_open_question_and_rereads_a_row_that_changed(self):
         load_opencode_fixture(self.iso.opencode_db)
         original = tt.now_epoch
@@ -3979,7 +4010,7 @@ def peer_form_rows(pm, pr, harness):
     return out
 
 
-def write_harness_record(iso, harness, sid, rows, cwd):
+def write_harness_record(iso, harness, sid, rows, cwd, *, typed=False):
     """One conversation record in the harness's own on-disk shape; returns ``(source, sid)``."""
     if harness == "claude":
         path = iso.claude_dir / "projects" / "-forms" / f"{sid}.jsonl"
@@ -3991,14 +4022,19 @@ def write_harness_record(iso, harness, sid, rows, cwd):
                     "type": "hook_additional_context", "hookEvent": "UserPromptSubmit", "content": [text]}})
             else:
                 out.append({"type": kind, "cwd": cwd, "sessionId": sid, "message": {"role": kind, "content": text}})
+                if kind == "user" and typed:
+                    out[-1].update(origin="human", promptSource="typed")
         jsonl(path, out)
         return path, sid
     if harness == "codex":
         sid = "33333333-3333-4333-8333-" + hashlib.sha256(sid.encode()).hexdigest()[:12]
         path = iso.codex_home / "sessions" / "2026" / "11" / "29" / f"rollout-2026-11-29T01-00-00-{sid}.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
-        jsonl(path, [{"type": "session_meta", "payload": {"id": sid, "cwd": cwd}}]
-              + [codex_row(kind, text) for kind, text in rows])
+        out = [codex_row(kind, text) for kind, text in rows]
+        for row in out:
+            if typed and row["payload"]["role"] == "user":
+                row["payload"]["internal_chat_message_metadata_passthrough"] = {"content_item_kinds": ["user.text"]}
+        jsonl(path, [{"type": "session_meta", "payload": {"id": sid, "cwd": cwd}}, *out])
         return path, sid
     db = iso.root / f"opencode-{sid}.db"
     con = sqlite3.connect(db)
