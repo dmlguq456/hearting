@@ -407,7 +407,7 @@ def _reaper_copy(record: str) -> str:
 
 
 def _spawn(argv: list[str], lock: int) -> None:
-    """Run ``argv`` in its own session with only /dev/null and ``lock`` (as fd 3); wait.
+    """Run ``argv`` (it makes its own session) with only /dev/null and ``lock`` (as fd 3); wait.
 
     No pipe or descriptor of the caller reaches it, so a caller whose output is being
     read (``subprocess.run(capture_output=True)``) is never kept open by it.
@@ -427,8 +427,7 @@ def _spawn(argv: list[str], lock: int) -> None:
     source = fcntl.fcntl(lock, fcntl.F_DUPFD_CLOEXEC, 10)
     actions.append((os.POSIX_SPAWN_DUP2, source, 3))
     try:
-        pid = os.posix_spawn(argv[0], argv, {"PATH": os.defpath}, file_actions=actions,
-                             setsid=True)
+        pid = os.posix_spawn(argv[0], argv, {"PATH": os.defpath}, file_actions=actions)
     finally:
         os.close(source)
     try:
@@ -665,10 +664,14 @@ def _main(argv: list[str]) -> int:
     if anchor is None:
         return 2
     os.chdir("/")
+    # Made here, not by posix_spawn: a Python built for an older libc (uv's) has no `setsid`
+    # there and raises, and then no reaper ran at all.
+    if os.getsid(0) != os.getpid():
+        os.setsid()
     if mode == "--detach":
         # fd 3 (the lock) is inheritable here; the reaper keeps it.
         os.posix_spawn(_python(), [_python(), "-I", "-S", os.path.abspath(__file__), "--reap",
-                                   record, name], {"PATH": os.defpath}, setsid=True)
+                                   record, name], {"PATH": os.defpath})
         return 0
     try:
         _finish_abandoned(record, anchor)

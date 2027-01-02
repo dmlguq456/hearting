@@ -150,7 +150,7 @@ OUTSIDE = textwrap.dedent("""\
             parent = open("/proc/%d/cmdline" % os.getppid(), "rb").read()
         except OSError:
             parent = b""
-        if b"posix_spawn" not in parent:
+        if b"start_new_session" not in parent:
             break
         time.sleep(0.02)
     sys.path.insert(0, utilities)
@@ -411,8 +411,8 @@ class DetachedLifetimeTest(unittest.TestCase):
         # An intermediate starts it in its own session and exits at once, so the
         # process is no descendant of this test when it starts its helper.
         subprocess.run([sys.executable, "-c",
-                        "import os, sys; os.posix_spawn(sys.executable, [sys.executable, *sys.argv[1:]],"
-                        " {'PATH': os.defpath}, setsid=True)",
+                        "import os, subprocess, sys; subprocess.Popen([sys.executable, *sys.argv[1:]],"
+                        " env={'PATH': os.defpath}, start_new_session=True)",
                         str(script), str(UTILITIES), str(self.sleeper), self.token, str(out)],
                        check=True, timeout=60)
         self.wait_until(out.exists, "the outside process did not report its helper")
