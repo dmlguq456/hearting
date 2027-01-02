@@ -169,12 +169,6 @@ primary or a separate cycle. Use the owning capability's existing report/editori
 stage for internal writing; consume lab results here only for the independent
 document goal. Corrections to an existing paper belong to refine/apply.
 
-After finalization makes the canonical `final-artifact` durable, evaluate the
-route-sealed optional artifact-sink extension. When available, offer the
-artifact through the app-neutral receipt contract. When unavailable, record
-`skipped/extension-unavailable`; do not fail or duplicate the finalized
-document.
-
 ## Adapter Realization
 
 | Adapter | Realization |

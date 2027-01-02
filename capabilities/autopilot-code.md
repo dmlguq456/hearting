@@ -293,10 +293,6 @@ Additional code-entry gates:
    The owner never sets an `AGENT_DISPATCH_*` lifecycle override and never reads harness utility sources looking for one — the runtime evidence-binds that assertion (SD-72, `core/OPERATIONS.md` §5.10). When the runtime hands a foreground `dispatch-batch` call to the background, that call has not failed: poll `dispatch-current --route <id>` or wait at the runtime join rather than switching lifecycle.
 7. Before each durable write-back or commit, re-run git/worktree safety and stop if `HEAD` or merge state changed unexpectedly.
 8. Record implementation evidence and verification results in `pipeline_summary.md`.
-9. After the durable report terminal, evaluate the route-sealed optional
-   artifact-sink extension. When available, offer `final_report.md` through the
-   app-neutral receipt contract; otherwise record
-   `skipped/extension-unavailable` without changing code-cycle completion.
 
 If Git reports an index-lock error, preserve that failure and its partial
 state; attach only the shared read-only diagnosis in core/OPERATIONS.md §5.9.

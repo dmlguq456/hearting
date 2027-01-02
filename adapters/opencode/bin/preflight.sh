@@ -733,13 +733,11 @@ source=loops/README.md
 status=unsupported
 runtime_surface=missing-native-loop
 trigger=external-scheduler
-related_extension=artifact-sink
-extension_check=adapters/opencode/bin/preflight.sh artifact-sink --check
 native_extension_surface=application-owned-plugin
 scheduler_surface=external-application
 action=not-implemented-in-repo
-fallback=extension-unavailable-or-application-scheduler
-note=The note application owns note semantics and scheduling; this harness exposes only the optional app-neutral artifact-sink port.
+fallback=application-scheduler
+note=The note application owns note semantics and scheduling.
 EOF
         ;;
       runtime-watch)

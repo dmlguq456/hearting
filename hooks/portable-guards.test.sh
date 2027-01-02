@@ -1262,10 +1262,9 @@ if "$CODEX" loop-info note >"$TMP/codex_loop_note.out" 2>"$TMP/codex_loop_note.e
   && grep -q '^loop=note$' "$TMP/codex_loop_note.out" \
   && grep -q '^status=unsupported$' "$TMP/codex_loop_note.out" \
   && grep -q '^runtime_surface=missing-native-loop$' "$TMP/codex_loop_note.out" \
-  && grep -q '^related_extension=artifact-sink$' "$TMP/codex_loop_note.out" \
   && grep -q '^native_extension_surface=application-owned-plugin$' "$TMP/codex_loop_note.out" \
   && grep -q '^scheduler_surface=external-application$' "$TMP/codex_loop_note.out" \
-  && grep -q '^fallback=extension-unavailable-or-application-scheduler$' "$TMP/codex_loop_note.out"; then
+  && grep -q '^fallback=application-scheduler$' "$TMP/codex_loop_note.out"; then
   ok "codex loop wrapper marks missing note loop unsupported"
 else
   bad "codex loop wrapper should mark missing note loop unsupported"
@@ -2998,10 +2997,9 @@ if "$OPENCODE" loop-info note >"$TMP/opencode_loop_note.out" 2>"$TMP/opencode_lo
   && grep -q '^loop=note$' "$TMP/opencode_loop_note.out" \
   && grep -q '^status=unsupported$' "$TMP/opencode_loop_note.out" \
   && grep -q '^runtime_surface=missing-native-loop$' "$TMP/opencode_loop_note.out" \
-  && grep -q '^related_extension=artifact-sink$' "$TMP/opencode_loop_note.out" \
   && grep -q '^native_extension_surface=application-owned-plugin$' "$TMP/opencode_loop_note.out" \
   && grep -q '^scheduler_surface=external-application$' "$TMP/opencode_loop_note.out" \
-  && grep -q '^fallback=extension-unavailable-or-application-scheduler$' "$TMP/opencode_loop_note.out"; then
+  && grep -q '^fallback=application-scheduler$' "$TMP/opencode_loop_note.out"; then
   ok "opencode loop wrapper marks missing note loop unsupported"
 else
   bad "opencode loop wrapper should mark missing note loop unsupported"

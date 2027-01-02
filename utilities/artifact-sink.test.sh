@@ -20,16 +20,12 @@ if [ "$1" = --check ]; then printf '{"status":"connected"}\n'; exit 0; fi
 python3 - "$2" <<'PY'
 import json, sys
 v=json.load(open(sys.argv[1], encoding='utf-8'))
-base={'schema_version','event','source_path','source_capability','project_root','status','completed_at'}
 assert v['event']=='artifact.completed' and v['status']=='completed'
-if v['schema_version']==1:
-    assert set(v)==base
-else:
-    bundle={'schema_version','event','status','completed_at','bundle_id','version','entrypoint'}
-    assert v['schema_version']==2 and set(v)==bundle
-    assert v['bundle_id']=='demo/eval-1' and v['version']=='v2' and v['entrypoint']=='report/index.html'
-    assert not {'bundle_path','source_path','source_capability','project_root','body'} & set(v)
-    assert not v['entrypoint'].startswith('/')
+bundle={'schema_version','event','status','completed_at','bundle_id','version','entrypoint'}
+assert v['schema_version']==2 and set(v)==bundle
+assert v['bundle_id']=='demo/eval-1' and v['version']=='v2' and v['entrypoint']=='report/index.html'
+assert not {'bundle_path','source_path','source_capability','project_root','body'} & set(v)
+assert not v['entrypoint'].startswith('/')
 PY
 printf '{"status":"created"}\n'
 SH
@@ -37,17 +33,17 @@ chmod 700 "$TMP/handler"
 ln -s "$TMP/handler" "$TMP/handler-link"
 if AGENT_ARTIFACT_SINK_COMMAND="$TMP/handler-link" "$SINK" --check >/dev/null 2>&1; then exit 1; else [ "$?" -eq 69 ]; fi
 AGENT_ARTIFACT_SINK_COMMAND="$TMP/handler" "$SINK" --check | grep -q connected
-[ "$(AGENT_ARTIFACT_SINK_COMMAND="$TMP/handler" "$SINK" emit --source "$TMP/project/result.md" --capability autopilot-code --project-root "$TMP/project" --completed-at 2026-07-30T07:00:00Z)" = '{"status":"created"}' ]
+# Markdown alone is no longer offered: a usage error, and the handler is never run.
+if OUT=$(AGENT_ARTIFACT_SINK_COMMAND="$TMP/handler" "$SINK" emit --source "$TMP/project/result.md" --capability autopilot-code --project-root "$TMP/project" 2>/dev/null); then exit 1; else [ "$?" -eq 64 ]; fi
+[ -z "$OUT" ]
 [ "$(AGENT_ARTIFACT_SINK_COMMAND="$TMP/handler" "$SINK" emit --source "$TMP/project/result.md" --capability autopilot-lab --project-root "$TMP/project" --bundle-id demo/eval-1 --bundle-version v2 --entrypoint report/index.html)" = '{"status":"created"}' ]
 [ "$(AGENT_ARTIFACT_SINK_COMMAND="$TMP/handler" "$SINK" emit --bundle-id demo/eval-1 --bundle-version v2 --entrypoint report/index.html)" = '{"status":"created"}' ]
-if AGENT_ARTIFACT_SINK_COMMAND="$TMP/handler" "$SINK" emit --source "$TMP/project/result.md" --capability autopilot-lab --project-root "$TMP/project" --bundle-id demo/eval-1 >/dev/null 2>&1; then exit 1; else [ "$?" -eq 64 ]; fi
-if AGENT_ARTIFACT_SINK_COMMAND="$TMP/handler" "$SINK" emit --source "$TMP/project/result.md" --capability autopilot-lab --project-root "$TMP/project" --bundle-id demo/eval-1 --bundle-version v2 --entrypoint /absolute/index.html >/dev/null 2>&1; then exit 1; else [ "$?" -eq 64 ]; fi
-if AGENT_ARTIFACT_SINK_COMMAND="$TMP/handler" "$SINK" emit --source "$TMP/project/result.md" --capability 'bad value' --project-root "$TMP/project" >/dev/null 2>&1; then exit 1; else [ "$?" -eq 64 ]; fi
-if AGENT_ARTIFACT_SINK_COMMAND="$TMP/handler" "$SINK" emit --source "$TMP/project/result.md" --capability autopilot-code --project-root "$TMP/project" --completed-at not-a-date >/dev/null 2>&1; then exit 1; else [ "$?" -eq 64 ]; fi
-ln -s "$TMP/project/result.md" "$TMP/project/result-link.md"
-if AGENT_ARTIFACT_SINK_COMMAND="$TMP/handler" "$SINK" emit --source "$TMP/project/result-link.md" --capability autopilot-code --project-root "$TMP/project" >/dev/null 2>&1; then exit 1; else [ "$?" -eq 64 ]; fi
+BUNDLE='--bundle-id demo/eval-1 --bundle-version v2 --entrypoint report/index.html'
+if AGENT_ARTIFACT_SINK_COMMAND="$TMP/handler" "$SINK" emit --bundle-id demo/eval-1 >/dev/null 2>&1; then exit 1; else [ "$?" -eq 64 ]; fi
+if AGENT_ARTIFACT_SINK_COMMAND="$TMP/handler" "$SINK" emit --bundle-id demo/eval-1 --bundle-version v2 --entrypoint /absolute/index.html >/dev/null 2>&1; then exit 1; else [ "$?" -eq 64 ]; fi
+if AGENT_ARTIFACT_SINK_COMMAND="$TMP/handler" "$SINK" emit $BUNDLE --completed-at not-a-date >/dev/null 2>&1; then exit 1; else [ "$?" -eq 64 ]; fi
 
-# --- drift (1) contract lock (OD-3 sec.2.4): v1 args on a v2 emit are ignored,
+# --- drift (1) contract lock (OD-3 sec.2.4): source args on a v2 emit are ignored,
 # not leaked into the v2 receipt -- assert this on the receipt itself.
 cat > "$TMP/handler-v1args" <<'SH'
 #!/bin/sh
@@ -69,7 +65,7 @@ chmod 700 "$TMP/handler-v1args"
 PRIMARY_SHA_BEFORE=$(sha256sum "$TMP/project/result.md" | awk '{print $1}')
 
 # (a) sink absent -> exit 69, primary unchanged (publication word: not-offered)
-if env -u AGENT_ARTIFACT_SINK_COMMAND "$SINK" emit --source "$TMP/project/result.md" --capability autopilot-code --project-root "$TMP/project" >/dev/null 2>&1; then exit 1; else [ "$?" -eq 69 ]; fi
+if env -u AGENT_ARTIFACT_SINK_COMMAND "$SINK" emit $BUNDLE >/dev/null 2>&1; then exit 1; else [ "$?" -eq 69 ]; fi
 [ -f "$TMP/project/result.md" ]
 [ "$(sha256sum "$TMP/project/result.md" | awk '{print $1}')" = "$PRIMARY_SHA_BEFORE" ]
 
@@ -79,7 +75,7 @@ cat > "$TMP/handler-fail" <<'SH'
 exit 1
 SH
 chmod 700 "$TMP/handler-fail"
-if AGENT_ARTIFACT_SINK_COMMAND="$TMP/handler-fail" "$SINK" emit --source "$TMP/project/result.md" --capability autopilot-code --project-root "$TMP/project" >/dev/null 2>&1; then exit 1; fi
+if AGENT_ARTIFACT_SINK_COMMAND="$TMP/handler-fail" "$SINK" emit $BUNDLE >/dev/null 2>&1; then exit 1; fi
 [ -f "$TMP/project/result.md" ]
 [ "$(sha256sum "$TMP/project/result.md" | awk '{print $1}')" = "$PRIMARY_SHA_BEFORE" ]
 
@@ -91,7 +87,7 @@ exit 1
 SH
 chmod 700 "$TMP/handler-check-ok-receipt-fail"
 AGENT_ARTIFACT_SINK_COMMAND="$TMP/handler-check-ok-receipt-fail" "$SINK" --check | grep -q connected
-if AGENT_ARTIFACT_SINK_COMMAND="$TMP/handler-check-ok-receipt-fail" "$SINK" emit --source "$TMP/project/result.md" --capability autopilot-code --project-root "$TMP/project" >/dev/null 2>&1; then exit 1; fi
+if AGENT_ARTIFACT_SINK_COMMAND="$TMP/handler-check-ok-receipt-fail" "$SINK" emit $BUNDLE >/dev/null 2>&1; then exit 1; fi
 [ -f "$TMP/project/result.md" ]
 [ "$(sha256sum "$TMP/project/result.md" | awk '{print $1}')" = "$PRIMARY_SHA_BEFORE" ]
 
@@ -228,7 +224,7 @@ if AGENT_ARTIFACT_SINK_COMMAND="$TMP/handler-v3" "$SINK" emit --artifact-root "$
   [ "$?" -eq 70 ]
 fi
 ! grep -q 'Traceback' "$TMP/v3-ledger-error"
-# exit 70 refusal is silent on stdout, exactly like the v1/v2 refusals above.
+# exit 70 refusal is silent on stdout, exactly like the v2 refusals above.
 [ ! -s "$TMP/v3-ledger-stdout" ]
 
 # v3 unavailable (69): a corrupt admission index refuses during resolve, before

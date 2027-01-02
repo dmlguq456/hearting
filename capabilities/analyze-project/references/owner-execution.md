@@ -126,10 +126,6 @@ Phase 0 incremental pass (typically 10-20% of files) does not justify a composed
 route — run it in the owner session and reserve compose-on-demand for large,
 fan-out analyses.
 
-## Completion
-
-Once the selected mode's analysis directory and QA evidence are durable, evaluate the optional artifact-sink extension from `WORKFLOW.md §0.2`. When available, offer the canonical analysis artifact through the app-neutral receipt contract; on unavailable, record `skipped/extension-unavailable`. This applies across code, paper, and doc modes without duplicating their mode procedures.
-
 ## Reference Index
 
 | File | Load policy | Content |

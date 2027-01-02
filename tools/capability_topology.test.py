@@ -187,16 +187,9 @@ class TestTopology(unittest.TestCase):
             r=copy.deepcopy(self.r); r["schema_version"]=legacy
             self.assertRaisesRegex(T.TopologyError,"read-only",T.validate_registry,r)
     def test_conditional_artifact_sink_coverage(self):
+        # Only a capability that publishes a report bundle offers anything to the sink.
         expected={
-            ("autopilot-code",("dev",)):("report","report","final_report.md"),
-            ("autopilot-draft",("doc","paper","presentation")):("finalize","finalize","final-artifact"),
-            # The setup sink moved off the detached run: a training process exiting is
-            # not a workflow completing, so the sink offer anchors on the handoff that
-            # records what happens next.
-            ("autopilot-lab",("setup",)):("handoff","full-run","experiment-artifact"),
             ("autopilot-lab",("eval",)):("sync","publish","bundle-publication.json"),
-            ("autopilot-refine",("default",)):("transaction","transaction","revised-artifact"),
-            ("autopilot-research",("academic","market","technology")):("claim-verify","report","research-artifact"),
         }
         observed={}
         for recipe in self.r["recipes"]:
@@ -211,17 +204,18 @@ class TestTopology(unittest.TestCase):
             self.assertEqual(row["on_unavailable"],"skip")
         self.assertEqual(observed,expected)
     def test_conditional_extension_validation_fails_closed(self):
-        def code_recipe(registry):
-            return next(x for x in registry["recipes"] if x["capability"]=="autopilot-code")
-        r=copy.deepcopy(self.r); code_recipe(r)["conditional_extensions"][0]["activation_condition"]="mystery"
+        def eval_recipe(registry):
+            return next(x for x in registry["recipes"]
+                        if x["capability"]=="autopilot-lab" and x["modes"]==["eval"])
+        r=copy.deepcopy(self.r); eval_recipe(r)["conditional_extensions"][0]["activation_condition"]="mystery"
         self.assertRaisesRegex(T.TopologyError,"unknown activation",T.validate_registry,r)
-        r=copy.deepcopy(self.r); code_recipe(r)["conditional_extensions"][0]["after"]=["execute"]
+        r=copy.deepcopy(self.r); eval_recipe(r)["conditional_extensions"][0]["after"]=["publish"]
         self.assertRaisesRegex(T.TopologyError,"terminal nodes",T.validate_registry,r)
-        r=copy.deepcopy(self.r); code_recipe(r)["conditional_extensions"][0]["source_outputs"][0]["output"]="missing.md"
+        r=copy.deepcopy(self.r); eval_recipe(r)["conditional_extensions"][0]["source_outputs"][0]["output"]="missing.md"
         self.assertRaisesRegex(T.TopologyError,"not declared",T.validate_registry,r)
-        r=copy.deepcopy(self.r); code_recipe(r)["conditional_extensions"][0]["extension"]="unknown-sink"
+        r=copy.deepcopy(self.r); eval_recipe(r)["conditional_extensions"][0]["extension"]="unknown-sink"
         self.assertRaisesRegex(T.TopologyError,"must target artifact-sink",T.validate_registry,r)
-        r=copy.deepcopy(self.r); code_recipe(r)["conditional_extensions"][0]["on_unavailable"]="fail"
+        r=copy.deepcopy(self.r); eval_recipe(r)["conditional_extensions"][0]["on_unavailable"]="fail"
         self.assertRaisesRegex(T.TopologyError,"must be skip",T.validate_registry,r)
         r=copy.deepcopy(self.r); r["activation_conditions"]["artifact-sink-available"]["success_state"]="configured"
         self.assertRaisesRegex(T.TopologyError,"activation contract mismatch",T.validate_registry,r)

@@ -189,7 +189,7 @@ class TestRoute(unittest.TestCase):
   legacy["route_hash"]=R.route_hash(legacy); legacy["route_id"]="rt-"+legacy["route_hash"].split(":",1)[1][:16]
   return legacy
  def test_direct_all_and_stable(self):
-  a=R.compile_route(**self.args()); b=R.compile_route(**self.args()); self.assertEqual(a,b); self.assertEqual(a["effective_intensity"],"direct"); self.assertEqual(a["owner_dispatch_depth"],0); self.assertEqual(a["max_dispatch_depth"],0); self.assertEqual(a["nodes"][0]["dispatch_depth"],0); self.assertEqual(a["nodes"][0]["execution_surface"],"inline"); self.assertFalse(a["nodes"][0]["registered_worker"]); self.assertEqual(a["conditional_extensions"][0]["after"],["inline"]); R.verify_route(a,R.ROOT)
+  a=R.compile_route(**self.args()); b=R.compile_route(**self.args()); self.assertEqual(a,b); self.assertEqual(a["effective_intensity"],"direct"); self.assertEqual(a["owner_dispatch_depth"],0); self.assertEqual(a["max_dispatch_depth"],0); self.assertEqual(a["nodes"][0]["dispatch_depth"],0); self.assertEqual(a["nodes"][0]["execution_surface"],"inline"); self.assertFalse(a["nodes"][0]["registered_worker"]); self.assertEqual(a["conditional_extensions"],[]); R.verify_route(a,R.ROOT)
   # A6/SD-123: capability-route.py already gates human_gate_bindings to
   # standard+ (compile payload sets [] for direct/quick regardless of the
   # recipe's declared bindings) -- assert that explicitly now that
@@ -259,7 +259,7 @@ class TestRoute(unittest.TestCase):
    self.assertEqual(leg["launch_authority"],"depth-0")
    self.assertTrue(leg["registered_worker"])
    self.assertNotIn("fallback_hops",leg)
-  self.assertEqual(a["conditional_extensions"][0]["after"],["one-shot"])
+  self.assertEqual(a["conditional_extensions"],[])
   # A6/SD-123 used to read "quick binds nothing". Quick now fences its owner
   # behind the frame gate -- only `direct` still binds nothing.
   self.assertEqual(a["human_gate_bindings"],
@@ -331,15 +331,38 @@ class TestRoute(unittest.TestCase):
   evidence=self.dispatch(self.nested())
   a=R.compile_route(**self.args(signals=["public-api"],transport="headless",inline_reason=None,dispatch_evidence=evidence)); self.assertEqual([x["id"] for x in a["nodes"]],["frame","frame-alternative","plan","plan-check","execute","impl-review","test","report"])
   self.assertEqual(a["owner_model_profile"],"deep")
-  self.assertEqual(a["conditional_extensions"][0]["after"],["report"])
-  self.assertEqual(a["conditional_extensions"][0]["source_outputs"],[{"node":"report","output":"final_report.md"}])
- def test_recipe_without_artifact_sink_seals_empty_list(self):
-  route=R.compile_route(**self.args(
-   capability="autopilot-spec",capability_mode="update"))
-  self.assertEqual(route["conditional_extensions"],[])
+  self.assertEqual(a["conditional_extensions"],[])
+ def test_only_the_report_bundle_publisher_seals_an_artifact_sink_offer(self):
+  kinds=(("autopilot-code","dev"),("autopilot-draft","doc"),("autopilot-lab","setup"),
+         ("autopilot-refine","default"),("autopilot-research","market"),("autopilot-spec","update"))
+  for capability,mode in kinds:
+   with self.subTest(capability=capability):
+    route=R.compile_route(**self.args(capability=capability,capability_mode=mode))
+    self.assertEqual(route["conditional_extensions"],[])
+    R.verify_route(route,R.ROOT)
+  route=R.compile_route(**self.args(capability="autopilot-lab",capability_mode="eval"))
+  self.assertEqual([row["source_outputs"] for row in route["conditional_extensions"]],
+                   [[{"node":"publish","output":"bundle-publication.json"}]])
+  self.assertEqual([row["after"] for row in route["conditional_extensions"]],[["inline"]])
   R.verify_route(route,R.ROOT)
+ def test_route_sealed_with_a_removed_offer_still_reads_and_closes(self):
+  # An earlier release sealed a Markdown offer into code routes. Seal one under
+  # that registry, then read and close it with today's.
+  older=json.loads(json.dumps(R.TOPO.load_registry()))
+  next(r for r in older["recipes"] if r["capability"]=="autopilot-code")["conditional_extensions"]=[
+   {"id":"offer-artifact","extension":"artifact-sink","activation_condition":"artifact-sink-available",
+    "after":["report"],"source_outputs":[{"node":"report","output":"final_report.md"}],"on_unavailable":"skip"}]
+  with mock.patch.object(R.TOPO,"load_registry",return_value=older):
+   route=R.compile_route(**self.args())
+  self.assertEqual([row["id"] for row in route["conditional_extensions"]],["offer-artifact"])
+  self.assertIs(R.verify_route(route,R.ROOT)["_registry_current"],False)
+  with tempfile.TemporaryDirectory() as tmp:
+   route=dict(route,artifact_root=tmp)
+   path=Path(tmp)/"demo-route.json"; path.write_text(json.dumps(route),encoding="utf-8")
+   outcome,created=R.close_route(route,path,commit="0"*40,summary="demo",allow_unproven=True)
+   self.assertTrue(created); self.assertEqual(outcome["route_id"],route["route_id"])
  def test_rehashed_conditional_extension_drift_is_rejected(self):
-  route=R.compile_route(**self.args())
+  route=R.compile_route(**self.args(capability="autopilot-lab",capability_mode="eval"))
   route["conditional_extensions"][0]["after"]=["missing"]
   route["route_hash"]=R.route_hash(route)
   route["route_id"]="rt-"+route["route_hash"].split(":",1)[1][:16]
@@ -782,8 +805,8 @@ class TestRoute(unittest.TestCase):
   # `_validate_conditional_extensions`.
   r=R.TOPO.load_registry()
   broken=json.loads(json.dumps(r))
-  code=next(x for x in broken["recipes"] if x["capability"]=="autopilot-code")
-  code["conditional_extensions"][0]["id"]="_reserved-extension"
+  lab=next(x for x in broken["recipes"] if x["capability"]=="autopilot-lab" and x["modes"]==["eval"])
+  lab["conditional_extensions"][0]["id"]="_reserved-extension"
   with self.assertRaisesRegex(R.TOPO.TopologyError,"route-node-id-reserved-prefix"):
    R.TOPO.validate_registry(broken)
   with tempfile.TemporaryDirectory() as td:
@@ -8463,15 +8486,13 @@ class ComposeRouteTest(TestRoute):
   self.assertEqual(route["nodes"][-1]["write_scope"],["owner-close.md"])
   R.verify_route(route,R.ROOT)
 
- def test_strong_research_extension_runs_after_the_appended_owner_close(self):
-  # claim-verify is no longer terminal once owner-close follows its group.
-  for intensity in ("strong","thorough"):
-   with self.subTest(intensity=intensity):
-    route=self.compose(capability="autopilot-research",capability_mode="market",intensity=intensity,
-                       graph="retrieval,synthesis,report,claim-verify")
-    self.assertEqual(route["nodes"][-1]["id"],"owner-close")
-    self.assertEqual([row["after"] for row in route["conditional_extensions"]],[["owner-close"]])
-    R.verify_route(route,R.ROOT)
+ def test_lab_eval_extension_runs_after_the_node_that_ends_the_graph(self):
+  # sync is no longer terminal once a later stage follows it.
+  route=self.compose(capability="autopilot-lab",capability_mode="eval",intensity="strong",
+                     graph="eval-run,metrics,publish,sync,diagnose")
+  self.assertEqual(route["nodes"][-1]["id"],"diagnose")
+  self.assertEqual([row["after"] for row in route["conditional_extensions"]],[["diagnose"]])
+  R.verify_route(route,R.ROOT)
 
  def test_auto_owner_close_report_scope_keeps_dependency_projection(self):
   route=self.compose(capability="autopilot-lab",capability_mode="eval",intensity="strong",
@@ -9185,7 +9206,7 @@ class ComposeRouteTest(TestRoute):
   self.assertEqual(route["selection"]["route_origin"],"compose"); self.assertEqual(route["selection"]["shape"],"staged")
   self.assertEqual(route["composed_recipe"]["compose"]["graph"],["execute","test","report"])
   self.assertEqual(route["resume_retry_boundaries"],["execute","test","report"])
-  self.assertEqual(route["conditional_extensions"][0]["after"],["report"])
+  self.assertEqual(route["conditional_extensions"],[])
   self.assertIn("small_work_confirmation",route)
   R.verify_route(route,R.ROOT)
  def test_staged_without_graph_uses_recipe_without_another_cli(self):
@@ -10581,9 +10602,9 @@ class FrameBootstrapLayerTest(unittest.TestCase):
   self.assertEqual({node["dispatch_depth"] for node in route["nodes"]},{1})
 
  def test_the_conditional_extension_anchors_on_the_terminal_not_a_frame_leg(self):
-  """autopilot-code's `offer-artifact` extension follows whatever ends the
-  route. `frame` is nodes[0] now, so an anchor read by position would name it."""
-  route=self.quick()
+  """The bundle offer follows whatever ends the route. `frame` is nodes[0]
+  now, so an anchor read by position would name it."""
+  route=self.quick(capability="autopilot-lab",capability_mode="eval")
   self.assertEqual([row["after"] for row in route["conditional_extensions"]],[["one-shot"]])
   self.assertEqual([node["id"] for node in route["nodes"] if node.get("terminal")],["one-shot"])
 

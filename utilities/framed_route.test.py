@@ -525,7 +525,7 @@ class RegistryRegistrationTest(unittest.TestCase):
         # The lab's final report check runs with the access `run-verify` has.
         self.assertEqual(layout["part_catalog"]["parts"]["autopilot-lab:independent-verify"]
                          .pop("execution_needs"), ["compute-hosts"])
-        return layout
+        return T.restore_markdown_offers(self, layout)
 
     def _assert_outside_raw_results_delta_and_restore(self, registry):
         # A new evaluation writes its raw results outside the artifact root: exactly these

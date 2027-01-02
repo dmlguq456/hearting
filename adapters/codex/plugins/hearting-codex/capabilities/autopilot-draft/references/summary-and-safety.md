@@ -44,8 +44,6 @@ Then report in the user's communication language:
 - For presentation output, remind the user that PowerPoint transfer is manual.
 - For peer-review output, identify the auto-discovered venue form; there are no built-in presets.
 
-After `pipeline_summary.md` is durable, evaluate the route-sealed optional artifact-sink extension from `WORKFLOW.md §0.2`. When available, offer the canonical document through the app-neutral receipt contract; on unavailable, record `skipped/extension-unavailable` without invalidating the document.
-
 ## Safety rules
 
 - Do not fabricate citations or results. Reference only material present in `{discovered_inputs}`.

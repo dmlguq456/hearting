@@ -82,9 +82,8 @@ Claude Code currently realizes the portable continuity layer through local paths
 | `<worklog-board-app>` | `~/.claude/worklog-board/` | external/local app workspace |
 | `<worklog-board-app>-wt/` | `~/.claude/worklog-board-wt/` | app worktrees |
 
-The Claude adapter keeps note semantics outside the portable harness. A note
-application may register the optional app-neutral `artifact-sink` extension;
-the application owns ingestion, routing, scheduling, and UI approval
+The Claude adapter keeps note semantics outside the portable harness; a note
+application owns ingestion, routing, scheduling, and UI approval
 flows. The adapter must not move or delete existing data during harness
 migration.
 

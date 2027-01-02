@@ -165,12 +165,6 @@ The experiment's own interpretation, comparison, limitations, and result report
 remain lab/eval even without new measurements; the absence of a new run alone
 does not make refine primary.
 
-After the confirmed transaction, evaluate the route-sealed optional
-artifact-sink extension with the canonical revised artifact—not the snapshot or
-diff preview. When available, offer it through the app-neutral receipt
-contract. When unavailable, record `skipped/extension-unavailable` and leave
-refinement complete.
-
 ## Adapter Realization
 
 | Adapter | Realization |

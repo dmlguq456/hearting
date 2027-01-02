@@ -813,23 +813,6 @@
           }
         ]
       },
-      "conditional_extensions": [
-        {
-          "id": "offer-artifact",
-          "extension": "artifact-sink",
-          "activation_condition": "artifact-sink-available",
-          "after": [
-            "report"
-          ],
-          "source_outputs": [
-            {
-              "node": "report",
-              "output": "final_report.md"
-            }
-          ],
-          "on_unavailable": "skip"
-        }
-      ],
       "completion_gates": [
         "code-frame",
         "code-plan",
@@ -1746,23 +1729,6 @@
           }
         ]
       },
-      "conditional_extensions": [
-        {
-          "id": "offer-artifact",
-          "extension": "artifact-sink",
-          "activation_condition": "artifact-sink-available",
-          "after": [
-            "finalize"
-          ],
-          "source_outputs": [
-            {
-              "node": "finalize",
-              "output": "final-artifact"
-            }
-          ],
-          "on_unavailable": "skip"
-        }
-      ],
       "completion_gates": [
         "draft-frame",
         "draft-strategy",
@@ -2077,23 +2043,6 @@
           }
         ]
       },
-      "conditional_extensions": [
-        {
-          "id": "offer-artifact",
-          "extension": "artifact-sink",
-          "activation_condition": "artifact-sink-available",
-          "after": [
-            "handoff"
-          ],
-          "source_outputs": [
-            {
-              "node": "full-run",
-              "output": "experiment-artifact"
-            }
-          ],
-          "on_unavailable": "skip"
-        }
-      ],
       "completion_gates": [
         "lab-scaffold",
         "hash-bound-smoke",
@@ -2690,23 +2639,6 @@
           }
         ]
       },
-      "conditional_extensions": [
-        {
-          "id": "offer-artifact",
-          "extension": "artifact-sink",
-          "activation_condition": "artifact-sink-available",
-          "after": [
-            "transaction"
-          ],
-          "source_outputs": [
-            {
-              "node": "transaction",
-              "output": "revised-artifact"
-            }
-          ],
-          "on_unavailable": "skip"
-        }
-      ],
       "completion_gates": [
         "refine-frame",
         "refine-review",
@@ -2992,23 +2924,6 @@
           }
         ]
       },
-      "conditional_extensions": [
-        {
-          "id": "offer-artifact",
-          "extension": "artifact-sink",
-          "activation_condition": "artifact-sink-available",
-          "after": [
-            "claim-verify"
-          ],
-          "source_outputs": [
-            {
-              "node": "report",
-              "output": "research-artifact"
-            }
-          ],
-          "on_unavailable": "skip"
-        }
-      ],
       "completion_gates": [
         "research-retrieval",
         "research-synthesis",

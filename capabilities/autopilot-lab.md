@@ -630,8 +630,8 @@ writing uses the existing lab report/editorial stage. `autopilot-spec` records
 evaluation-policy or blueprint changes without executing them. Reusable
 evaluation-driver or HTML-generator implementation/debugging belongs to
 `autopilot-code`; small support scripts can stay in the lab implementation
-stage without a separate code cycle. Every
-completed setup or eval durable terminal evaluates the route-sealed optional
+stage without a separate code cycle. A
+completed eval that published a report bundle evaluates the route-sealed optional
 artifact-sink extension under `WORKFLOW §0.2`: after atomic bundle publication,
 an available sink receives receipt v2 identity (`bundle_id`, `version`, and
 `report/index.html`) without an absolute bundle path or upload, while unavailable
