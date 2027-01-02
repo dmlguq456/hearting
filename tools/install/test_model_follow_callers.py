@@ -354,7 +354,7 @@ class FirstEditIsSaidTests(Fixture):
         return lines
 
     def activate(self):
-        env = {**self.env, "AGENT_HOME": str(ROOT), "PATH": "/usr/bin:/bin"}
+        env = {**self.env, "AGENT_HOME": str(ROOT), "PATH": f"{fixture_env.python_folder(self.root)}:/usr/bin:/bin"}
         done = subprocess.run(
             ["/bin/sh", str(ROOT / "tools" / "install" / "harness.sh"), "runtime", "activate", "--runtime", "codex",
              "--mode", "linked", "--source", str(ROOT), "--json"],

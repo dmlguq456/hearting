@@ -63,6 +63,7 @@ class PaneCliTest(unittest.TestCase):
             path = self.bin / name
             path.write_text(_RECORDER.format(python=sys.executable), encoding="utf-8")
             path.chmod(0o700)
+        (self.bin / "python3").symlink_to(sys.executable)   # /usr/bin's can be older than Hearting needs
         self.record = self.root / "record.jsonl"
 
     def env(self, **extra):

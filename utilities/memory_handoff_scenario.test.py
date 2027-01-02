@@ -198,6 +198,7 @@ def run_replay(raw: Path, output: Path, scratch: Path, persistent: bool):
         stub = scratch / 'bin' / harness
         stub.write_text('#!/bin/sh\nprintf "%s\\n" "synthetic fixture --help --resume --session-id"\n')
         stub.chmod(0o700)
+    (scratch / 'bin/python3').symlink_to(sys.executable)   # /usr/bin's can be older than Hearting needs
     (scratch / 'config/hearting').mkdir()
     (scratch / 'config/hearting/memory-sync.json').write_text('{"enabled":false}\n')
     jobs = scratch / 'dispatch/jobs.log'

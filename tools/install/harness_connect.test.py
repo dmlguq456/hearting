@@ -65,7 +65,7 @@ class Home(unittest.TestCase):
         fixture_env.prepare_environment(env)
         self.bin = Path(self.tmp.name) / "cli"
         self.bin.mkdir()
-        env.update(PATH=f"{self.bin}:/usr/bin:/bin", FLEET_NOW_LANG="ko")
+        env.update(PATH=f"{self.bin}:{fixture_env.python_folder(self.tmp.name)}:/usr/bin:/bin", FLEET_NOW_LANG="ko")
         env.pop("DISPATCH_DEFAULTS_CONFIG", None)
         env.pop("OPENCODE_RUNTIME_VERSION", None)
         patch = mock.patch.dict(os.environ, env, clear=True)

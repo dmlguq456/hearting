@@ -169,7 +169,7 @@ class Fixture(unittest.TestCase):
             self.script(base / "bin" / tool, FAKE_AGENT % {"name": tool, "ver": ver})
         self.script(base / "bin" / "herdr", FAKE_HERDR)
         self.script(base / "bin" / "opencode", FAKE_OPENCODE)
-        env = fixture_env.build_environment(base, ROOT, base={"PATH": f"{base / 'bin'}:{Path(sys.executable).parent}:/usr/bin:/bin"})
+        env = fixture_env.build_environment(base, ROOT, base={"PATH": f"{base / 'bin'}:{fixture_env.python_folder(base)}:/usr/bin:/bin"})
         env.update({"HOME": str(base / "home"), "XDG_CONFIG_HOME": str(base / "xdg"),
                     "CLAUDE_CONFIG_DIR": str(base / "claude"), "CODEX_HOME": str(base / "codex"),
                     "HEARTING_RECOVERY_IDENTITY": identity or f"host-{name}", "HEARTING_SENTINEL": str(self.sentinel),
