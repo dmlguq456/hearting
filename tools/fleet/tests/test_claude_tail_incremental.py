@@ -205,6 +205,7 @@ class IncrementalAnswerTest(TailFixture):
         self.put(title("name-1"), call("a", 1), text(20000))    # changed far before the offset
         self.check()
         before = os.stat(self.path)
+        time.sleep(0.02)    # past the clock tick of the last change: within it the file keeps its times
         self.overwrite(b'"deep"', b'"wide"')
         self.overwrite(b'"name-1"', b'"name-2"')
         os.utime(self.path, ns=(before.st_atime_ns, before.st_mtime_ns))

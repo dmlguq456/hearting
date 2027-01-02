@@ -179,7 +179,11 @@ class NoticeTest(unittest.TestCase):
                 "delivery_intent_at_ns=" + str(now - age * 1_000_000_000)
                 if part.startswith("delivery_intent_at_ns=") else part
                 for part in metadata)
-            self.jobs.write_text(lines[0] + "\n" + "\t".join(fields) + "\n")
+            # A new file, as the registry does it: both rows are as long, and a rewrite in the
+            # clock tick of the last one would leave the file's times as they were.
+            staged = self.jobs.with_name("jobs.next")
+            staged.write_text(lines[0] + "\n" + "\t".join(fields) + "\n")
+            staged.replace(self.jobs)
             seed = records[0]
             batch = self._resolve_success_batch(seed, now_ns=now)
             self.assertEqual(batch["held"], expected)

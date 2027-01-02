@@ -9,12 +9,15 @@ import importlib.util
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artifact_producer as P
 import artifact_spec_storage as storage
+
+CLOCK_TICK = 0.02   # longer than a kernel clock tick: two changes within one leave the same file times
 
 
 @contextlib.contextmanager
@@ -114,9 +117,11 @@ class LogicalRevisionReaderTest(unittest.TestCase):
             for revision in (self.old, self.new):
                 with self.subTest(change=change.__name__, revision=revision), storage.held_reads():
                     self.read()
+                    time.sleep(CLOCK_TICK)
                     undo = change(self.base / 'revisions' / revision / 'revision.json')
                     with self.assertRaises(P.ProducerError):
                         self.read()
+                    time.sleep(CLOCK_TICK)
                     undo(); self.read()
 
     def test_versioned_source_path_reuses_exact_previous_prd_for_its_new_preimage_slot(self):

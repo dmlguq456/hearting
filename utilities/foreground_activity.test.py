@@ -297,6 +297,7 @@ class ForegroundActivityTests(unittest.TestCase):
                 broad.write_text("other session 2\n")
                 quiet = monitor.sample()
                 self.assertEqual((quiet.active, quiet.uncertain), (False, False))
+                time.sleep(0.02)  # past the clock tick of the last change: within it the file keeps its times
                 exact.write_text("payload 2\n")
                 changed = monitor.sample()
                 self.assertTrue(changed.active)

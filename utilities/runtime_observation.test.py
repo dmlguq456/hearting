@@ -9,12 +9,15 @@ from pathlib import Path
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from runtime_observation import (ObservationContext, file_generation,
                                 stable_read_bytes)  # noqa: E402
+
+CLOCK_TICK = 0.02   # longer than a kernel clock tick: two changes within one leave the same file times
 
 
 class SharedTextTest(unittest.TestCase):
@@ -176,6 +179,7 @@ class ObservationContextTest(unittest.TestCase):
         old = self.path.stat().st_mtime_ns
         first = file_generation(self.path)
         self.context.memoize(key, [self.path], lambda: "old")
+        time.sleep(CLOCK_TICK)
         self.path.write_text('{"value": 2}', encoding="utf-8")
         os.utime(self.path, ns=(old, old))
         self.assertNotEqual(first, file_generation(self.path))
@@ -204,6 +208,7 @@ class ObservationContextTest(unittest.TestCase):
         def loader():
             calls.append(1)
             if len(calls) == 1:
+                time.sleep(CLOCK_TICK)
                 self.path.write_text('{"value": 3}', encoding="utf-8")
             return len(calls)
 

@@ -4882,12 +4882,16 @@ class QuietRoundTest(unittest.TestCase):
         self.now, self.looks, self.joins, self.pieces, self.change = 0.0, 0, [], [], None
 
     def write(self, status):
-        self.jobs.write_text(f"2026-12-30T00:00:00Z\t{status}\t/r\t/w\tquiet\t"
+        # A new file, as the registry does it: a rewrite as long as the last one and in its
+        # clock tick would leave the file's times as they were.
+        staged = self.root / "jobs.next"
+        staged.write_text(f"2026-12-30T00:00:00Z\t{status}\t/r\t/w\tquiet\t"
             "attempt_schema_version=2,dispatch_depth=1,transport=headless,execution_surface=registered-headless,"
             "registered_worker=1,launch_claimed=1,launch_started=1,worker_type=owner,harness=codex,"
             f"parent_completion_delivery=codex-native-queue,attempt_id={self.ATTEMPT},parent_sid={SESSION},"
             f"route_id=rt-quiet,route_hash={'0' * 64},route_node=execute,pid={self.child.pid},"
             f"pid_start={self.start},pgid={self.child.pid},pid_observer_ns={self.namespace}\n")
+        os.replace(staged, self.jobs)
 
     def checkpoint(self):
         """One checkpoint on a clock of its own; ``self.change`` happens during its third look."""
