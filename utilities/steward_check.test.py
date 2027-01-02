@@ -3075,21 +3075,27 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
         for finished in ("해결 확인", "W7 백로그", "정본 문서"):
             self.assertNotIn(finished, text)
 
-    def test_a_record_that_waits_for_the_user_is_not_work_to_start(self):
-        """01-02: a supervising window was told every two hours to start an experiment whose
-        own record said it waits for the user's answer."""
-        rows = (("w1", "unresolved-obligation", "[]", "새 구조: 확인 실험은 사용자 답 대기"),
-                ("w2", "unresolved-obligation", "[]", "waiting for the user's answer: which layout"),
-                ("n1", "unresolved-obligation", "[]", "사용자 답을 기다리는 질문 없음, 표 다시 재기"),
-                ("n2", "unresolved-obligation", "[]", "(1) 색은 사용자 답 대기 (2) 표 다시 재기"),
-                ("n3", "unresolved-obligation", "[]", "원격 확인 대기"))
-        work, decisions = self.real_open_work(rows=rows)
-        self.assertCountEqual(decisions, [rows[0][3], rows[1][3]])
-        self.assertCountEqual(work, [row[3] for row in rows[2:]])
+    def test_only_a_record_its_writer_tagged_waits_for_the_user_as_a_whole(self):
+        """01-02: words alone cannot tell it. Of real records that said they wait for an answer, several
+        also promised work that waits for nobody; those stay work to give."""
+        rows = (("w1", "unresolved-obligation", '["awaiting-user"]', "새 구조의 방향"),
+                ("w2", "unresolved-obligation", "[]", "사용자 결정 대기 둘과 따로 알릴 비교 결과"),
+                ("n1", "unresolved-obligation", "[]", "새 구조 실험은 사용자 답 대기, 도는 학습은 50번째에 비교 결과를 알림"))
+        reads = {"_peer_message_module": lambda: None, "role_targets": lambda *a, **k: [],
+                 "join_old_ids": lambda found: found}
+        seen = self.real_open_work(rows=rows, observe_role=reads)
+        self.assertEqual(seen["open_work"], [rows[2][3]])
+        self.assertCountEqual(seen["user_decisions"], [rows[0][3], rows[1][3]])
+        self.assertEqual((seen["tagged"], seen["asked"]), ([rows[0][3]], 0))
+        # Once it is asked the tagged one alone leaves the list.
+        actions = " ".join(SC.next_actions({**seen, "asked": 1}, {}, T0))
+        self.assertNotIn(rows[0][3], actions)
+        self.assertIn(f"awaiting user decision: {rows[1][3]} → raise it to the user unless it is on the panel", actions)
+        self.assertIn(f"open: {rows[2][3]} → one-off", actions)
 
     def test_a_question_on_the_panel_is_not_raised_again_and_its_work_not_started(self):
-        self.seen = {"targets": [target("e7", state="idle")], "pending_messages": 0,
-                     "open_work": ["#1425 review"], "user_decisions": ["layout"], "asked": 2}
+        self.seen = {"targets": [target("e7", state="idle")], "pending_messages": 0, "open_work": ["#1425 review"],
+                     "user_decisions": ["layout"], "tagged": ["layout"], "asked": 2}
         self.register()
         self.step(T0 + INTERVAL)
         text = self.notice()["text"]
@@ -3113,8 +3119,8 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
         self.assertIn("→ one-off: start a route", text)
 
     def test_only_an_answer_awaited_wakes_the_steward_once_per_changed_state(self):
-        self.seen = {"targets": [target("e7", state="idle")], "pending_messages": 0,
-                     "open_work": [], "user_decisions": ["layout"], "asked": 1}
+        self.seen = {"targets": [target("e7", state="idle")], "pending_messages": 0, "open_work": [],
+                     "user_decisions": ["layout"], "tagged": ["layout"], "asked": 1}
         self.register()
         self.step(T0 + INTERVAL)
         self.assertEqual(self.notice()["required_action"], "run-steward-check")
@@ -3133,18 +3139,18 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
         self.assertEqual(self.notify.call_count, 2)
         self.assertIn("open: new item", self.notice()["text"])
 
-    def test_a_window_at_work_or_an_unasked_decision_is_still_checked_every_interval(self):
-        for seen in ({"targets": [target("e7", state="working")], "asked": 1},
-                     {"targets": [target("e7", state="idle")], "asked": 0}):
-            with self.subTest(seen=seen):
-                self.seen = {"pending_messages": 0, "open_work": [], "user_decisions": ["layout"], **seen}
-                self.assertFalse(SC._quiet(self.seen))
-        # Fewer questions than decisions: which one was asked is not known, so none is dropped.
-        two = {**self.seen, "user_decisions": ["layout", "name"], "asked": 1}
-        self.assertFalse(SC._quiet(two))
-        self.assertEqual([action for action in SC.next_actions(two, {}, T0)], [
-            "awaiting user decision: layout → raise it to the user unless it is on the panel",
-            "awaiting user decision: name → raise it to the user unless it is on the panel"])
+    def test_anything_but_an_asked_answer_keeps_the_check_every_interval(self):
+        asked = {"targets": [target("e7", state="idle")], "pending_messages": 0, "open_work": [],
+                 "user_decisions": ["layout"], "tagged": ["layout"], "asked": 1}
+        self.assertTrue(SC._quiet(asked))
+        for why, more in (("a target is at work", {"targets": [target("e7", state="working")]}),
+                          ("its own route runs", {"targets": [{**target("e7", state="idle"), "route_running": True}]}),
+                          ("it was not asked", {"asked": 0}),
+                          ("one of two was asked", {"user_decisions": ["layout", "name"], "tagged": ["layout", "name"]}),
+                          ("known by its words alone", {"tagged": []})):
+            with self.subTest(why):
+                self.assertFalse(SC._quiet({**asked, **more}))
+        self.seen = {**asked, "asked": 0}
         self.register()
         for cycle in (1, 2):
             now = T0 + cycle * (INTERVAL + 100)

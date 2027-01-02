@@ -75,12 +75,6 @@ _MAX_HEADLINE = 70
 # Headline or tag words that mark an open record as the user's decision, not a worker's.
 _USER_DECISION_WORDS = ("사용자 결정", "user decision")
 _USER_DECISION_TAGS = frozenset({"user-decision", "needs-user", "awaiting-user"})
-# The same said of the whole record as a wait ("… 실험은 사용자 답 대기", "waiting for the user's answer"):
-# not one that says nobody waits, nor one that lists several items, only some of which wait.
-_USER_WAIT_RE = re.compile(
-    r"사용자[^,.;]{0,12}?(?:답|답변|결정|승인|확인|선택)(?:을|를|이|가)?\s*(?:대기|기다)(?![^,.;]{0,12}없)"
-    r"|(?<!not )(?<!no )\b(?:awaiting|waiting (?:for|on)) (?:the |a )?(?:user|person|owner)\b", re.I)
-_SEVERAL_ITEMS_RE = re.compile(r"\(2\)|②")
 # Record types that are one session's promise.
 _OBLIGATION_TYPES = ("unresolved-obligation", "obligation")
 # The sender delay notice's body (peer-steward ``_ensure_sender_delay_notice``):
@@ -563,28 +557,32 @@ def _is_open_work(memory, row: dict) -> bool:
     return str(row.get("type") or "").casefold() in getattr(memory, "_OPEN_TYPES", ())
 
 
+def _tagged_user_decision(row: dict) -> bool:
+    return bool({str(tag).strip("[]\"' ").casefold() for tag in row.get("tags") or ()} & _USER_DECISION_TAGS)
+
+
 def _is_user_decision(row: dict, headline: str) -> bool:
-    tags = {str(tag).strip("[]\"' ").casefold() for tag in row.get("tags") or ()}
     text = headline.casefold()
-    return (bool(tags & _USER_DECISION_TAGS) or any(word in text for word in _USER_DECISION_WORDS)
-            or bool(_USER_WAIT_RE.search(text) and not _SEVERAL_ITEMS_RE.search(text)))
+    return _tagged_user_decision(row) or any(word in text for word in _USER_DECISION_WORDS)
 
 
 def _asked_on_panel(harness: str, session_id: str) -> int:
     """How many questions this holder registered for the user are open on the panel now."""
     try:
         import human_wait_state
-        return sum(holder == (harness, session_id) and signal.get("mode") == "message"
+        return sum(holder == (harness, session_id) and signal.get("mode") == "message" and not signal.get("stale")
                    for signal, holder in human_wait_state.signals_with_holders())
     except Exception:  # noqa: BLE001 - an unread question is raised again rather than forgotten
         return 0
 
 
-def _unasked(observation: dict) -> list:
-    """The user decisions still to raise: none while as many questions stand on the panel, else every
-    one, since which of them was asked is not known."""
-    decisions = list(observation.get("user_decisions") or ())
-    return decisions if len(decisions) > int(observation.get("asked") or 0) else []
+def _to_raise(observation: dict) -> list:
+    """The user decisions still listed as something to do. A record its writer tagged as waiting for the
+    user leaves the list once as many questions stand on the panel; with fewer, which one was asked is
+    not known. One known by its words alone stays: part of it may wait for nobody."""
+    decisions, tagged = observation.get("user_decisions") or (), observation.get("tagged") or ()
+    asked = len(tagged) <= int(observation.get("asked") or 0)
+    return [headline for headline in decisions if not (asked and headline in tagged)]
 
 
 def _repo_key(cwd):
@@ -790,9 +788,10 @@ def _requests_answered(row: dict) -> bool:
 
 
 def _open_work(harness: str, session_id: str, observation=None,
-               launchers=()) -> tuple[list[str], list[str]]:
+               launchers=(), tagged=None) -> tuple[list[str], list[str]]:
     """``(open work, awaiting the user)`` headlines for the holder's repository from the
     existing Fleet work source (``fleet.session_work.observe``); ([], []) when unknown.
+    The list ``tagged`` also takes those of the second that their writer tagged so.
     ``observation`` is the pass's shared liveness reading, reused for request recipients.
     ``launchers`` are the holder's own targets: a route one of them launched is the
     holder's hand-off too (steward → target → route)."""
@@ -854,6 +853,8 @@ def _open_work(harness: str, session_id: str, observation=None,
     for row, headline in open_rows:
         if _is_user_decision(row, headline):
             decisions.append(headline)
+            if tagged is not None and _tagged_user_decision(row):
+                tagged.append(headline)
         elif id(row) not in handed and not (
                 str(row.get("type") or "").casefold() in _OBLIGATION_TYPES and _requests_answered(row)):
             work.append(headline)
@@ -1176,14 +1177,15 @@ def _observe_role(harness: str, session_id: str) -> dict:
         if counted is not None and _waiting(target) and target.get("session_id"):
             target["open_routes"] = count(counted, target["session_id"])
     pending = _pending_count(module, harness, session_id)
+    tagged: list[str] = []
     work, decisions = _open_work(harness, session_id, observation, [
-        t["session_id"] for t in targets if t.get("session_id") and not t.get("unresolved")])
+        t["session_id"] for t in targets if t.get("session_id") and not t.get("unresolved")], tagged)
     lab = _observe_lab(cwds)
     interrupted, unknown = _preboot_unfinished(session_id)
     bundle = {"attempts": interrupted, "unknown": unknown} if interrupted else None
     return {"targets": targets, "pending_messages": pending,
             "open_work": work, "user_decisions": decisions, "lab": lab,
-            "asked": _asked_on_panel(harness, session_id),
+            "tagged": tagged, "asked": _asked_on_panel(harness, session_id),
             "flagged": flagged, "parented_routes": count(counted, session_id),
             "preboot_unfinished": bundle}
 
@@ -1337,7 +1339,7 @@ def next_actions(observation: dict, waiting_since=None, now: float | None = None
 
     Each eligible waiting target is offered at most once; queued requests and reboot
     interruptions retain their existing priority. A decision already asked on the panel
-    (``_unasked``) is nothing to do before the answer. Empty when nothing remains to do.
+    (``_to_raise``) is nothing to do before the answer. Empty when nothing remains to do.
     """
     now = _now() if now is None else now
     waiting_since = waiting_since or {}
@@ -1357,7 +1359,7 @@ def next_actions(observation: dict, waiting_since=None, now: float | None = None
             line += f" · ongoing duty: give it to a waiting window ({_label(target['name'])}{since})"
         actions.append(line)
     unless = " unless it is on the panel" if observation.get("asked") else ""
-    for headline in _unasked(observation):
+    for headline in _to_raise(observation):
         short = headline if len(headline) <= _MAX_HEADLINE else headline[:_MAX_HEADLINE - 1] + "…"
         actions.append(f"awaiting user decision: {short} → raise it to the user{unless}")
     pending = int(observation.get("pending_messages") or 0)
@@ -1414,10 +1416,12 @@ def _quiet(observation: dict) -> bool:
     Unresolved targets remain visible, but only repeat when positively live. Only an
     idle target whose outstanding row is a queued peer request is the runtime's
     delivery; a working target with one is still checked every interval. While all that
-    remains waits for an answer asked on the panel, idle targets have nothing to be given."""
+    remains waits for an answer asked on the panel, idle targets with no route running have
+    nothing to be given."""
     only_answers = bool(observation.get("user_decisions")) and not next_actions(observation)
     return not any(t["state"] != "done" and t["liveness"] != "ended"
-                   and not (_queued_for(t) and t["state"] == "idle") and not (only_answers and _waiting(t))
+                   and not (_queued_for(t) and t["state"] == "idle")
+                   and not (only_answers and _waiting(t) and not t.get("route_running"))
                    for t in observation["targets"]
                    if not t.get("unresolved") or t["liveness"] == "live")
 
@@ -2022,7 +2026,8 @@ def cmd_check(harness: str, session_id: str, *, now: float | None = None, out=No
         print(line + names, file=out)
     actions = next_actions(seen, waiting_since, now)
     goals = open_goal_lines(harness, [session_id, *role.get("origins", ())], now)
-    asked = [] if _unasked(seen) else seen.get("user_decisions") or []
+    listed = _to_raise(seen)
+    asked = [headline for headline in seen.get("user_decisions") or () if headline not in listed]
     if not targets and not actions and not asked:
         for text in goals:
             print(text, file=out)
