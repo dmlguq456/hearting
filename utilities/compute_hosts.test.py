@@ -5079,6 +5079,103 @@ class CompletionWatchTest(unittest.TestCase):
                                               sleep=lambda s: self.fail("slept"), now=lambda: 0.0), 0)
 
 
+class ProgressToldOnceTest(unittest.TestCase):
+    """A step of a task that starts its long run on a server is two records of one training, each with an
+    observer: the window hears each checkpoint once. Every look is the real one, on a clock of its own."""
+
+    WINDOW = {"harness": "codex", "id": "window"}
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name).resolve()
+        self.artifacts, self.registry = self.root / "artifacts", self.root / "resource-runs.json"
+        self.artifacts.mkdir()
+        for patch in (mock.patch.dict(os.environ, {"HARNESS_STATE_ROOT": str(self.root / "state"),
+                                                   "AGENT_DISPATCH_JOBS": str(self.root / "state/dispatch/jobs.log")}),
+                      mock.patch("session_notice.notify", side_effect=self.hear)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.module, self.start, self.heard, self.rows, self.metas = load_module(), float(int(time.time())), [], {}, {}
+
+    def hear(self, harness, session, *, key, **_given):
+        run, kind = key.split(":")[1:3]
+        self.heard.append((session, kind, run))
+        return {"state": "acked"}
+
+    def step(self, name, folder, *, tells=WINDOW, alive=True):
+        """The step's row: a live process (this one), or one that is gone and left no exit code."""
+        import resource_run_registry as RR
+        live = {key: RR.proc_identity(os.getpid())[key] for key in RR.IDENTITY_KEYS}
+        self.rows[name] = {"run_id": name, **(live if alive else {**live, "pid": 99999999}), "status": "running", "node": "full-run",
+                           "started_at": self.start, "output_dir": str(folder), "artifact_root": str(self.artifacts),
+                           "sentinel": str(self.root / f"{name}.exit"), "session": {"harness": "codex", "id": "worker"}, "notify": tells}
+        self.registry.write_text(json.dumps({"schema_version": 1, "runs": self.rows}))
+
+    def server_run(self, name, folder, step):
+        run_dir = self.root / "runs" / name
+        run_dir.mkdir(parents=True)
+        self.metas[name] = {"run_id": name, "host": "here", "artifact_root": str(self.artifacts), "output_dir": str(folder),
+                            "started_at": datetime.datetime.fromtimestamp(self.start + 75, datetime.timezone.utc).isoformat(),
+                            "provenance": {"notify": self.WINDOW, "session": self.WINDOW,
+                                           "resource": {"run_id": step, "registry": str(self.registry), "artifact_root": str(self.artifacts)}}}
+
+    def two_days(self, *folders, stops_after=50):
+        """One value every two hours in each folder, until it stops, and a look by each observer every half hour."""
+        import resource_run_registry as RR
+        for folder in folders:
+            (folder / "logs").mkdir(parents=True)
+        for minute in range(0, 50 * 60, 30):
+            now = self.start + 60 * minute + 90
+            for folder in folders if minute % 120 == 0 and minute <= 60 * stops_after else ():
+                with (folder / "logs/epochs.jsonl").open("a") as curve:
+                    curve.write(json.dumps({"epoch": minute // 120 + 1, "split": "valid", "losses": {"loss": 9 - minute / 1000}}) + "\n")
+                os.utime(folder / "logs/epochs.jsonl", (now, now))
+            for name, row in self.rows.items():
+                RR.observe_run_if_due(name, row, self.registry, now=now)
+            for name, meta in self.metas.items():
+                self.module._observe_compute_experiment(meta, self.root / "runs" / name, now + 50)
+        return {run: sum(row == ("window", "checkpoint", run) for row in self.heard) for run in (*self.rows, *self.metas)}
+
+    def attentions(self, run):
+        return self.heard.count(("window", "attention", run))
+
+    def test_the_step_tells_and_its_server_run_keeps_still(self):
+        curves = self.root / "curves"
+        self.step("step", curves)
+        self.server_run("server", curves, "step")
+        told = self.two_days(curves)
+        self.assertGreaterEqual(told["step"], 4)
+        self.assertEqual(told["server"], 0)
+        self.assertEqual((self.attentions("step"), self.attentions("server")), (1, 0))      # past six hours without a plan
+
+    def test_a_stop_is_told_by_both(self):
+        curves = self.root / "curves"
+        self.step("step", curves)
+        self.server_run("server", curves, "step")
+        self.assertEqual(self.two_days(curves, stops_after=24)["server"], 0)
+        self.assertEqual((self.attentions("step"), self.attentions("server")), (2, 1))
+
+    def test_another_training_is_not_hidden(self):
+        first, second = self.root / "first", self.root / "second"
+        self.step("step", first)
+        self.server_run("server-1", first, "step")
+        self.server_run("server-2", second, "step")          # the same step's second training, in a folder of its own
+        told = self.two_days(first, second)
+        self.assertEqual(told["server-1"], 0)
+        self.assertEqual(told["server-2"], told["step"])
+
+    def test_the_server_run_tells_when_its_step_does_not(self):
+        for name, given in (("gone", {"alive": False}), ("elsewhere", {"tells": {"harness": "claude", "id": "another"}})):
+            with self.subTest(name):
+                curves = self.root / name
+                self.rows, self.metas, self.heard = {}, {}, []
+                self.step(f"step-{name}", curves, **given)
+                self.server_run(f"server-{name}", curves, f"step-{name}")
+                told = self.two_days(curves)
+                self.assertGreaterEqual(told[f"server-{name}"], 4)
+
+
 class CatalogNameTest(unittest.TestCase):
     """`runs` and the run-ended notice call a run by its experiment-catalog name when it has one."""
     RUN = "here-20261110-101010-reverb"

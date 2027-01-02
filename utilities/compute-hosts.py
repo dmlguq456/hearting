@@ -4046,6 +4046,7 @@ def _observe_compute_experiment(meta, run_dir, now, *, final=False, code=None):
         "config_sha256": ((resource.get("contract") or {}).get("sealed") or {}).get("config_sha256"),
         "run_root": meta.get("run_root"), "path_namespace": meta.get("path_namespace"),
         "session": provenance.get("session"), "notify": provenance.get("notify"),
+        "step": {"run_id": resource.get("run_id"), "registry": resource.get("registry")},
         "started_at": started, "ended_at": now if final else None,
         "planned_seconds": resource.get("planned_seconds"),
         # The run's own record first: it is the one `total-epochs` corrects.

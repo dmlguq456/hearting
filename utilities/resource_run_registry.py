@@ -541,6 +541,10 @@ def _classify_file_wait(run, identity_reader):
     return "exited", None, "file-wait-watcher-absent"
 
 
+# `classify_identity` reasons that say the recorded process itself is no longer there.
+PROCESS_GONE_REASONS = frozenset({"process-absent", "process-exited-unreaped", "host-reboot", "process-identity-mismatch"})
+
+
 def classify_identity(run: dict, identity_reader=proc_identity) -> tuple[str, dict | None, str]:
     """Return working/reaping/exited/stale without trusting registry status."""
     if not isinstance(run, dict):
@@ -1217,7 +1221,8 @@ def observe_run_if_due(run_id: str, run: dict, registry: Path, *, now=None,
                      else view.get("liveness")) if final else public_status),
             poll_interval_seconds=interval_seconds,
             # The process identity was just confirmed live: the observer is watching it.
-            alive=not final and view.get("liveness") == "working")
+            alive=not final and view.get("liveness") == "working",
+            gone=not final and (view.get("state_evidence") or {}).get("reason") in PROCESS_GONE_REASONS)
     return normalize_run(run_id, run, Path(registry), identity_reader=proc_identity, now=now)
 
 

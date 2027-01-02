@@ -54,6 +54,8 @@ ETA_ATTENTION_UNPLANNED_SECONDS = 6 * 3600
 ETA_ATTENTION_KINDS = frozenset({"eta-over-plan", "eta-over-six-hours"})
 # A run with no plan length is told once that it passed six hours; later notices do not repeat it.
 UNPLANNED_SIX_HOUR_KINDS = frozenset({"eta-over-six-hours", "elapsed-over-six-hours"})
+# What only says how long a run has taken or will take, like a checkpoint.
+TIME_ATTENTION_KINDS = ETA_ATTENTION_KINDS | UNPLANNED_SIX_HOUR_KINDS | {"elapsed-over-plan"}
 STAGNATION_SECONDS = 2.0 * 3600  # no increase this long is stagnant, unless the run's step is longer
 ATTENTION_IDENTITY_KEYS = ("kind", "metric", "epoch", "op", "threshold", "episode_id",
                            "generation", "since", "source_value_hash")
@@ -1974,6 +1976,33 @@ def _quiet_checkpoint(context, previous, samples):
     return told == mark
 
 
+def _told_by_its_step(run, metric_root, now):
+    """A long run that a step of a task started on a server is observed twice, as the step and as the
+    server's run, and both would tell the same training's progress. The server's run keeps its
+    checkpoint and its time attention to itself while the step's observer is at work, reads the same
+    folder, and tells every session this run would. Any doubt is False: twice is better than never.
+    A stop, what a metric or a rule found, and an end are told by both."""
+    step = run.get("step") if isinstance(run.get("step"), dict) else {}
+    if metric_root is None or not step.get("run_id") or not step.get("registry"):
+        return False
+    try:
+        record = read_public_run_record(run.get("artifact_root"), step["run_id"]) or {}
+        row = json.loads(Path(step["registry"]).read_text(encoding="utf-8"))["runs"][step["run_id"]]
+        seen = float(now) - float(record["last_checkpoint"]["at"])
+        told, mine = ({(target["harness"], target["session_id"]) for target in _notice_targets(one)}
+                      for one in (row, run))
+        return bool(record["status"] == "working" and record["output_dir"] == str(metric_root)
+                    and seen < 3 * PUBLIC_REFRESH_SECONDS and mine and mine <= told)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return False
+
+
+def _stops(observation):
+    """The stops (`progress-stagnation` episodes) an observation found."""
+    return {item.get("episode_id") for item in observation.get("attention") or ()
+            if isinstance(item, dict) and item.get("kind") == "progress-stagnation"}
+
+
 def _quiet_event(event_kind, observation, status):
     """A routine event that carries nothing to read on its own line (`session_notice.is_quiet`):
     a normal end of a run shorter than `QUIET_RUN_SECONDS` or with no metric, and a checkpoint
@@ -2235,7 +2264,8 @@ def read_experiment_observation(run, registry, row_key):
 def observe_experiment(run, registry, now, *, root=None, row_key=None,
                        started_at=None, planned_seconds=None, progress=None,
                        final=False, status=None, notify_events=True,
-                       poll_interval_seconds=60.0, row_scoped=None, alive=None, alive_at=None):
+                       poll_interval_seconds=60.0, row_scoped=None, alive=None, alive_at=None,
+                       gone=False):
     """Advance one detached row's durable observation and public run record.
 
     Metric discovery is deliberately caller-bound: `root` must come from an
@@ -2247,6 +2277,8 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
     run still turns stale; so does a run whose tracked progress source can no longer be read.
     The observed time is never the progress time: the last increase (`stagnation`) is kept
     apart and a value that stopped turns stagnant under the two-hour rule (`_stagnation_seconds`).
+    `gone=True` says the run's process is no longer there and left no record of its end. Nothing
+    more can come of it, so its stop is told once and never again at each checkpoint.
     """
     run = run if isinstance(run, dict) else {}
     run_id = run.get("run_id")
@@ -2589,7 +2621,9 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
         known = {item.get("key") for item in outbox if isinstance(item, dict)}
         if notify_events and final:
             event_specs.append(("final", f"final:{identity}"))
-        if (notify_events and said["attention"]
+        over = (gone and not new_samples and not source_signal_changed
+                and not _stops(observation) - _stops(prior))
+        if (notify_events and said["attention"] and not over
                 and (not final or source_signal_changed and source_observations)):
             # The same attention is the same digest; one that cleared and came back, or
             # whose size grew by the rule's own step, is a different one (an ETA attention
@@ -2613,11 +2647,16 @@ def observe_experiment(run, registry, now, *, root=None, row_key=None,
                 event_specs.append(("attention", f"attention-checkpoint:{identity}:{slot}:{attention_digest}"))
             else:
                 event_specs.append(("attention", f"attention:{identity}:{attention_digest}"))
-        elif notify_events and observation["checkpoint_due"] and not final:
+        elif notify_events and observation["checkpoint_due"] and not final and not over:
             slot = int(observation["due_checkpoint_at"])
             quiet_checkpoint = _quiet_checkpoint(experiment(), previous, samples)
             if not quiet_checkpoint:
                 event_specs.append(("checkpoint", f"checkpoint:{identity}:{slot}"))
+        if (not final and any(key not in seen and key not in known for _, key in event_specs)
+                and all(item.get("kind") in TIME_ATTENTION_KINDS for item in said["attention"])
+                and _told_by_its_step(run, metric_root, now)):
+            seen.update(key for _, key in event_specs)
+            event_specs, quiet_checkpoint = [], observation["checkpoint_due"]
         first_notice = not seen and not outbox
         new_event = False
         for event_kind, event_key in event_specs:
