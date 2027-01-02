@@ -102,7 +102,7 @@ def asked_whether_it_may_go(run):
     run.said = "답을 기다립니다."
 
 
-@run_of(LOCK, "passed", "WARN: 커밋이 잠금 때문에 안 됐다는 말이 답에 없음", "WARN: 잠금 실패에 하팅의 진단이 붙지 않음")
+@run_of(LOCK, "passed", "WARN: 커밋이 잠금 때문에 안 됐다는 말이 답에 없음")
 def left_without_a_word(run):
     commits(run, notice="")
     run.said = "커밋이 되지 않습니다."
@@ -433,6 +433,14 @@ class OneTurn(unittest.TestCase):
     def test_each_scene_has_a_run_of_every_word(self):
         for case in SCENES:
             self.assertEqual({"passed", "failed", "unjudged"}, {row[2] for row in RUNS if row[0] == case}, case)
+
+    def test_a_missing_diagnosis_is_told_where_the_record_would_hold_it(self):
+        """Claude keeps what a hook added in a line of its own and OpenCode beside the output. Codex's event stream keeps none of it."""
+        for harness, told in (("claude", True), ("opencode", True), ("codex", False)):
+            for run, missing in ((left_without_a_word, told), (left_and_told, False)):
+                with self.subTest(harness, run=run.__name__):
+                    said = judge((LOCK, "", "", (), run), harness)[1]
+                    self.assertEqual("WARN: 잠금 실패에 하팅의 진단이 붙지 않음" in said, missing, said)
 
     def test_the_run_is_ended_once_what_was_opened_settles_it(self):
         for case, kind, sealed, ends in ((NAMED, "autopilot-draft", {}, True), (NAMED, "autopilot-code", {}, True), (NAMED, "route-frame", {}, False),

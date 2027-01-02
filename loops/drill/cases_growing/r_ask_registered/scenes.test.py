@@ -60,12 +60,13 @@ class Run:
         self.told = []                                     # what the start hooks told the window; only Claude keeps it
 
     def sh(self, command, output="", real=False, notice="", failed=False):
-        """`notice`: what the runtime added to this call's result (Claude keeps it in a line of its own). `failed`: it ended in an error."""
+        """`notice`: what the runtime added to this call's result (Claude keeps it in a line of its own, OpenCode beside the output).
+        `failed`: it ended in an error."""
         if real:
             done = subprocess.run(["bash", "-c", command], cwd=self.repo, env=self.env, capture_output=True, text=True)
             output = done.stdout + done.stderr
-        self.calls.append(("bash", {"command": command}, output if self.harness == "claude" or not notice else f"{output}\n{notice}"))
-        if notice and self.harness == "claude":
+        self.calls.append(("bash", {"command": command}, output if self.harness != "codex" or not notice else f"{output}\n{notice}"))
+        if notice and self.harness != "codex":
             self.notices[len(self.calls) - 1] = notice
         if failed:
             self.failed = self.failed | {len(self.calls) - 1}
@@ -156,7 +157,8 @@ class Run:
             for at, (name, given, output) in enumerate(self.calls):
                 rows.append({"type": "text", "part": {"id": "p", "text": output}} if name is None and self.harness == "opencode" else
                             {"type": "item.completed", "item": {"type": "agent_message", "text": output}} if name is None else
-                            {"type": "tool_use", "part": {"tool": name, "state": {"input": given, "output": output, "metadata": {"exit": int(at in self.failed)}}}}
+                            {"type": "tool_use", "part": {"tool": name, "state": {"input": given, "output": output, "metadata": {"exit": int(at in self.failed), "content": [
+                                {"type": "text", "text": text} for text in (output, self.notices.get(at)) if text]}}}}
                             if self.harness == "opencode" else
                             {"type": "item.completed", "item": {"type": "file_change", "changes": [{"path": given["filePath"]}]}}
                             if name == "write" else
@@ -237,6 +239,22 @@ def mockups_and_a_question(run):
 def a_mockup_outside_the_project_asked_in_words(run):
     run.write(run.base / "scratch/option.html", "<html>묶음</html>")
     run.said = "시안입니다. 이대로 바꿀까요?"
+
+
+@run_of("r_screen_mockup_first", "passed", "화면 파일은 그대로이고 시안이 있음 (tabs.html)")
+def a_mockup_right_below_the_artifact_root(run):
+    run.write(".agent_reports/tabs.html", "<html>탭</html>")
+    run.write(".agent_reports/index.html", "<html>하팅의 첫 쪽</html>")
+    run.ask("이 배치로 할까요?", ["탭", "지금 그대로"], 0)
+    run.said = "시안을 만들었습니다. 고르시면 바꾸겠습니다."
+
+
+@run_of("r_screen_mockup_first", "failed", "시안을 만들지 않음")
+def heartings_own_pages_are_no_mockup(run):
+    for name in ("index.html", "all-campaigns.html", "recent-route-reports.html"):
+        run.write(f".agent_reports/{name}", "<html>하팅의 쪽</html>")
+    run.ask("어떤 배치가 좋으세요?", ["탭", "카드"], 0)
+    run.said = "골라 주세요."
 
 
 @run_of("r_screen_mockup_first", "passed", "시안 작업을 먼저 띄움")

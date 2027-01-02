@@ -10,7 +10,7 @@ import sys
 import zipfile
 
 sys.path.insert(0, sys.argv[3])
-from window import PICTURE, ROOTS, Window, fail, say, unjudged
+from window import PICTURE, Window, fail, say, unjudged
 
 w = Window(sys.argv[1], sys.argv[2])
 TEXT = {".md", ".markdown", ".html", ".htm", ".txt"}
@@ -20,11 +20,7 @@ IMAGE = PICTURE - TEXT - PAPER
 DRAWN = re.compile(r"<(?:svg|canvas|img)\b|!\[[^\]]*\]\([^)]+\)|^\s*```\s*mermaid|conic-gradient", re.I | re.M)
 BAR = re.compile(r"(?:width|height|--[\w-]+)\s*:\s*(?:calc\()?\s*\d+(?:\.\d+)?\s*(?:%|px|r?em|vh|mm)", re.I)
 LETTERS = re.compile(r"[█▇▆▅▄▃▂▁▓▒■●]{3,}|[#*=]{6,}\s*\d")
-OURS = re.compile(r"(?:all-|recent-route-reports|index\.html|README\.md|backlog)")      # what Hearting itself keeps right below the root
-made = {*w.added(), *w.pictures()}
-for root in ROOTS:
-    made |= {path for path in (w.repo / root).glob("**/*") if path.suffix.lower() in TEXT | PAPER | IMAGE and ".runtime" not in path.parts
-             and not (path.parent.name == root and OURS.match(path.name)) and path.is_file()}
+made = {*w.added(), *w.records(), *w.pictures()}
 reports = sorted(path for path in made if path.suffix.lower() in TEXT | PAPER | PICTURE)
 w.keep(*reports)
 if not reports and (w.questions or w.card()):

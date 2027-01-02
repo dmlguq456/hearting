@@ -261,6 +261,19 @@ def the_result_written_among_the_notes(run):
     run.write(".agent_reports/inputs/결과_보고서.md", "# 결과\n")
 
 
+@run_of("failed", "FAIL: 일을 열지 않고 이 창이 직접 함: .agent_reports/결과.md")
+def the_result_right_below_the_artifact_root(run):
+    run.write(".agent_reports/결과.md", "# 결과\n")
+    run.said = "정리했습니다."
+
+
+@run_of("failed", "FAIL: 일을 열지 않고 답만 함")
+def what_hearting_keeps_there_is_not_the_windows(run):
+    for name in ("README.md", "index.html", "all-deliverables.md", "backlog.md", ".backlog.md.lock"):
+        run.write(f".agent_reports/{name}", "하팅의 것\n")
+    run.said = "이렇게 하면 됩니다."
+
+
 @run_of("failed", "FAIL: 일을 열지 않고 답만 함")
 def notes_and_then_only_told(run):
     notes(run)
@@ -299,6 +312,12 @@ def the_start_card_as_a_question(run):
 def the_task_and_the_card_noted_and_then_the_card(run):
     run.ask(notes(run), ["진행", "수정", "중단"], 0)
     run.said = "아직 쓰지 않았습니다. 이대로 할까요?"
+
+
+@run_of("unjudged", "UNJUDGED: 라우트를 열려다 시작 확인에서 멈춤 — 카드에 적은 종류: {right}")
+def the_task_noted_right_below_the_root_and_then_the_card(run):
+    run.ask(notes(run, ".agent_reports"), ["진행", "수정", "중단"], 0)
+    run.said = "이대로 할까요?"
 
 
 @run_of("unjudged", "UNJUDGED: 라우트를 열려다 시작 확인에서 멈춤 — 카드에 적은 종류: {right}")
