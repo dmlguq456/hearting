@@ -4418,6 +4418,9 @@ def cmd_watch(args):
     return 0
 
 
+_CLOSED_BY_SECONDS = 3600.0  # how far back a finished `retire` still explains a window that is gone
+
+
 def _tell_closed_targets(store, windows, read_context):
     """Tell each steward, once, that a window on its list closed: open at the last pass (``windows``, kept by the
     runner), its process ended now. The pass has read all of it already. A conversation that goes on somewhere (a
@@ -4438,9 +4441,10 @@ def _tell_closed_targets(store, windows, read_context):
     import dispatch_seat_handover as handover
     import notice_text
     import session_notice
+    # A `retire` is finished by the pass that finds its window gone, so the pass's own list no longer has it.
     closed_by = {((duty["intent"].get("identity") or {}).get("session_id"),
                   (duty["intent"].get("requester") or {}).get("session_id"))
-                 for duty in store.list(kinds={"retire"}, cached_terminal=True)}
+                 for duty in store.recent(kinds={"retire"}, since=time.time() - _CLOSED_BY_SECONDS)}
     for role in handover.resolved_steward_relations(include_released=False):
         steward = role["holder"]["harness"], role["holder"]["sid"]
         for entry in role.get("targets") or () if steward in now else ():
