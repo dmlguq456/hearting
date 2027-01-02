@@ -621,7 +621,7 @@ class StartDocumentTest(unittest.TestCase):
             lines[name] = found[0]
         self.assertEqual(len(set(lines.values())), 1, lines)
         line = next(iter(lines.values()))
-        for part in ("Asked to backlog", "only `<artifact root>/backlog.md`", "no dated or campaign copy", "`core/ARTIFACT_META.md` `backlog.md`"):
+        for part in ("Asked to backlog", "no other copy", "done: `hearting run backlog close`"):
             self.assertIn(part, line)
 
 

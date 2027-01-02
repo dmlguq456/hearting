@@ -42,10 +42,15 @@ say() {
 
 # A compiler-internal capability has a portable contract but no Skill, no native command and no
 # persona; the invocation policy (generated from the manifest) is where its class is read.
-is_compiler_internal() {
-  awk -F '\t' -v name="$1" '$1 == name && $2 == "compiler-internal" {found = 1} END {exit !found}' \
+has_class() {
+  awk -F '\t' -v name="$1" -v class="$2" '$1 == name && $2 == class {found = 1} END {exit !found}' \
     tools/skill-conformance/invocation-policy.tsv
 }
+is_compiler_internal() { has_class "$1" compiler-internal; }
+# A model-entry capability is a Skill the main session calls before any other step. Its body is the
+# contract's Portable Procedure word for word (the Skill generators' --check compares it), so it
+# carries none of the wrapper text below, and it has no native command: the person does not call it.
+is_model_entry() { has_class "$1" model-entry; }
 
 fail_msg() {
   say "FAIL: $*"
@@ -1717,6 +1722,7 @@ check_codex_native_skill_projection() {
       fail_msg "$skill is missing"
       continue
     fi
+    is_model_entry "$slug" && continue
     if ! grep -Fq "capabilities/$slug.md" "$skill"; then
       fail_msg "$skill must reference capabilities/$slug.md as portable source"
     fi
@@ -2600,6 +2606,7 @@ check_opencode_native_skill_projection() {
       fail_msg "$skill is missing"
       continue
     fi
+    is_model_entry "$slug" && continue
     if ! grep -Fq "capabilities/$slug.md" "$skill"; then
       fail_msg "$skill must reference capabilities/$slug.md as portable source"
     fi
@@ -2701,6 +2708,10 @@ check_opencode_native_command_projection() {
     command="adapters/opencode/commands/$slug.md"
     if is_compiler_internal "$slug"; then
       [ ! -e "$command" ] || fail_msg "compiler-internal $slug must have no OpenCode command"
+      continue
+    fi
+    if is_model_entry "$slug"; then
+      [ ! -e "$command" ] || fail_msg "model-entry $slug must have no OpenCode command"
       continue
     fi
     if [ ! -f "$command" ]; then
@@ -3403,7 +3414,7 @@ check_capability_catalog() {
       fail_msg "capabilities/README.md is missing skill capability: $slug"
     fi
     if ! grep -Fq "adapters/opencode/skills/$slug/SKILL.md" capabilities/README.md \
-      || ! grep -Fq "adapters/opencode/commands/$slug.md" capabilities/README.md; then
+      || { ! is_model_entry "$slug" && ! grep -Fq "adapters/opencode/commands/$slug.md" capabilities/README.md; }; then
       fail_msg "capabilities/README.md must document OpenCode native projections for $slug"
     fi
     if [ ! -f "capabilities/$slug.md" ]; then
@@ -3420,7 +3431,7 @@ check_capability_catalog() {
       fail_msg "capabilities/$slug.md must document OpenCode capability-info realization"
     fi
     if ! grep -Fq "adapters/opencode/skills/$slug/SKILL.md" "capabilities/$slug.md" \
-      || ! grep -Fq "adapters/opencode/commands/$slug.md" "capabilities/$slug.md"; then
+      || { ! is_model_entry "$slug" && ! grep -Fq "adapters/opencode/commands/$slug.md" "capabilities/$slug.md"; }; then
       fail_msg "capabilities/$slug.md must document OpenCode native Skill and command projections"
     fi
   done
@@ -3713,12 +3724,11 @@ check_sibling_adapter_contract() {
     fail_msg "core/ADAPTATION.md must own sibling-adapter completion and active-context budgets"
   fi
 
-  for bootstrap in adapters/claude/CLAUDE.md adapters/codex/AGENTS.md adapters/opencode/AGENTS.md; do
-    if ! grep -Fq 'edit the portable sources (`core/`, `capabilities/`,' "$bootstrap" \
-      || ! grep -Fq 'infer support from another adapter' "$bootstrap"; then
-      fail_msg "$bootstrap must say portable sources come first and no adapter speaks for another"
-    fi
-  done
+  # Said where Hearting itself is changed: the repository guidance every runtime reads there.
+  if ! grep -Fq 'Start code changes in `core/`,' AGENTS.md \
+    || ! grep -Fq 'infer support from another adapter' AGENTS.md; then
+    fail_msg "AGENTS.md must say portable sources come first and no adapter speaks for another"
+  fi
 
   if [ ! -f tools/context-footprint-baseline.json ] \
     || ! grep -Fq '"schema": 1' tools/context-footprint-baseline.json \

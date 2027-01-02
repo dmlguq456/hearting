@@ -27,10 +27,10 @@
   "hook:codex-token-repeated": 0,
   "hook:codex-token-unknown": 0,
   "hook:codex-userprompt-default": 0,
-  "metadata:claude": 522,
-  "metadata:codex-local": 522,
-  "metadata:codex-plugin": 552,
-  "metadata:opencode": 522,
+  "metadata:claude": 892,
+  "metadata:codex-local": 892,
+  "metadata:codex-plugin": 937,
+  "metadata:opencode": 892,
   "native-bootstrap:agents-total": 52536,
   "unit-catalog:total": 271677,
   "worker-bootstrap:frame": 5421,
@@ -49,5 +49,10 @@
   "version": "v4.87.11",
   "scope": "worker-bootstrap and unit-catalog measurements only",
   "reason": "Every worker type had outgrown the 2026-07-28 values (kernel 2121, owner 2868) and the fixed 4,096-byte worker budget, so both always warned and further growth went unseen. Re-recorded at today's measurement, frame added, so the ordinary 5% baseline warning shows growth from here. native-bootstrap:agent-modes-total was the old name of unit-catalog:total. The worker-bootstrap values were re-recorded again after the shared worker text was trimmed (kernel 5694 to 3556), so growth is measured from the trimmed size."
+ },
+ "skill_metadata_correction": {
+  "recorded_at": "2027-01-02",
+  "scope": "skill metadata measurements only",
+  "reason": "A third model-visible Skill, open-route, was added on purpose (522 to 892; plugin 552 to 937) while the start text it replaces shrank by about 2,460 bytes in each bootstrap."
  }
 }

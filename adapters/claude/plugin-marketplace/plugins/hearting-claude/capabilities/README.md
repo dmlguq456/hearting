@@ -30,7 +30,8 @@ Registered owners read only `capabilities/<capability>/references/owner-executio
 and run the runtime commands printed by Route steps and the latest receipt.
 Other references load only when a step or receipt names their section.
 Assigned stage workers read only their stage contracts. Parent-invoked and model-support capabilities never enter the
-primary-router candidate set.
+primary-router candidate set. The model-entry capability `open-route` comes before that set: the opening session calls
+its Skill first to open asked-for work as a route, and the person does not call it.
 
 Autopilot entry capabilities additionally follow `core/CONVENTIONS.md §1`:
 
@@ -81,6 +82,7 @@ Runtime-specific details stay out of portable capability meaning:
 | `draft-refine` | sub | - | [`draft-refine.md`](draft-refine.md) | Refine a draft by applying memo/review feedback to a document strategy or draft. | `adapters/claude/skills/draft-refine/SKILL.md` | `adapters/codex/skills/draft-refine/SKILL.md` | `adapters/opencode/skills/draft-refine/SKILL.md`; `adapters/opencode/commands/draft-refine.md` |
 | `draft-strategy` | sub | rebuttal, paper, review, report, proposal, presentation | [`draft-strategy.md`](draft-strategy.md) | Create an initial document strategy and evidence-based writing plan. | `adapters/claude/skills/draft-strategy/SKILL.md` | `adapters/codex/skills/draft-strategy/SKILL.md` | `adapters/opencode/skills/draft-strategy/SKILL.md`; `adapters/opencode/commands/draft-strategy.md` |
 | `interview` | pre | - | [`interview.md`](interview.md) | Ask one question at a time until what to make and what it is for are settled; write a task file a route can take as it is. | `adapters/claude/skills/interview/SKILL.md` | `adapters/codex/skills/interview/SKILL.md` | `adapters/opencode/skills/interview/SKILL.md`; `adapters/opencode/commands/interview.md` |
+| `open-route` | pre | - | [`open-route.md`](open-route.md) | The opening session's first step for work whose result is kept: open it as a route instead of doing it there. | `adapters/claude/skills/open-route/SKILL.md` | `adapters/codex/skills/open-route/SKILL.md` | `adapters/opencode/skills/open-route/SKILL.md` |
 | `route-frame` | sub | - | [`route-frame.md`](route-frame.md) | Compiler-internal framed front end: two independent top-tier frame legs by default; an explicit quick/direct request may use one deep leg when no protected path, multiple adapter paths, or spec/ship hint requires both; ends at a model-less route-decision terminal. | compiler-internal: none | compiler-internal: none | compiler-internal: none |
 | `session-tidy` | ops | - | [`session-tidy.md`](session-tidy.md) | Write a handoff card; tidy memory; compact the same session. | `adapters/claude/skills/session-tidy/SKILL.md` | `adapters/codex/skills/session-tidy/SKILL.md` | `adapters/opencode/skills/session-tidy/SKILL.md`; `adapters/opencode/commands/session-tidy.md` |
 | `unit` | sub | - | [`unit.md`](unit.md) | Compiler-internal one-unit route: one unit that writes nothing or only its own output folder runs as a single leg the depth-0 session launches itself, with no owner; its kind is `unit`, its field comes from the unit head or --field. | compiler-internal: none | compiler-internal: none | compiler-internal: none |

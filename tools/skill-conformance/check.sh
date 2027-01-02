@@ -41,7 +41,7 @@ while IFS=$'\t' read -r name class _rest; do
   [ -z "$name" ] && continue
   [[ "$name" == \#* ]] && continue
   case "$class" in
-    user-only|parent-invoked|entry-router|model-support|compiler-internal) ;;
+    user-only|parent-invoked|entry-router|model-entry|model-support|compiler-internal) ;;
     *) echo "FAIL: unknown invocation class '$class' for $name"; fail=1; continue ;;
   esac
   if [ -n "${policy_class[$name]+x}" ]; then
@@ -164,6 +164,17 @@ for skills_dir in "$@"; do
         [ "$use_when" = "Y" ] || { echo "FAIL: $name is entry-router but use_when=$use_when ($skills_dir)"; fail=1; }
         [ "$not_for" = "Y" ] || { echo "FAIL: $name is entry-router but exclusion boundary is missing ($skills_dir)"; fail=1; }
         ;;
+      model-entry)
+        # The model calls it before any other step and the person does not: it is the primary route's
+        # first step, so neither "Use when" nor a primary-route exclusion applies. Claude-form trees
+        # also keep it out of the `/` menu.
+        skill="$skills_dir/$name/SKILL.md"
+        [ "$disable" = "false" ] || { echo "FAIL: $name is model-entry but disable_model=$disable ($skills_dir)"; fail=1; }
+        grep -q '^description: "Use FIRST' "$skill" || { echo "FAIL: $name is model-entry but its description does not start with Use FIRST ($skills_dir)"; fail=1; }
+        [ "$not_for" = "Y" ] || { echo "FAIL: $name is model-entry but exclusion boundary is missing ($skills_dir)"; fail=1; }
+        [ "$native_generated" -eq 1 ] || grep -q '^user-invocable: false$' "$skill" \
+          || { echo "FAIL: $name is model-entry but the / menu lists it ($skills_dir)"; fail=1; }
+        ;;
       model-support)
         [ "$disable" = "false" ] || { echo "FAIL: $name is model-support but disable_model=$disable ($skills_dir)"; fail=1; }
         [ "$use_when" = "Y" ] || { echo "FAIL: $name is model-support but use_when=$use_when ($skills_dir)"; fail=1; }
@@ -175,6 +186,7 @@ for skills_dir in "$@"; do
   if [ "$native_generated" -eq 1 ]; then
     while IFS= read -r name; do
       [ -n "$name" ] || continue
+      [ "${policy_class[$name]:-}" != "model-entry" ] || continue  # its body is the contract's own text
       skill="$skills_dir/$name/SKILL.md"
       if ! grep -Fq "capabilities/$name.md" "$skill"; then
         echo "FAIL: native skill lacks portable source pointer: $skill"

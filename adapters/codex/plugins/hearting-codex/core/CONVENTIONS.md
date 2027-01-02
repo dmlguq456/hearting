@@ -865,8 +865,13 @@ capability-route compose`, but their name and description are not in the model's
 per-request Skill list. Codex sets `policy.allow_implicit_invocation: false` in
 `agents/openai.yaml`, Claude sets `disable-model-invocation: true`, and OpenCode,
 which has no such switch, drops them from its Skill projection and keeps the
-native command. The model-support Skills (`session-tidy`, `interview`) stay
-model-visible helpers, not primary entry candidates. `DESIGN_PRINCIPLES §10`
+native command. Three Skills stay in the model's list. The model-entry Skill
+`open-route` is the first step of the primary route: the model calls it before
+any other step to open asked-for work as a route, and the person does not
+(Claude `user-invocable: false`, no OpenCode command), so its trigger starts
+with `Use FIRST` and its body is the contract's `Portable Procedure` word for
+word. The model-support Skills (`session-tidy`, `interview`) are helpers, not
+primary entry candidates. `DESIGN_PRINCIPLES §10`
 owns the qualitative design tenets.
 
 The conformance gate enumerates the portable capability domain and checks every

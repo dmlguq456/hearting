@@ -32,14 +32,16 @@ def generated_frontmatter(identifier: str, spec: dict) -> str:
     description = f"{invocation['use_when']} {invocation['not_for']}"
     modes = json.dumps(spec["modes"], ensure_ascii=False)
     # Entry routers are started by name (`/name`); the model does not pick them itself.
-    explicit_only = (
-        "disable-model-invocation: true\n" if invocation["class"] == "entry-router" else ""
+    caller = (
+        "disable-model-invocation: true\n" if invocation["class"] == "entry-router" else
+        # A model-entry Skill is the reverse: the model calls it and the `/` menu leaves it out.
+        "user-invocable: false\n" if invocation["class"] == "model-entry" else ""
     )
     return f"""---
 # GENERATED METADATA — edit harness-manifest.json, then run tools/generate.py.
 description: {quoted(description)}
 argument-hint: {quoted(spec["argument_shape"])}
-{explicit_only}metadata:
+{caller}metadata:
   group: {spec["group"]}
   fam: {spec["family"]}
   invocation_class: {invocation["class"]}
@@ -59,6 +61,8 @@ def project_body(path: Path, identifier: str, spec: dict) -> str:
         if len(parts) != 3:
             raise harness_manifest.ManifestError(f"Claude Skill frontmatter is unterminated: {path}")
         body = parts[2]
+    elif spec["invocation"]["class"] == "model-entry":
+        body = "\n\n" + harness_manifest.model_entry_body(identifier)
     else:
         references = harness_manifest.render_procedure_index(identifier)
         body = (

@@ -63,3 +63,12 @@ Do not re-enable a gate the user has turned off. Start code changes in `core/`,
 `capabilities/`, and `roles/`, which own the shared meaning, and treat the
 three adapters equally. The development philosophy is
 [core/LOOP_ENGINEERING.md](core/LOOP_ENGINEERING.md).
+
+When you change Hearting:
+
+- Show changes before committing. Commit and push after verification this turn
+  (`core/OPERATIONS.md` §5.11).
+- Use portable model roles, not vendor model names, in shared artifacts.
+- For runtime-surface or parity changes, check current official documentation,
+  then local implementation and fallback. Never infer support from another adapter.
+- Only a person or scheduled loop starts behavior drills (`loops/drill`).

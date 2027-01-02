@@ -127,7 +127,7 @@ def render(identifier: str, spec: dict, capability_file: Path) -> tuple[str, str
         ) if row
     )
 
-    body = f"""---
+    frontmatter = f"""---
 name: {identifier}
 description: "{description}"
 metadata:
@@ -136,7 +136,11 @@ metadata:
   invocation_class: {invocation_class}
 ---
 
-# {identifier}
+"""
+    if invocation_class == "model-entry":
+        return identifier, frontmatter + harness_manifest.model_entry_body(identifier)
+
+    body = frontmatter + f"""# {identifier}
 
 This is an OpenCode-native Skill projection generated from the portable
 capability contract. It is adapter-owned output, not a legacy compatibility Skill copy.
