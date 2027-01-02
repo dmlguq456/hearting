@@ -508,6 +508,29 @@ console.log(JSON.stringify(rows.map(row=>{block.update([row]);return (block.summ
             self.assertEqual((code, "its answer is on the way" in said), (1, True), said)
             self.assertEqual(self.states(), {"A": "sent-ambiguous/submitted/open"})
 
+    def test_the_asking_session_closes_an_answer_set_aside_while_its_window_was_closed(self):
+        # 12-10: the window was closed before the answer went, its duty ended with the answer kept, and the same
+        # conversation was opened again. For 23 days the answer was neither sent nor could its question be closed.
+        for case in ("set aside", "still to be sent"):
+            with self.fresh(case=case):
+                self.answer()
+                if case == "set aside":
+                    obligations.ObligationStore(self.f.root).update(
+                        self.duty()["id"], state="complete", delivery="not-required", cleanup="complete",
+                        observation={"reason": "recipient-session-ended-answer-preserved", "recipient_sid": SID})
+                    self.assertEqual(self.carry(), [])
+                self.assertEqual(self.states(), {"A": "pending/submitted/open"})
+                code, said = self.close()
+                if case == "set aside":
+                    self.assertEqual((code, said.splitlines()), (0, [
+                        "questions: %s cancelled" % self.signals["A"]["id"],
+                        "  The person's answer never reached this session: answer-A"]))
+                    self.assertEqual(self.states(), {"A": "rejected/cancelled/cancelled"})
+                else:
+                    self.assertEqual((code, "its answer is on the way" in said), (1, True), said)
+                    self.assertEqual(self.states(), {"A": "pending/submitted/open"})
+                    self.assertEqual(len(self.carry()), 1)
+
     def test_a_secret_answer_that_never_arrived_is_not_shown_at_the_close(self):
         with self.fresh():
             signal, envelope = self.f.ask("claude", SID, text="Secret?", secret=True)
