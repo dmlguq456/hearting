@@ -261,10 +261,14 @@ class WhoseWordsTest(CommonRuleCase):
                 self.assertIn(harness, " ".join(json.loads(row["links"])))
         self.assertRegex(self.mem("tidy-undo", "own0").stdout, r"^\[tidy\] ")
 
-    def test_words_that_may_be_someone_elses_stay_in_this_project(self):
+    def test_words_that_may_be_someone_elses_never_become_global(self):
         for n, (name, text) in enumerate(doubtful_forms(SAID).items()):
             with self.subTest(name):
-                got, _doc = self.tidy(f"doubt{n}", [claude(text)], body=f"{RULE} ({n})")
+                got, doc = self.tidy(f"doubt{n}", [claude(text)], body=f"{RULE} ({n})")
+                if not any(SAID in row["text"] for row in doc["sessions"]):
+                    self.assertEqual((got["common"], got["added"]), ([], []))
+                    self.assertEqual([r["reason"] for r in got["rejected"]], ["preference-evidence-unconfirmed"])
+                    continue
                 self.assertEqual((got["common"], got["common_declined"]),
                                  ([], [{"index": 0, "reason": "not-surely-own-words"}]))
                 (rid,) = got["added"]                                 # kept as before, for this project
@@ -592,7 +596,8 @@ class InputTest(CommonRuleCase):
         # Nothing near what the user said, nothing offered; an agent's words bring nothing in.
         _path, _sid, doc = self.assemble([claude("좋아"), {"type": "assistant", "message": {
             "role": "assistant", "content": "reviewer note blocking"}}])
-        self.assertEqual(doc["common_rules"], [])
+        self.assertEqual(doc["sessions"], [])
+        self.assertFalse(doc.get("common_rules"))
 
 
 class FinishedMatterTest(CommonRuleCase):

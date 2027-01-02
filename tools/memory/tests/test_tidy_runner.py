@@ -1478,7 +1478,9 @@ class PeerLineRunTest(RunnerCase):
              "body": "Deliver the report draft by tomorrow morning, as promised in this session."}]}])
         qid = self.enqueue("sid-A")
         self.wait_status(qid, "notified")
-        self.assertEqual(self.saved_input()["sessions"][0]["text"].splitlines(), [
+        data = self.saved_input()
+        self.assertNotIn("apply_other_words", data)
+        self.assertEqual(data["sessions"][0]["text"].splitlines(), [
             "[user] 보고서 초안을 내일까지 부탁해요",
             "[assistant] 내일 오전까지 보고서 초안을 드리겠습니다"])
         written = [r for r in self.records().values() if r[1] == "unresolved-obligation"]

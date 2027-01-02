@@ -28,6 +28,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -57,6 +58,12 @@ BODY_MAX = 4000
 # The release path waits this long at most for the memory tool (seconds).
 RECORD_TIMEOUT_SEC = 8.0
 LOCK_WAIT_SEC = 5.0
+WORD_START_RE = re.compile(r"(?<!\w)[가-힣]{2}|[^\W가-힣]{2,}")
+
+
+def word_starts(text) -> set:
+    """The beginnings of words used to check where a common rule came from."""
+    return set(WORD_START_RE.findall(str(text).casefold()))
 
 
 # ---------------------------------------------------------------------------

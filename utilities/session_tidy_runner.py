@@ -25,8 +25,8 @@ State (all under ``session_tidy.state_root()``): ``queue/<id>.json`` (+ ``<id>.p
 ``runner.lock``.
 
 The worker's own files are the one exception: its sandbox allows the artifact root the
-checked wrapper launches it with, not the state folder, so ``input_v1.json`` (a copy of the
-exact bytes in ``runs/<batch>``), ``prompt.md`` and the one ``actions.json`` it writes live in
+checked wrapper launches it with, not the state folder, so ``input_v1.json`` (without private apply
+evidence), ``prompt.md`` and the one ``actions.json`` it writes live in
 ``<artifact root>/.runtime/session-tidy/<batch>/``.  The runner reads that file back (no symlink,
 size-capped), validates it, copies the checked result into ``runs/<batch>`` for ``mem tidy-apply``,
 and removes the conversation copy when the batch ends (the rest goes with the finished entry).
@@ -595,6 +595,7 @@ class Bundle:
     def __init__(self, path: Path, digest: str, cursors: list, empty: bool, unread: Optional[list] = None,
                  allowed_ids: Optional[set] = None):
         self.path, self.digest, self.cursors, self.empty = path, digest, cursors, empty
+        self.worker_digest = digest
         self.unread = unread or []
         self.allowed_ids = allowed_ids or set()
         self.exchange: Optional[Path] = None
@@ -714,6 +715,7 @@ def assemble(item: dict, batch: str, run_dir: Path) -> Bundle:
         if card_context is not None:
             doc["idle_card"] = card_context
     path = run_dir / "input_v1.json"
+    doc["apply_other_words"] = sorted(td.word_starts("\n".join(piece for row in cursors for piece in row["chunk"].omitted)))
     st.atomic_write_json(path, doc)
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     empty = not (sessions or choices or pending or doc.get("idle_card"))
@@ -752,7 +754,7 @@ def write_prompt(run_dir: Path, batch: str, bundle: Bundle) -> Path:
         + "\n"
         f"batch_id: {batch}\n"
         f"input (read only): {where / 'input_v1.json' if bundle.exchange else bundle.path}\n"
-        f"input_digest: {bundle.digest}\n"
+        f"input_digest: {bundle.worker_digest if bundle.exchange else bundle.digest}\n"
         f"output (write exactly this one file): {actions}\n\n"
         "Read the input, write actions.json (JSON only), then stop. Do not call any memory write command.\n\n"
         "Final message: exactly the three handoff lines with `artifact: -`, then `verdict: PASS` (or FAIL) and\n"
@@ -872,7 +874,7 @@ def _write_private(path: Path, data: bytes) -> None:
 
 
 def prepare_exchange(item: dict, batch: str, bundle: Bundle) -> Path:
-    """``<artifact root>/.runtime/session-tidy/<batch>/`` (0700) holding an exact copy of the input.
+    """``<artifact root>/.runtime/session-tidy/<batch>/`` (0700) holding the model's input.
 
     The folder is where the worker may read and write; the state folder is not.  A symlink on the way
     is refused.  The root is created when the project has none yet (the wrapper's own launch needs it too).
@@ -888,7 +890,11 @@ def prepare_exchange(item: dict, batch: str, bundle: Bundle) -> Path:
             current.mkdir(mode=0o700, exist_ok=True)
             if part != EXCHANGE_PARTS[0]:
                 os.chmod(current, 0o700)
-        _write_private(current / "input_v1.json", bundle.path.read_bytes())
+        doc = json.loads(bundle.path.read_bytes())
+        doc.pop("apply_other_words", None)
+        data = (json.dumps(doc, ensure_ascii=False, sort_keys=True, indent=1) + "\n").encode("utf-8")
+        _write_private(current / "input_v1.json", data)
+        bundle.worker_digest = hashlib.sha256(data).hexdigest()
     except OSError as exc:
         raise RunnerFailure(f"cannot prepare the worker's folder: {type(exc).__name__}") from exc
     bundle.exchange = current
