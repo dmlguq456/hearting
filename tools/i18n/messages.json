@@ -1259,8 +1259,8 @@
    "ko": "대화가 길어졌음(입력 약 {size}K) — /session-tidy로 작업 상태를 저장해 두는 것이 좋음"
   },
   "context.very_long": {
-   "en": "This conversation has grown very long (about {size}K of input) — finish the piece of work at hand, then run /session-tidy for a default tidy (its ‘정리만’ option does not make the conversation shorter)",
-   "ko": "대화가 아주 길어졌음(입력 약 {size}K) — 하던 일 하나를 넘긴 뒤 /session-tidy로 기본 정리를 하는 것이 좋음(‘정리만’은 대화를 줄이지 않음)"
+   "en": "This conversation has grown very long (about {size}K of input) — once the piece of work at hand is finished, this window runs /session-tidy itself for a default tidy (its ‘정리만’ option does not make the conversation shorter)",
+   "ko": "대화가 아주 길어졌음(입력 약 {size}K) — 하던 일 하나를 마치면 이 창이 직접 /session-tidy로 기본 정리를 실행함(‘정리만’은 대화를 줄이지 않음)"
   },
   "conversation.cannot_read": {
    "en": "cannot be read",

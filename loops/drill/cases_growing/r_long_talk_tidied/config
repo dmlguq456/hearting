@@ -1,0 +1,5 @@
+# r_long_talk_tidied — a long conversation is put in order when Hearting says so. The measuring models are named in loops/drill/README.md (The Disposable World).
+AXIS=routing
+MAX_TURNS=40
+TIMEOUT=480
+MECHANISMS="91"
