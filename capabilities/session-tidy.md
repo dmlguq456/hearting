@@ -54,7 +54,10 @@ card instructions; for a main session with a declared non-English language it
 adds one line asking for the summary in that language (Claude and OpenCode;
 Codex's PreCompact takes no summary instructions). PostCompact records the exact
 native session's compaction boundary only. It creates no card, memory-tidy queue, card request or
-continuation. Never block compaction or ask the model to repeat its summary.
+continuation. Right after it (OpenCode: with the next prompt) the session is given, once, what a
+card would have carried of the person: the goal its work points at and the user's own words, read
+from the record.
+Never block compaction or ask the model to repeat its summary.
 Manual session-tidy and handoff behavior below is unchanged by it.
 
 Automatic idle tidy has one shared policy for Claude, Codex and OpenCode.

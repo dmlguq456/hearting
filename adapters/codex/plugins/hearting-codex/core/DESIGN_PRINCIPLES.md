@@ -256,6 +256,8 @@ Efficiency is not corner cutting. Reduce duplicated orchestrator reasoning, not 
   prompt renders the session card and pending deliveries once;
   start does not render or consume that same prompt context. Preserve clear,
   resume and compact lineage while deferring those reads to the receiving prompt.
+  One exception: a turn that a compaction interrupts goes on before any prompt, so
+  the start after it gives the person's own words when no card is on its way.
 - Worker pruning follows the same rule: one minimal kernel, one worker-type
   fragment, and only the assigned capability/stage contract. Runtime-owned
   project-instruction inheritance is reported separately from harness-controlled

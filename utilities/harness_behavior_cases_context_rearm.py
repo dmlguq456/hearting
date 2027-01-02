@@ -13,14 +13,17 @@ so the notice at a prompt reads the size the previous reply reported.
     replies report 30K, 520K, 720K, 720K, 720K.  Pass: the urgent line once at
     the jump across both thresholds, silence while the session stays there,
     then after the compaction the recommendation line at 520K and the urgent
-    line at 720K, once each.
+    line at 720K, once each.  No card is written, so the first prompt after the
+    compaction also carries the person's words on record, once.
 
 ``context-alert-rearm-auto``
     The same with the harness's own automatic compaction instead of a typed
     ``/compact``: the replies report 1K, 720K, 999K (past every runtime's own
     compaction point on the 1,000,000-token window), 30K, 520K, 720K, 1K.
     Pass: urgent once, then after the runtime's compaction the recommendation
-    and the urgent line once each.
+    and the urgent line once each, and the person's words once: in the turn
+    that was compacted, or in OpenCode, which takes them from a prompt's hook,
+    with the next prompt.
 
 ``context-alert-wake``
     The session registers a child (the ``completion-receipt`` setup) with small
@@ -54,6 +57,8 @@ from harness_behavior_cases_tidy_compact import _is_compaction, summary_reply  #
 from harness_behavior_cases_token_budget import ALERT  # noqa: E402
 
 MARK = "SCENARIO-CTXR"
+# What a conversation compacted without a card is given (``session_tidy.words_without_card``).
+WORDS = re.compile(r"\[(?:사용자 말씀|User's words)\][^\n]*\n.*?\((?:사용자 말씀 끝|end of the user's words)\)", re.S)
 
 
 def alerts(text: str) -> Counter:
@@ -66,8 +71,20 @@ def alerts(text: str) -> Counter:
 
 
 def prompt_index(record) -> int | None:
-    found = re.findall(MARK + r" (\d+)", record.get("text") or "")
+    """The prompt a request answers; the words given back after a compaction name earlier ones."""
+    found = re.findall(MARK + r" (\d+)", WORDS.sub("", record.get("text") or ""))
     return int(found[-1]) if found else None
+
+
+def words_by_prompt(requests: list[dict], count: int) -> list[int]:
+    """How often each prompt's requests were newly given the person's words."""
+    out, before = [0] * count, 0
+    for record in filter(conversation, requests):
+        index, now = prompt_index(record), len(WORDS.findall(record["text"]))
+        if index is not None and index < count:
+            out[index] += max(0, now - before)
+        before = now
+    return out
 
 
 def new_alerts(record, previous) -> list[str]:
@@ -198,6 +215,7 @@ class ContextAlertRearm(Scenario):
     usage = (1_000, 720_000, 720_000, 720_000, 30_000, 520_000, 720_000, 720_000, 720_000)
     compact_before = 4     # the person types /compact before this prompt
     expected = (None, None, "720K:urgent", None, None, None, "520K:recommend", "720K:urgent", None)
+    words_at = {"claude": 4, "codex": 4, "opencode": 4}     # the one prompt whose requests gain the words
     window, auto = 1_000_000, False
 
     def prepare(self, run):
@@ -244,10 +262,14 @@ class ContextAlertRearm(Scenario):
         run.evidence["expected_by_prompt"] = list(self.expected)
         run.evidence["compaction_requests_by_prompt"] = compactions
         run.evidence["usage_by_prompt"] = list(self.usage)
-        if list(self.expected) == seen:
-            return "pass"
-        run.note(f"alerts {seen} != expected {list(self.expected)}")
-        return "fail"
+        words = run.evidence["words_by_prompt"] = words_by_prompt(list(run.fixture.requests), len(self.usage))
+        if list(self.expected) != seen:
+            run.note(f"alerts {seen} != expected {list(self.expected)}")
+            return "fail"
+        if words != [int(index == self.words_at[run.harness]) for index in range(len(self.usage))]:
+            run.note(f"the person's words came at {words}, expected once at {self.words_at[run.harness]}")
+            return "fail"
+        return "pass"
 
 
 class ContextAlertRearmAuto(ContextAlertRearm):
@@ -260,6 +282,7 @@ class ContextAlertRearmAuto(ContextAlertRearm):
     usage = (1_000, 720_000, 999_000, 30_000, 520_000, 720_000, 1_000)
     compact_before = None
     expected = (None, None, "720K:urgent", None, None, "520K:recommend", "720K:urgent")
+    words_at = {"claude": 3, "codex": 3, "opencode": 4}
     window, auto = 1_000_000, True
 
 
