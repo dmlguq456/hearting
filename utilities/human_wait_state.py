@@ -1245,9 +1245,10 @@ def close_message(harness, session_id, seat_key, item_id):
 
 def _settle_sent_answer(row, holder):
     """This question's answer record, after one look for a sent answer whose receipt never came
-    (``peer_obligations.settle_handed_answer``). Best effort: what cannot be told stays as it is."""
+    (``peer_obligations.settle_handed_answer``) or that nobody carries any more
+    (``give_back_uncarried_answer``). Best effort: what cannot be told stays as it is."""
     import dispatch_pending_delivery as pending
-    from peer_obligations import ObligationStore, answer_duty, settle_handed_answer
+    from peer_obligations import ObligationStore, answer_duty, give_back_uncarried_answer, settle_handed_answer
     envelope = _message_envelope(row)
     try:
         entry = _selected_entry(envelope)
@@ -1256,6 +1257,8 @@ def _settle_sent_answer(row, holder):
                 store = ObligationStore(root)
                 if record.get("state") == "sent-ambiguous" and (duty := answer_duty(store, record)):
                     settle_handed_answer(store, duty, record, row["session_id"], holder=holder, resend=False)
+                else:
+                    give_back_uncarried_answer(store, record, row["session_id"])
             entry = _selected_entry(envelope)
         return entry
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, pending.PendingDeliveryError):

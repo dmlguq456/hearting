@@ -2388,6 +2388,25 @@ def answer_duty(store, record):
     return store.get(owner.removeprefix("retained-rewake:")) if owner.startswith("retained-rewake:") else None
 
 
+def give_back_uncarried_answer(store, record, storage) -> bool:
+    """A person's answer no courier took before its duty ended is the person's to give again; whether it is.
+
+    That duty ended because the window was closed (``_close_left_behind``). The window opened again keeps its
+    session id, but an ended duty sends nothing: the answer read "on its way" for good (12-10 to 01-02)."""
+    import dispatch_pending_delivery as pending
+    import session_notice
+    if record.get("state") != "pending" or record.get("claim_owner") or record.get("attempts"):
+        return False
+    duties = [duty for duty in store.list(states={"pending", "unknown", "complete"}, kinds={"run-notice"})
+              if duty["intent"].get("delivery_id") == record["delivery_id"]]
+    if not duties or any(duty.get("state") != "complete" for duty in duties):
+        return False
+    ended = pending.reject_missed(
+        store.state_root, storage, record["delivery_id"], reason=session_notice.NOT_RECEIVED,
+        expected_identity=pending.received_ack_identity(record, storage, record["delivery_id"]))
+    return session_notice.release_undelivered_answer(ended)
+
+
 def reopen_set_aside_answer(store, record) -> None:
     """Give a person's answer that an earlier release set aside unsettled back to its duty: the ordinary pass that
     follows looks for it (``settle_handed_answer``). One handed to another harness stays ended: that look has no
