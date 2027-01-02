@@ -2687,7 +2687,7 @@ print(json.dumps(rows))
 
 def read_cuda_memory(gpus):
     # All or none: the cards take CUDA's PCI order, which is nvidia-smi's, and a card CUDA does not see
-    # would shift the numbers of the others. A device minor is not that number.
+    # would shift the numbers of the others.
     try:
         looked = subprocess.run([sys.executable or "python3", "-c", CUDA_MEMORY], text=True, capture_output=True, timeout=8.0,
                                 env={**{k: v for k, v in os.environ.items() if k != "CUDA_VISIBLE_DEVICES"},
@@ -2700,7 +2700,7 @@ def read_cuda_memory(gpus):
     for gpu in gpus:
         row = rows[gpu["uuid"]]
         gpu.update(index=row["index"], memory_total_mib=row["total"], memory_used_mib=row["used"], memory_source="cuda")
-        del gpu["observation_source"]
+        del gpu["observation_source"], gpu["index_basis"]
     return True
 
 
@@ -2748,6 +2748,12 @@ def gpu_proc_fallback():
     for gpu in devices.values():
         gpu.update({"utilization_gpu_pct": None, "memory_total_mib": None,
                     "memory_used_mib": None, "processes": [], "observation_source": "proc-device"})
+    # nvidia-smi numbers the cards by PCI address; a minor can run the other way, so it is used only where
+    # an address is not known.
+    pci_order = []
+    if all(re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]", gpu.get("pci_bus_id") or "")
+           for gpu in devices.values()) and len({gpu["pci_bus_id"].lower() for gpu in devices.values()}) == len(devices):
+        pci_order = sorted(devices, key=lambda i: devices[i]["pci_bus_id"].lower())
     processes = {}
     uptime = host_uptime_s()
     detail = None
@@ -2795,19 +2801,14 @@ def gpu_proc_fallback():
                     detail = "mapping scan limit reached"
             except OSError:
                 pass
-            pci_order = []
-            if env.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID" and all(
-                    re.fullmatch(r"[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]",
-                                 gpu.get("pci_bus_id") or "") for gpu in devices.values()) and (
-                    len({gpu["pci_bus_id"].lower() for gpu in devices.values()}) == len(devices)):
-                pci_order = sorted(devices, key=lambda i: devices[i]["pci_bus_id"].lower())
+            ordinals = pci_order if env.get("CUDA_DEVICE_ORDER") == "PCI_BUS_ID" else []
             selected = set()
             if mask is not None:
                 for value in mask.split(","):
                     value = value.strip()
                     index = None
-                    if re.fullmatch(r"[0-9]+", value) and int(value) < len(pci_order):
-                        index = pci_order[int(value)]
+                    if re.fullmatch(r"[0-9]+", value) and int(value) < len(ordinals):
+                        index = ordinals[int(value)]
                     elif value.startswith("GPU-") and all(gpu.get("uuid") for gpu in devices.values()):
                         matches = [i for i, gpu in devices.items()
                                    if gpu["uuid"] and gpu["uuid"].startswith(value)]
@@ -2874,6 +2875,12 @@ def gpu_proc_fallback():
                 "utilization_gpu_pct": None, "memory_total_mib": None, "memory_used_mib": None,
                 "processes": [], "observation_source": "proc-device"})
             gpu["processes"].append({**process, "gpu_uuid": gpu["uuid"]})
+    number = {minor: at for at, minor in enumerate(pci_order)} if set(pci_order) == set(devices) else {}
+    for minor, gpu in devices.items():
+        gpu.update(index=number.get(minor, minor), index_basis="pci-order" if number else "device-minor")
+        for process in gpu["processes"]:
+            for key in ("opened_gpu_indexes", "mapped_gpu_indexes"):
+                process[key] = sorted(number.get(one, one) for one in process[key])
     return sorted(devices.values(), key=lambda g: g["index"]), count, detail
 
 
@@ -3072,13 +3079,11 @@ def probe_host(name, host, owner_claims=None, ssh_session_bridges=None, *, gpu_m
         gpu["free_mib"] = total - used if isinstance(total, int) and isinstance(used, int) else None
         if not isinstance(gpu.get("processes"), list):
             gpu["processes"] = []
-        # Old leases name NVML indexes. A fallback device minor cannot establish
-        # that mapping; preserve those known reservations at host level instead.
+        # Leases name NVML indexes. A device minor cannot establish that mapping;
+        # preserve those known reservations at host level instead.
         gpu["reservations"] = ([lease for lease in payload.get("gpu_leases", [])
                                if str(gpu["index"]) in lease.get("gpus", [])]
-                               if not gpu.get("observation_source") else [])
-        if gpu.get("observation_source"):
-            gpu["index_basis"] = "device-minor"
+                               if gpu.get("index_basis") != "device-minor" else [])
         gpus.append(gpu)
     row = {"host": name, "reachable": True,
            "hostname": payload.get("hostname"), "load": payload.get("load"),
@@ -3097,8 +3102,9 @@ def probe_host(name, host, owner_claims=None, ssh_session_bridges=None, *, gpu_m
         row["detail"] = str(payload["gpu_error"])[:120]
     if isinstance(payload.get("gpu_status"), dict):
         row["gpu_status"] = payload["gpu_status"]
-        row["unplaced_gpu_reservations"] = ((payload.get("gpu_leases") or [])
-                                            if payload["gpu_status"].get("memory") != "read" else [])
+        placed = {str(gpu["index"]) for gpu in gpus if gpu.get("index_basis") != "device-minor"}
+        row["unplaced_gpu_reservations"] = [lease for lease in payload.get("gpu_leases") or []
+                                            if not placed >= set(lease.get("gpus") or ["unknown"])]
     if payload.get("process_error"):
         row["process_detail"] = str(payload["process_error"])[:120]
     bridge_claims = _bridge_claim_proposals(name, payload.get("ssh_bridge_claims"),

@@ -363,7 +363,18 @@ class NVMLFallbackTest(unittest.TestCase):
                 mock.patch.object(CH, "remote", return_value=subprocess.CompletedProcess([], 0, '{"gpus":[]}', "")) as remote:
             CH.probe_host("gpu", {"ssh_host": "local"}, ssh_session_bridges=[])
         # Execute the actual composed script, including its embedded lease API.
-        host = self.probe(script=remote.call_args.kwargs["input"])
+        script = remote.call_args.kwargs["input"]
+        # The cards' addresses run against their minors: the lease's GPU 0, as nvidia-smi numbers it, is minor 1.
+        cards = [self.root / ("proc/driver/nvidia/gpus/0000:%02x:00.0/information" % minor) for minor in (0, 1)]
+        for card, bus in zip(cards, ("81", "01")):
+            card.write_text(card.read_text() + "Bus Location: 0000:%s:00.0\n" % bus)
+        host = self.probe(script=script)
+        self.assertEqual([([p["pid"] for p in g["processes"]], len(g["reservations"])) for g in host["gpus"]], [([72], 1), ([71], 0)])
+        self.assertEqual(host["unplaced_gpu_reservations"], [])
+        # An address that is not known leaves only the minors, which place no reservation.
+        cards[0].write_text(cards[0].read_text().replace("0000:81:00.0", "unknown"))
+        host = self.probe(script=script)
+        self.assertEqual([[p["pid"] for p in g["processes"]] for g in host["gpus"]], [[71], [72]])
         self.assertTrue(all(not g["reservations"] for g in host["gpus"]))
         self.assertEqual(host["unplaced_gpu_reservations"][0]["owner"]["label"], "확인된 예약")
         render.set_compute_hosts({"configured": True, "hosts": [host]})
@@ -403,13 +414,14 @@ class NVMLFallbackTest(unittest.TestCase):
                        "GPU UUID: GPU-%d\nDevice Minor: %d\nBus Location: %s\n" % (index, index, bus))
         self.write("proc/75/environ", "HEARTING_COMPUTE_RUN_ID=order\0CUDA_DEVICE_ORDER=PCI_BUS_ID\0CUDA_VISIBLE_DEVICES=0\0")
         host = self.probe()
-        self.assertNotIn(75, [p["pid"] for p in host["gpus"][0]["processes"]])
-        process = next(p for p in host["gpus"][1]["processes"] if p["pid"] == 75)
+        self.assertEqual([(g["index"], g["uuid"]) for g in host["gpus"]], [(0, "GPU-1"), (1, "GPU-0")])    # as nvidia-smi numbers them
+        self.assertNotIn(75, [p["pid"] for p in host["gpus"][1]["processes"]])
+        process = next(p for p in host["gpus"][0]["processes"] if p["pid"] == 75)
         self.assertEqual(process["gpu_placement"], "visible-device-access")
         self.write("proc/75/maps", "100-200 rw-s 0 00:00 0 /dev/nvidia0\n")
         host = self.probe()
-        process = next(p for p in host["gpus"][0]["processes"] if p["pid"] == 75)
-        self.assertEqual(process["gpu_placement"], "mapped-device-access")
+        process = next(p for p in host["gpus"][1]["processes"] if p["pid"] == 75)
+        self.assertEqual((process["gpu_placement"], process["mapped_gpu_indexes"]), ("mapped-device-access", [1]))
 
 
 if __name__ == "__main__":

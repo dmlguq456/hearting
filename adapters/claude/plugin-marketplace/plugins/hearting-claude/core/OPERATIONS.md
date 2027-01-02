@@ -3054,11 +3054,12 @@ library and loaded module versions when readable. Missing signals remain
 unknown; no driver-update cause is inferred, and no reboot is asked for. With
 the memory read, admission takes a GPU with no visible process, no reservation
 and no more memory in use than a display holds: memory also shows another
-account's work, which proc does not. Those rows carry NVML's own indexes (PCI
-order). Without it GPU admission remains closed, including `--share`, and names
-observed occupancy without reporting free GPUs; indexes are then physical device
-minors, and existing reservations whose NVML index cannot be mapped stay visible
-at host level with unknown device placement, not attached to a guessed GPU.
+account's work, which proc does not. Without it GPU admission remains closed,
+including `--share`, and names observed occupancy without reporting free GPUs.
+Every row carries NVML's own index, the cards' PCI order. Where a card's PCI
+address is not known, indexes are physical device minors, and existing
+reservations whose NVML index cannot be mapped stay visible at host level with
+unknown device placement, not attached to a guessed GPU.
 Fleet's outer collection deadline includes local preparation and parallel host
 samples, with bounded headroom for proc fallback; per-host SSH waits stay bounded.
 Rendered rows carried across a viewer replacement retain their observation age.
