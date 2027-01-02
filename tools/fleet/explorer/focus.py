@@ -38,7 +38,7 @@ def _get(value, key, default=None):
 
 
 class SourceCache:
-    """Bounded (path, mtime_ns, size)-keyed JSON reads; an unchanged file is not read twice."""
+    """Bounded JSON reads keyed by path and file identity; an unchanged file is not read twice."""
 
     def __init__(self, limit=512):
         self._limit = limit
@@ -54,7 +54,8 @@ class SourceCache:
             return None
         if info.st_size > _MAX_RECORD_BYTES:
             return None
-        key = (info.st_mtime_ns, info.st_size)
+        # The inode too: a record replaced by one as long within a clock tick has the same times.
+        key = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
         with self._lock:
             hit = self._items.get(path)
             if hit is not None and hit[0] == key:
