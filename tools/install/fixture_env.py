@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import shlex
+import sys
 from typing import Iterator, Mapping
 from unittest import mock
 
@@ -202,6 +203,19 @@ def build_environment(
     }
     env.update(values)
     return env
+
+
+def python_folder(root: Path | str) -> Path:
+    """A folder under `root` with `python3`, the Python that runs the tests, and nothing else.
+
+    For a child that gets a PATH of its own: `/usr/bin:/bin` alone can hold a Python older
+    than Hearting needs (Ubuntu 20.04: 3.8), and the folder of `sys.executable` can hold real
+    programs beside it (`~/.local/bin/codex`).
+    """
+    folder = Path(root) / "test-python"
+    folder.mkdir(exist_ok=True)
+    (folder / "python3").symlink_to(sys.executable)
+    return folder
 
 
 def prepare_environment(env: Mapping[str, str]) -> None:

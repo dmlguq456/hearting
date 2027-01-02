@@ -184,6 +184,11 @@ class IsolatedEnv:
                      self.codex_home / "sessions", self.claude_dir / "projects",
                      self.opencode_db.parent):
             path.mkdir(parents=True, exist_ok=True)
+        # Hooks look for `python3` on PATH. The one that runs the tests goes first: without the
+        # entries below the real home only a system Python older than they need may be left.
+        self.python_dir = self.root / "test-python"
+        self.python_dir.mkdir()
+        (self.python_dir / "python3").symlink_to(sys.executable)
         # Remote exchange is off no matter what the developer's real setting says.
         sync_dir = self.xdg_config / "hearting"
         sync_dir.mkdir(parents=True, exist_ok=True)
@@ -216,7 +221,7 @@ class IsolatedEnv:
             "FLEET_NOW_LANG": "Korean",
         }
         path = _safe_path(os.environ.get("PATH", ""))
-        env["PATH"] = path or "/usr/local/bin:/usr/bin:/bin"
+        env["PATH"] = str(self.python_dir) + os.pathsep + (path or "/usr/local/bin:/usr/bin:/bin")
         for key in PASSTHROUGH_KEYS:
             if key in os.environ:
                 env[key] = os.environ[key]
