@@ -1393,10 +1393,9 @@ check_codex_bin_wrappers() {
     || ! grep -Fq 'detached_completion_promise=forbidden' adapters/codex/bin/preflight.sh \
     || ! grep -Fq 'source=loops/drill/README.md' adapters/codex/bin/preflight.sh \
     || ! grep -Fq 'auto_run=unsupported' adapters/codex/bin/preflight.sh \
-    || ! grep -Fq 'related_extension=artifact-sink' adapters/codex/bin/preflight.sh \
     || ! grep -Fq 'native_extension_surface=application-owned-plugin' adapters/codex/bin/preflight.sh \
     || ! grep -Fq 'scheduler_surface=external-application' adapters/codex/bin/preflight.sh \
-    || ! grep -Fq 'fallback=extension-unavailable-or-application-scheduler' adapters/codex/bin/preflight.sh; then
+    || ! grep -Fq 'fallback=application-scheduler' adapters/codex/bin/preflight.sh; then
     fail_msg "adapters/codex/bin/preflight.sh must expose Codex loop-info contracts without running loop scripts"
   fi
   if ! grep -Fq 'loop-info <oncall|note|study|drill|runtime-watch>' adapters/codex/README.md \
@@ -2355,10 +2354,9 @@ check_opencode_bin_wrappers() {
     || ! grep -Fq 'auto_edit=unsupported' adapters/opencode/bin/preflight.sh \
     || ! grep -Fq 'source=loops/drill/README.md' adapters/opencode/bin/preflight.sh \
     || ! grep -Fq 'auto_run=unsupported' adapters/opencode/bin/preflight.sh \
-    || ! grep -Fq 'related_extension=artifact-sink' adapters/opencode/bin/preflight.sh \
     || ! grep -Fq 'native_extension_surface=application-owned-plugin' adapters/opencode/bin/preflight.sh \
     || ! grep -Fq 'scheduler_surface=external-application' adapters/opencode/bin/preflight.sh \
-    || ! grep -Fq 'fallback=extension-unavailable-or-application-scheduler' adapters/opencode/bin/preflight.sh; then
+    || ! grep -Fq 'fallback=application-scheduler' adapters/opencode/bin/preflight.sh; then
     fail_msg "adapters/opencode/bin/preflight.sh must expose OpenCode loop-info contracts without running loop scripts"
   fi
   if ! grep -Fq 'loop-info <oncall|note|study|drill|runtime-watch>' adapters/opencode/README.md \

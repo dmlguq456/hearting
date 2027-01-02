@@ -197,26 +197,6 @@ class CanonicalBytesTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return captured.read_bytes()
 
-    def test_sink_v1_emit_roundtrip_is_byte_canonical(self):
-        staging = tempfile.mkdtemp(prefix="artifact-receipt-v1src-")
-        source = Path(staging) / "report.md"
-        source.write_text("hello", encoding="utf-8")
-        raw = self._run_sink_emit(
-            [
-                "--source",
-                str(source),
-                "--capability",
-                "dev-backend",
-                "--project-root",
-                staging,
-                "--completed-at",
-                "2026-08-11T00:00:00Z",
-            ]
-        )
-        decoded = r.decode(json.loads(raw))
-        self.assertEqual(decoded.state, "accepted")
-        self.assertEqual(r.canonical_bytes(decoded.receipt), raw)
-
     def test_sink_v2_emit_roundtrip_is_byte_canonical(self):
         raw = self._run_sink_emit(
             [

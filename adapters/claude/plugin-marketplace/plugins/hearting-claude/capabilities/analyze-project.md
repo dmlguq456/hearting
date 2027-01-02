@@ -120,14 +120,6 @@ need reading. Reporting the experiment's own fixed results likewise stays
 lab/eval. Implementing a reusable evaluation program is code work; a small
 experiment-support script need not become a separate code cycle.
 
-After persistent analysis becomes durable, evaluate the optional artifact-sink
-extension from `WORKFLOW §0.2`. When the sink is available, offer the canonical
-analysis artifact through the app-neutral receipt contract. When it is absent,
-record `skipped/extension-unavailable` without changing analysis completion.
-Because `analyze-project` is a pre-capability rather than an entry recipe, this
-extension point lives in this portable contract instead of
-`capabilities/topologies.json`.
-
 ## Adapter Realization
 
 | Adapter | Realization |

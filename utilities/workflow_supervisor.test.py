@@ -2094,7 +2094,6 @@ class TestGraphContract(unittest.TestCase):
         full_run.pop("continuation", None)
         full_run["terminal"] = True
         full_run["terminal_gate"] = full_run["completion_gate"]
-        recipe["conditional_extensions"][0]["after"] = ["full-run"]
         recipe["completion_gates"] = [g for g in recipe["completion_gates"]
                                       if g not in ("lab-run-verify", "lab-setup-handoff")]
         recipe["resume_retry_boundaries"] = [b for b in recipe["resume_retry_boundaries"]
@@ -2138,7 +2137,6 @@ class TestGraphContract(unittest.TestCase):
         self.assertEqual(recipe["human_gate_bindings"], [])
         self.assertEqual(by_id["full-run"]["continuation"], {"kind": "supervised"})
         self.assertTrue(by_id["handoff"]["terminal"])
-        self.assertEqual(recipe["conditional_extensions"][0]["after"], ["handoff"])
 
     def test_lab_eval_resource_node_is_supervised_and_sync_is_terminal(self):
         recipe = self.recipe("autopilot-lab", "eval")

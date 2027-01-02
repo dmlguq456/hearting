@@ -124,6 +124,30 @@ def _corruptible(path):
     return path
 
 
+# The Markdown offers removed from the recipes, as (after node, source node, source output).
+# The frozen catalog comparisons (framed route, parts catalog) put them back before hashing.
+REMOVED_MARKDOWN_OFFERS = {
+    ("autopilot-code", "dev"): ("report", "report", "final_report.md"),
+    ("autopilot-draft", "paper"): ("finalize", "finalize", "final-artifact"),
+    ("autopilot-lab", "setup"): ("handoff", "full-run", "experiment-artifact"),
+    ("autopilot-refine", "default"): ("transaction", "transaction", "revised-artifact"),
+    ("autopilot-research", "market"): ("claim-verify", "report", "research-artifact"),
+}
+
+
+def restore_markdown_offers(case, registry):
+    for (capability, mode), (after, node, output) in REMOVED_MARKDOWN_OFFERS.items():
+        recipe = next(row for row in registry["recipes"]
+                      if row["capability"] == capability and mode in row["modes"])
+        case.assertNotIn("conditional_extensions", recipe)
+        recipe["conditional_extensions"] = [{
+            "id": "offer-artifact", "extension": "artifact-sink",
+            "activation_condition": "artifact-sink-available", "after": [after],
+            "source_outputs": [{"node": node, "output": output}], "on_unavailable": "skip",
+        }]
+    return registry
+
+
 class ProducerTestBase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()

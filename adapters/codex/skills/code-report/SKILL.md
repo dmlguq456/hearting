@@ -55,10 +55,7 @@ receives task-publication capacity from the route's sealed complete entry scope
 Integration and merge stay with the supervisor.
 
 The stage returns the canonical `final_report.md` source path to the
-dispatch-depth-1 capability owner. It does not independently invoke an artifact
-sink. After the report terminal, the owner evaluates the route-sealed optional
-extension: an available sink receives the app-neutral receipt and an
-unavailable probe records `skipped/extension-unavailable`.
+dispatch-depth-1 capability owner.
 
 When the report references generated spectrograms, consume the semantic
 manifest, verifier result, and representative visual-review evidence from the

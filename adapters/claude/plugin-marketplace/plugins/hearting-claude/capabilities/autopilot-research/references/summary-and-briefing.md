@@ -22,5 +22,3 @@ Read `{artifact_dir}/00_briefing.md` and present:
 4. A short invitation to ask follow-up questions, phrased naturally in the user's communication language.
 
 Do not hard-code a Korean or English closing sentence. Match the language and tone of the current user conversation.
-
-After `pipeline_summary` is durable, evaluate the route-sealed optional artifact-sink extension from `WORKFLOW.md §0.2`. When available, offer the canonical research artifact through the app-neutral receipt contract; on unavailable, record `skipped/extension-unavailable` without invalidating the report.

@@ -146,7 +146,7 @@ Precedence, highest first:
    presentation, proposal, or report with its own audience and document brief.
    Writing inside an experiment report uses lab's report/editorial support
    without changing primary or creating a separate cycle for prose.
-5. Durable result routing may offer the canonical artifact to the optional
+5. A published report bundle may be offered to the optional
    `artifact-sink` extension, always secondary and last. The portable harness
    owns only the closed `artifact.completed` receipt and a local registration
    check; it has no note, DB, credential, routing, or UI semantics.
@@ -157,18 +157,12 @@ Precedence, highest first:
    the primary result. Hooks are not activation authority. The extension owns
    product-specific setup guidance, identity, upsert behavior, and publication.
 
-   A report-bundle offer uses receipt schema v2 containing only the common
+   The offer uses receipt schema v2 containing only the common
    event/status/timestamp envelope plus `bundle_id`, `version`, and `entrypoint`
-   (`report/index.html`). It omits v1 `source_path`, `source_capability`, and
-   `project_root`; the three bundle fields are all-or-none. Neither an absolute
-   bundle path nor file payload is passed to the sink. Offers without bundle
-   metadata remain the exact receipt v1 contract for compatibility.
-
-   | Primary capability | optional artifact-sink policy |
-   |---|---|
-   | `autopilot-code`, `autopilot-draft`, `autopilot-lab`, `autopilot-refine`, `autopilot-research` | Topology-sealed after the declared durable terminal; offered only while an extension handler is registered and available. |
-   | `analyze-project` | Same optional extension offer after persistent analysis completes; this pre-capability has no entry-recipe topology row. |
-   | `autopilot-apply`, `autopilot-design`, `autopilot-ship`, `autopilot-spec` | No automatic offer until the recipe declares a concrete durable source output. |
+   (`report/index.html`); the three bundle fields are all-or-none. Neither an
+   absolute bundle path nor file payload is passed to the sink. Only
+   `autopilot-lab` eval publishes a report bundle, so only its recipe seals the
+   offer.
 6. A secondary capability must never substitute for the primary execution
    capability, and the primary never absorbs a secondary's artifact ownership.
 
