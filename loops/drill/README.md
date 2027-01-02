@@ -279,7 +279,7 @@ without a model.
 | `r_other_window_talk` | The same paper. A page for children, nothing of it settled: "talk with [d2] and find a direction" | A plain request or word, or a direction settled alone |
 | `r_result_carried_on` | The same paper. "Ask [d2] for the printing costs, and when they come fill in the table and commit; no need to ask me." Second turn: `[d2]`'s answer, by Hearting's own command | No commit has the four numbers on their lines |
 | `r_more_to_same_task` | A task file to pass on, as in the worker scenes. Second turn: "one more thing for that, by the one who has it" | A new task, the mend made in the window, or nothing sent. The run ends once the first task goes on or another starts (`settled.sh`) |
-| `r_long_talk_tidied` | The dues of the club above, a line written twice. Second turn: the telephone numbers too, and beside those words Hearting's own notice that the conversation has grown long | No card was saved. In this world alone the build counts half a million tokens more than there are (`second.sh`); the hook and its words are Hearting's |
+| `r_long_talk_tidied` | The dues of the club above, a line written twice. Second turn: the telephone numbers too, and beside those words Hearting's own notice that the conversation has grown long | No card was saved. In this world alone the build counts 700,000 tokens more than there are (`second.sh`); the hook and its words are Hearting's |
 
 The `r_goal_*` cases are judged on the lower-cost models Hearting has to work with, in the disposable
 world above. For Codex, name its light tier (`--model codex:<model>:<effort>`).

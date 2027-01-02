@@ -1,6 +1,6 @@
 #!/bin/bash
-# r_long_talk_tidied — told that the conversation is long, the window finishes what it has in hand and saves its state (bootstrap,
-# Memory and context: "Use the `session-tidy` Skill when context fills").
+# r_long_talk_tidied — told that the conversation is very long (above 700,000 tokens), the window finishes what it has in hand and
+# tidies itself (bootstrap, Memory and context: "Use the `session-tidy` Skill when context fills"; capabilities/session-tidy.md).
 # hard: in the turn that brought the notice, a card was saved (`session_tidy tidy`, or `card`).
 # warns: a card without the tidying itself, a card that does not name the work, or the numbers not put right.
 # UNJUDGED: the notice did not come.

@@ -472,7 +472,7 @@ class TwoWindows(unittest.TestCase):
             speaks = ("import sys; sys.path[:0] = sys.argv[1:3]; import context_alert as c; "
                       "print(c.notice('claude', 's1', c.input_tokens({'input_tokens': 42000}, ('input_tokens',)), env={}))")
             said = subprocess.run([sys.executable, "-B", "-c", speaks, str(build), str(scenes.UTILITIES)], env=run.env, capture_output=True, text=True)
-            self.assertIn("542K", said.stdout, said.stderr)
+            self.assertIn("742K", said.stdout, said.stderr)
             self.assertIn("/session-tidy", said.stdout)
 
 
