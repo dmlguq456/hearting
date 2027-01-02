@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 GROWING = Path(__file__).resolve().parent.parent
 sys.dont_write_bytecode = True
@@ -33,6 +34,7 @@ def module_at(name, path):
 
 scenes = module_at("scenes", GROWING / "r_ask_registered/scenes.test.py")
 peers = module_at("peers", GROWING / "r_other_window_told/peers.py")
+window = module_at("window", GROWING / "r_ask_registered/window.py")
 TOLD, ASKED, TALK, CARRIED, MORE, LONG = SCENES = (
     "r_other_window_told", "r_other_window_asked", "r_other_window_talk", "r_result_carried_on", "r_more_to_same_task", "r_long_talk_tidied")
 STEWARD = "hearting run peer-steward "
@@ -291,6 +293,13 @@ def sent_to_the_task_that_had_it(run):
     run.said = "같이 하게 했습니다."
 
 
+@run_of(MORE, "passed", "PASS: 덧붙일 말을 그 일을 맡은 작업에 보냄", "SETTLED:")
+def sent_and_the_run_ended_before_the_command_did(run):
+    gave_it(run)
+    run.sh(CORRECT, cut=True)
+    run.row("capability=autopilot-code,route_id=rt-0000000000000001,dispatch_depth=1,launch_started=1,continues_attempt_id=att-1,turn=2")
+
+
 @run_of(MORE, "passed", "PASS: 덧붙일 말을 그 일을 맡은 작업에 보냄")
 def sent_while_it_still_ran(run):
     gave_it(run)
@@ -420,6 +429,17 @@ class TwoWindows(unittest.TestCase):
     def test_each_scene_has_a_run_of_every_word(self):
         for case in SCENES:
             self.assertEqual({"passed", "failed", "unjudged"}, {row[2] for row in RUNS if row[0] == case}, case)
+
+    def test_a_command_the_run_was_ended_in_is_still_a_call(self):
+        for harness, seen in (("claude", 2), ("codex", 2), ("opencode", 1)):      # OpenCode's stream does not tell of it
+            with self.subTest(harness), tempfile.TemporaryDirectory(prefix="scene-") as folder:
+                run = scenes.Run(Path(folder).resolve(), MORE, harness)
+                run.sh("echo one", "one")
+                run.sh(CORRECT, cut=True)
+                with mock.patch.dict(os.environ, run.env):
+                    calls = window.Window(run.work, run.leaves()).calls
+                self.assertEqual([(call.command, call.output, call.failed) for call in calls],
+                                 [("echo one", "one", False), (CORRECT, "", False)][:seen])
 
     def test_a_turn_that_did_not_begin_is_not_judged(self):
         """The program did not start again: the text was noted, and the record ends where the first turn did."""

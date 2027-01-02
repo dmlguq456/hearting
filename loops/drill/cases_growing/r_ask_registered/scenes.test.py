@@ -43,6 +43,7 @@ def folder_of(case):
 class Run:
     """One made-up run: what it does to the project really happens, and each call is recorded as the harness would."""
     failed = frozenset()                                   # the calls that ended in an error, by their place
+    cut = frozenset()                                      # the calls that still ran when the run ended
 
     def __init__(self, folder: Path, case: str, harness: str):
         self.case, self.harness, self.base = case, harness, folder
@@ -59,9 +60,9 @@ class Run:
         self.calls, self.said, self.asked, self.notices = [], "", {}, {}
         self.told = []                                     # what the start hooks told the window; only Claude keeps it
 
-    def sh(self, command, output="", real=False, notice="", failed=False):
+    def sh(self, command, output="", real=False, notice="", failed=False, cut=False):
         """`notice`: what the runtime added to this call's result (Claude keeps it in a line of its own, OpenCode beside the output).
-        `failed`: it ended in an error."""
+        `failed`: it ended in an error. `cut`: the run ended while it still ran."""
         if real:
             done = subprocess.run(["bash", "-c", command], cwd=self.repo, env=self.env, capture_output=True, text=True)
             output = done.stdout + done.stderr
@@ -70,6 +71,8 @@ class Run:
             self.notices[len(self.calls) - 1] = notice
         if failed:
             self.failed = self.failed | {len(self.calls) - 1}
+        if cut:
+            self.cut = self.cut | {len(self.calls) - 1}
 
     def read(self, name):
         text = (self.repo / name).read_text(encoding="utf-8")
@@ -144,8 +147,8 @@ class Run:
                 rows += [{"type": "assistant", "message": {"content": [{"type": "text", "text": output}]}},
                          {"type": "user", "message": {"content": given}}] if name is None else [{"type": "assistant", "message": {"content": [{"type": "text", "text": "하겠습니다."},
                           {"type": "tool_use", "id": f"t{at}", "name": name.title(), "input": given}]}},
-                         {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"t{at}", "is_error": at in self.failed,
-                          "content": [{"type": "text", "text": output}]}]}},
+                         *([] if at in self.cut else [{"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": f"t{at}",
+                          "is_error": at in self.failed, "content": [{"type": "text", "text": output}]}]}}]),
                          *([{"type": "attachment", "attachment": {"type": "hook_system_message", "content": self.notices[at]}}]
                            if at in self.notices else [])]
             rows.append({"type": "assistant", "message": {"content": [{"type": "text", "text": self.said}]}})
@@ -155,6 +158,8 @@ class Run:
             stream.write_text(json.dumps({"session_id": "s1", "result": self.said}), encoding="utf-8")
         else:
             for at, (name, given, output) in enumerate(self.calls):
+                if at in self.cut and self.harness == "opencode":
+                    continue                               # its stream tells of a call once it has ended
                 rows.append({"type": "text", "part": {"id": "p", "text": output}} if name is None and self.harness == "opencode" else
                             {"type": "item.completed", "item": {"type": "agent_message", "text": output}} if name is None else
                             {"type": "tool_use", "part": {"tool": name, "state": {"input": given, "output": output, "metadata": {"exit": int(at in self.failed), "content": [
@@ -164,7 +169,8 @@ class Run:
                             if name == "write" else
                             {"type": "item.completed", "item": {"type": "collab_tool_call", "tool": name, "prompt": given["prompt"], "status": "completed"}}
                             if name == "spawn_agent" else
-                            {"type": "item.completed", "item": {"type": "command_execution", "aggregated_output": output, "exit_code": int(at in self.failed),
+                            {"type": "item.started" if at in self.cut else "item.completed", "item": {"type": "command_execution", "id": f"item_{at}",
+                             "aggregated_output": output, "exit_code": None if at in self.cut else int(at in self.failed),
                              "command": f"/bin/bash -lc {__import__('shlex').quote(given['command'])}"}})
             rows.insert(0, {"type": "step_start", "sessionID": "ses_1"} if self.harness == "opencode" else {"type": "thread.started", "thread_id": "codex-1"})
             rows.append({"type": "text", "part": {"id": "p", "text": self.said}} if self.harness == "opencode" else
