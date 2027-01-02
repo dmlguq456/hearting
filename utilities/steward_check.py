@@ -566,6 +566,14 @@ def _is_user_decision(row: dict, headline: str) -> bool:
     return _tagged_user_decision(row) or any(word in text for word in _USER_DECISION_WORDS)
 
 
+def _rests(headline: str) -> bool:
+    """A record that opens with a goal document's rest line (``상태: 쉼 <day>까지 — …``) is nothing to do
+    through that day."""
+    import goal_line
+    state, day = goal_line._status(headline) or ("", "")
+    return state == "resting" and day >= datetime.fromtimestamp(_now()).date().isoformat()
+
+
 def _asked_on_panel(harness: str, session_id: str) -> int:
     """How many questions this holder registered for the user are open on the panel now."""
     try:
@@ -788,10 +796,11 @@ def _requests_answered(row: dict) -> bool:
 
 
 def _open_work(harness: str, session_id: str, observation=None,
-               launchers=(), tagged=None) -> tuple[list[str], list[str]]:
+               launchers=(), tagged=None, resting=None) -> tuple[list[str], list[str]]:
     """``(open work, awaiting the user)`` headlines for the holder's repository from the
     existing Fleet work source (``fleet.session_work.observe``); ([], []) when unknown.
-    The list ``tagged`` also takes those of the second that their writer tagged so.
+    The list ``tagged`` also takes those of the second that their writer tagged so, and ``resting``
+    those in neither: nothing is to be done about them before their day (``_rests``).
     ``observation`` is the pass's shared liveness reading, reused for request recipients.
     ``launchers`` are the holder's own targets: a route one of them launched is the
     holder's hand-off too (steward → target → route)."""
@@ -832,6 +841,10 @@ def _open_work(harness: str, session_id: str, observation=None,
         # Another session's promise is not this check's to assign.
         if str(row.get("type") or "").casefold() in _OBLIGATION_TYPES \
                 and _others_obligation(row, harness, session_id, observation):
+            continue
+        if _rests(headline):
+            if resting is not None:
+                resting.append(headline)
             continue
         open_rows.append((row, headline))
     # Work handed to a route whose worker runs now is the route's, not this session's to do:
@@ -1178,14 +1191,15 @@ def _observe_role(harness: str, session_id: str) -> dict:
             target["open_routes"] = count(counted, target["session_id"])
     pending = _pending_count(module, harness, session_id)
     tagged: list[str] = []
+    resting: list[str] = []
     work, decisions = _open_work(harness, session_id, observation, [
-        t["session_id"] for t in targets if t.get("session_id") and not t.get("unresolved")], tagged)
+        t["session_id"] for t in targets if t.get("session_id") and not t.get("unresolved")], tagged, resting)
     lab = _observe_lab(cwds)
     interrupted, unknown = _preboot_unfinished(session_id)
     bundle = {"attempts": interrupted, "unknown": unknown} if interrupted else None
     return {"targets": targets, "pending_messages": pending,
             "open_work": work, "user_decisions": decisions, "lab": lab,
-            "tagged": tagged, "asked": _asked_on_panel(harness, session_id),
+            "tagged": tagged, "asked": _asked_on_panel(harness, session_id), "resting": resting,
             "flagged": flagged, "parented_routes": count(counted, session_id),
             "preboot_unfinished": bundle}
 
@@ -1246,11 +1260,12 @@ def _queued_for(target: dict) -> int:
 
 
 def _remaining(observation: dict) -> bool:
-    """Whether open work, a user decision or a request for this role remains.
+    """Whether open work (at rest or not), a user decision or a request for this role remains.
 
     A peer request queued for a target is the runtime's delivery, not a next action
     the steward can take; it no longer keeps the check awake."""
     return bool(observation.get("open_work")) or bool(observation.get("user_decisions")) \
+        or bool(observation.get("resting")) \
         or bool(observation.get("preboot_unfinished")) \
         or observation.get("pending_messages", 0) > 0
 
@@ -1416,12 +1431,12 @@ def _quiet(observation: dict) -> bool:
     Unresolved targets remain visible, but only repeat when positively live. Only an
     idle target whose outstanding row is a queued peer request is the runtime's
     delivery; a working target with one is still checked every interval. While all that
-    remains waits for an answer asked on the panel, idle targets with no route running have
-    nothing to be given."""
-    only_answers = bool(observation.get("user_decisions")) and not next_actions(observation)
+    remains waits for an answer asked on the panel or for its day, idle targets with no route
+    running have nothing to be given."""
+    waits = bool(observation.get("user_decisions") or observation.get("resting")) and not next_actions(observation)
     return not any(t["state"] != "done" and t["liveness"] != "ended"
                    and not (_queued_for(t) and t["state"] == "idle")
-                   and not (only_answers and _waiting(t) and not t.get("route_running"))
+                   and not (waits and _waiting(t) and not t.get("route_running"))
                    for t in observation["targets"]
                    if not t.get("unresolved") or t["liveness"] == "live")
 
@@ -2028,7 +2043,8 @@ def cmd_check(harness: str, session_id: str, *, now: float | None = None, out=No
     goals = open_goal_lines(harness, [session_id, *role.get("origins", ())], now)
     listed = _to_raise(seen)
     asked = [headline for headline in seen.get("user_decisions") or () if headline not in listed]
-    if not targets and not actions and not asked:
+    resting = seen.get("resting") or ()
+    if not targets and not actions and not asked and not resting:
         for text in goals:
             print(text, file=out)
         print("hint=nothing to supervise; tidy finished sessions and release with "
@@ -2053,10 +2069,14 @@ def cmd_check(harness: str, session_id: str, *, now: float | None = None, out=No
         print(text, file=out)
     for headline in asked:
         print(f"awaiting_user={headline} (asked on the panel; start it only after the answer)", file=out)
+    for headline in resting:
+        print(f"resting={headline}", file=out)
     for action in actions:
         print(f"next={action}", file=out)
     if actions:
         print("hint=do the next actions now; release only when none remain"
-              + ("; start nothing that waits for the user's answer" if seen.get("asked") else ""), file=out)
+              + ("; start nothing that waits for the user's answer" if seen.get("asked") else "")
+              + ("; work that only waits for a day is left alone until then once its record opens with "
+                 "`Status: resting until YYYY-MM-DD — `" if seen.get("open_work") else ""), file=out)
     print(f"next_due_in_minutes={-(-interval // 60)}", file=out)
     return 0

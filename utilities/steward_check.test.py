@@ -3160,6 +3160,53 @@ class StewardCheckReviewCounterexampleTest(CheckBase):
             self.deliver_and_ack()
             self.step(now + 100)
 
+    def test_a_record_at_rest_is_nothing_to_do_through_its_day(self):
+        """01-02: a window whose work waited for a day was told every two hours to start it now."""
+        import datetime
+        day = lambda days: (datetime.date.fromtimestamp(SC._now()) + datetime.timedelta(days=days)).isoformat()
+        rows = (("w1", "unresolved-obligation", "[]", f"상태: 쉼 {day(2)}까지 — 값을 다시 잼"),
+                ("w2", "unresolved-obligation", "[]", f"상태: 쉼 {day(0)}까지 — 오늘까지 쉼"),
+                ("w3", "unresolved-obligation", "[]", f"Status: resting until {day(-1)} — its day has passed"),
+                ("w4", "unresolved-obligation", "[]", f"남은 일 — {day(2)}에 값을 다시 잼"))
+        reads = {"_peer_message_module": lambda: None, "role_targets": lambda *a, **k: [],
+                 "join_old_ids": lambda found: found}
+        seen = self.real_open_work(rows=rows, observe_role=reads)
+        self.assertCountEqual(seen["resting"], [rows[0][3], rows[1][3]])
+        self.assertCountEqual(seen["open_work"], [rows[2][3], rows[3][3]])
+
+    def test_only_work_at_rest_wakes_the_steward_once_per_changed_state(self):
+        self.seen = {"targets": [target("e7", state="idle")], "pending_messages": 0, "open_work": [],
+                     "resting": ["상태: 쉼 2027-01-06까지 — recount"]}
+        self.register()
+        self.step(T0 + INTERVAL)
+        self.assertEqual(self.notice()["required_action"], "run-steward-check")
+        self.assertNotIn("steward off", self.notice()["text"])
+        self.deliver_and_ack()
+        for cycle in (1, 2, 3):
+            self.step(T0 + cycle * INTERVAL + 100)
+        self.assertEqual(self.notify.call_count, 1)
+        out = self.check(T0 + 3 * INTERVAL + 110)
+        self.assertIn("resting=상태: 쉼 2027-01-06까지 — recount", out)
+        self.assertNotIn("steward off", out)
+        self.assertNotIn("next=", out)
+        self.assertFalse(SC._quiet({**self.seen, "targets": [target("e7", state="working")]}))
+        self.seen = {**self.seen, "resting": [], "open_work": ["recount"]}      # its day came
+        self.step(T0 + 5 * INTERVAL + 200)
+        self.assertEqual(self.notify.call_count, 2)
+        self.assertIn("open: recount → one-off", self.notice()["text"])
+        self.assertIn("once its record opens with `Status: resting until YYYY-MM-DD — `",
+                      self.check(T0 + 5 * INTERVAL + 210))
+
+    def test_a_steward_whose_work_rests_is_not_told_to_release(self):
+        for targets in ([], [target("e7", state="done")]):
+            self.assertEqual(SC._classify({"targets": targets, "pending_messages": 0, "resting": ["recount"]}),
+                             "run-steward-check")
+        self.seen = {"targets": [], "pending_messages": 0, "resting": ["recount"]}
+        self.register()
+        out = self.check(T0 + 10)
+        self.assertIn("resting=recount", out)
+        self.assertNotIn("steward off", out)
+
     def test_asked_counts_this_windows_own_open_questions(self):
         import human_wait_state as state
         import session_tidy as tidy
