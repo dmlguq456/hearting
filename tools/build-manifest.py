@@ -546,12 +546,14 @@ def _capability_catalog(canonical):
                 % (identifier, _md_cell(spec["group"]), _md_cell(modes), identifier, identifier,
                    _md_cell(spec["summary"])))
             continue
+        # The model calls a model-entry Skill itself, so no OpenCode command is generated for it.
+        command = ("" if spec["invocation"]["class"] == "model-entry"
+                   else "; `adapters/opencode/commands/%s.md`" % identifier)
         lines.append(
             "| `%s` | %s | %s | [`%s.md`](%s.md) | %s | "
             "`adapters/claude/skills/%s/SKILL.md` | "
             "`adapters/codex/skills/%s/SKILL.md` | "
-            "`adapters/opencode/skills/%s/SKILL.md`; "
-            "`adapters/opencode/commands/%s.md` |"
+            "`adapters/opencode/skills/%s/SKILL.md`%s |"
             % (
                 identifier,
                 _md_cell(spec["group"]),
@@ -562,7 +564,7 @@ def _capability_catalog(canonical):
                 identifier,
                 identifier,
                 identifier,
-                identifier,
+                command,
             )
         )
     return "\n".join(lines)

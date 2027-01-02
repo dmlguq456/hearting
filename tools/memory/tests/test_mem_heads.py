@@ -221,6 +221,12 @@ class OneHeadTest(HeadsCase):
         self.assertEqual((missing.returncode, missing.stdout), (1, ""))
         self.assertIn("no such head", missing.stderr)
 
+    def test_a_piece_of_a_name_finds_the_one_head_that_holds_it(self):
+        self.fill(PLACED)
+        self.assertCountEqual(self.ids("calls"), [self.letter])
+        self.assertIn(self.letter, self.mem("recall", "letter", "--head", "calls").stdout)
+        self.assertIn("no such head", self.mem("topics", "--heads", "i").stderr)      # several hold it
+
     def test_the_records_are_those_mem_view_shows_masked_and_newest_first(self):
         self.fill(PLACED)
         secret = "aB3" + "dE5fG7hJ9" * 4

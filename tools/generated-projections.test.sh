@@ -336,7 +336,7 @@ grep -Fq 'completion_followup_text(' "$ROOT/utilities/dispatch_session_sweep.py"
 grep -Fq 'dispatch_session_sweep.py' "$ROOT/adapters/opencode/plugins/hearting-guards.js"
 has_entry_confirmation() {
   case "$1" in
-    *'before unapproved material work, present the §0.4 intent card'*|*'present the §0.4 intent card before'*|*'else the §0.4 card unless approved'*|*'for unapproved material work, use the §0.4 card'*) return 0 ;;
+    *'has not approved this work yet, register the start card as a question and end the turn'*|*'before unapproved material work, present the §0.4 intent card'*|*'present the §0.4 intent card before'*|*'else the §0.4 card unless approved'*|*'for unapproved material work, use the §0.4 card'*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -353,20 +353,22 @@ for bootstrap in \
   # Bootstrap prose is hard-wrapped, so match against a whitespace-normalized
   # copy: a restored clause must survive an unrelated reflow.
   bootstrap_flat=$(tr '\n' ' ' < "$bootstrap" | tr -s ' ' | tr 'A-Z' 'a-z')
+  # How to open a route is in the one Skill the start text sends asked-for work to.
+  opener="$(dirname -- "$bootstrap")/skills/open-route/SKILL.md"
+  opener_flat=$(tr '\n' ' ' < "$opener" | tr -s ' ' | tr 'A-Z' 'a-z')
   grep -Fq 'Portable behavior contract = `roles/response-policy.md`' "$bootstrap" || {
     echo "not ok - shared response policy is detached from $bootstrap" >&2
     exit 1
   }
-  has_entry_confirmation "$bootstrap_flat" || {
-    echo "not ok - entry confirmation pointer missing from $bootstrap" >&2
+  has_entry_confirmation "$opener_flat" || {
+    echo "not ok - entry confirmation pointer missing from $opener" >&2
     exit 1
   }
-  # Removing the entry action must fail even with the evidence-check exemption
-  # elsewhere in each real bootstrap. Preserve the rest of the text verbatim.
-  without_entry=$(printf '%s' "$bootstrap_flat" | sed -E \
-    's/before unapproved material work, present the §0\.4 intent card//g; s/present the §0\.4 intent card before//g; s/else the §0\.4 card unless approved//g; s/for unapproved material work, use the §0\.4 card//g')
+  # Removing the entry action must fail. Preserve the rest of the text verbatim.
+  without_entry=$(printf '%s' "$opener_flat" | sed -E \
+    's/has not approved this work yet, register the start card as a question and end the turn//g; s/before unapproved material work, present the §0\.4 intent card//g; s/present the §0\.4 intent card before//g; s/else the §0\.4 card unless approved//g; s/for unapproved material work, use the §0\.4 card//g')
   if has_entry_confirmation "$without_entry"; then
-    echo "not ok - entry confirmation check accepts a missing action in $bootstrap" >&2
+    echo "not ok - entry confirmation check accepts a missing action in $opener" >&2
     exit 1
   fi
   has_first_report_reference "$bootstrap_flat" || {
@@ -392,28 +394,37 @@ for bootstrap in \
       exit 1
       ;;
   esac
-  while IFS='|' read -r needle label; do
+  while IFS='|' read -r where needle label; do
     [ -n "$needle" ] || continue
-    case "$bootstrap_flat" in
+    case "$where" in
+      start) text=$bootstrap_flat file=$bootstrap ;;
+      opener) text=$opener_flat file=$opener ;;
+    esac
+    case "$text" in
       *"$needle"*) ;;
       *)
-        echo "not ok - $label missing from $bootstrap" >&2
+        echo "not ok - $label missing from $file" >&2
         exit 1
         ;;
     esac
   done <<'BOOTSTRAP_PARITY_EOF'
-§5.11|OPERATIONS §5.11 same-turn commit/push policy
-short checks or lookups add `--ephemeral`|unit-route delegation clause
-genuinely non-obvious, destructive or external-facing choices|what-to-ask clause (non-obvious, destructive, external)
-plain text is the fallback|question fallback clause
-`utilities/artifact-root.sh` resolves the artifact root|artifact root resolver (it prints the primary checkout's root in a linked worktree)
-depth, tests, safety, and validation on fallback|fallback preservation guarantee
-before committing|expose-change-before-committing clause
-person-named stages use `--shape team --capability <kind> --graph <stage,…>`|person-named stage shape clause
-`required_action` and `next_step` come first|a registered question comes before ending the turn
-are handles, not orders|resume/correction handle clause
-`bounded-wait`, run `parent_next_command` once|parent_next values where no next line is printed
+opener|a short one also takes `--ephemeral`|unit-route delegation clause
+start|genuinely non-obvious, destructive or external-facing choices|what-to-ask clause (non-obvious, destructive, external)
+start|plain text is the fallback|question fallback clause
+opener|`utilities/artifact-root.sh` resolves the artifact root|artifact root resolver (it prints the primary checkout's root in a linked worktree)
+start|depth, tests, safety, and validation on fallback|fallback preservation guarantee
+opener|stages the person named: `--shape team --capability <kind> --graph <stage,…>`|person-named stage shape clause
+start|`required_action` and `next_step` come first|a registered question comes before ending the turn
+start|are handles, not orders|resume/correction handle clause
+start|`bounded-wait`, run `parent_next_command` once|parent_next values where no next line is printed
 BOOTSTRAP_PARITY_EOF
+done
+# These two apply only where Hearting itself is changed, so the repository guidance carries them.
+for clause in 'Show changes before committing. Commit and push after verification this turn' '(`core/OPERATIONS.md` §5.11)'; do
+  grep -Fq "$clause" "$ROOT/AGENTS.md" || {
+    echo "not ok - same-turn commit/push policy missing from AGENTS.md: $clause" >&2
+    exit 1
+  }
 done
 grep -Fq 'No CronCreate, ScheduleWakeup, Monitor, or backgrounded waits' "$ROOT/adapters/claude/CLAUDE.md" || {
   echo "not ok - the waiting rule no longer names Claude's own scheduling tools" >&2

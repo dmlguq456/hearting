@@ -335,6 +335,8 @@ class SessionStartTest(HeadRecallCase):
         self.assertIn("before you start work in a field or part below", title)
         self.assertLessEqual(len(title), 200)
         command = re.search(r"`(mem recall .*)`$", title).group(1)
+        self.assertTrue(self.ok("candidates", "glaze").stdout.splitlines()[0].endswith(   # where a request arrives
+            f"Before work, read its rules: `{command}`"))
         self.assertEqual(len(below), 3)
         heads = [name.strip() for line in below for name in re.findall(
             r"(?:^|\(|, )([^()]+?) \d+(?=[,)]|$)", line.split(": ", 1)[1].replace("Any work (", "(").replace(

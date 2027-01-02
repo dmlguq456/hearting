@@ -944,8 +944,9 @@ class PersonalExampleImmediateCliTest(LegacyExamplesFixture):
             text = path.read_text(encoding="utf-8")
             self.assertIn("only at their explicit request", text, harness)
             self.assertIn("`mem add durable personal-example`", text, harness)
-            self.assertIn("literal data", text, harness)
-            self.assertIn("Use current project scope unless explicitly global for that case", text, harness)
+            self.assertIn("`mem add --help`", text, harness)
+        # The start text points there for how to pass the values; the scope default is the command's own.
+        self.assertIn("Pass values as literal arguments", " ".join(self.ok("add", "--help").stdout.split()))
 
     def test_personal_example_guidance_has_one_heading_per_document(self):
         readme = (ROOT / "tools/memory/README.md").read_text(encoding="utf-8")

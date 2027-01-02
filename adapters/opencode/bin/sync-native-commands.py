@@ -91,6 +91,8 @@ def main() -> int:
     manifest = harness_manifest.load()
     expected: dict[Path, str] = {}
     for identifier, spec in harness_manifest.skill_capabilities(manifest).items():
+        if spec["invocation"]["class"] == "model-entry":
+            continue  # the model calls it; a command would put it in the person's `/` list
         capability_file = CAPABILITIES / f"{identifier}.md"
         identifier, body = render(identifier, spec, capability_file)
         expected[OUT / f"{identifier}.md"] = body

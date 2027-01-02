@@ -890,7 +890,7 @@ listed, while plain `mem topics` keeps 1 to 100), by their short title where the
 as one line. Both only read, and count and mask what `mem view` does, for this project and for every project.
 
 `mem recall "<the work>" --head <head>` finds, among the records that count for that head, those closest to the work
-(memory-system D-107): under a field, first the two latest things the user said directly there, whatever the words (at
+(memory-system D-107; a piece of a head's name will do while only one head holds it): under a field, first the two latest things the user said directly there, whatever the words (at
 most half of `--limit`, marked `· the user's rule for this field`; none put aside, in conflict or for another `repo:`);
 then the results, order and lines of the same search without `--head`, minus those and every record from outside. Then,
 up to `--limit`, the head's other records under a `## the rest of …` line, since what a head holds for the work need not
