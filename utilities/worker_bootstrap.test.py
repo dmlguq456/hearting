@@ -1313,6 +1313,23 @@ class NodeScopeTest(unittest.TestCase):
                                       "review", {"AGENT_ARTIFACT_OUTPUT_DIR": "/records/cycle/artifacts"})
         self.assertIn("Source is read-only", W.node_scope_prompt(review))
 
+    def test_a_stage_that_runs_an_experiment_hears_that_the_scope_is_about_its_records(self):
+        """A smoke whose run writes its raw results outside the declared scope stopped before running it."""
+        told = "goes to the folder its spec or the request names for it, else to the raw results folder above."
+        nodes = [{"id": node_id, "write_scope": ["reviews/smoke/**", "reviews/smoke-attestation.json"]}
+                 for node_id in ("eval-spec", "eval-smoke", "eval-run", "report")]
+        with tempfile.TemporaryDirectory() as tmp:
+            route_file = Path(tmp) / "route.json"
+            route_file.write_text(json.dumps({"capability": "autopilot-lab", "cwd": tmp, "nodes": nodes}), encoding="utf-8")
+            env = {"AGENT_ARTIFACT_OUTPUT_DIR": f"{tmp}/cycle/artifacts"}
+            for node in nodes:
+                args = SimpleNamespace(worker_type="review", route_file=str(route_file), route_node=node["id"])
+                runs = node["id"] in ("eval-smoke", "eval-run")
+                for prompt in (W.assignment_prompt(args, "Check it", env), W.declared_scope_prompt(args, env)):
+                    self.assertEqual(prompt.count(told), int(runs), node["id"])
+                    if runs:
+                        self.assertLess(prompt.index("artifact_write_scope="), prompt.index(told))
+
     def test_scope_resolves_from_producer_binding_without_env(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
