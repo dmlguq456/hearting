@@ -860,7 +860,7 @@ def _choice_record(harness, call_id, asked_at, question, answers, answer_raw, no
 _CLAUDE_PAIR_RE = re.compile(r'"([^"]*)"="([^"]*)"')
 
 
-def _claude_choices(data, uses: dict, path: Optional[Path] = None, before: int = 0) -> list:
+def _claude_choices(data, uses: dict, lookup=None, before: int = 0) -> list:
     out = []
     message = data.get("message") if isinstance(data, dict) else None
     content = message.get("content") if isinstance(message, dict) else None
@@ -886,10 +886,9 @@ def _claude_choices(data, uses: dict, path: Optional[Path] = None, before: int =
                 questions, notes = [], {}
             else:
                 continue
-            if answers and tid not in uses and path:
-                uses.update(_find_question_call("claude", path, tid, before))
-            questions = questions or (uses.get(tid) or {}).get("questions", [])
-            asked = (uses.get(tid) or {}).get("asked_at") or stamp
+            call = uses.get(tid) or (lookup(tid, before) if answers and lookup else {})
+            questions = questions or call.get("questions", [])
+            asked = call.get("asked_at") or stamp
             for index, question in enumerate(questions):
                 if not isinstance(question, dict):
                     continue
@@ -908,7 +907,7 @@ def _claude_choices(data, uses: dict, path: Optional[Path] = None, before: int =
     return out
 
 
-def _codex_records(data, calls: dict, path: Optional[Path], before: int) -> list:
+def _codex_records(data, calls: dict, lookup=None, before: int = 0) -> list:
     payload = data.get("payload") if isinstance(data, dict) else None
     if not isinstance(payload, dict) or data.get("type") != "response_item":
         return []
@@ -932,9 +931,7 @@ def _codex_records(data, calls: dict, path: Optional[Path], before: int) -> list
     answers = result.get("answers") if isinstance(result, dict) else None
     if not isinstance(answers, dict) or not answers:
         return []
-    if call_id not in calls and path:
-        calls.update(_find_question_call("codex", path, call_id, before))
-    call = calls.get(call_id)
+    call = calls.get(call_id) or (lookup(call_id, before) if lookup else {})
     if not call:
         return []
     out = []
@@ -955,34 +952,39 @@ def _codex_records(data, calls: dict, path: Optional[Path], before: int) -> list
     return out
 
 
-def _find_question_call(harness: str, path: Path, call_id, before: int) -> dict:
-    """Find the question an answer row refers to when the call was outside this read."""
-    if not call_id:
-        return {}
-    needle = str(call_id).encode("utf-8")
+def _question_calls(harness: str, path: Path):
+    """Look up calls before an answer, indexing the prefix at most once per read."""
     tool = b"AskUserQuestion" if harness == "claude" else b"request_user_input"
-    try:
-        with open(path, "rb") as handle:
-            position = 0
-            for line in handle:
-                position += len(line)
-                if position > before:
-                    break
-                if needle in line and tool in line:
-                    try:
-                        data = json.loads(line)
-                    except ValueError:
-                        continue
-                    found: dict = {}
-                    if harness == "claude":
-                        _claude_choices(data, found)
-                    else:
-                        _codex_records(data, found, None, 0)
-                    if call_id in found:
-                        return {call_id: found[call_id]}
-    except OSError:
-        pass
-    return {}
+    extract = _claude_choices if harness == "claude" else _codex_records
+    calls, scanned = {}, False
+
+    def lookup(call_id, before):
+        nonlocal scanned
+        if not call_id or before <= 0:
+            return {}
+        if not scanned:
+            scanned = True
+            try:
+                with open(path, "rb") as handle:
+                    position = 0
+                    for line in handle:
+                        position += len(line)
+                        if position > before:
+                            break
+                        if tool in line:
+                            found: dict = {}
+                            try:
+                                extract(json.loads(line), found)
+                            except ValueError:
+                                continue
+                            for key, call in found.items():
+                                calls.setdefault(key, (position, call))
+            except OSError:
+                pass
+        position, call = calls.get(call_id, (0, {}))
+        return call if position <= before else {}
+
+    return lookup
 
 
 def _opencode_choices(part: dict) -> list:
@@ -1111,11 +1113,14 @@ def _row_time(stamp) -> str:
         return ""
 
 
-def _digest_rows(harness: str, path: Path, lines: list, before: int, chunk: Chunk, peer: bool = False) -> None:
+def _digest_rows(harness: str, path: Path, lines: list, before: int, chunk: Chunk, peer: bool = False,
+                 lookup=None) -> None:
     """Fill ``chunk`` (rows, text, choices) from whole JSONL rows; ``before`` is where they start."""
     texts: list = []
     uses: dict = {}
     calls: dict = {}
+    if lookup is None and path:
+        lookup = _question_calls(harness, path)
     for raw in lines:
         try:
             data = json.loads(raw)
@@ -1127,9 +1132,9 @@ def _digest_rows(harness: str, path: Path, lines: list, before: int, chunk: Chun
         for text in blocks:
             _add_dialogue(chunk, texts, role, text, data.get("timestamp"), peer, typed)
         if harness == "claude":
-            chunk.choices.extend(_claude_choices(data, uses, path, before))
+            chunk.choices.extend(_claude_choices(data, uses, lookup, before))
         else:
-            chunk.choices.extend(_codex_records(data, calls, path, before))
+            chunk.choices.extend(_codex_records(data, calls, lookup, before))
     _join_lines(chunk, texts)
 
 
@@ -1811,6 +1816,7 @@ def _read_opencode_tail(db_path: Path, sid: str, mark: dict, limit: int) -> Chun
 
 def _jsonl_tail_rows(path, chunk):
     remaining = MAX_BACK_SCAN
+    lookup = _question_calls(chunk.harness, path)
     with open(path, "rb") as handle:
         for lo, hi in reversed(chunk.plan["ranges"]):
             for at, raw in _tail_rows(handle, lo, hi, remaining):
@@ -1818,7 +1824,7 @@ def _jsonl_tail_rows(path, chunk):
                 if len(raw.rstrip(b"\n")) > MAX_ROW_BYTES:
                     part.skipped_oversize = 1
                 else:
-                    _digest_rows(chunk.harness, path, [raw], at, part, peer=True)
+                    _digest_rows(chunk.harness, path, [raw], at, part, peer=True, lookup=lookup)
                 yield part
             remaining -= hi - lo
             if remaining <= 0:
