@@ -8427,8 +8427,8 @@
    "ko": "노트북의 케언: 아직 받지 않음 — 앱이 마지막으로 물은 때는 {when}입니다. 앱을 켜면 받습니다"
   },
   "show.cairn.reason_unsaid": {
-   "en": "Without a --reason, Cairn folds it under ‘건넨 것’ (handed over), where few pages are opened. Next time say in one line why the person should look; if they need not, put it in the reply instead of handing it over",
-   "ko": "까닭(--reason)이 없어 케언의 「지금 볼 것」에 서지 않고 「건넨 것」에 접혀 있습니다. 다음에는 왜 봐야 하는지 한 줄을 적고, 볼 필요가 없는 것이면 건네지 말고 답에 적으세요"
+   "en": "No --reason, so Cairn keeps it folded under ‘건넨 것’ (handed over): right for a result to keep. Give a reason only if not looking now would block work or change the person's decision",
+   "ko": "까닭(--reason)이 없어 케언의 「건넨 것」에 접혀 있습니다. 남겨 둘 결과는 이대로 두면 됩니다. 지금 보지 않으면 일이 막히거나 판단이 달라지는 것에만 까닭을 한 줄 적으세요"
   },
   "show.cairn.refused": {
    "en": "Cairn registration refused{which} — {reason}. {note}",
