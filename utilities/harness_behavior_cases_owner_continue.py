@@ -15,6 +15,10 @@ dispatch wrapper and supervisor; the model is the loopback fixture.
     The same, with the first turn's session gone: the turn starts fresh (``session=fresh:session-missing``) and
     is told the whole assignment, the earlier result and why.
 
+``owner-continue-reviewed``
+    Follow the completion notice of a closed solo·standard route. Its correction gets a new route and cycle
+    in the same worktree. The owner tries to end before review, is asked to run it, and closes on the new review.
+
 ``owner-continue-answer``
     The owner ends BLOCKED. The session's ``start`` continues it once (``observed``) in the same session with
     the runtime's observation only; it ends BLOCKED again. The session's answer (``correct --message-file``)
@@ -51,9 +55,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness_behavior_scenarios import Reply, wait_for  # noqa: E402
+from harness_behavior_cases_a import receipt_summary  # noqa: E402
 from harness_behavior_cases_e import TERMINAL_STATES, _base  # noqa: E402
 import harness_behavior_cases_unit_route as unit  # noqa: E402
-from harness_behavior_cases_solo_review import SoloReviewScenario  # noqa: E402
+from harness_behavior_cases_solo_review import SoloReviewScenario, WORK as REVIEWED_WORK  # noqa: E402
 from harness_behavior_cases_unit_continue import UnitContinueScenario  # noqa: E402
 
 WORK = "SCENARIO-OC-WORK"
@@ -451,6 +456,87 @@ class OwnerContinueAnswerScenario(OwnerContinueScenario):
     variant = "answer"
 
 
+class OwnerContinueReviewedScenario(SoloReviewScenario):
+    name = "owner-continue-reviewed"
+    summary = "The completion notice continues a reviewed solo into its own cycle and another independent review."
+
+    def script(self, run):
+        first = super().script(run)
+        self.corrected = None
+        self.command = ""
+
+        def answer(record, earlier):
+            if CONT in record["last_text"] and not any(r["reply"].get("shell") == self.command for r in earlier):
+                return Reply(shell=self.command)
+            if self.corrected and "Dispatch metadata:" in record["text"]:
+                return self.corrected(record, earlier)
+            return first(record, earlier)
+
+        return answer
+
+    def drive(self, run):
+        first = super().drive(run)
+        ev = run.evidence
+        outcome = ev.get("outcome") or {}
+        if outcome.get("terminal_gate_proven") is not True:
+            return first
+        original = outcome["route_id"]
+        owner = next(row for row in self.unit_rows() if row["worker_type"] == "owner")
+        attempt = owner["attempt_id"]
+        route_file = next(path for path in self.route_files(run) if path.stem == original)
+        route = json.loads(route_file.read_text())
+        closure = route_file.with_suffix(".outcome.json")
+        before = closure.read_bytes()
+        summary = "\n".join(receipt_summary(record, attempt, original) for record in unit.resting_session_requests(run))
+        ev["completion_command_surface"] = "delivered notice"
+        if not summary:
+            from work_intent import sealed_summary
+            summary = sealed_summary(owner, attempt)
+            ev["completion_command_surface"] = "sealed notice summary"
+        command = re.search(r"(?m)^(?:To fix something|고칠 것이 나오면): (.+) --message-file <[^>\n]+>", summary)
+        if not command:
+            run.note("the completed reviewed solo did not advertise a correction")
+            return "fail"
+        message = run.home.root / "correction.md"
+        message.write_text(f"{REVIEWED_WORK}: add a second line and have it reviewed.\n")
+        self.command = shlex.join([*shlex.split(command.group(1)), "--message-file", str(message)])
+        correction = SoloReviewScenario()
+        correction.owner_skips_review = True
+        self.corrected = correction.script(run)
+        parent_before = len(unit.resting_session_requests(run))
+        run.prompt(CONT)
+
+        def corrected_or_refused():
+            for path in self.route_files(run):
+                if path.name.count(".") == 1 and path.stem != original:
+                    candidate = json.loads(path.read_text())
+                    if candidate.get("source_route_id") == original:
+                        return path, candidate
+            for record in unit.resting_session_requests(run)[parent_before:]:
+                if record["last_kind"] == "tool" and '"not-admitted"' in record["last_text"]:
+                    return None, record["last_text"]
+
+        found = wait_for(corrected_or_refused, 120, 1)
+        if not found or found[0] is None:
+            ev["correction_refusal"] = found[1] if found else "no successor appeared"
+            return "fail"
+        target, successor = found
+        outcome_path = target.with_suffix(".outcome.json")
+        closed = wait_for(outcome_path.is_file, self.WAIT, 1)
+        outcome = json.loads(outcome_path.read_text()) if closed else {}
+        steps = [step for marks in correction.owner_steps.values() for step in marks]
+        reviews = [row for row in self.unit_rows() if row.get("route_id") == successor["route_id"]
+                   and row.get("worker_type") == "review" and row.get("status") == "done"]
+        review = (outcome.get("review_independence") or {}).get(self.legs[0], {})
+        ev["correction"] = {"route": successor["route_id"], "owner_steps": steps, "reviews": len(reviews),
+                            "outcome": outcome, "command": self.command}
+        return "pass" if (successor["cwd"] == route["cwd"] and successor.get("reused_nodes") == []
+                          and successor.get("parent_cycle_id") and "skipped" in steps and "restart" in steps
+                          and len(reviews) == 1 and review.get("review_independence") == "independent"
+                          and outcome.get("terminal_gate_proven") is True
+                          and closure.read_bytes() == before) else "fail"
+
+
 class HeadlessParent:
     """The opening session as a shell that carries one native session id instead of a TUI: the owner, its
     adapter, supervisor and fixture model run as in the TUI cases. A Codex TUI's tool sandbox has no network,
@@ -638,6 +724,6 @@ class OwnerCorrectCodeModeScenario(OwnerCorrectInTurnScenario):
     code_mode = True
 
 
-SCENARIOS = [OwnerContinueScenario, OwnerContinueMissingScenario, OwnerContinueAnswerScenario,
+SCENARIOS = [OwnerContinueScenario, OwnerContinueMissingScenario, OwnerContinueAnswerScenario, OwnerContinueReviewedScenario,
              OwnerContinueHeadlessScenario, OwnerContinueMissingHeadlessScenario, OwnerContinueAnswerHeadlessScenario,
              OwnerCorrectInTurnScenario, OwnerCorrectBigResultScenario, OwnerCorrectCodeModeScenario]

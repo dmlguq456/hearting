@@ -1050,14 +1050,12 @@ class CorrectOwnerRouteTest(unittest.TestCase):
             start.assert_not_called()
         self.assertEqual(UC.entries(self.jobs, ROUTE_ID), [])
 
-    def test_a_route_with_a_review_node_keeps_its_earlier_review_and_takes_nothing(self):
-        review = {**self.route, "nodes": [*self.route["nodes"],
-                                          {"id": "impl-review", "dispatch_depth": 2, "worker_type": "review"}]}
-        (code, receipt), start = self.call(route=review)
-        self.assertEqual((code, receipt["reason"]), (69, "owner-continue-route-shape"))
-        start.assert_not_called()
-        planned = {**self.route, "route_plan": {"index": 1}}
-        self.assertEqual(self.call(route=planned)[0][1]["reason"], "owner-continue-route-shape")
+    def test_a_plan_leg_and_a_route_without_a_making_stage_take_nothing(self):
+        for route in ({**self.route, "route_plan": {"index": 1}},
+                      {**self.route, "nodes": [{"id": "impl-review", "dispatch_depth": 2, "worker_type": "review"}]}):
+            (code, receipt), start = self.call(route=route)
+            self.assertEqual((code, receipt["reason"]), (69, "owner-continue-route-shape"))
+            start.assert_not_called()
         self.assertEqual(UC.entries(self.jobs, ROUTE_ID), [])
 
 

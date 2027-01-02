@@ -595,7 +595,7 @@ def round_protocol_block(budget, rows, worker_type, node_id, *, jobs=None, curre
          "- Earlier findings are context only; verdict-less attempts provide execution context only. "
          "Complete the assigned task and assess its full original scope.\n")
   return "\n\n"+head+body
- if budget.next_round<2: return ""
+ if budget.next_round<2 and budget.round_kind!="delta-check": return ""
  history_parts=[]
  for cols,meta in rows:
   slug=cols[4]; status=cols[1]; note=meta.get("note","")
