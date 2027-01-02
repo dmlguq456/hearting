@@ -1017,6 +1017,17 @@ def input_sources_prompt(route, node_id) -> str:
             + ", ".join(rows) + "\n") if rows else ""
 
 
+def run_outputs_prompt(route, node_id) -> str:
+    """Said after the scope to a stage that runs an experiment: the scope is about the stage's records, not about
+    what the run writes (a smoke stopped before it ran, its raw folder being outside the scope)."""
+    from execution_access import compute_execution_scope
+    if not node_id or not compute_execution_scope(route, node=node_id, owner=False):
+        return ""
+    return ("This scope is for the stage's own records. What the run writes (raw results, checkpoints, logs) goes to the "
+            "folder its spec or the request names for it, else to the raw results folder above. That folder lying outside "
+            "this scope, or not being the one above, is no reason to stop.\n")
+
+
 def node_scope_prompt(scope: "NodeScope", route=None, route_file=None) -> str:
     import artifact_context
     artifact_scope, source_scope = _resolved_write_scopes(scope)
@@ -3215,7 +3226,7 @@ def declared_scope_prompt(args, environ) -> str:
         route, _scope_node_id(args, route), _child_scope_environment(args, route, environ, source_worktree),
         parent_attempt_id=getattr(args, "parent_attempt_id", None), route_file=route_file,
         source_worktree=source_worktree, source_worktree_verified=source_worktree is not None)
-    return node_scope_prompt(scope, route, route_file)
+    return node_scope_prompt(scope, route, route_file) + run_outputs_prompt(route, _scope_node_id(args, route))
 
 
 def assignment_prompt(args, task: str, environ) -> str:
@@ -3265,7 +3276,8 @@ def assignment_prompt(args, task: str, environ) -> str:
         return (f"Assignment:\n{task.rstrip()}\n\n{worker_decisions_prompt(args, task)}{completion_scope_prompt()}"
                 f"{assignment_hint(route, getattr(args, 'route_node', None))}"
                 f"{plan_leg}"
-                f"{node_scope_prompt(scope, route, route_file)}{reopened_output_prompt(args, route, scope)}"
+                f"{node_scope_prompt(scope, route, route_file)}{run_outputs_prompt(route, getattr(args, 'route_node', None))}"
+                f"{reopened_output_prompt(args, route, scope)}"
                 f"{node_inputs_prompt(route, getattr(args, 'route_node', None), scope.output_dir)}"
                 f"{inherited_run_inputs_prompt(args, route)}"
                 f"{handed_over_prompt(route, getattr(args, 'route_node', None), scope.output_dir)}"
