@@ -4280,25 +4280,47 @@ def _open_route_launch_homes(
     return results, ""
 
 
+# Longer than any kernel clock tick (10 ms at 100 Hz).
+_CLOCK_TICK_NS = 20_000_000
+
+
 def _path_fingerprint(path: Path) -> tuple | None:
-    """Fingerprint both a path entry and its target for ephemeral refresh."""
+    """Fingerprint both a path entry and its target for ephemeral refresh.
+
+    File times come from a clock that moves once per kernel tick (before Linux
+    6.13), so a second change in the tick of the first leaves every field equal:
+    a route published right after its folder was listed went unseen, and the
+    release it runs on was removed. A fingerprint is therefore taken once the
+    last change is a tick old; whatever changes later then has other times.
+    """
+    for _attempt in range(5):
+        fingerprint, changed_ns = _path_fingerprint_now(path)
+        age = time.time_ns() - changed_ns
+        if not 0 <= age < _CLOCK_TICK_NS:
+            break
+        time.sleep((_CLOCK_TICK_NS - age) / 1e9)
+    return fingerprint
+
+
+def _path_fingerprint_now(path: Path) -> tuple[tuple | None, int]:
+    """The fingerprint as the path stands, and when the entry or its target last changed."""
     try:
         link_stat = path.lstat()
     except FileNotFoundError:
-        return None
+        return None, 0
     except OSError as exc:
-        return ("unreadable", exc.errno)
+        return ("unreadable", exc.errno), 0
     link = (link_stat.st_dev, link_stat.st_ino, link_stat.st_mode,
             link_stat.st_size, link_stat.st_mtime_ns, link_stat.st_ctime_ns)
     try:
         target_stat = path.stat()
     except FileNotFoundError:
-        return (link, None)
+        return (link, None), link_stat.st_ctime_ns
     except OSError as exc:
-        return (link, "unreadable", exc.errno)
+        return (link, "unreadable", exc.errno), link_stat.st_ctime_ns
     target = (target_stat.st_dev, target_stat.st_ino, target_stat.st_mode,
               target_stat.st_size, target_stat.st_mtime_ns, target_stat.st_ctime_ns)
-    return (link, target)
+    return (link, target), max(link_stat.st_ctime_ns, target_stat.st_ctime_ns)
 
 
 def _snapshot_discovery_inputs(inventory: dict, registry_paths: Iterable[Path]) -> dict:

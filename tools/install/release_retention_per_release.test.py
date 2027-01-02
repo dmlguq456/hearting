@@ -20,6 +20,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -218,6 +219,19 @@ class PerReleaseRetentionTest(unittest.TestCase):
 
     def test_a_route_published_in_a_routes_directory_made_after_the_scan(self):
         self._late_route(routes_existed=False)
+
+    def test_a_fingerprint_is_taken_once_the_last_change_is_a_clock_tick_old(self):
+        # Two changes in one tick leave the same times; the second must not go unseen.
+        routes = self._routes(self.project)
+        for change in (lambda: None, lambda: (routes / "late.json").touch()):
+            change()
+            distribution._path_fingerprint(routes)
+            self.assertGreaterEqual(time.time_ns() - routes.stat().st_ctime_ns,
+                                    distribution._CLOCK_TICK_NS)
+        with mock.patch.object(distribution.time, "sleep") as sleep:
+            distribution._path_fingerprint(routes)
+            distribution._path_fingerprint(routes / "absent")
+        sleep.assert_not_called()
 
     # -- (나′) a process that holds a release only through its environment --
     def test_a_process_holding_a_release_only_in_its_environment_keeps_it(self):
