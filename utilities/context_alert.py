@@ -24,14 +24,15 @@ import tempfile
 THRESHOLDS = (500_000, 700_000)
 # A request this small means the context was compacted, not merely trimmed.
 REARM_BELOW = THRESHOLDS[0] * 4 // 5
-# The 700K line says what the 2026-10-07 decision asks for: a default tidy at the
-# next work boundary, and that 정리만 does not shrink the context.
+# The 700K line says what the 2026-10-07 decision asks for: the window itself runs a default
+# tidy at the next work boundary, and that 정리만 does not shrink the context. Without a word of
+# who does it, lower-cost models passed it on to the person as advice.
 LINES = {
     500_000: ("context.long", "This conversation has grown long (about {size}K of input) — it is best to save "
               "the work state with /session-tidy"),
-    700_000: ("context.very_long", "This conversation has grown very long (about {size}K of input) — finish the "
-              "piece of work at hand, then run /session-tidy for a default tidy (its ‘정리만’ option does not make "
-              "the conversation shorter)"),
+    700_000: ("context.very_long", "This conversation has grown very long (about {size}K of input) — once the "
+              "piece of work at hand is finished, this window runs /session-tidy itself for a default tidy (its "
+              "‘정리만’ option does not make the conversation shorter)"),
 }
 COMPACTION_NEAR = " · automatic compaction looks close"
 
