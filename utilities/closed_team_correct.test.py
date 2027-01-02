@@ -69,7 +69,7 @@ class ClosedTeamCorrectTest(unittest.TestCase):
         self.git("add", "README")
         self.git("commit", "-qm", text)
 
-    def compose(self, **extra):
+    def compose(self, *, brief="Intent: name every flag in the README.\n\nWrite the flag list.", **extra):
         harnesses = ("claude", "codex", "opencode")
         tuples = [{"parent_harness": h, "child_harness": h, "parent_transport": "headless",
                    "parent_sandbox": R.WRAPPER_PARENT_SANDBOXES[h][0], "status": "supported",
@@ -86,8 +86,7 @@ class ClosedTeamCorrectTest(unittest.TestCase):
             cwd=self.repo, artifact_root=self.root, spec_read="fixture",
             dispatch_evidence={"tuples": tuples, "native_subagent": []},
             registered_headless_evidence={"candidates": candidates},
-            work_request={"text": "Intent: name every flag in the README.\n\nWrite the flag list.",
-                          "owner_harness": None}, **options)
+            work_request={"text": brief, "owner_harness": None}, **options)
         path = R.canonical_route_path(self.root, route["route_id"])
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(route))
@@ -305,10 +304,24 @@ class ClosedTeamCorrectTest(unittest.TestCase):
         return code, json.loads(out.getvalue().splitlines()[0]), err.getvalue(), start.call_count
 
     def test_reviewed_solo_notice_opens_a_new_cycle_and_requires_every_review_and_test(self):
+        import goal_line
+        import work_intent
+
+        goal = self.root / "research/flags/inputs/GOAL-README.md"
+        goal.parent.mkdir(parents=True)
+        goal.write_text("# 목표 — 명령 설명 정리\n\n## 끝의 모습\n도움말과 README의 플래그가 일치한다.\n")
+        brief = ("Intent: name every flag in the README.\n"
+                 "Why: the examples should match the command.\n"
+                 "Not doing: change the command's flags.\n\n"
+                 f'User: "Keep the examples together."\n목표 글: {goal}\n')
+        t = work_intent.ui_translator()
         for harness, intensity in (("claude", "standard"), ("codex", "strong"), ("opencode", "thorough")):
             with self.subTest(harness=harness, intensity=intensity):
-                route, path = self.compose(shape="solo", graph=None, intensity=intensity, slug=f"solo-{harness}",
+                route, path = self.compose(brief=brief, shape="solo", graph=None, intensity=intensity, slug=f"solo-{harness}",
                                            selection_pins=R._parse_selection_pins([f"owner={harness}"], None))
+                original_goal = work_intent.goal_line_of(route, t)
+                self.assertTrue(original_goal)
+                self.assertEqual(goal_line._read_route(str(path)), (str(goal),))
                 cycle = self.finish(route, path, harness, harness=harness, owner_harness=harness)
                 closure = R.outcome_path(path)
                 self.assertTrue(json.loads(closure.read_text())["terminal_gate_proven"])
@@ -346,6 +359,16 @@ class ClosedTeamCorrectTest(unittest.TestCase):
                 self.assertNotEqual(next_cycle["cycle_id"], cycle["cycle_id"])
                 code, later, err, _ = self.cli("Update the example too.", command=argv)
                 self.assertEqual((code, later["continues_route_id"]), (0, new["route_id"]), err)
+                later_path = Path(later["route_file"])
+                latest = json.loads(later_path.read_text())
+                self.assertTrue(latest["work_request"]["text"].startswith(new["work_request"]["text"]))
+                for continued, record in ((new, target), (latest, later_path)):
+                    text = continued["work_request"]["text"]
+                    self.assertTrue(text.startswith(brief), text)
+                    self.assertEqual(text.count(brief), 1)
+                    self.assertEqual(goal_line._read_route(str(record)), (str(goal),))
+                    notice = work_intent.completion_summary(continued, None, route_file=record, t=t)
+                    self.assertIn(original_goal, notice.splitlines())
                 self.assertEqual(self.earlier(route, cycle), original)
 
     def test_reviewed_solo_remembers_why_a_missing_worktree_cannot_continue(self):

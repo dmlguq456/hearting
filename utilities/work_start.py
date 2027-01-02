@@ -3812,18 +3812,16 @@ def _correct_as_continuation(route, jobs, source, entry):
         output = (artifact_producer.cycle_dir(root, cycle["campaign_id"], cycle["cycle_id"], cycle) / "artifacts"
                   if cycle else None)
         request = continuation_work_request(route, jobs)
-        heading = f"## Correction after route {route['route_id']} ended PASS\n\n"
-        if route_form.one_shot_review_route(source):
-            boundary = source["nodes"][0]["id"]  # The reviews precede one-shot in the sealed list.
-            results = f"Its results are in {output}.\n\n" if output else ""
-            text = f"{heading}{results}{entry['text']}"
-        else:
-            boundary = CORRECTION_NODE
-            results = (f"Its results are in {output} (read only; plan.md and checklist.md are there unless "
-                       "an earlier correction above names their folder). " if output else "")
-            text = (f"{request['text'].rstrip()}\n\n{heading}"
-                    f"The work above is finished and its plan and plan review stand. {results}Do only the correction "
-                    f"below; the review, test and report of this route cover it.\n\n{entry['text']}")
+        reviewed_solo = route_form.one_shot_review_route(source)
+        # The reviews precede one-shot in the sealed list.
+        boundary = source["nodes"][0]["id"] if reviewed_solo else CORRECTION_NODE
+        plan = "" if reviewed_solo else " and its plan and plan review stand"
+        results = f"Its results are in {output} (read only). " if output else ""
+        if output and not reviewed_solo:
+            results += "Look there for plan.md and checklist.md unless an earlier correction names their folder. "
+        text = (f"{request['text']}\n\n## Correction after route {route['route_id']} ended PASS\n\n"
+                f"The work above is finished{plan}. {results}Do only the correction below. "
+                f"This route's review, any declared test and report cover it.\n\n{entry['text']}")
         evidence = route_authority.route_in_force(source).get("dispatch_evidence")
         successor = module.build_continuation_route(
             source, resume_from_node=boundary, requested_boundary=boundary, reason=reason,
