@@ -15,6 +15,7 @@ if __name__ == "__main__" and not os.environ.get("HEARTING_TEST_ISOLATED"):  # a
 
 import json
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -53,7 +54,8 @@ class OldPythonFirst(unittest.TestCase):
             if found:
                 (self.bin / name).symlink_to(found)
         self.root = self.tmp / "root"
-        self.link_tree(ROOT, self.root, {SELECTOR, "hooks/run-hook.sh", "tools/install/harness.sh"})
+        self.link_tree(ROOT, self.root, {SELECTOR, "hooks/run-hook.sh", "tools/install/harness.sh",
+                                         "tools/memory/mem.py"})
         selector = self.root / SELECTOR
         text = re.sub(r"(?<=:)/(?=(?:opt|usr|Library)/)", f"{self.tmp}/machine/", selector.read_text())
         self.assertIsNone(re.search(r":/(?:opt|usr|Library)/", text))
@@ -184,6 +186,33 @@ class OldPythonFirst(unittest.TestCase):
             self.assertIn("harness: Python 3.11 or newer is required, but ", result.stderr)
             self.assertIn("Python 3.9.6", result.stderr)
         self.assertEqual(self.used_old(), "")
+
+    # --- the memory command, a Python file that PATH's first python3 starts ---
+
+    def mem(self, *path):
+        """`mem` by its PATH link, where python3 runs the file as Python 3.9.6."""
+        as_old = ("import runpy, sys; sys.version_info = (3, 9, 6); sys.argv = sys.argv[1:]; "
+                  "runpy.run_path(sys.argv[0], run_name='__main__')")
+        self.executable(self.old, OLD.split("printf", 1)[0]
+                        + f"exec {shlex.quote(sys.executable)} -c {shlex.quote(as_old)} \"$@\"\n")
+        (self.bin / "mem").symlink_to(self.root / "tools/memory/mem.py")
+        return self.run_in(["mem", "recall", "two words", "--json"],
+                           self.env(*path, MEM_STORE=str(self.tmp / "store")))
+
+    def test_mem_starts_again_on_the_newer_python_with_its_arguments(self):
+        ran = self.tmp / "ran"
+        self.executable(self.home / ".local/bin/python3", f"#!/bin/sh\nprintf '%s\\n' \"$@\" > '{ran}'\n"
+                                                          f"exec {shlex.quote(sys.executable)} \"$@\"\n")
+        result = self.mem(self.old.parent)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(ran.read_text().split("\n")[:5],
+                         [str(self.root / "tools/memory/mem.py"), "recall", "two words", "--json", ""])
+
+    def test_mem_without_a_newer_python_says_so_in_one_line(self):
+        result = self.mem(self.old.parent)
+        self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
+        self.assertEqual(result.stderr.count("\n"), 1, result.stderr)
+        self.assertIn(f"mem: Python 3.11 or newer is required, but {self.old} is Python 3.9.6.", result.stderr)
 
     # --- the hooks ---
 
