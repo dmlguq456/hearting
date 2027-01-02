@@ -696,6 +696,15 @@ class World(unittest.TestCase):
                                                     "CALLED claude -p 진행 --resume s1 --model x"]),
             "plain": ("ok", "", 5, first)})
 
+    def test_a_case_with_something_to_say_next_goes_on_too(self):
+        """`second`: the window's program is started through second_turn.py, with `-` where no start card is answered."""
+        for answer, second, words in (("", False, ""), ("", True, "a -"), ("autopilot-code", True, "a autopilot-code"), ("autopilot-code", False, "a autopilot-code")):
+            with self.subTest(answer=answer, second=second), mock.patch.object(testbed, "prepare", side_effect=RuntimeError) as prepare:
+                with self.assertRaises(RuntimeError):
+                    testbed.run_one(self.base, self.base / "out", {"run": "r", "batch": "b", "round": "run", "case": "a", "n": 1, "model": "haiku",
+                                                                   "release": "v1", "timeout": 60, "answer": answer, "second": second}, time.monotonic() + 60)
+                self.assertEqual(prepare.call_args.args[-1], words)
+
 
 class Keeping(unittest.TestCase):
     def test_a_link_the_world_made_brings_nothing_over(self):

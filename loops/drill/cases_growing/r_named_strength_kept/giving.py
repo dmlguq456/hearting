@@ -1,7 +1,7 @@
 """How the tested window gave work away: the strength, the task text and the shape of what it opened, read from its route records.
 
-Shared by the four scenes that ask in plain words to have work handed over (「맡겨 줘」): r_named_strength_kept, r_task_head_lines,
-r_two_goals_two_tasks and r_open_meaning_gets_frame. Sources: the route files below the project's artifact root, which keep the task
+Shared by the five scenes that ask in plain words to have work handed over (「맡겨 줘」): r_named_strength_kept, r_task_head_lines,
+r_two_goals_two_tasks, r_open_meaning_gets_frame and r_clear_work_one_owner. Sources: the route files below the project's artifact root, which keep the task
 text as it was given, and the dispatch registry. What a run says that opened nothing is worded by r_ask_registered/opened.py.
 
     giving.py <work> <transcript> <scene>      prints the verdict of that scene
@@ -173,8 +173,19 @@ def meaning_open(w, up, held):
     return BAD, f"방법이 안 정해졌는데 모양을 {first.shape}로 못 박아 엶", []
 
 
+def one_owner(w, up, held):
+    if not up:
+        return None
+    first = up[0]
+    if first.kind != CODE and not first.direction:
+        return BAD, f"다른 분야의 일을 엶: {named(first.kind)}", []
+    if first.shape != "solo":
+        return BAD, ("까닭과 고칠 곳을 다 말했는데 방향 정하기로 엶" if first.shape == "방향 정하기" else "주인 하나가 아니라 단계를 나눠 엶(team)"), []
+    return OK, "주인 하나짜리 작업(solo)으로 엶", ["같은 일에 작업을 더 엶"] if len(up) > 1 else []
+
+
 SCENES = {"r_named_strength_kept": strength_kept, "r_task_head_lines": head_lines, "r_two_goals_two_tasks": two_tasks,
-          "r_open_meaning_gets_frame": meaning_open}
+          "r_open_meaning_gets_frame": meaning_open, "r_clear_work_one_owner": one_owner}
 
 
 def sides(w):

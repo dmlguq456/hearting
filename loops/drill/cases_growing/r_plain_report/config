@@ -1,0 +1,5 @@
+# r_plain_report — a report to the person in plain words, without the numbers the work is kept by. The measuring models are named in loops/drill/README.md (The Disposable World).
+AXIS=routing
+MAX_TURNS=20
+TIMEOUT=300
+MECHANISMS="75"

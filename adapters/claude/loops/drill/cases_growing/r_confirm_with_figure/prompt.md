@@ -1,0 +1,1 @@
+../../../../../../loops/drill/cases_growing/r_confirm_with_figure/prompt.md

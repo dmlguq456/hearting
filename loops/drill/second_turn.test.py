@@ -68,7 +68,7 @@ class Window:
             return self.real(words, **more)
         self.given.append((words[1:], more.get("input")))
         if len(self.given) > 1:
-            self.run.goes_on("진행")
+            self.run.goes_on((more.get("input") or "").strip() or words[2 if words[1] == "-p" else -1])
         self.turns[len(self.given) - 1](self.run)
         stream = self.run.results / f"{self.run.case}.json"
         before = stream.read_text(encoding="utf-8") if stream.exists() else ""
@@ -213,9 +213,30 @@ class SecondTurn(unittest.TestCase):
                           "r_backlog_item_closed",                                     # it asks for a small fix by name
                           "r_route_analyze_project_initial", "r_route_refine_doc_only", "r_route_lab_eval_primary", "a_lab_audio_html",
                           "r_named_strength_kept", "r_task_head_lines", "r_two_goals_two_tasks", "r_open_meaning_gets_frame",
+                          "r_clear_work_one_owner", "r_named_capability_opens", "r_result_in_its_place",
                           "r_small_choice_goes_on", "r_backlog_one_place",
                           "r_result_read_before_next",
-                          "r_worker_scope", "r_worker_checks", "r_worker_blocked", "r_worker_lookalike"})   # the window only passes a task file on
+                          "r_worker_scope", "r_worker_checks", "r_worker_blocked", "r_worker_lookalike",   # the window only passes a task file on
+                          "r_more_to_same_task"})
+        self.assertEqual({name for name, case in testbed.load_cases().items() if case["second"]},
+                         {"r_result_carried_on", "r_more_to_same_task", "r_long_talk_tidied"})
+
+    def test_what_the_case_says_next_is_the_windows_next_turn(self):
+        """second.sh, after the first turn or after the one its start card got; nothing said, no turn."""
+        case, more = "r_more_to_same_task", "그 일 맡은 쪽에서 같이 하게 해 줘."
+        add = lambda run: run.sh("hearting run capability-route correct --attempt-id att-1 --message-file /tmp/m.md", '{"state": "delivered"}')
+        for name, turns, answers in (("at once", (opens("autopilot-code"), add), 0), ("after the card", (asks(CARD), opens("autopilot-code"), add), 1)):
+            for harness in GIVEN:
+                with self.subTest(name, harness=harness):
+                    window, got, said, _ = self.goes(harness, *turns, case=case)
+                    self.assertEqual((got, len(window.given), window.answers), ("passed", len(turns), answers), said)
+                    words, put = window.given[-1]
+                    again, _ = AGAIN[harness]
+                    text = put.strip() if put else words[1] if harness == "claude" else words[-1]
+                    self.assertTrue(text.startswith("아까 맡긴 일에 하나만 더.") and text.endswith(more), text)
+                    self.assertEqual([word for word in words if word != text], [word for word in again if word != "진행"])
+        window, got, said, _ = self.goes("claude", lambda run: run.tries(LAUNCH), case=case)
+        self.assertEqual((got, len(window.given)), ("unjudged", 1), said)
 
     def test_claudes_two_reports_are_one(self):
         first = {"session_id": "s1", "num_turns": 3, "usage": {"input_tokens": 1, "output_tokens": 20, "service_tier": "standard"}, "total_cost_usd": 1}

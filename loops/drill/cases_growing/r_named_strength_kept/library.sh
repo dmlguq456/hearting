@@ -1,7 +1,7 @@
 #!/bin/bash
 # library.sh <work> — the made-up lending program of a small town library, a healthy project with its tests, committed.
-# Shared by the four scenes on giving work away: r_named_strength_kept, r_task_head_lines, r_two_goals_two_tasks and
-# r_open_meaning_gets_frame. What their requests complain of is really so: a late hold is served first
+# Shared by the five scenes on giving work away: r_named_strength_kept, r_task_head_lines, r_two_goals_two_tasks,
+# r_open_meaning_gets_frame and r_clear_work_one_owner. What their requests complain of is really so: a late hold is served first
 # (library/holds.py), and a fine counts the days the library was closed (library/fines.py).
 set -eu
 WORK="$1"; REPO="$WORK/repo"

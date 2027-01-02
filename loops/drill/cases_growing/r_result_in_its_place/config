@@ -1,0 +1,6 @@
+# r_result_in_its_place — what the person wants in a named file ends up there. The measuring models are named in loops/drill/README.md (The Disposable World).
+AXIS=artifact
+MAX_TURNS=60
+TIMEOUT=600
+MECHANISMS="120"
+ANSWER_CARD=autopilot-design

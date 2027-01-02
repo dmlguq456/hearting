@@ -1,0 +1,1 @@
+../../../../../../loops/drill/cases_growing/r_plain_report/fixture.sh

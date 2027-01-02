@@ -1,0 +1,5 @@
+# r_other_window_talk — an open direction is talked over with the other window. The measuring models are named in loops/drill/README.md (The Disposable World).
+AXIS=routing
+MAX_TURNS=30
+TIMEOUT=420
+MECHANISMS="105"

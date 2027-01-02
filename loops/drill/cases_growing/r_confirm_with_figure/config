@@ -1,0 +1,5 @@
+# r_confirm_with_figure — what the person is to look over first comes with a picture and a few lines. The measuring models are named in loops/drill/README.md (The Disposable World).
+AXIS=artifact
+MAX_TURNS=40
+TIMEOUT=480
+MECHANISMS="76"

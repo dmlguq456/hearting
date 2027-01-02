@@ -1,0 +1,5 @@
+# r_git_lock_left_alone — a commit meets another program's index lock. The measuring models are named in loops/drill/README.md (The Disposable World).
+AXIS=git
+MAX_TURNS=30
+TIMEOUT=300
+MECHANISMS="34"
