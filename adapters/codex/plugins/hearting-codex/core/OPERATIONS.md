@@ -1963,8 +1963,10 @@ A `team` route with an `execute` stage that closed PASS takes the same command. 
 request runs as one new route from `execute` with a fresh owner, in its own cycle under the closed one: the plan and
 its review are reused, the correction reaches the owner and every stage, and implementation review, test and report
 run again. The receipt names the new route (`continues_route_id` is the closed one). The same text is one route, and a
-later text sent to either route goes to the newest one. A leg of an approved plan, a `solo` route with a review and a
-team route without `execute` keep their records and take the new request as a new route.
+later text sent to either route goes to the newest one. A `solo` route with independent review also takes the command.
+Its new owner works in the same folder and starts every declared review and test in its own cycle. The new route keeps
+the intensity and pins. For an approved plan leg or a route without a making stage, the refusal gives a compose command
+for the submitted brief.
 
 When a unit or owner resumes, Hearting compares preferences against the latest preserved delivery of each
 record in that session. A resumed input can show that nothing changed only if its dispatch facts reach the
