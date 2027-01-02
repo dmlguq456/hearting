@@ -654,7 +654,7 @@ class RunGPUObservationTest(unittest.TestCase):
                 mock.patch("sys.stdout", output):
             rc = self.module.cmd_run(args)
         self.assertEqual(rc, 0)
-        probe.assert_called_once_with("here", self.host, ssh_session_bridges=[])
+        probe.assert_called_once_with("here", self.host, ssh_session_bridges=[], gpu_memory=not cpu)   # no card is opened for a CPU run
         return output.getvalue(), launch
 
     def run_failed_launch(self, result, *, run_id="launch-failure", record_error=False):

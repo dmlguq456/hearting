@@ -851,7 +851,7 @@
    "ko": " · 드라이버 불일치(라이브러리 {library} / 모듈 {module})"
   },
   "compute.gpu_unavailable": {
-   "en": "GPU unavailable",
+   "en": "GPU status unreadable",
    "ko": "GPU 상태 확인 불가"
   },
   "compute.gpu_unobserved": {
@@ -862,6 +862,18 @@
    "en": "GPU {index} {name}: utilization and VRAM unknown",
    "ko": "GPU {index} {name}: 사용률·VRAM 모름"
   },
+  "compute.memory_at_start": {
+   "en": " · memory is checked when a run starts",
+   "ko": " · 메모리는 실행을 띄울 때 확인"
+  },
+  "compute.memory_read": {
+   "en": " · memory read directly",
+   "ko": " · 메모리는 직접 읽음"
+  },
+  "compute.memory_unread": {
+   "en": " · memory could not be read either",
+   "ko": " · 메모리도 읽지 못함"
+  },
   "compute.no_new_run": {
    "en": " · cannot reserve a GPU for a new run",
    "ko": " · 새 GPU 실행 예약 불가"
@@ -869,10 +881,6 @@
   "compute.occupied": {
    "en": " · devices in use: {devices}",
    "ko": " · 장치 점유 {devices}"
-  },
-  "compute.reboot_needed": {
-   "en": " · reboot needed",
-   "ko": " · 호스트 재부팅 필요"
   },
   "compute.reservation_unplaced": {
    "en": "GPU reservation · device location unknown: {lease}",
